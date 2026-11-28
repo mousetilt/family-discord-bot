@@ -13,6 +13,8 @@ bot_log = logging.getLogger("bot.voice_rooms")
 OWNER_PERMS = dict(view_channel=True, connect=True, speak=True, manage_channels=True, move_members=True,
                    mute_members=True)
 # Перенесли в войс, куда человеку нельзя (друга семьи — в семейный): даём говорить, пока он там
+STREAM_PERMS = dict(OWNER_PERMS, stream=True, use_voice_activation=True)  # хозяин закрытого стрима
+INVITE_PERMS = dict(view_channel=True, connect=True, speak=True, use_voice_activation=True)
 GUEST_PERMS = dict(view_channel=True, connect=True, speak=True, stream=True, use_voice_activation=True)
 GUEST_MIN = dict(view_channel=True, connect=True, speak=True)  # если у бота самого нет права на стрим
 
@@ -90,14 +92,27 @@ class VoiceRooms(commands.Cog):
         except discord.HTTPException as e:
             bot_log.warning("Снять доступ в войс %s для %s: %s", channel_id, user_id, e)
 
-    async def create_room(self, member):
+    async def create_room(self, member, private=False):
+        """private — закрытый стрим: семья видит комнату, но зайти сама не может; хозяин пускает кого хочет
+        («Моя комната» → «Пустить»), руководство может перенести — перенесённый говорить сможет."""
         bot, guild = self.bot, member.guild
         category = bot.ch(guild, "temp_cat")
         if not category:
             return
-        ow = dict(category.overwrites)
-        ow[member] = discord.PermissionOverwrite(**OWNER_PERMS)
-        ch = await guild.create_voice_channel(f"🔊 {member.display_name}"[:100], category=category, overwrites=ow,
+        ow = {t: discord.PermissionOverwrite(**dict(p)) for t, p in category.overwrites.items()}
+        if private:
+            for t, p in ow.items():
+                if isinstance(t, discord.Role) and t != guild.me:
+                    p.connect = False
+            ow[guild.default_role] = ow.get(guild.default_role) or discord.PermissionOverwrite()
+            ow[guild.default_role].connect = False
+            if guild.me and guild.me not in ow:  # сам бот должен заходить (музыка, голосовой Швейцар) и писать
+                ow[guild.me] = discord.PermissionOverwrite(view_channel=True, connect=True, speak=True,
+                                                           send_messages=True, move_members=True,
+                                                           manage_channels=True, manage_permissions=True)
+        ow[member] = discord.PermissionOverwrite(**(STREAM_PERMS if private else OWNER_PERMS))
+        name = f"🔴 Стрим · {member.display_name}" if private else f"🔊 {member.display_name}"
+        ch = await guild.create_voice_channel(name[:100], category=category, overwrites=ow,
                                                 bitrate=int(guild.bitrate_limit))
         bot.db.q("INSERT OR REPLACE INTO temp_voice(channel_id, guild_id, owner_id) VALUES(?,?,?)", ch.id, guild.id,
                  member.id)
@@ -108,6 +123,12 @@ class VoiceRooms(commands.Cog):
             bot.db.q("DELETE FROM temp_voice WHERE channel_id=?", ch.id)
             return
         try:
+            if private:
+                await ch.send(f"{member.mention}, это твой **закрытый стрим**: сами сюда никто не зайдёт. Пустить "
+                              "человека — 🎛 панель → «Моя комната» → «✅ Пустить» (или `/комната пустить`), "
+                              "убрать — «👢 Выгнать». Руководство может перенести сюда кого нужно.\n"
+                              "Когда все выйдут — комната удалится сама.")
+                return
             await ch.send(f"{member.mention}, это твоя комната. Управление: `/комната имя` · `/комната лимит` · "
                           "`/комната закрыть` · `/комната открыть` · `/комната выгнать` · `/комната передать`\n"
                           "Когда все выйдут — комната удалится сама.")
@@ -150,6 +171,9 @@ class VoiceRooms(commands.Cog):
         creator = self.bot.ch(member.guild, "creator")
         if not member.bot and after.channel and creator and after.channel.id == creator.id:
             await self.create_room(member)
+        stream = self.bot.ch(member.guild, "stream_creator")
+        if not member.bot and after.channel and stream and after.channel.id == stream.id:
+            await self.create_room(member, private=True)
         if before.channel:
             await self.maybe_delete(before.channel)  # и когда последним вышел бот (музыка) — тоже удаляем
 
@@ -269,6 +293,22 @@ class VoiceRooms(commands.Cog):
         if member in vc.members:
             await member.move_to(None)
         await inter.response.send_message(f"👢 {member.display_name} выгнан.", ephemeral=True)
+
+    @room.command(name="пустить", description="Пустить человека в закрытую комнату (стрим): зайти и говорить")
+    @app_commands.rename(member="участник")
+    async def r_allow(self, inter: discord.Interaction, member: discord.Member):
+        vc = await self.my_room(inter)
+        if not vc:
+            return
+        if member.bot:
+            return await inter.response.send_message("Ботов пускать не нужно.", ephemeral=True)
+        try:
+            await vc.set_permissions(member, overwrite=discord.PermissionOverwrite(**INVITE_PERMS),
+                                     reason=f"Пустил хозяин комнаты {inter.user}")
+        except discord.HTTPException:
+            return await inter.response.send_message("❌ Не получилось — у бота нет прав на эту комнату.",
+                                                     ephemeral=True)
+        await inter.response.send_message(f"✅ {member.mention} может зайти в {vc.mention}.", ephemeral=True)
 
     @room.command(name="передать", description="Передать комнату другому участнику")
     @app_commands.rename(member="участник")

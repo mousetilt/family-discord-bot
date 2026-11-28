@@ -43,7 +43,7 @@ HELP = {
         "🗣 «Швейцар, забудь меня» — стереть досье · «напомни через 20 минут зайти в игру» · «брось кубик»",
     ]),
     "rooms": ("🔊", "Комнаты, эфиры, бусты", False, [
-        "🔘 Панель участника → **Моя комната**: открыть, закрыть, имя, лимит, выгнать, передать",
+        "🔘 Панель участника → **Моя комната**: открыть, закрыть, имя, лимит, пустить, выгнать, передать",
         "🔘 Панель участника → **Эфиры и бусты**: объявить свой эфир, кто сейчас в эфире, бусты",
     ]),
     "law": ("⚖️", "Юрист и правила", False, [
@@ -269,6 +269,7 @@ ACTIONS = {
     "r_name": ("✏️", "Название", "комната имя", {}),
     "r_limit": ("👥", "Лимит", "комната лимит", {}),
     "r_kick": ("👢", "Выгнать", "комната выгнать", {}),
+    "r_allow": ("✅", "Пустить", "комната пустить", {}),
     "r_give": ("🤝", "Передать", "комната передать", {}),
     "mk_search": ("🔎", "Поиск", "рынок поиск", {}),
     "mk_mine": ("📦", "Мои объявления", "рынок мои", {}),
@@ -313,7 +314,7 @@ LEAD_SECTIONS = {
 MEMBER_SECTIONS = {
     "me": ("👤", "Моё", config.FAMILY_PLUS, ["profile", "paid", "missed", "search", "dossier", "my_warns", "forget"]),
     "vac": ("🌴", "Отпуск", config.FAMILY_PLUS, ["vac", "back"]),
-    "room": ("🔊", "Моя комната", config.FAMILY_PLUS, ["r_open", "r_close", "r_name", "r_limit", "r_kick", "r_give"]),
+    "room": ("🔊", "Моя комната", config.FAMILY_PLUS, ["r_open", "r_close", "r_name", "r_limit", "r_allow", "r_kick", "r_give"]),
     "market": ("🛒", "Рынок", config.FAMILY_PLUS, ["mk_search", "mk_mine", "mk_sell", "mk_price"]),
     "fun": ("🔴", "Эфиры и бусты", config.FAMILY_PLUS, ["stream", "streams", "boost", "boost_role"]),
     "learn": ("🎓", "Обучение", config.FAMILY_PLUS, ["exam_try", "exam_pass", "lawyer", "kb_find"]),

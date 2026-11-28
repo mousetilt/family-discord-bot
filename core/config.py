@@ -186,6 +186,7 @@ STRUCTURE = [
         ("text", "friends_chat", "🍻・с-друзьями", {"topic": "Общий чат семьи и друзей семьи — болтаем, зовём в войс, делимся новостями"}),
         ("text", "music_text", "🎶・музыка", {"topic": "/играть — музыка по ссылке или названию · /радио — радиостанции"}),
         ("voice", "creator", "➕ Создать комнату", {}),
+        ("voice", "stream_creator", "🔴 Закрытый стрим", {}),
         ("voice", "friends_voice", "🍻 С друзьями", {}),
         ("voice", "main_voice", "🏠 Общий сбор", {}),
         ("voice", "lounge", "🛋 Гостиная", {}),
@@ -233,7 +234,8 @@ STRUCTURE = [
 ]
 # Войсы, которых «Друг семьи» не видит вовсе (явный запрет на его роль; ставится при сборке и на каждом старте бота)
 FRIEND_HIDDEN_VOICES = ["waiting", "interview1", "interview2", "training", "trip1", "trip2", "trip3", "business",
-                        "lounge", "kitchen", "balcony", "main_voice", "duo", "music", "creator"]
+                        "lounge", "kitchen", "balcony", "main_voice", "duo", "music", "creator",
+                        "stream_creator"]
 
 # ─────────────────────────────── ТЕКСТЫ ───────────────────────────────
 RULES_TEXT = f"""**1. Общие правила**

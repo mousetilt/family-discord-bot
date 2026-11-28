@@ -327,6 +327,9 @@
   `voice_grants`; вышел (или вышел, пока бот лежал — `on_ready`) → снимаем, если права не меняли руками. Сам зашёл в
   «немой» канал (AFK, «Мероприятие») — не трогаем. Войс `friends_voice` «🍻 С друзьями» (ОБЩЕНИЕ, AUTO_CHANNELS;
   `ensure_new_channels` теперь создаёт и войсы).
+- **Закрытый стрим** (`stream_creator` «🔴 Закрытый стрим», AUTO_CHANNELS, скрыт от друзей): вход →
+  `VoiceRooms.create_room(private=True)` — роли без connect (speak остаётся — перенесённые говорят), хозяин
+  `STREAM_PERMS`; `/комната пустить` (`INVITE_PERMS`, кнопка `r_allow` в «Моя комната»).
 - **Заявки** (`applications.py`): окна шага 1 (`FORM_ID`) и шага 3 (`appsit:<id>`, поля `q<номер вопроса>`) разбирает
   `Applications.on_interaction` по custom_id (`modal_values`, `situational_answers`), `on_submit` окон пустой — переживает
   долгое заполнение и перезапуск. Кнопка шага 3 — постоянная `Step3Button` (`appstep3:<id>`). `step3_pending`: тест сдан
