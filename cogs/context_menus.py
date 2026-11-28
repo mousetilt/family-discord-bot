@@ -95,6 +95,9 @@ class ContextMenus(commands.Cog):
             ("📖 В летопись", self.m_chronicle, perms(create_events=True), discord.Message),
         ]
         for name, cb, dp, _ in spec:
+            # Discord выкидывает из названия невидимый U+FE0F («⚖️» → «⚖»), и нажатие потом не находит команду
+            # (CommandNotFound, issue #7) — регистрируем сразу так, как Discord вернёт
+            name = name.replace("️", "")
             menu = app_commands.ContextMenu(name=name, callback=cb)
             if dp is not None:
                 menu.default_permissions = dp
