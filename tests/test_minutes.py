@@ -156,5 +156,65 @@ class AutoStart(unittest.TestCase):
         cog.minutes_start.assert_not_awaited()
 
 
+class NoSilentLoss(unittest.TestCase):
+    """Отчёт не пропадает: бот не уходит из идущего протокола, пустая запись — всё равно сообщение с причиной."""
+
+    def cog(self):
+        bot = MagicMock()
+        bot.db = db()
+        cog = jarvis.Jarvis.__new__(jarvis.Jarvis)
+        cog.bot, cog.listeners, cog.asking = bot, {}, set()
+        cog.whisper_fail_since, cog.whisper_fail_reason = None, ""
+        cog.whisper_key = lambda g: "k"
+        return cog
+
+    def test_start_refuses_while_recording(self):
+        cog = self.cog()
+        g = MagicMock()
+        g.id = 1
+        cog.listeners[1] = NS(minutes=[], channel_id=50)
+        old = jarvis.READY
+        jarvis.READY = True
+        try:
+            music = MagicMock()
+            music.dn.is_ready.return_value = True
+            cog.bot.get_cog.return_value = music
+            m = MagicMock()
+            res = asyncio.run(cog.start(g, m))
+        finally:
+            jarvis.READY = old
+        self.assertIn("протокол собрания", res)
+
+    def test_empty_meeting_still_reported(self):
+        cog = self.cog()
+        g = MagicMock()
+        g.id = 1
+        owner = MagicMock()
+        owner.bot, owner.id = False, 9
+        owner.send = AsyncMock()
+        g.owner = owner
+        g.get_member.return_value = None
+        g.get_channel.return_value = None
+        cog.bot.ch.return_value = None
+        cog.bot.role.return_value = None
+        mid = mins.open_meeting(cog.bot.db, 1, 50, 9, True)
+        res = asyncio.run(cog.finish(g, mid, "тест", diag="звук из войса не приходил вообще"))
+        self.assertIn("ЛС (1)", res)
+        owner.send.assert_awaited()
+        body = cog.bot.embed.call_args.args[1]
+        self.assertIn("звук из войса не приходил", body)
+        self.assertEqual(cog.bot.db.one("SELECT status FROM meetings WHERE id=?", mid)["status"], "done")
+
+    def test_stuck_meeting_closed_by_report_command(self):
+        cog = self.cog()
+        g = MagicMock()
+        g.id = 1
+        cog.finish = AsyncMock(return_value="📝 ок")
+        mid = mins.open_meeting(cog.bot.db, 1, 50, 9, True)
+        res = asyncio.run(cog.last_report(g, MagicMock(display_name="Глава")))
+        self.assertEqual(res, "📝 ок")
+        self.assertEqual(cog.finish.call_args.args[1], mid)
+
+
 if __name__ == "__main__":
     unittest.main()

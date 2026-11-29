@@ -193,6 +193,7 @@ ACTIONS = {
     "digest": ("🗞", "Сводка", "сводка", {}),
     "gather": ("📣", "Объявить сбор", "сбор", {}),
     "announce": ("📢", "Объявление", "объявление", {}),
+    "choice": ("🗳", "Распределение", "распределение", {}),
     "draft": ("📝", "ИИ-черновик", "черновик", {}),
     "sched": ("⏰", "Объявление на время", "запланировать", {}),
     "sched_list": ("🗓", "Запланированные", "запланированные", {}),
@@ -270,6 +271,7 @@ ACTIONS = {
     "meet_quiet": ("🤫", "Тишина всем", "собрание тишина", {}),
     "meet_who": ("📋", "Кто со словом", "собрание кто", {}),
     "meet_rec": ("🔴", "Запись вкл/выкл", "собрание запись", {}),
+    "meet_rep": ("📝", "Отчёт собрания", "собрание отчёт", {}),
     "r_give": ("🤝", "Передать", "комната передать", {}),
     "mk_search": ("🔎", "Поиск", "рынок поиск", {}),
     "mk_mine": ("📦", "Мои объявления", "рынок мои", {}),
@@ -294,12 +296,12 @@ LEAD_SECTIONS = {
                                                      "exam_q", "rec_stats", "rec_rate"]),
     "staff": ("🎖", "Кадры", config.LEAD + ["hr_head", "senior"],
               ["rank", "post", "warn", "warns", "unwarn", "mute", "expel", "promote_nb", "who", "nick_tpl", "nick_check"]),
-    "activity": ("📊", "Активность", STAFF, ["report", "top", "inactive", "export", "digest", "gather", "announce", "draft", "sched",
+    "activity": ("📊", "Активность", STAFF, ["report", "top", "inactive", "export", "digest", "gather", "announce", "choice", "draft", "sched",
                                          "sched_list", "relay_set", "chron"]),
     "mod": ("🛡", "Модерация", config.LEAD + ["hr_head", "senior"],
             ["sec", "raid_on", "raid_off", "bl_list", "bl_check", "bl_add"]),
     "diplo": ("🤝", "Дипломатия", config.DIPLO, ["treaties", "nego", "rel_set", "treaty_add"]),
-    "meeting": ("📋", "Собрание", config.LEAD, ["meet_give", "meet_take", "meet_quiet", "meet_who", "meet_rec"]),
+    "meeting": ("📋", "Собрание", config.LEAD, ["meet_give", "meet_take", "meet_quiet", "meet_who", "meet_rec", "meet_rep"]),
     "treasury": ("💰", "Казна", config.TREASURY, ["tr_balance", "tr_in", "tr_out", "tr_due", "tr_debtors",
                                                "tr_history", "tr_report", "tr_dues"]),
     "salary": ("💸", "Зарплаты", config.TREASURY, ["sal_rates", "sal_rate", "sal_all", "sal_pay", "sal_role",
@@ -326,7 +328,7 @@ SECTIONS = {**LEAD_SECTIONS, **MEMBER_SECTIONS}
 # Админ сервера может вернуть любую из них ролям: Настройки сервера → Интеграции → бот.
 HIDDEN_FOR_MEMBERS = {"отпуск", "вернулся", "выговоры", "профиль", "топ", "досье", "забудь_меня", "любимчики",
                       "эфир", "эфиры", "цена", "продать", "юрист", "спросить", "прозвище", "экзамен", "буст",
-                      "комната", "собрание", "казна", "база", "журнал", "кто", "перевести-новичков", "выгрузка", "форум"}
+                      "комната", "собрание", "распределение", "казна", "база", "журнал", "кто", "перевести-новичков", "выгрузка", "форум"}
 TEXTY = {"text", "question", "note", "reason", "what"}  # такие поля — многострочные
 
 

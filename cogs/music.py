@@ -270,9 +270,22 @@ class Music(commands.Cog):
         return self.players.setdefault(guild.id, Player())
 
     # ---------- воспроизведение ----------
+    def recording(self, guild, channel_id):
+        """Голосовой Швейцар ведёт протокол собрания в ДРУГОМ войсе → id того войса (уводить бота нельзя)."""
+        jv = self.bot.get_cog("Jarvis")
+        li = jv.listeners.get(guild.id) if jv else None
+        if li and li.minutes is not None and li.channel_id != channel_id:
+            return li.channel_id
+        return None
+
     async def join(self, inter):
         if not inter.user.voice or not inter.user.voice.channel:
             await inter.followup.send("Сначала зайди в голосовой канал.", ephemeral=True)
+            return None
+        rec = self.recording(inter.guild, inter.user.voice.channel.id)
+        if rec:
+            await inter.followup.send(f"🔴 Я сейчас записываю собрание в <#{rec}> — музыку включу, когда оно "
+                                      "закончится.", ephemeral=True)
             return None
         if not self.dn or not self.dn.is_ready():
             await inter.followup.send("⏳ Голосовой модуль ещё запускается — попробуй через 10 секунд.", ephemeral=True)
@@ -560,6 +573,9 @@ class Music(commands.Cog):
             return "сначала зайди в голосовой канал"
         if not self.dn or not self.dn.is_ready():
             return "голосовой модуль ещё запускается"
+        rec = self.recording(guild, member.voice.channel.id)
+        if rec:
+            return f"я сейчас записываю собрание в <#{rec}> — музыку включу, когда оно закончится"
         ch = self.dn.get_channel(member.voice.channel.id)
         vc = self.vc(guild)
         try:

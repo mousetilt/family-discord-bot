@@ -389,6 +389,16 @@ class VoiceRooms(commands.Cog):
             msg = await jar.minutes_start(inter.guild, inter.user, auto=bool(meet and here and here.id == meet.id))
         await inter.followup.send(msg[:1900], ephemeral=True)
 
+    @meet.command(name="отчёт", description="Прислать мне отчёт последнего собрания (или закрыть зависшую запись)")
+    async def m_report(self, inter: discord.Interaction):
+        if not await self._lead(inter):
+            return
+        jar = self.bot.get_cog("Jarvis")
+        if not jar:
+            return await inter.response.send_message("❌ Голосовой модуль не загружен.", ephemeral=True)
+        await inter.response.defer(ephemeral=True, thinking=True)
+        await inter.followup.send((await jar.last_report(inter.guild, inter.user))[:1900], ephemeral=True)
+
     @meet.command(name="кто", description="Кто сейчас на собрании со словом")
     async def m_who(self, inter: discord.Interaction):
         if await self._lead(inter):

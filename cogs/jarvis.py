@@ -902,6 +902,12 @@ class Jarvis(commands.Cog):
             return "❌ Я сейчас пошёл спрашивать человека в войсе — позови через полминуты."
         if not self.whisper_key(guild):
             return "❌ Для голосовых команд нужен бесплатный ключ Groq — руководство может вставить его: `/ии ключ`."
+        rec = self.listeners.get(guild.id)
+        if rec and rec.minutes is not None:
+            # идёт протокол собрания — никуда не уходим (проведать, музыка, «/швейцар» в другом войсе):
+            # раньше новый слушатель молча затирал запись, и отчёт не приходил
+            return (f"❌ Я сейчас веду протокол собрания в <#{rec.channel_id}> — освобожусь, когда оно закончится "
+                    "(или выключи запись: `/собрание запись`).")
         try:
             if not disnake.opus.is_loaded():
                 disnake.opus._load_default()
@@ -934,6 +940,9 @@ class Jarvis(commands.Cog):
         old = self.listeners.pop(guild.id, None)
         if old:
             old.stop()
+            if old.minutes is not None and old.meeting_id:  # на всякий случай: протокол не теряем
+                self.bot.spawn(self.finish(guild, old.meeting_id, "слушатель сменился", old.skipped,
+                                           self.diagnose(guild, old)))
         music.hold[guild.id] = ch.id
         li = self.listeners[guild.id] = Listener(self, guild, ch.id, member.id)
         if inter is not None:
@@ -981,37 +990,66 @@ class Jarvis(commands.Cog):
         li = self.listeners.get(guild.id)
         if not li or li.minutes is None:
             return "Протокол сейчас не ведётся."
-        mid, skipped, auto = li.meeting_id, li.skipped, li.auto_meeting
+        mid, skipped, auto, diag = li.meeting_id, li.skipped, li.auto_meeting, self.diagnose(guild, li)
         li.minutes, li.meeting_id, li.auto_meeting = None, None, False
         meet = self.bot.ch(guild, "meeting")
         if meet and li.channel_id == meet.id:
             self.meet_paused.add(guild.id)  # выключили руками — сам заново не включаю, пока собрание не разойдётся
         if auto:
             await self.stop(guild, "выключил " + getattr(by, "display_name", "совет"))
-        return await self.finish(guild, mid, getattr(by, "display_name", str(by)), skipped)
+        return await self.finish(guild, mid, getattr(by, "display_name", str(by)), skipped, diag)
 
-    async def finish(self, guild, mid, why="", skipped=0):
-        """Закрыть собрание: расшифровка + черновой отчёт ИИ → в канал совета и в ЛС Главе (и тому, кто включал)."""
+    async def finish(self, guild, mid, why="", skipped=0, diag=""):
+        """Закрыть собрание: расшифровка + черновой отчёт ИИ → в канал совета и в ЛС Главе (и тому, кто включал).
+        Отчёт уходит ВСЕГДА — даже если ничего не распознали (тогда с причиной), чтобы запись не пропадала молча."""
         db = self.bot.db
         row = db.one("SELECT * FROM meetings WHERE id=?", mid) if mid else None
         if not row or row["status"] != "open":
             return "Протокол сейчас не ведётся."
-        ended = int(time.time())
-        db.q("UPDATE meetings SET status='done', ended_at=?, skipped=skipped+? WHERE id=?", ended, int(skipped or 0), mid)
+        db.q("UPDATE meetings SET status='done', ended_at=?, skipped=skipped+? WHERE id=?", int(time.time()),
+             int(skipped or 0), mid)
         row = db.one("SELECT * FROM meetings WHERE id=?", mid)
         try:
             mins.cleanup(db)
         except Exception:  # noqa: BLE001
             pass
-        rows = mins.lines(db, mid)
         vch = guild.get_channel(row["channel_id"]) if row["channel_id"] else None
         try:
             if vch:
                 await vch.send("⏹ Запись собрания закончена. Протокол — у руководства.")
         except (discord.HTTPException, AttributeError):
             pass
-        if not rows:
-            return "📝 Протокол закрыт — ничего не записалось."
+        return await self.deliver(guild, row, why, diag)
+
+    def diagnose(self, guild, li=None):
+        """Почему могло ничего не записаться — для отчёта (по-человечески, без кода)."""
+        out = []
+        if not self.whisper_key(guild):
+            out.append("нет ключа Groq для распознавания (`/ии ключ`)")
+        used = int(self.bot.db.get(self.whisper_counter(guild)) or 0)
+        if used >= DAILY_LIMIT:
+            out.append(f"исчерпан дневной лимит распознавания ({used}/{DAILY_LIMIT})")
+        if self.whisper_fail_since:
+            out.append(f"распознавание сбоило: {self.whisper_fail_reason or 'ошибка'}")
+        if li is not None:
+            st = li.stats
+            if not st["packets"]:
+                out.append("звук из войса не приходил вообще")
+            elif not st["decoded"]:
+                out.append(f"звук приходил ({st['packets']} пакетов), но не расшифровался (шифрование Discord, "
+                           f"ошибок: {st['dave_fail']})")
+            elif not st["phrases"]:
+                out.append("звук был, но фраз не набралось (тихо или микрофоны молчали)")
+            else:
+                out.append(f"фраз отправлено на распознавание: {st['phrases']}, последнее услышанное: "
+                           f"«{st['heard'] or '—'}»")
+        return "; ".join(out)
+
+    async def deliver(self, guild, row, why="", diag="", only=None):
+        """Собрать отчёт по собранию из базы и разослать. only — только этому человеку (повтор по кнопке)."""
+        db, mid = self.bot.db, row["id"]
+        rows = mins.lines(db, mid)
+        ended = row["ended_at"] or int(time.time())
 
         def name(uid):
             m = guild.get_member(uid)
@@ -1019,19 +1057,21 @@ class Jarvis(commands.Cog):
 
         head = mins.header(row, name, ended)
         raw = mins.transcript(rows, name)
-        ai = self.bot.ai_for(guild)
         text = None
-        try:
-            budget = 60000 if getattr(ai, "is_claude", False) else 14000
-            text = await mins.report(ai, self.bot.family(guild).get("name") if hasattr(self.bot, "family") else "",
-                                     raw, budget=budget)
-        except Exception as e:  # noqa: BLE001
-            log.info("Протокол: ИИ не ответил — %s", e)
-        note = ""
+        if rows:
+            ai = self.bot.ai_for(guild)
+            try:
+                budget = 60000 if getattr(ai, "is_claude", False) else 14000
+                text = await mins.report(ai, self.bot.family(guild).get("name", ""), raw, budget=budget)
+            except Exception as e:  # noqa: BLE001
+                log.info("Протокол: ИИ не ответил — %s", e)
+            body = text or "ИИ недоступен — полная расшифровка в файле."
+        else:
+            body = ("😶 Запись шла, но распознать ничего не удалось — расшифровка пустая."
+                    + (f"\nПохоже, причина: {diag}." if diag else ""))
         if row["skipped"]:
-            note = (f"\n\n⚠️ Не распознано фрагментов речи: {row['skipped']} (лимит распознавания или сбой) — "
-                    "в расшифровке могут быть пропуски.")
-        body = (text or "ИИ недоступен — полная расшифровка в файле.") + note
+            body += (f"\n\n⚠️ Не распознано фрагментов речи: {row['skipped']} (лимит распознавания или сбой) — "
+                     "в расшифровке могут быть пропуски.")
         footer = f"{head.splitlines()[0]} · фраз: {len(rows)}" + (f" · закрыл: {why}" if why else "")
         full = f"{head}\n\n{raw}\n"
         rep = f"ЧЕРНОВОЙ ОТЧЁТ\n{head}\n\n{body}\n"
@@ -1039,22 +1079,28 @@ class Jarvis(commands.Cog):
         def pack():
             e = self.bot.embed("📝 Протокол собрания (черновик)", body[:4000], config.GOLD, guild)
             e.set_footer(text=footer[:2000])
-            return dict(embed=e, files=[discord.File(io.BytesIO(rep.encode("utf-8")), filename="отчёт.txt"),
-                                        discord.File(io.BytesIO(full.encode("utf-8")), filename="расшифровка.txt")])
+            files = [discord.File(io.BytesIO(rep.encode("utf-8")), filename="отчёт.txt")]
+            if rows:
+                files.append(discord.File(io.BytesIO(full.encode("utf-8")), filename="расшифровка.txt"))
+            return dict(embed=e, files=files)
 
         sent = []
-        c = self.bot.ch(guild, "council_chat") or self.bot.ch(guild, "botcmd")
-        if c:
-            try:
-                await c.send(**pack())
-                sent.append(c.mention)
-            except discord.HTTPException:
-                pass
-        targets = {}
-        for m in [guild.owner, guild.get_member(row["started_by"] or 0) if not row["auto"] else None,
-                  *(self.bot.role(guild, "leader").members if self.bot.role(guild, "leader") else [])]:
-            if m and not m.bot:
-                targets[m.id] = m
+        if only is None:
+            c = self.bot.ch(guild, "council_chat") or self.bot.ch(guild, "botcmd")
+            if c:
+                try:
+                    await c.send(**pack())
+                    sent.append(c.mention)
+                except discord.HTTPException as e:
+                    log.warning("Протокол собрания %s: в канал совета не ушёл — %s", mid, e)
+            targets = {}
+            leader = self.bot.role(guild, "leader")
+            for m in [guild.owner, guild.get_member(row["started_by"] or 0) if not row["auto"] else None,
+                      *(leader.members if leader else [])]:
+                if m and not m.bot:
+                    targets[m.id] = m
+        else:
+            targets = {only.id: only}
         dm = 0
         for m in targets.values():
             try:
@@ -1068,6 +1114,23 @@ class Jarvis(commands.Cog):
             log.error("Протокол собрания %s: некуда отправить (нет канала совета, ЛС закрыты)", mid)
             return "❌ Протокол готов, но отправить некуда: нет канала совета и закрыты ЛС."
         return f"📝 Протокол ({len(rows)} фраз) — " + ", ".join(sent) + "."
+
+    async def last_report(self, guild, member):
+        """/собрание отчёт: закрыть «зависшую» запись (бот ушёл, а отчёт не ушёл) или прислать последний отчёт ещё раз."""
+        li = self.listeners.get(guild.id)
+        live = li.meeting_id if li and li.minutes is not None else None
+        stuck = [r for r in self.bot.db.all("SELECT * FROM meetings WHERE guild_id=? AND status='open'", guild.id)
+                 if r["id"] != live]
+        if stuck:
+            res = [await self.finish(guild, r["id"], "закрыл вручную " + member.display_name, diag=self.diagnose(guild))
+                   for r in stuck]
+            return "\n".join(res)
+        row = self.bot.db.one("SELECT * FROM meetings WHERE guild_id=? AND status='done' ORDER BY id DESC LIMIT 1",
+                              guild.id)
+        if not row:
+            return ("Записей собраний ещё не было." if not live else
+                    f"Запись идёт сейчас в <#{li.channel_id}> — отчёт придёт, когда собрание закончится.")
+        return await self.deliver(guild, row, only=member)
 
     # ---------- «📋 Собрание»: запись включается и выключается сама ----------
     def meeting_state(self, guild):
@@ -1096,7 +1159,10 @@ class Jarvis(commands.Cog):
         li = self.listeners.get(guild.id)
         rec = li if li and li.minutes is not None else None
         if rec:  # идёт запись: закончилась ли встреча?
-            ch = guild.get_channel(rec.channel_id)
+            def where():  # собрание — всегда его войс (бот мог на секунду уйти объявить сбор в другой)
+                meet = self.bot.ch(guild, "meeting") if rec.auto_meeting else None
+                return meet or guild.get_channel(rec.channel_id)
+            ch = where()
             humans = [m for m in getattr(ch, "members", []) if not m.bot]
             council = [m for m in humans if self.bot.has(m, config.LEAD)]
             if humans and (council or not rec.auto_meeting):
@@ -1104,6 +1170,7 @@ class Jarvis(commands.Cog):
             await asyncio.sleep(MEET_GRACE)  # вдруг вышли на минуту
             if self.listeners.get(guild.id) is not rec or rec.minutes is None:
                 return
+            ch = where()
             humans = [m for m in getattr(ch, "members", []) if not m.bot]
             council = [m for m in humans if self.bot.has(m, config.LEAD)]
             if humans and (council or not rec.auto_meeting):
@@ -1169,9 +1236,9 @@ class Jarvis(commands.Cog):
             return "Я и так не слушаю."
         li.stop()
         if li.minutes is not None and li.meeting_id:
-            mid, skipped = li.meeting_id, li.skipped
+            mid, skipped, diag = li.meeting_id, li.skipped, self.diagnose(guild, li)
             li.minutes, li.meeting_id = None, None
-            self.bot.spawn(self.finish(guild, mid, why, skipped))  # протокол не теряем, как бы ни ушли
+            self.bot.spawn(self.finish(guild, mid, why, skipped, diag))  # протокол не теряем, как бы ни ушли
         owner = guild.get_member(li.owner)
         if owner and why and not why.startswith("выключил"):
             await li.private(owner, content=f"🔇 Перестал слушать — {why}.")
