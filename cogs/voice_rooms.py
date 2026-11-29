@@ -372,6 +372,23 @@ class VoiceRooms(commands.Cog):
         if await self._lead(inter):
             await inter.response.send_message(await self.quiet(inter.guild), ephemeral=True)
 
+    @meet.command(name="запись", description="Включить или выключить протокол (запись и расшифровку) в твоём войсе")
+    async def m_rec(self, inter: discord.Interaction):
+        if not await self._lead(inter):
+            return
+        jar = self.bot.get_cog("Jarvis")
+        if not jar:
+            return await inter.response.send_message("❌ Голосовой модуль не загружен.", ephemeral=True)
+        await inter.response.defer(ephemeral=True, thinking=True)
+        li = jar.listeners.get(inter.guild.id)
+        if li and li.minutes is not None:
+            msg = await jar.minutes_stop(inter.guild, inter.user)
+        else:
+            meet = self.bot.ch(inter.guild, "meeting")
+            here = inter.user.voice.channel if inter.user.voice else None
+            msg = await jar.minutes_start(inter.guild, inter.user, auto=bool(meet and here and here.id == meet.id))
+        await inter.followup.send(msg[:1900], ephemeral=True)
+
     @meet.command(name="кто", description="Кто сейчас на собрании со словом")
     async def m_who(self, inter: discord.Interaction):
         if await self._lead(inter):

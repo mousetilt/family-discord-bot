@@ -29,6 +29,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from core import config
+from core import minutes as mins
 from core.addressing import _dist, is_name
 from core.botcore import now
 
@@ -59,6 +60,10 @@ JUNK = re.compile(r"субтитр|продолжение следует|спа�
 STOP = re.compile(r"\b(выйди|выходи|свободен|хватит слушать|перестань слушать|отключись|уходи)\b", re.I)
 SILENCE = 1.1          # сек тишины = конец фразы (0.8 резало «Швейцар… включи музыку» на две фразы)
 MIN_SEC, MAX_SEC = 0.6, 15
+# протокол: фразы длиннее и паузы терпим дольше — меньше запросов к распознаванию (лимит 18 в минуту)
+MEET_SILENCE, MEET_MAX = 1.6, 25
+MEET_QUEUE_BYTES = 64 * 1024 * 1024  # очередь на распознавание в протоколе — не больше (память хостинга)
+MEET_GRACE = 90        # собрание опустело (или ушёл весь совет) — ждём столько, потом закрываем и шлём отчёт
 IDLE_STOP = 30 * 60    # нет команд 30 минут — уходим
 DAILY_LIMIT = int(getattr(config, "WHISPER_DAILY", 0) or 1800)  # бесплатный Groq даёт 2000 распознаваний в сутки
 WHISPER_RPM = int(getattr(config, "WHISPER_RPM", 0) or 18)  # у Groq лимит 20/мин — держим с запасом, чтобы не ловить 429
@@ -208,7 +213,10 @@ class Listener:
         self.inter = None       # /швейцар — для скрытых ответов (Discord даёт 15 минут)
         self.inter_at = 0
         self.pending = None     # (plan, ctx, monotonic) — ждём «Швейцар, да/нет»
-        self.minutes = None     # протокол собрания: [(unix, user_id, текст)] — записываем всех, а не только команды
+        self.minutes = None     # протокол собрания: не None — записываем всех, а не только команды (строки — в базе)
+        self.meeting_id = None  # запись в meetings
+        self.auto_meeting = False  # сам зашёл на «📋 Собрание» — сам и уйдёт, когда оно кончится
+        self.skipped = 0        # фраз, которые не успели распознать (лимит) — пишем в отчёт честно
         # Звук берём штатным слушателем discord.py (его поток сам читает UDP-сокет войса) — пакеты кладём сюда.
         # Раньше читали сокет сами через loop.sock_recv с таймаутом: после переподключения номер старого сокета
         # доставался другому соединению, и отменённое чтение роняло asyncio (RuntimeError, issue #5).
@@ -499,9 +507,11 @@ class Listener:
     def flush_once(self):
         if True:
             t = time.monotonic()
+            meet = self.minutes is not None
+            silence, max_sec = (MEET_SILENCE, MEET_MAX) if meet else (SILENCE, MAX_SEC)
             for uid, buf in list(self.buf.items()):
                 dur = len(buf) / BYTES_PER_SEC
-                if (buf and t - self.last.get(uid, t) > SILENCE) or dur > MAX_SEC:
+                if (buf and t - self.last.get(uid, t) > silence) or dur > max_sec:
                     pcm = bytes(buf)
                     self.buf[uid] = bytearray()
                     self.last.pop(uid, None)
@@ -525,7 +535,12 @@ class Listener:
         if prio and self.minutes is None:  # у остальных важна только последняя фраза (в протоколе — все)
             self.todo = [x for x in self.todo if x[2] != uid]
         self.todo.append((prio, time.monotonic(), uid, pcm))
-        if len(self.todo) > 12:  # шумный канал: сверху очереди — самое важное и свежее
+        if self.minutes is not None:  # протокол: ничего не выкидываем, пока хватает памяти
+            while sum(len(x[3]) for x in self.todo) > MEET_QUEUE_BYTES and len(self.todo) > 1:
+                self.todo.sort(key=lambda x: x[1])
+                self.todo.pop(0)
+                self.skipped += 1
+        elif len(self.todo) > 12:  # шумный канал: сверху очереди — самое важное и свежее
             self.todo.sort(key=lambda x: (x[0], -x[1]))
             del self.todo[12:]
         self.wake.set()
@@ -551,12 +566,18 @@ class Listener:
     async def phrase(self, uid, pcm, low=False):
         try:
             self.stats["phrases"] += 1
-            text = await self.cog.transcribe(self.guild, pcm, low=low and self.minutes is None)
+            meet = self.minutes is not None
+            text = await self.cog.transcribe(self.guild, pcm, low=low and not meet, wait=meet)
             self.stats["heard"] = (text or "∅")[:80]
+            if text is None and meet:
+                self.skipped += 1  # не распознали (дневной лимит, сбой) — в отчёте будет видно, что есть пропуски
             if not text:
                 return
-            if self.minutes is not None:
-                self.minutes.append((int(time.time()), uid, text[:500]))
+            if self.minutes is not None and self.meeting_id:
+                try:
+                    mins.add_line(self.bot.db, self.meeting_id, self.guild.id, uid, text)
+                except Exception:  # noqa: BLE001
+                    log.exception("Протокол: не записал фразу")
                 self.last_cmd = time.monotonic()  # пока идёт собрание — не уходим «за молчанием»
             if self.capture and uid == self.capture[0]:
                 self.last_cmd = time.monotonic()
@@ -645,6 +666,12 @@ class Jarvis(commands.Cog):
         self.whisper_dead = set()  # модели, которых у Groq больше нет (до перезапуска)
         self.whisper_fail_since, self.whisper_fail_reason = None, ""  # для сторожа (cogs/maintenance.py)
         self.asking = set()  # guild_id — сейчас ходим спрашивать человека в войсе (ask_voice)
+        self.meet_checking = set()  # guild_id — уже ждём, чтобы проверить «📋 Собрание»
+        self.meet_fail = {}         # guild_id -> когда не смогли включить запись (не повторяем 10 минут)
+        self.meet_paused = set()    # guild_id — запись на собрании выключили руками: не включаем, пока не разойдутся
+        self._last_status = None
+        self.resumed = False
+        bot.db.c.executescript(mins.SCHEMA)
         from cogs.assistant import USERS
         self.users_roles = USERS
 
@@ -743,15 +770,16 @@ class Jarvis(commands.Cog):
         day = now().strftime("%Y-%m-%d")
         return f"whisper:{day}" if self.bot.is_home(guild) else f"whisper:{day}:{guild.id}"
 
-    async def transcribe(self, guild, pcm, low=False):
-        """low=True — фраза не того, кто позвал: она не тратит запас лимита, оставленный позвавшему."""
+    async def transcribe(self, guild, pcm, low=False, wait=False):
+        """low=True — фраза не того, кто позвал: она не тратит запас лимита, оставленный позвавшему.
+        wait=True (протокол) — упёрлись в минутный лимит: ждём, а не выкидываем фразу. Тишина → ""."""
         key = self.whisper_key(guild)
         if not key:
             return None
         wav, voiced = await asyncio.to_thread(pcm_to_wav16k, pcm)
         if voiced < MIN_VOICED:
-            return None  # тишина или шум — не тратим лимит и не даём распознавателю «додумать» команду
-        return await self._whisper(guild, key, wav, "cmd.wav", "audio/wav", low)
+            return ""  # тишина или шум — не тратим лимит и не даём распознавателю «додумать» команду
+        return await self._whisper(guild, key, wav, "cmd.wav", "audio/wav", low, wait)
 
     async def transcribe_file(self, guild, data, filename="voice.ogg", ctype="audio/ogg"):
         """Голосовое сообщение Discord (ogg/opus) → текст. Те же лимиты и тот же ключ, что у голосового Швейцара."""
@@ -760,24 +788,38 @@ class Jarvis(commands.Cog):
             return None
         return await self._whisper(guild, key, data, filename, ctype, False)
 
-    async def _whisper(self, guild, key, payload, filename, ctype, low):
+    async def _whisper(self, guild, key, payload, filename, ctype, low, wait=False):
         counter = self.whisper_counter(guild)
         used = int(self.bot.db.get(counter) or 0)
         if used >= (DAILY_LIMIT * 9 // 10 if low else DAILY_LIMIT):
             return None
-        # минутный лимит Groq (20/мин на ключ): если за последние 60 сек уже много — пропускаем
-        mono = time.monotonic()
+        # минутный лимит Groq (20/мин на ключ): если за последние 60 сек уже много — пропускаем (протокол — ждёт)
         calls = self._whisper_by_key.setdefault(key, [])
-        calls[:] = [c for c in calls if mono - c < 60]
-        if len(calls) >= (WHISPER_RPM - OWNER_RESERVE if low else WHISPER_RPM):
+        cap = WHISPER_RPM - OWNER_RESERVE if low else WHISPER_RPM
+        for _ in range(4 if wait else 1):
+            mono = time.monotonic()
+            calls[:] = [c for c in calls if mono - c < 60]
+            if len(calls) < cap:
+                break
+            if not wait:
+                return None
+            await asyncio.sleep(max(0.5, 60.5 - (mono - min(calls))))
+        else:
             return None
-        calls.append(mono)
+        calls.append(time.monotonic())
         models = [m for m in WHISPER_MODELS if m not in self.whisper_dead] or list(WHISPER_MODELS[-1:])
         try:
-            for model in models:
-                text = await self._whisper_call(key, payload, filename, ctype, model, counter)
-                if text is not False:
+            for attempt in range(2 if wait else 1):
+                self._last_status = None
+                for model in models:
+                    text = await self._whisper_call(key, payload, filename, ctype, model, counter)
+                    if text is not False:
+                        break
+                else:
+                    text = None
+                if text is not None or self._last_status != 429 or attempt:
                     return text
+                await asyncio.sleep(20)  # Groq сказал «слишком часто» — протоколу важна каждая фраза, повторяем
             return None
         except Exception as e:
             log.warning("Whisper: %s", e)
@@ -814,6 +856,7 @@ class Jarvis(commands.Cog):
                         log.warning("Whisper: модель %s недоступна (%s) — перехожу на запасную", model, r.status)
                         self.whisper_dead.add(model)
                         return False
+                    self._last_status = r.status
                     if r.status != 200:
                         log.warning("Whisper %s: %s", r.status, (await r.text())[:200])
                         if r.status != 429:  # минутный лимит — штатно; остальное — сбой для сторожа
@@ -902,53 +945,213 @@ class Jarvis(commands.Cog):
                 "Выключить: «Швейцар, выйди» или `/швейцар`.")
 
     # ---------- протокол собрания ----------
-    async def minutes_start(self, guild, member):
-        """Зайти в войс автора и записывать всё сказанное. Вслух предупреждаем, что идёт запись."""
+    REC_HELLO = "Веду протокол собрания. Всё, что здесь говорят, записывается."
+
+    async def minutes_start(self, guild, member, auto=False, resume=None):
+        """Зайти в войс автора и записывать всё сказанное. Вслух и текстом предупреждаем, что идёт запись.
+        auto — сам зашёл на «📋 Собрание» (и сам уйдёт, когда оно кончится); resume — продолжить запись после
+        перезапуска бота (id из meetings)."""
         li = self.listeners.get(guild.id)
+        if li and li.minutes is not None and member.voice and li.channel_id == member.voice.channel.id:
+            return f"📝 Протокол в <#{li.channel_id}> уже ведётся."
         if not li or not member.voice or li.channel_id != member.voice.channel.id:
-            res = await self.start(guild, member, hello="Веду протокол собрания. Всё, что здесь говорят, записывается. "
-                                                        "Закончить: «Швейцар, закончи протокол».")
+            stop_hint = "" if auto else " Закончить: «Швейцар, закончи протокол»."
+            res = await self.start(guild, member, hello=self.REC_HELLO + stop_hint)
             li = self.listeners.get(guild.id)
             if not li:
                 return res
         else:
-            self.bot.spawn(self.say(guild, "Веду протокол собрания. Всё, что здесь говорят, записывается."))
-        li.minutes = []
+            self.bot.spawn(self.say(guild, self.REC_HELLO))
+        ch = guild.get_channel(li.channel_id)
+        here = [m.id for m in getattr(ch, "members", []) if not m.bot]
+        li.minutes, li.auto_meeting, li.skipped = [], auto, 0
+        li.meeting_id = resume or mins.open_meeting(self.bot.db, guild.id, li.channel_id, member.id, auto, here)
+        if resume:
+            mins.add_people(self.bot.db, resume, here)
         li.idle_stop = max(li.idle_stop, 3 * 3600)
-        return ("📝 Веду протокол в <#%d>. Все в канале предупреждены голосом. Закончить: «Швейцар, закончи протокол». "
-                "Лимит распознавания — %d фраз в сутки, на час собрания хватает." % (li.channel_id, DAILY_LIMIT))
+        try:
+            await ch.send("🔴 **Идёт запись собрания.** Всё, что здесь говорят, расшифровывается — после собрания "
+                          "руководство получит протокол." + (" (продолжаю после перезапуска бота)" if resume else ""))
+        except (discord.HTTPException, AttributeError):
+            pass
+        return ("📝 Веду протокол в <#%d>. Все в канале предупреждены голосом. Закончить: «Швейцар, закончи протокол» "
+                "или `/собрание запись`. Отчёт придёт в ЛС Главе и в канал совета." % li.channel_id)
 
     async def minutes_stop(self, guild, by):
         li = self.listeners.get(guild.id)
         if not li or li.minutes is None:
             return "Протокол сейчас не ведётся."
-        lines, li.minutes = li.minutes, None
-        if not lines:
+        mid, skipped, auto = li.meeting_id, li.skipped, li.auto_meeting
+        li.minutes, li.meeting_id, li.auto_meeting = None, None, False
+        meet = self.bot.ch(guild, "meeting")
+        if meet and li.channel_id == meet.id:
+            self.meet_paused.add(guild.id)  # выключили руками — сам заново не включаю, пока собрание не разойдётся
+        if auto:
+            await self.stop(guild, "выключил " + getattr(by, "display_name", "совет"))
+        return await self.finish(guild, mid, getattr(by, "display_name", str(by)), skipped)
+
+    async def finish(self, guild, mid, why="", skipped=0):
+        """Закрыть собрание: расшифровка + черновой отчёт ИИ → в канал совета и в ЛС Главе (и тому, кто включал)."""
+        db = self.bot.db
+        row = db.one("SELECT * FROM meetings WHERE id=?", mid) if mid else None
+        if not row or row["status"] != "open":
+            return "Протокол сейчас не ведётся."
+        ended = int(time.time())
+        db.q("UPDATE meetings SET status='done', ended_at=?, skipped=skipped+? WHERE id=?", ended, int(skipped or 0), mid)
+        row = db.one("SELECT * FROM meetings WHERE id=?", mid)
+        try:
+            mins.cleanup(db)
+        except Exception:  # noqa: BLE001
+            pass
+        rows = mins.lines(db, mid)
+        vch = guild.get_channel(row["channel_id"]) if row["channel_id"] else None
+        try:
+            if vch:
+                await vch.send("⏹ Запись собрания закончена. Протокол — у руководства.")
+        except (discord.HTTPException, AttributeError):
+            pass
+        if not rows:
             return "📝 Протокол закрыт — ничего не записалось."
-        name = lambda uid: getattr(guild.get_member(uid), "display_name", str(uid))  # noqa: E731
-        raw = "\n".join(f"[{time.strftime('%H:%M', time.gmtime(t + 3 * 3600))}] {name(u)}: {x}" for t, u, x in lines)
+
+        def name(uid):
+            m = guild.get_member(uid)
+            return m.display_name if m else f"id{uid}"
+
+        head = mins.header(row, name, ended)
+        raw = mins.transcript(rows, name)
         ai = self.bot.ai_for(guild)
         text = None
-        if ai.on:
-            try:
-                text = await ai.ask(self.bot.brand(guild, "Ты секретарь собрания RP-семьи. По расшифровке (распознавание "
-                                    "речи, возможны ошибки) составь протокол по-русски: 1) кто был, 2) что обсуждали, "
-                                    "3) РЕШЕНИЯ, 4) кто что делает и к какому сроку. Только то, что реально сказано — "
-                                    "ничего не выдумывай. Коротко, с эмодзи, до 1800 знаков."),
-                                    raw[-15000:], max_tokens=1200, smart=True)
-            except Exception as e:  # noqa: BLE001
-                log.info("Протокол: ИИ не ответил — %s", e)
-        c = self.bot.ch(guild, "council_chat") or self.bot.ch(guild, "botcmd")
-        if not c:
-            return "📝 Протокол готов, но некуда положить (нет канала совета)."
-        file = discord.File(io.BytesIO(raw.encode("utf-8")), filename="расшифровка.txt")
         try:
-            await c.send(embed=self.bot.embed("📝 Протокол собрания", (text or "ИИ недоступен — ниже полная расшифровка.")[:4000],
-                                              config.GOLD, guild).set_footer(text=f"Закрыл: {by.display_name}"),
-                         file=file)
-        except discord.HTTPException:
-            return "❌ Не смог отправить протокол в канал совета."
-        return f"📝 Протокол ({len(lines)} фраз) — в {c.mention}."
+            budget = 60000 if getattr(ai, "is_claude", False) else 14000
+            text = await mins.report(ai, self.bot.family(guild).get("name") if hasattr(self.bot, "family") else "",
+                                     raw, budget=budget)
+        except Exception as e:  # noqa: BLE001
+            log.info("Протокол: ИИ не ответил — %s", e)
+        note = ""
+        if row["skipped"]:
+            note = (f"\n\n⚠️ Не распознано фрагментов речи: {row['skipped']} (лимит распознавания или сбой) — "
+                    "в расшифровке могут быть пропуски.")
+        body = (text or "ИИ недоступен — полная расшифровка в файле.") + note
+        footer = f"{head.splitlines()[0]} · фраз: {len(rows)}" + (f" · закрыл: {why}" if why else "")
+        full = f"{head}\n\n{raw}\n"
+        rep = f"ЧЕРНОВОЙ ОТЧЁТ\n{head}\n\n{body}\n"
+
+        def pack():
+            e = self.bot.embed("📝 Протокол собрания (черновик)", body[:4000], config.GOLD, guild)
+            e.set_footer(text=footer[:2000])
+            return dict(embed=e, files=[discord.File(io.BytesIO(rep.encode("utf-8")), filename="отчёт.txt"),
+                                        discord.File(io.BytesIO(full.encode("utf-8")), filename="расшифровка.txt")])
+
+        sent = []
+        c = self.bot.ch(guild, "council_chat") or self.bot.ch(guild, "botcmd")
+        if c:
+            try:
+                await c.send(**pack())
+                sent.append(c.mention)
+            except discord.HTTPException:
+                pass
+        targets = {}
+        for m in [guild.owner, guild.get_member(row["started_by"] or 0) if not row["auto"] else None,
+                  *(self.bot.role(guild, "leader").members if self.bot.role(guild, "leader") else [])]:
+            if m and not m.bot:
+                targets[m.id] = m
+        dm = 0
+        for m in targets.values():
+            try:
+                await m.send(**pack())
+                dm += 1
+            except discord.HTTPException:
+                pass
+        if dm:
+            sent.append(f"ЛС ({dm})")
+        if not sent:
+            log.error("Протокол собрания %s: некуда отправить (нет канала совета, ЛС закрыты)", mid)
+            return "❌ Протокол готов, но отправить некуда: нет канала совета и закрыты ЛС."
+        return f"📝 Протокол ({len(rows)} фраз) — " + ", ".join(sent) + "."
+
+    # ---------- «📋 Собрание»: запись включается и выключается сама ----------
+    def meeting_state(self, guild):
+        """(канал собрания, люди в нём, совет среди них) или None, если авто-запись не нужна."""
+        bot = self.bot
+        ch = bot.ch(guild, "meeting")
+        if not ch or not bot.is_family(guild) or not bot.feature(guild, "voice:minutes"):
+            return None
+        humans = [m for m in ch.members if not m.bot]
+        return ch, humans, [m for m in humans if bot.has(m, config.LEAD)]
+
+    def schedule_check(self, guild, delay=15):
+        if guild.id in self.meet_checking:
+            return
+        self.meet_checking.add(guild.id)
+        self.bot.spawn(self.meeting_check(guild, delay))
+
+    async def meeting_check(self, guild, delay=15):
+        try:
+            await asyncio.sleep(delay)
+            await self._meeting_check(guild)
+        finally:
+            self.meet_checking.discard(guild.id)
+
+    async def _meeting_check(self, guild):
+        li = self.listeners.get(guild.id)
+        rec = li if li and li.minutes is not None else None
+        if rec:  # идёт запись: закончилась ли встреча?
+            ch = guild.get_channel(rec.channel_id)
+            humans = [m for m in getattr(ch, "members", []) if not m.bot]
+            council = [m for m in humans if self.bot.has(m, config.LEAD)]
+            if humans and (council or not rec.auto_meeting):
+                return
+            await asyncio.sleep(MEET_GRACE)  # вдруг вышли на минуту
+            if self.listeners.get(guild.id) is not rec or rec.minutes is None:
+                return
+            humans = [m for m in getattr(ch, "members", []) if not m.bot]
+            council = [m for m in humans if self.bot.has(m, config.LEAD)]
+            if humans and (council or not rec.auto_meeting):
+                return
+            await self.stop(guild, "собрание закончилось" if rec.auto_meeting else "все вышли из войса")
+            return
+        st = self.meeting_state(guild)
+        if not st:
+            return
+        ch, humans, council = st
+        if len(humans) < 2:
+            self.meet_paused.discard(guild.id)
+        if len(humans) < 2 or not council or guild.id in self.asking or guild.id in self.meet_paused:
+            return
+        if time.time() - self.meet_fail.get(guild.id, 0) < 600:
+            return
+        if li:  # Швейцар слушал команды в другом войсе — собрание важнее
+            await self.stop(guild, "началось собрание — ушёл его записывать")
+        res = await self.minutes_start(guild, council[0], auto=True)
+        li = self.listeners.get(guild.id)
+        if not li or li.minutes is None:
+            self.meet_fail[guild.id] = time.time()
+            log.warning("Собрание: не включил запись — %s", res)
+            try:
+                await ch.send(f"⚠️ Не смог включить запись собрания: {res}")
+            except discord.HTTPException:
+                pass
+
+    @commands.Cog.listener()
+    async def on_ready(self):
+        if self.resumed:
+            return
+        self.resumed = True
+        await asyncio.sleep(30)  # голосовой модуль поднимается не сразу
+        for row in self.bot.db.all("SELECT * FROM meetings WHERE status='open'"):
+            g = self.bot.get_guild(row["guild_id"])
+            if not g:
+                continue
+            ch = g.get_channel(row["channel_id"]) if row["channel_id"] else None
+            humans = [m for m in getattr(ch, "members", []) if not m.bot]
+            council = [m for m in humans if self.bot.has(m, config.LEAD)]
+            who = (council or humans or [None])[0]
+            if who and (council or not row["auto"]) and g.id not in self.listeners:
+                res = await self.minutes_start(g, who, auto=bool(row["auto"]), resume=row["id"])
+                if self.listeners.get(g.id) and self.listeners[g.id].meeting_id == row["id"]:
+                    continue
+                log.warning("Собрание: не продолжил запись после перезапуска — %s", res)
+            await self.finish(g, row["id"], "бот перезапускался")
 
     async def stop(self, guild, why=""):
         li = self.listeners.pop(guild.id, None)
@@ -965,6 +1168,10 @@ class Jarvis(commands.Cog):
                 return "🚪 Вышел из войса."
             return "Я и так не слушаю."
         li.stop()
+        if li.minutes is not None and li.meeting_id:
+            mid, skipped = li.meeting_id, li.skipped
+            li.minutes, li.meeting_id = None, None
+            self.bot.spawn(self.finish(guild, mid, why, skipped))  # протокол не теряем, как бы ни ушли
         owner = guild.get_member(li.owner)
         if owner and why and not why.startswith("выключил"):
             await li.private(owner, content=f"🔇 Перестал слушать — {why}.")
@@ -1008,10 +1215,19 @@ class Jarvis(commands.Cog):
 
     @commands.Cog.listener()
     async def on_voice_state_update(self, member, before, after):
+        g = member.guild
+        if before.channel != after.channel and not member.bot:
+            meet = self.bot.ch(g, "meeting")
+            li = self.listeners.get(g.id)
+            ids = {getattr(meet, "id", 0), li.channel_id if li and li.minutes is not None else 0} - {0}
+            if {getattr(before.channel, "id", 0), getattr(after.channel, "id", 0)} & ids:
+                self.schedule_check(g)
         li = self.listeners.get(member.guild.id)
         if not li:
             return
-        g = member.guild
+        if li.minutes is not None and li.meeting_id and after.channel and after.channel.id == li.channel_id \
+                and not member.bot:
+            mins.add_people(self.bot.db, li.meeting_id, [member.id])  # кто был на собрании — в отчёт
         if member.id == self.bot.user.id:
             if before.channel and not after.channel:
                 self.bot.spawn(self.kicked(g, li))  # отключили вручную или оборвалась связь
@@ -1024,6 +1240,8 @@ class Jarvis(commands.Cog):
             return
         if member.bot:
             return
+        if li.minutes is not None:
+            return  # протокол: не здороваемся, за хозяином не ходим; конец собрания ловит meeting_check
         if after.channel and after.channel.id == li.channel_id and before.channel != after.channel \
                 and member.id != li.owner:
             persona = self.bot.get_cog("Persona")

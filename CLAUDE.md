@@ -324,6 +324,13 @@
 - **Собрание** (`meeting` «📋 Собрание», раздел СЕМЬЯ, AUTO_CHANNELS): connect — FAMILY_RANKS, speak — LEAD.
   Слово — `VoiceRooms.give_floor` (`FLOOR_PERMS` + `voice_grants` → снимается на выходе), `take_floor`, `quiet`,
   `floor_list`; `/собрание слово|забрать|тишина|кто`, панель «Собрание». Авто-голос «перенесённым» на собрании не даётся.
+- **Протокол собраний** (`core/minutes.py` + `Jarvis.minutes_start/minutes_stop/finish`, тумблер `voice:minutes`):
+  таблицы `meetings`/`meeting_lines` (с guild_id; каждая фраза — сразу в базу, 90 дней). Авто: в `meeting` есть LEAD + ещё
+  человек → `schedule_check`/`_meeting_check` (15 с) → запись; пусто или нет совета `MEET_GRACE` → `stop` → `finish`
+  (любой `Jarvis.stop` закрывает протокол). Выключили руками на собрании → `meet_paused` до разхода. В протоколе:
+  фразы длиннее (`MEET_SILENCE/MEET_MAX`), очередь не режется (лимит байт), `transcribe(wait=True)` ждёт минутный лимит
+  и повторяет 429. Отчёт `mins.report`: длинное — конспекты частей → итог. Отправка: канал совета + ЛС владельцу
+  сервера, ролям leader и включившему вручную. Перезапуск: `on_ready` продолжает открытое или шлёт отчёт.
 - **Закрытый стрим** (`stream_creator` «🔴 Закрытый стрим», AUTO_CHANNELS, скрыт от друзей): вход →
   `VoiceRooms.create_room(private=True)` — роли без connect (speak остаётся — перенесённые говорят), хозяин
   `STREAM_PERMS`; `/комната пустить` (`INVITE_PERMS`, кнопка `r_allow` в «Моя комната»).
