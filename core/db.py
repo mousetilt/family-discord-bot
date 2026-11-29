@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """SQLite. Почти все данные привязаны к серверу семьи (guild_id) — так один бот обслуживает несколько семей.
-Глобальное: settings (служебное: home_guild, hub:*, whisper:*), ai_usage, alliance_*.
+Глобальное: settings (служебное: home_guild, whisper:*, tts:*…), ai_usage.
 Настройки сервера (роли, каналы, панели…) — guild_settings, доступ через gget/gset."""
 import logging
 import os
@@ -83,19 +83,6 @@ CREATE TABLE IF NOT EXISTS appeals(
 CREATE TABLE IF NOT EXISTS persona(
     guild_id INTEGER NOT NULL DEFAULT 0, user_id INTEGER, score INTEGER DEFAULT 0, notes TEXT DEFAULT '[]',
     updated TEXT, PRIMARY KEY(guild_id, user_id));
-CREATE TABLE IF NOT EXISTS alliance_families(
-    guild_id INTEGER PRIMARY KEY, family TEXT, status TEXT, family_role_id INTEGER, lead_role_id INTEGER,
-    ally_role_id INTEGER, cat_id INTEGER, chat_id INTEGER, news_id INTEGER, council_id INTEGER, bl_id INTEGER,
-    webhook TEXT, joined_at TEXT, added_by INTEGER);
-CREATE TABLE IF NOT EXISTS alliance_votes(
-    id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, title TEXT, text TEXT, target INTEGER, created_by INTEGER,
-    created_gid INTEGER, created_at TEXT, ends_at TEXT, status TEXT DEFAULT 'open', messages TEXT DEFAULT '[]');
-CREATE TABLE IF NOT EXISTS alliance_ballots(
-    vote_id INTEGER, guild_id INTEGER, user_id INTEGER, choice TEXT, PRIMARY KEY(vote_id, guild_id));
-CREATE TABLE IF NOT EXISTS alliance_bl(
-    id INTEGER PRIMARY KEY AUTOINCREMENT, discord_id INTEGER, static_id TEXT, nick TEXT, reason TEXT,
-    family_gid INTEGER, added_by INTEGER, created_at TEXT, active INTEGER DEFAULT 1);
-CREATE TABLE IF NOT EXISTS alliance_log(id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT, created_at TEXT);
 CREATE TABLE IF NOT EXISTS ai_usage(day TEXT PRIMARY KEY, calls INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS treasury_tx(
     id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, user_id INTEGER, actor_id INTEGER,
@@ -119,10 +106,11 @@ MIGRATIONS = {
                      "manual": "INTEGER DEFAULT 0"},  # 1 — принят вручную, минуя экзамен
     "mentorships": {"reminded": "INTEGER DEFAULT 0"},  # 1 — напомнили на середине срока, 2 — за сутки до конца
     "events": {"created_at": "TEXT"},
-    # семья альянса без нашего бота: guild_id — условный отрицательный номер, участники — по роли в штабе,
-    # leaders — JSON-список Discord ID её руководства (голосуют из штаба)
-    "alliance_families": {"external": "INTEGER DEFAULT 0", "leaders": "TEXT"},
 }
+
+# Альянс убран из бота (2026.11.29) — его таблицы и настройки удаляются из старых баз при старте
+DROPPED_TABLES = ("alliance_families", "alliance_votes", "alliance_ballots", "alliance_bl", "alliance_log")
+DROPPED_SETTINGS = "DELETE FROM settings WHERE key='alliance_charter' OR key LIKE 'hub:%'"
 
 # ---- миграция v1 → v2 (всё на guild_id) ----
 # Таблицы, в которые просто добавляется колонка guild_id (первичный ключ не меняется)
@@ -136,8 +124,8 @@ REBUILD = {
     "persona": ("user_id, score, notes, updated"),
 }
 # Глобальные ключи settings (остальные переезжают в guild_settings домашнего сервера)
-GLOBAL_KEYS = ("home_guild", "alliance_charter", "bot_avatar_set")  # аватар — у бота один на всех
-GLOBAL_PREFIXES = ("hub:", "whisper:", "tts:", "update:", "dev:", "host:")  # host: — продление хостинга; tts:voice в settings — голос «для всех» по умолчанию; свой у семьи — в guild_settings
+GLOBAL_KEYS = ("home_guild", "bot_avatar_set")  # аватар — у бота один на всех
+GLOBAL_PREFIXES = ("whisper:", "tts:", "update:", "dev:", "host:")  # host: — продление хостинга; tts:voice в settings — голос «для всех» по умолчанию; свой у семьи — в guild_settings
 ORPHAN = -1  # guild_id «ещё не знаем, чей» — проставится, когда бот узнает свой сервер
 
 
@@ -159,6 +147,9 @@ class DB:
                 log.warning("WAL не включился: %s", e)
         self._migrate_legacy(home_gid)
         self.c.executescript(SCHEMA)
+        for t in DROPPED_TABLES:
+            self.c.execute(f"DROP TABLE IF EXISTS {t}")
+        self.c.execute(DROPPED_SETTINGS)
         for table, cols in MIGRATIONS.items():
             have = self._cols(table)
             for col, typ in cols.items():

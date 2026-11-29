@@ -334,10 +334,31 @@ class Families(commands.Cog):
         self.bot = bot
 
     # ---------- первая встреча ----------
+    # ---------- команды на серверах, где семья не подключена: только /семья ----------
+    async def sync_foreign(self, guild):
+        if self.bot.is_family(guild):
+            return
+        cmd = self.bot.tree.get_command("семья")
+        if not cmd:
+            return
+        self.bot.tree.clear_commands(guild=guild)
+        self.bot.tree.add_command(cmd, guild=guild)
+        try:
+            await self.bot.tree.sync(guild=guild)
+        except discord.HTTPException as e:
+            log.warning("Команды на «%s»: %s", guild.name, e)
+
+    @commands.Cog.listener()
+    async def on_ready(self):
+        for g in self.bot.guilds:
+            if not self.bot.is_family(g):
+                await self.sync_foreign(g)
+
     @commands.Cog.listener()
     async def on_guild_join(self, guild):
         if self.bot.is_family(guild):
             return
+        await self.sync_foreign(guild)
         e = discord.Embed(
             title="🎩 Швейцар на месте",
             description=(f"Привет, **{guild.name}**! Я бот для RP-семей «России Онлайн»: заявки с экзаменом, наставники, "
@@ -347,10 +368,7 @@ class Families(commands.Cog):
                          "2. `/настройка` — мастер проведёт по шагам: профиль семьи, привязка своих ролей и каналов "
                          "(чтобы бот не плодил дубли), модули, бесплатный ключ ИИ и сборка сервера.\n"
                          "3. `/помощь` — что умеет бот; `/панель` — кнопки руководства.\n\n"
-                         "Перетащи роль бота повыше в списке ролей — иначе он не сможет выдавать роли.\n\n"
-                         f"**🤝 Вы только союзники по «{config.ALLIANCE_NAME}»?** Тогда семью подключать не нужно — "
-                         "администратор пишет `/альянс подключить`, совет альянса голосует за вступление. "
-                         "Будущий штаб альянса: `/альянс штаб`."),
+                         "Перетащи роль бота повыше в списке ролей — иначе он не сможет выдавать роли."),
             color=config.COLOR)
         v = discord.ui.View(timeout=None)
         v.add_item(ConnectButton())
@@ -410,7 +428,7 @@ class Families(commands.Cog):
                           description=f"Сервер **{g.name}** (`{g.id}`) · участников: {g.member_count}\n"
                                       f"Владелец: {inter.user} (`{inter.user.id}`)\n\n"
                                       "Разрешить — у семьи заработает полный функционал (данные отдельные, ИИ — на "
-                                      "её ключах). Отказать — бот останется там только для альянса.",
+                                      "её ключах). Отказать — бот на сервере работать не будет.",
                           color=config.COLOR)
         if g.icon:
             e.set_thumbnail(url=g.icon.url)
@@ -577,9 +595,7 @@ class Families(commands.Cog):
         await inter.response.defer(ephemeral=True)
         bot.set_family(g, False)
         bot._synced_ids.discard(g.id)
-        ally = bot.get_cog("Alliance")
-        if ally:
-            await ally.sync_foreign(g)
+        await self.sync_foreign(g)
         await inter.followup.send("🔌 Семья отключена. Данные сохранены — подключить обратно: `/семья подключить`.",
                                   ephemeral=True)
 

@@ -112,8 +112,6 @@ LEAD = ["leader", "deputy", "council"]
 HR = LEAD + ["hr_head", "recruiter"]
 DIPLO = LEAD + ["diplomat"]
 ORGANIZERS = LEAD + ["events", "senior"]
-ALLIANCE_NAME = os.getenv("ALLIANCE_NAME", "Альянс семей Арбатского")
-ALLIANCE_COLOR = 0xB08D57
 MOD_EXEMPT = LEAD + ["hr_head", "senior"]  # без автонаказаний модерации и анти-спама (остальные должности — как все)
 MENTORS = LEAD + ["hr_head", "mentor"]
 TREASURY = LEAD + ["treasurer", "senior"]  # ведут и видят казну, зарплаты, штрафы
@@ -356,7 +354,7 @@ EXTENSIONS = [
     "cogs.server_setup", "cogs.applications", "cogs.mentorship", "cogs.blacklist", "cogs.voice_rooms",
     "cogs.gatherings", "cogs.staff", "cogs.activity", "cogs.moderation", "cogs.lawyer", "cogs.chronicle",
     "cogs.diplomacy", "cogs.market", "cogs.security", "cogs.music", "cogs.context_menus",
-    "cogs.streams", "cogs.appeals", "cogs.interviews", "cogs.alliance", "cogs.boosts", "cogs.assistant", "cogs.jarvis", "cogs.daily", "cogs.persona",
+    "cogs.streams", "cogs.appeals", "cogs.interviews", "cogs.boosts", "cogs.assistant", "cogs.jarvis", "cogs.daily", "cogs.persona",
     "cogs.maintenance", "cogs.families", "cogs.control", "cogs.hub",
     "cogs.treasury", "cogs.recruit", "cogs.nickcheck",
     "cogs.automation", "cogs.garage", "cogs.errorwatch", "cogs.journal", "cogs.export",

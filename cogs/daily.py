@@ -195,12 +195,12 @@ def make_backup(path, only_gid=None, home_gid=None):
 
 
 def strip_foreign(conn, gid):
-    """Удаляет из копии всё, что не относится к семье gid: чужие семьи, служебное, альянс."""
+    """Удаляет из копии всё, что не относится к семье gid: чужие семьи и служебное."""
     tables = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table' "
                                          "AND name NOT LIKE 'sqlite_%'")]
     for t in tables:
         cols = {r[1] for r in conn.execute(f"PRAGMA table_info({t})")}
-        if t.startswith("alliance_") or t in ("settings", "ai_usage", "bot_errors"):
+        if t in ("settings", "ai_usage", "bot_errors"):
             conn.execute(f"DELETE FROM {t}")
         elif "guild_id" in cols:
             conn.execute(f"DELETE FROM {t} WHERE guild_id<>?", (gid,))

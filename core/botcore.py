@@ -109,7 +109,7 @@ async def safe_dm(user, *args, **kwargs):
         return False
 
 
-FOREIGN_COMMANDS = {"альянс", "семья"}  # единственные команды на серверах, где семья не подключена
+FOREIGN_COMMANDS = {"семья"}  # единственные команды на серверах, где семья не подключена
 
 
 def event_guild_id(args):
@@ -199,7 +199,7 @@ class FamilyBot(commands.Bot):
         return [g for g in self.guilds if self.is_family_id(g.id)]
 
     def is_home(self, guild):
-        """Главный (домашний) сервер — основатель альянса."""
+        """Главный (домашний) сервер — где живёт владелец бота."""
         return guild is None or self.home_id is None or guild.id == self.home_id
 
     def is_family_id(self, gid):
@@ -290,11 +290,11 @@ class FamilyBot(commands.Bot):
         self._synced_ids.add(guild.id)
 
     def dispatch(self, event_name, /, *args, **kwargs):
-        """События с серверов без семьи (союзники по альянсу) получает только модуль альянса."""
+        """События с серверов, где семья не подключена, получает только модуль подключения семей."""
         gid = event_guild_id(args)
         if gid is None or self.is_family_id(gid):
             return super().dispatch(event_name, *args, **kwargs)
-        allowed = {c for c in (self.get_cog("Alliance"), self.get_cog("Families")) if c}
+        allowed = {c for c in (self.get_cog("Families"),) if c}
         if not allowed:
             return
         ev = "on_" + event_name
@@ -598,24 +598,6 @@ class FamilyBot(commands.Bot):
                 return r
             if n and r["nick"] and norm_nick(r["nick"]) == n:
                 return r
-        # общий ЧС альянса обязателен только для семей альянса — чужой семье он не указ
-        if self.db.one("SELECT 1 FROM alliance_families WHERE guild_id=? AND status='active'", guild_id_of(guild)):
-            return self.alliance_bl_find(discord_id, static, nick)
-        return None
-
-    def alliance_bl_find(self, discord_id=None, static=None, nick=None):
-        """Общий чёрный список альянса. Возвращает словарь с теми же полями, что и ЧС семьи."""
-        n = norm_nick(nick) if nick else None
-        for r in self.db.all("SELECT b.*, f.family FROM alliance_bl b LEFT JOIN alliance_families f "
-                             "ON f.guild_id=b.family_gid WHERE b.active=1"):
-            if (discord_id and r["discord_id"] and int(r["discord_id"]) == int(discord_id)) or \
-                    (static and r["static_id"] and str(r["static_id"]).strip() == str(static).strip()) or \
-                    (n and r["nick"] and norm_nick(r["nick"]) == n):
-                d = dict(r)
-                d["id"] = f"А-{r['id']}"
-                d["reason"] = f"{r['reason']} (ЧС альянса · внесла семья {r['family'] or '?'})"
-                d["until"] = None
-                return d
         return None
 
 
