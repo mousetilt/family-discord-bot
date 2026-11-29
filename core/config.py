@@ -159,6 +159,8 @@ STRUCTURE = [
     ]},
     {"name": "💬 СЕМЬЯ", "view": FAMILY_RANKS, "send": "all", "channels": [
         ("text", "panel", "🎛・панель", {"send": LEAD, "topic": "Кнопки бота для семьи: отпуск, наставник, рынок, сборы и т.д."}),
+        # собрание: заходит вся семья, говорит только совет; слово остальным — /собрание слово (до выхода из войса)
+        ("voice", "meeting", "📋 Собрание", {"connect": FAMILY_RANKS, "speak": LEAD}),
         ("text", "chat", "💬・общий-чат", {}),
         ("text", "flood", "😂・флуд-и-мемы", {}),
         ("text", "screens", "📸・скриншоты", {}),
@@ -233,7 +235,7 @@ STRUCTURE = [
 # Войсы, которых «Друг семьи» не видит вовсе (явный запрет на его роль; ставится при сборке и на каждом старте бота)
 FRIEND_HIDDEN_VOICES = ["waiting", "interview1", "interview2", "training", "trip1", "trip2", "trip3", "business",
                         "lounge", "kitchen", "balcony", "main_voice", "duo", "music", "creator",
-                        "stream_creator"]
+                        "stream_creator", "meeting"]
 
 # ─────────────────────────────── ТЕКСТЫ ───────────────────────────────
 RULES_TEXT = f"""**1. Общие правила**

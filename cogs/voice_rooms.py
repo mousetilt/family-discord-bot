@@ -17,6 +17,8 @@ STREAM_PERMS = dict(OWNER_PERMS, stream=True, use_voice_activation=True)  # хо
 INVITE_PERMS = dict(view_channel=True, connect=True, speak=True, use_voice_activation=True)
 GUEST_PERMS = dict(view_channel=True, connect=True, speak=True, stream=True, use_voice_activation=True)
 GUEST_MIN = dict(view_channel=True, connect=True, speak=True)  # если у бота самого нет права на стрим
+FLOOR_PERMS = dict(view_channel=True, connect=True, speak=True, use_voice_activation=True)  # слово на собрании
+OURS = [GUEST_PERMS, GUEST_MIN, FLOOR_PERMS]  # личные права, которые ставит бот (их же и снимает)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS voice_grants(
@@ -60,7 +62,9 @@ class VoiceRooms(commands.Cog):
         bot = self.bot
         if not bot.is_family(member.guild) or not bot.feature(member.guild, "voice:moved"):
             return False
-        afk = bot.ch(member.guild, "afk")
+        afk, meet = bot.ch(member.guild, "afk"), bot.ch(member.guild, "meeting")
+        if meet and channel.id == meet.id:
+            return False  # на собрании слово даёт совет (/собрание слово), а не перенос
         if not needs_grant(member, channel, afk.id if afk else None):
             return False
         why = "Перенесли в войс — может говорить, пока он здесь"
@@ -84,13 +88,60 @@ class VoiceRooms(commands.Cog):
         if not ch or not member:
             return
         own = ch.overwrites.get(member)
-        if own is None or own.pair() not in (discord.PermissionOverwrite(**GUEST_PERMS).pair(),
-                                             discord.PermissionOverwrite(**GUEST_MIN).pair()):
+        if own is None or own.pair() not in [discord.PermissionOverwrite(**p).pair() for p in OURS]:
             return  # права уже поменяли руками — оставляем как есть
         try:
             await ch.set_permissions(member, overwrite=None, reason="Вышел из войса — временный доступ снят")
         except discord.HTTPException as e:
             bot_log.warning("Снять доступ в войс %s для %s: %s", channel_id, user_id, e)
+
+    # ---------- собрание: говорит совет, остальным — слово ----------
+    async def give_floor(self, guild, member, by=None):
+        """Дать слово на собрании. Действует, пока человек в войсе: вышел — снова без голоса. → текст ответа."""
+        ch = self.bot.ch(guild, "meeting")
+        if not ch:
+            return "❌ Войса «📋 Собрание» на сервере нет — он появится после перезапуска бота."
+        if not member or member.bot:
+            return "❌ Кому дать слово?"
+        if not (member.voice and member.voice.channel and member.voice.channel.id == ch.id):
+            return f"❌ {member.mention} сейчас не на собрании — пусть зайдёт в {ch.mention}."
+        if ch.permissions_for(member).speak:
+            return f"🎙 {member.mention} и так может говорить."
+        try:
+            await ch.set_permissions(member, overwrite=discord.PermissionOverwrite(**FLOOR_PERMS),
+                                     reason=f"Слово на собрании{f' — дал {by}' if by else ''}")
+        except discord.HTTPException:
+            return "❌ Не получилось — у бота нет прав на этот войс."
+        self.bot.db.q("INSERT OR REPLACE INTO voice_grants(channel_id, guild_id, user_id, ts) VALUES(?,?,?,?)",
+                      ch.id, guild.id, member.id, int(time.time()))
+        return f"🎙 {member.mention} может говорить. Выйдет из войса — снова без голоса."
+
+    async def take_floor(self, guild, member):
+        ch = self.bot.ch(guild, "meeting")
+        if not ch or not member:
+            return "❌ Войса «📋 Собрание» на сервере нет."
+        if not self.bot.db.one("SELECT 1 FROM voice_grants WHERE channel_id=? AND user_id=?", ch.id, member.id):
+            return f"🔇 У {member.mention} нет слова от бота (если он из совета — он говорит по должности)."
+        await self.revoke(guild, ch.id, member.id)
+        return f"🔇 {member.mention} больше не говорит."
+
+    async def quiet(self, guild):
+        ch = self.bot.ch(guild, "meeting")
+        if not ch:
+            return "❌ Войса «📋 Собрание» на сервере нет."
+        rows = self.bot.db.all("SELECT user_id FROM voice_grants WHERE channel_id=?", ch.id)
+        for r in rows:
+            await self.revoke(guild, ch.id, r["user_id"])
+        return f"🤫 Тишина: слово забрано у {len(rows)}." if rows else "🤫 Слово и так ни у кого, кроме совета."
+
+    def floor_list(self, guild):
+        ch = self.bot.ch(guild, "meeting")
+        if not ch:
+            return "❌ Войса «📋 Собрание» на сервере нет."
+        ids = [r["user_id"] for r in self.bot.db.all("SELECT user_id FROM voice_grants WHERE channel_id=?", ch.id)]
+        here = len([m for m in ch.members if not m.bot])
+        who = ", ".join(f"<@{u}>" for u in ids) or "ни у кого, кроме совета"
+        return f"📋 На собрании: {here} чел. Слово: {who}."
 
     async def create_room(self, member, private=False):
         """private — закрытый стрим: семья видит комнату, но зайти сама не может; хозяин пускает кого хочет
@@ -293,6 +344,38 @@ class VoiceRooms(commands.Cog):
         if member in vc.members:
             await member.move_to(None)
         await inter.response.send_message(f"👢 {member.display_name} выгнан.", ephemeral=True)
+
+    meet = app_commands.Group(name="собрание", description="Войс «Собрание»: говорит совет, остальным — слово",
+                              default_permissions=discord.Permissions(manage_messages=True), guild_only=True)
+
+    async def _lead(self, inter):
+        from core import config
+        if self.bot.has(inter.user, config.LEAD):
+            return True
+        await inter.response.send_message("⛔ Слово на собрании даёт совет семьи.", ephemeral=True)
+        return False
+
+    @meet.command(name="слово", description="Дать человеку слово на собрании (пока он в войсе)")
+    @app_commands.rename(member="участник")
+    async def m_give(self, inter: discord.Interaction, member: discord.Member):
+        if await self._lead(inter):
+            await inter.response.send_message(await self.give_floor(inter.guild, member, inter.user), ephemeral=True)
+
+    @meet.command(name="забрать", description="Забрать слово у человека на собрании")
+    @app_commands.rename(member="участник")
+    async def m_take(self, inter: discord.Interaction, member: discord.Member):
+        if await self._lead(inter):
+            await inter.response.send_message(await self.take_floor(inter.guild, member), ephemeral=True)
+
+    @meet.command(name="тишина", description="Забрать слово у всех, кроме совета")
+    async def m_quiet(self, inter: discord.Interaction):
+        if await self._lead(inter):
+            await inter.response.send_message(await self.quiet(inter.guild), ephemeral=True)
+
+    @meet.command(name="кто", description="Кто сейчас на собрании со словом")
+    async def m_who(self, inter: discord.Interaction):
+        if await self._lead(inter):
+            await inter.response.send_message(self.floor_list(inter.guild), ephemeral=True)
 
     @room.command(name="пустить", description="Пустить человека в закрытую комнату (стрим): зайти и говорить")
     @app_commands.rename(member="участник")
