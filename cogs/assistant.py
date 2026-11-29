@@ -75,7 +75,7 @@ PERMS = {"law": USERS, "profile": USERS, "top": USERS, "inactive": USERS, "peopl
          "fine_add": config.TREASURY + ["hr_head"], "fine_list": config.TREASURY + ["hr_head"],
          "paid_claim": config.FAMILY_RANKS, "undo": USERS, "vacation": config.FAMILY_RANKS,
          "vacation_end": config.FAMILY_RANKS, "room": config.FAMILY_PLUS, "mentor_assign": config.MENTORS,
-         "relation_set": config.DIPLO, "protocol": config.LEAD,
+         "relation_set": config.DIPLO, "protocol": config.LEAD, "bot_request": ["leader", "deputy"],
          "law_doc": USERS, "brief": USERS, "insights": USERS, "case_add": config.LEAD + ["senior"],
          "forum_check": config.FAMILY_RANKS}  # себя — любой из семьи; другого — руководство и старший состав (проверка внутри)
 LABEL = {"law": "⚖️ Юрист", "profile": "🪪 Профиль", "top": "🏆 Топ активности", "inactive": "💤 Неактив", "people": "👥 Кто в семье",
@@ -102,6 +102,7 @@ LABEL = {"law": "⚖️ Юрист", "profile": "🪪 Профиль", "top": "�
          "fine_list": "🧾 Неоплаченные штрафы", "fine_paid": "✅ Оплата штрафа", "paid_claim": "🧾 Заявка в казну", "undo": "↩️ Отменить последнее",
          "vacation": "🌴 Отпуск", "vacation_end": "👋 Из отпуска", "room": "🔊 Моя комната",
          "mentor_assign": "🧑‍🏫 Наставник", "relation_set": "🤝 Отношения с семьёй", "protocol": "📝 Протокол собрания",
+         "bot_request": "🛠 Заказ доработки бота",
          "forum_check": "🔎 Проверка по форуму", "law_doc": "📄 Черновик документа",
          "brief": "🧠 Сквозной разбор", "case_add": "⚖️ Завести дело", "insights": "📊 Разбор по цифрам"}
 
@@ -228,6 +229,9 @@ ACT_MGMT = f"""ДЕЙСТВИЯ УПРАВЛЕНИЯ:
 - mentor_assign: {{"user":id новичка,"names":["как назвал"],"mentor":id наставника или null — подобрать}}
 - protocol: {{"on":true|false}} — вести протокол собрания в войсе автора («веди протокол», «запиши собрание»)
   и закончить его («закончи протокол»): бот предупредит всех вслух, что идёт запись
+- bot_request: {{"text":"подробно: что бот должен научиться делать"}} — заказать НОВУЮ возможность или доработку
+  самого бота, которой сейчас нет («научись…», «добавь в бота…», «сделай, чтобы бот умел…»). Код напишет Claude,
+  в бот попадёт только после кнопки владельца. Только Глава/заместитель главного сервера
 - relation_set: {{"family":"название семьи","status":"ally"|"pact"|"neutral"|"tension"|"war","note":"..."}}
 - accept: {{"user":id,"names":["как назвал"],"nick":"ник в игре или null","static":"Static ID или null"}} — принять
   человека в семью ВРУЧНУЮ, без экзамена («прими Петю в семью», «возьми Васю без экзамена»)
@@ -1036,6 +1040,8 @@ class Assistant(commands.Cog):
         if t == "people":
             from core import people
             return f"{LABEL[t]}: {people.criteria(people.filters(a))}"
+        if t == "bot_request":
+            return f"{LABEL[t]}: {' '.join(str(a.get('text') or '').split())[:300]} (код напишет Claude, в бот — после твоего «Принять»)"
         if t == "protocol":
             return f"{LABEL[t]}: {'начать — все в войсе услышат, что идёт запись' if a.get('on', True) is not False else 'закончить'}"
         if t == "mentor_assign":
@@ -1781,6 +1787,10 @@ class Assistant(commands.Cog):
                     dip = bot.get_cog("Diplomacy")
                     out.append(await dip.set_relation(g, a.get("family"), str(a.get("status") or ""), a.get("note"), me)
                                if dip else "❌ Дипломатия не загружена.")
+                elif t == "bot_request":
+                    dr = bot.get_cog("DevRequests")
+                    out.append(await dr.order(g, me, str(a.get("text") or "")) if dr else
+                               "❌ Модуль заказов не загружен.")
                 elif t == "protocol":
                     jar = bot.get_cog("Jarvis")
                     if not jar:

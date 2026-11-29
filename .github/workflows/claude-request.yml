@@ -1,0 +1,67 @@
+# Заказ из Discord → Claude пишет код.
+# Бот (cogs/devrequests.py) заводит задачу и вешает метку bot-request → здесь Claude реализует её в ветке
+# claude/req-<номер задачи> и пушит. Pull request открывает сам бот, тесты гоняет «Проверка бота», влить —
+# только кнопкой владельца в Discord. Метку может поставить только тот, у кого есть права на запись в репозиторий.
+# Нужен секрет CLAUDE_CODE_OAUTH_TOKEN (подписка Claude: `claude setup-token`) и приложение Claude на GitHub.
+name: Заказ из Discord → Claude
+
+on:
+  issues:
+    types: [labeled]
+
+concurrency:
+  group: claude-request-${{ github.event.issue.number }}
+  cancel-in-progress: false
+
+jobs:
+  implement:
+    if: github.event.label.name == 'bot-request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      id-token: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Зависимости
+        run: pip install -r requirements.txt pyflakes
+      - uses: anthropics/claude-code-action@v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          prompt: |
+            Ты — разработчик этого Discord-бота. Сначала прочитай CLAUDE.md и строго следуй его правилам
+            (только бесплатное, всё по guild_id, настройки — через Discord, тумблер в /настройки, не ломать существующее).
+
+            Заказ владельца из Discord — задача #${{ github.event.issue.number }}:
+            Заголовок: ${{ github.event.issue.title }}
+            Текст:
+            ${{ github.event.issue.body }}
+
+            Порядок работы:
+            1. `git checkout -b claude/req-${{ github.event.issue.number }}`
+            2. Реализуй заказ аккуратно, в стиле проекта, минимально необходимыми изменениями.
+               Не трогай `.github/`, `launcher.py`, секреты и окружение. Не добавляй платные сервисы.
+            3. Добавь тесты в `tests/` и запусти `python -m unittest discover -s tests` — должно быть OK.
+               Запусти `python -m pyflakes core cogs` и убери новые необъявленные имена.
+            4. Добавь запись В НАЧАЛО `data/changelog.json` (поле v — сегодняшняя дата ГГГГ.ММ.ДД с суффиксом,
+               больше самой свежей версии; title, added, fixed, members — по-русски).
+            5. `git add -A` и `git commit` — первая строка: коротко по-русски, что сделано. Тело коммита — для
+               владельца, по-русски, без кода: что теперь умеет бот, как этим пользоваться (команда/кнопка/фраза),
+               где включить или выключить. Затем `git push origin claude/req-${{ github.event.issue.number }}`.
+
+            Если заказ опасен (сбор паролей, токенов или почт, обход защит, выполнение произвольного кода, слежка)
+            или противоречит CLAUDE.md — ничего не меняй и не пушь.
+            Если заказ непонятен — сделай самое разумное толкование и опиши его в теле коммита.
+          claude_args: |
+            --max-turns 80
+            --permission-mode default
+            --allowedTools "Read,Edit,Write,Glob,Grep,Bash(python:*),Bash(python3:*),Bash(git:*),Bash(ls:*),Bash(cat:*)"

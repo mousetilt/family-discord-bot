@@ -338,6 +338,13 @@
   варианты через запятую) → объявление в `news` с постоянными кнопками `chs:<id>:<i>` (выбор, замена) и `chr:<id>`
   (итоги LEAD/автору). Таблицы `choice_posts`/`choice_votes`. Автору в ЛС — одно живое сообщение (`refresh_dm`, правка
   через `dirty`), таблица с ником/статиком из анкеты, «не выбрали» (`family_members`) и CSV.
+- **Заказы доработок** (`cogs/devrequests.py` + `.github/workflows/claude-request.yml`): `/бот заказ`, речь `bot_request`
+  (только leader/deputy/владелец ГЛАВНОГО сервера) → issue + метка `bot-request` (отдельным запросом — событие labeled)
+  → Action: Claude (секрет `CLAUDE_CODE_OAUTH_TOKEN`) пишет код в `claude/req-<N>` и пушит → `watch_loop` (3 мин) сам
+  открывает PR (PAT → «Проверка бота» запускается) → check-runs → ЛС владельцу (`owner_ids`: владелец главного +
+  `dev:user`) с кнопками `devreq:ok|no:<id>`; «Принять» = merge squash ровно проверенного `sha` + UpdateButton, с
+  упавшими тестами — нельзя; «Отклонить» — закрыть PR/issue, удалить ветку. Токен `dev:gh_token`: Issues + Contents +
+  Pull requests (R/W). На хостинге сгенерированный код без merge владельцем НЕ выполняется. Таблица `dev_requests`.
 - **Закрытый стрим** (`stream_creator` «🔴 Закрытый стрим», AUTO_CHANNELS, скрыт от друзей): вход →
   `VoiceRooms.create_room(private=True)` — роли без connect (speak остаётся — перенесённые говорят), хозяин
   `STREAM_PERMS`; `/комната пустить` (`INVITE_PERMS`, кнопка `r_allow` в «Моя комната»).

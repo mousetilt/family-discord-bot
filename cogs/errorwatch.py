@@ -115,7 +115,7 @@ class ErrorCollector(logging.Handler):
 
 
 class TokenModal(discord.ui.Modal, title="GitHub: задачи об ошибках"):
-    token = discord.ui.TextInput(label="Токен GitHub (только Issues: Read & write)", max_length=200,
+    token = discord.ui.TextInput(label="Токен GitHub (Issues, Contents, PR)", max_length=200,
                                  placeholder="github_pat_… · «-» — удалить")
     repo = discord.ui.TextInput(label="Репозиторий (владелец/имя)", max_length=100, default=DEFAULT_REPO)
 
