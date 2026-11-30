@@ -113,6 +113,21 @@ class Flow(unittest.TestCase):
         self.assertEqual(cog.bot.db.one("SELECT status FROM dev_requests")["status"], "failed")
         self.assertIn("CLAUDE_CODE_OAUTH_TOKEN", cog.notify.call_args.args[1])
 
+    def test_pr_forbidden_warns_once(self):
+        cog, gh, home = make({
+            ("GET", "/repos/o/r/git/ref/heads/claude/req-12"): (200, {"object": {"sha": "abc"}}),
+            ("POST", "/repos/o/r/pulls"): (403, {}),
+        })
+        now = int(time.time())
+        cog.bot.db.q("INSERT INTO dev_requests(guild_id, user_id, text, issue, created, updated) VALUES(1,1,'x',12,?,?)",
+                     now, now)
+        cog.notify = AsyncMock()
+        for _ in range(2):
+            asyncio.run(cog.step_queued(gh, "t", "o/r", cog.bot.db.one("SELECT * FROM dev_requests")))
+        self.assertEqual(cog.notify.call_count, 1)
+        self.assertIn("Pull requests", cog.notify.call_args.args[1])
+        self.assertEqual(cog.bot.db.one("SELECT status FROM dev_requests")["status"], "queued")
+
     def test_decide_owner_only_and_merge(self):
         cog, gh, home = make({("PUT", "/repos/o/r/pulls/30/merge"): (200, {"merged": True}),
                               ("DELETE", "/repos/o/r/git/refs"): (204, {})})

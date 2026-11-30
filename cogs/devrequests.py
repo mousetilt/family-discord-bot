@@ -188,6 +188,14 @@ class DevRequests(commands.Cog):
             pr = lst[0] if st == 200 and lst else None
         elif st != 201:
             log.warning("Заказ #%s: PR не открылся — %s", r["issue"], st)
+            flag = f"devreq:prwarn:{r['issue']}"
+            if st in (401, 403, 404) and not self.bot.db.gget(r["guild_id"], flag):
+                self.bot.db.gset(r["guild_id"], flag, 1)  # говорим один раз, дальше молча пробуем каждые 3 мин
+                await self.notify(r, f"⚠️ Заказ **#{r['issue']}**: Claude код написал (ветка "
+                                     f"`{branch(r['issue'])}`), но открыть pull request не вышло — ответ GitHub {st}.\n"
+                                     "Токену бота не хватает прав: нужен **Pull requests: Read & write** (и **Contents: "
+                                     "Read & write**). Поправь права токена на GitHub или введи новый — "
+                                     "`/разработчик github`. Дальше я продолжу сам.")
             return
         if not pr:
             return
