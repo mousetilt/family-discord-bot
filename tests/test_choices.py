@@ -13,7 +13,8 @@ from core.family import MODULES
 
 def member(uid, name):
     m = MagicMock()
-    m.id, m.display_name, m.bot = uid, name, False
+    m.id, m.display_name, m.bot, m.mention = uid, name, False, f"<@{uid}>"
+    m.send = AsyncMock()
     return m
 
 
@@ -73,9 +74,49 @@ class Flow(unittest.TestCase):
         self.assertEqual(len(by[0]), 2)
         self.assertIn("Petr_Ulyanov [123]", by[0][0])
         self.assertEqual([m.display_name for m in missing], ["Коля"])
+        self.assertTrue(by[0][0].startswith("<@1>"))  # имя кликабельное — открывает профиль
         self.assertIn("Коля", csv_text)
         self.assertIn("не выбрал", csv_text)
         self.assertTrue(csv_text.startswith("﻿"))
+
+    def test_choose_from_dm(self):
+        """Кнопка из напоминания в ЛС: гильдии у нажатия нет — берём её из распределения."""
+        self.bot.get_guild.return_value = self.guild
+        self.cog.refresh_post = AsyncMock()
+        inter = MagicMock()
+        inter.guild, inter.user = None, self.people[3]
+        inter.response.edit_message = AsyncMock()
+        inter.followup.send = AsyncMock()
+        asyncio.run(self.cog.choose(inter, self.pid, 1))
+        self.assertEqual(ch.counts(self.db, self.pid, 2), [0, 1])
+
+    def test_remind_missing_once(self):
+        self.bot.get_guild.return_value = self.guild
+        self.bot.has.return_value = False
+        self.click(1, 0)
+
+        def inter(uid):
+            i = MagicMock()
+            i.user = self.people[uid]
+            i.response.send_message = AsyncMock()
+            i.followup.send = AsyncMock()
+            return i
+
+        stranger = inter(2)
+        asyncio.run(self.cog.remind(stranger, self.pid))
+        self.assertIn("⛔", stranger.response.send_message.call_args.args[0])
+        ch.asyncio.sleep, real = AsyncMock(), ch.asyncio.sleep
+        try:
+            boss = inter(1)
+            asyncio.run(self.cog.remind(boss, self.pid))
+        finally:
+            ch.asyncio.sleep = real
+        self.assertTrue(self.people[2].send.called and self.people[3].send.called)
+        self.assertFalse(self.people[1].send.called)  # уже выбрал — не пишем
+        self.assertIn("2", boss.followup.send.call_args.args[0])
+        again = inter(1)
+        asyncio.run(self.cog.remind(again, self.pid))
+        self.assertIn("⏳", again.response.send_message.call_args.args[0])
 
     def test_outsider_and_closed(self):
         self.bot.in_family.return_value = False

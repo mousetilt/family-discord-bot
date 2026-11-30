@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS choice_votes(
     post_id INTEGER NOT NULL, guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL, option INTEGER, ts INTEGER,
     PRIMARY KEY(post_id, user_id));
 """
+REMIND_GAP = 3 * 3600  # напоминание не выбравшим — не чаще
 STYLES = [discord.ButtonStyle.primary, discord.ButtonStyle.success, discord.ButtonStyle.danger,
           discord.ButtonStyle.secondary, discord.ButtonStyle.secondary]
 
@@ -82,7 +83,8 @@ def table(bot, guild, post):
             continue
         voted.add(v["user_id"])
         m, name, game = who(v["user_id"])
-        by[v["option"]].append(name + (f" — {game}" if game and game.lower() not in name.lower() else ""))
+        shown = m.mention if m else name  # нажал — открылся профиль
+        by[v["option"]].append(shown + (f" — {game}" if game and game.lower() not in name.lower() else ""))
         rows.append([name, game, bot.rank_name(m) if m else "—", opts[v["option"]],
                      time.strftime("%d.%m %H:%M", time.gmtime(v["ts"] + 3 * 3600))])
     missing = [m for m in bot.family_members(guild) if m.id not in voted]
@@ -110,11 +112,27 @@ def table_embed(bot, guild, post):
             val = val[:1000].rsplit("\n", 1)[0] + "\n… полный список — в файле"
         e.add_field(name=f"{o} ({len(names)})", value=val, inline=False)
     if missing:
-        val = ", ".join(m.display_name for m in missing)
-        e.add_field(name=f"❔ Ещё не выбрали ({len(missing)})", value=val[:1000] + ("…" if len(val) > 1000 else ""),
-                    inline=False)
-    e.set_footer(text="Обновляется само при каждом выборе · таблица для Excel — в файле")
+        val = ", ".join(m.mention for m in missing)
+        if len(val) > 1024:
+            val = val[:1000].rsplit(",", 1)[0] + "… остальные — в файле"
+        e.add_field(name=f"❔ Ещё не выбрали ({len(missing)})", value=val, inline=False)
+    e.set_footer(text="Нажми на имя — откроется профиль · «🔔 Напомнить» — бот напишет не выбравшим в ЛС · "
+                      "обновляется само · таблица для Excel — в файле")
     return e, discord.File(io.BytesIO(csv_text.encode("utf-8")), filename="распределение.csv")
+
+
+def table_view(post):
+    v = discord.ui.View(timeout=None)
+    if not post["closed"]:
+        v.add_item(RemindButton(post["id"]))
+    return v
+
+
+def remind_embed(bot, guild, post):
+    link = f"https://discord.com/channels/{guild.id}/{post['channel_id']}/{post['message_id']}"
+    return bot.embed(f"🔔 Ты ещё не выбрал: {post['title']}"[:256],
+                     "Руководство ждёт твой выбор. Нажми кнопку ниже — прямо здесь (передумаешь — нажми другую).\n"
+                     f"[Объявление целиком]({link})", config.GOLD, guild)
 
 
 def post_view(post, n_counts=None):
@@ -162,7 +180,23 @@ class ResultsButton(discord.ui.DynamicItem[discord.ui.Button], template=r"chr:(?
             return await inter.response.send_message("📊 Итоги видит руководство. Твой выбор записан — "
                                                      "можешь поменять, нажав другую кнопку.", ephemeral=True)
         e, f = table_embed(bot, inter.guild, post)
-        await inter.response.send_message(embed=e, file=f, ephemeral=True)
+        await inter.response.send_message(embed=e, file=f, view=table_view(post), ephemeral=True)
+
+
+class RemindButton(discord.ui.DynamicItem[discord.ui.Button], template=r"chn:(?P<p>\d+)"):
+    def __init__(self, pid):
+        super().__init__(discord.ui.Button(label="Напомнить не выбравшим", emoji="🔔",
+                                           style=discord.ButtonStyle.primary, custom_id=f"chn:{pid}"))
+        self.pid = int(pid)
+
+    @classmethod
+    async def from_custom_id(cls, inter, item, match):
+        return cls(match["p"])
+
+    async def callback(self, inter: discord.Interaction):
+        cog = inter.client.get_cog("Choices")
+        if cog:
+            await cog.remind(inter, self.pid)
 
 
 class ChoiceModal(discord.ui.Modal, title="Распределение"):
@@ -222,18 +256,20 @@ class Choices(commands.Cog):
     async def choose(self, inter, pid, i):
         bot = self.bot
         post = bot.db.one("SELECT * FROM choice_posts WHERE id=?", pid)
-        if not post or not inter.guild or post["guild_id"] != inter.guild.id:
+        guild = inter.guild or (bot.get_guild(post["guild_id"]) if post else None)  # в ЛС — кнопка из напоминания
+        if not post or not guild or post["guild_id"] != guild.id:
             return await inter.response.send_message("Распределение не найдено.", ephemeral=True)
+        member = guild.get_member(inter.user.id)
         opts = json.loads(post["options"])
         if post["closed"]:
             return await inter.response.send_message("🔒 Выбор уже закрыт.", ephemeral=True)
         if not 0 <= i < len(opts):
             return await inter.response.send_message("Такого варианта нет.", ephemeral=True)
-        if not bot.in_family(inter.user):
+        if not member or not bot.in_family(member):
             return await inter.response.send_message("Выбирает только семья.", ephemeral=True)
         old = bot.db.one("SELECT option FROM choice_votes WHERE post_id=? AND user_id=?", pid, inter.user.id)
         bot.db.q("INSERT OR REPLACE INTO choice_votes(post_id, guild_id, user_id, option, ts) VALUES(?,?,?,?,?)",
-                 pid, inter.guild.id, inter.user.id, i, int(time.time()))
+                 pid, guild.id, inter.user.id, i, int(time.time()))
         was = f" (было: {opts[old['option']]})" if old and old["option"] != i and old["option"] < len(opts) else ""
         try:
             await inter.response.edit_message(view=post_view(post, counts(bot.db, pid, len(opts))))
@@ -241,7 +277,62 @@ class Choices(commands.Cog):
                                       ephemeral=True)
         except discord.HTTPException:
             pass
-        bot.spawn(self.refresh_dm(inter.guild, pid))
+        if inter.guild is None:  # выбрал из напоминания в ЛС — счётчики под объявлением тоже обновим
+            bot.spawn(self.refresh_post(guild, post))
+        bot.spawn(self.refresh_dm(guild, pid))
+
+    async def refresh_post(self, guild, post):
+        ch = guild.get_channel(post["channel_id"])
+        if not ch or not post["message_id"]:
+            return
+        try:
+            n = len(json.loads(post["options"]))
+            await ch.get_partial_message(post["message_id"]).edit(
+                view=post_view(post, counts(self.bot.db, post["id"], n)))
+        except discord.HTTPException:
+            pass
+
+    async def remind(self, inter, pid):
+        """🔔 — каждому, кто ещё не выбрал, ЛС с кнопками выбора. Автор или руководство; не чаще REMIND_GAP."""
+        bot = self.bot
+        post = bot.db.one("SELECT * FROM choice_posts WHERE id=?", pid)
+        guild = bot.get_guild(post["guild_id"]) if post else None
+        if not guild:
+            return await inter.response.send_message("Распределение не найдено.", ephemeral=True)
+        me = guild.get_member(inter.user.id)
+        if inter.user.id != post["author_id"] and not (me and bot.has(me, config.LEAD)):
+            return await inter.response.send_message("⛔ Напоминать может автор или руководство.", ephemeral=True)
+        if post["closed"]:
+            return await inter.response.send_message("🔒 Выбор уже закрыт.", ephemeral=True)
+        key = f"choice:remind:{pid}"
+        last = int(bot.db.gget(guild.id, key) or 0)
+        if time.time() - last < REMIND_GAP:
+            left = int((REMIND_GAP - (time.time() - last)) // 60) + 1
+            return await inter.response.send_message(f"⏳ Уже напоминал недавно — следующее можно через {left} мин.",
+                                                     ephemeral=True)
+        _, _, missing, _ = table(bot, guild, post)
+        if not missing:
+            return await inter.response.send_message("✅ Все уже выбрали.", ephemeral=True)
+        bot.db.gset(guild.id, key, int(time.time()))
+        await inter.response.send_message(f"🔔 Пишу {len(missing)} людям в ЛС — займёт около {len(missing)} с. "
+                                          "Итог пришлю сюда же.", ephemeral=True)
+        sent, closed = 0, []
+        e = remind_embed(bot, guild, post)
+        n = len(json.loads(post["options"]))
+        for m in missing:
+            try:
+                await m.send(embed=e, view=post_view(post, counts(bot.db, pid, n)))
+                sent += 1
+            except discord.HTTPException:
+                closed.append(m)
+            await asyncio.sleep(1)  # не шлём пачкой — Discord не любит
+        txt = f"🔔 Напомнил: **{sent}** из {len(missing)}."
+        if closed:
+            txt += ("\nУ этих закрыта личка — позови их сам: " + ", ".join(m.mention for m in closed))[:1800]
+        try:
+            await inter.followup.send(txt, ephemeral=True)
+        except discord.HTTPException:
+            pass
 
     async def refresh_dm(self, guild, pid):
         """Живая таблица автору в ЛС: одно сообщение, правится (новые выборы подряд — одна правка)."""
@@ -266,12 +357,12 @@ class Choices(commands.Cog):
                 if post["dm_message_id"]:
                     ch = self.bot.get_channel(post["dm_channel_id"]) or await author.create_dm()
                     m = ch.get_partial_message(post["dm_message_id"])
-                    await m.edit(embed=e, attachments=[f])
+                    await m.edit(embed=e, attachments=[f], view=table_view(post))
                     return
             except discord.HTTPException:
                 pass  # старое сообщение удалили — пришлём новое
             try:
-                m = await author.send(embed=e, file=f)
+                m = await author.send(embed=e, file=f, view=table_view(post))
                 self.bot.db.q("UPDATE choice_posts SET dm_channel_id=?, dm_message_id=? WHERE id=?",
                               m.channel.id, m.id, pid)
             except discord.HTTPException as ex:
@@ -290,5 +381,5 @@ class Choices(commands.Cog):
 
 
 async def setup(bot):
-    bot.add_dynamic_items(ChoiceButton, ResultsButton)
+    bot.add_dynamic_items(ChoiceButton, ResultsButton, RemindButton)
     await bot.add_cog(Choices(bot))
