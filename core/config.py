@@ -206,7 +206,7 @@ STRUCTURE = [
         ("voice", "event_voice", "🎯 Мероприятие", {"speak": ORGANIZERS + ["member", "newbie", "mentor", "recruiter", "hr_head", "diplomat"]}),
         ("voice", "business", "🤫 Дела семьи", {"limit": 5, "view": CORE}),
         ("voice", "silent", "🔇 Тихий режим", {}),
-        ("text", "jobs", "💼・кто-где-работает", {"view": FAMILY_PLUS, "send": LEAD,
+        ("text", "jobs", "💼・кто-где-работает", {"view": "all", "send": LEAD,
                                                  "topic": "Кто из семьи где работает в игре — отметь себя кнопкой под таблицей"}),
         ("text", "garage", "🚗・автопарк", {"send": LEAD + ["senior", "treasurer"],
                                           "topic": "Машины семьи: у кого какая, ремонт, история — ведёт бот"}),

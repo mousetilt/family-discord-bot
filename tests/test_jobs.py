@@ -88,9 +88,13 @@ class Flow(unittest.TestCase):
         self.assertIn("не отметил", self.cog.speech(self.guild, None, self.people[3]))
 
     def test_outsider_and_custom_list(self):
-        self.bot.in_family.return_value = False
-        self.assertIn("только семья", self.click(2, 0))
-        self.bot.in_family.return_value = True
+        guest = member(9, "Гость")
+        self.people[9] = guest
+        self.assertIn("Записал", self.click(9, 0))  # отмечаться может любой на сервере, не только семья
+        jobs, by, missing, other = jb.roster(self.bot, self.guild)
+        self.assertIn("не из семьи", by[jobs[0]][0][1])
+        self.assertNotIn(guest, missing)  # «не отметились» — только семья
+        self.db.q("DELETE FROM member_jobs WHERE user_id=9")
         self.db.gset(10, "jobs:list", "Такси, Шахта")
         self.assertIn("Такси", self.click(2, 0))
         self.assertIn("уже нет", self.click(2, 5))

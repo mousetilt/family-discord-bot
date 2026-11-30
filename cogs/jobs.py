@@ -81,17 +81,17 @@ def roster(bot, guild):
     other = []
     marked = set()
     for r in bot.db.all("SELECT * FROM member_jobs WHERE guild_id=?", guild.id):
-        m = members.get(r["user_id"])
-        if not m:
-            continue  # ушёл из семьи — в таблице не показываем (запись остаётся, вернётся — место на месте)
+        m = members.get(r["user_id"]) or guild.get_member(r["user_id"])  # отмечаться может любой на сервере
+        if not m or getattr(m, "bot", False):
+            continue  # ушёл с сервера — в таблице не показываем (запись остаётся, вернётся — место на месте)
         marked.add(m.id)
         nick, static = ids.get(m.id, ("", ""))
         game = f"{nick} [{static}]" if nick and static else nick
         line = m.mention + (f" — {game}" if game and game.lower() not in m.display_name.lower() else "") + \
-            (f" · {r['post']}" if r["post"] else "")
+            (f" · {r['post']}" if r["post"] else "") + ("" if m.id in members else " · 🤝 не из семьи")
         (by[r["job"]] if r["job"] in by else other).append((m, line if r["job"] in by else f"{line} ({r['job']})"))
     for j in by:
-        by[j].sort(key=lambda x: (bot.rank_index(x[0]), x[0].display_name.lower()))
+        by[j].sort(key=lambda x: (x[0].id not in members, bot.rank_index(x[0]), x[0].display_name.lower()))
     missing = sorted([m for m in members.values() if m.id not in marked],
                      key=lambda m: (bot.rank_index(m), m.display_name.lower()))
     return jobs, by, missing, other
@@ -102,8 +102,8 @@ def board_embed(bot, guild):
     total = sum(len(v) for v in by.values()) + len(other)
     e = bot.embed("💼 Кто где работает",
                   f"Отметились: **{total}** · ещё нет: **{len(missing)}**\n"
-                  "Нужна помощь от МВД, больницы, правительства? Смотри, кто из наших там, и пиши ему — нажми на имя.\n"
-                  "**Отметь себя кнопкой ниже** — сменил работу, нажми другую.", config.GOLD, guild)
+                  "Нужна помощь от МВД, больницы, правительства? Смотри, кто там работает, и пиши ему — нажми на имя.\n"
+                  "**Отметь себя кнопкой ниже** — может любой на сервере. Сменил работу — нажми другую.", config.GOLD, guild)
     budget = 5200  # у embed общий потолок 6000 знаков
     for j in jobs:
         rows = by[j]
@@ -262,12 +262,30 @@ class Jobs(commands.Cog):
         for g in list(self.bot.home_guilds):
             try:
                 if self.on(g) and self.bot.ch(g, "jobs"):
+                    await self.open_channel(g)
                     if self.bot.db.gget(g, "panel:jobs"):
                         await self.refresh(g)
                     else:
                         await self.post_panels(g, False)
             except Exception:  # noqa: BLE001
                 log.exception("Кто где работает: сбой обновления")
+
+    async def open_channel(self, guild):
+        """Канал видят все на сервере (отмечаться может любой), писать — нет. Один раз: если руками закроют —
+        не трогаем."""
+        if self.bot.db.gget(guild, "jobs:public"):
+            return
+        c = self.bot.ch(guild, "jobs")
+        if not c:
+            return
+        try:
+            ow = c.overwrites_for(guild.default_role)
+            ow.update(view_channel=True, read_message_history=True, send_messages=False, add_reactions=False,
+                      create_public_threads=False, create_private_threads=False)
+            await c.set_permissions(guild.default_role, overwrite=ow, reason="Кто где работает: видят все")
+            self.bot.db.gset(guild, "jobs:public", 1)
+        except discord.HTTPException as e:
+            log.warning("Кто где работает: не открыл канал всем — %s", e)
 
     @loop.before_loop
     async def _before(self):
@@ -278,7 +296,7 @@ class Jobs(commands.Cog):
     def member_of(self, inter):
         g = inter.guild
         m = g.get_member(inter.user.id) if g else None
-        return m if m and self.bot.in_family(m) else None
+        return m if m and not m.bot else None  # отмечаться может любой человек на сервере
 
     async def pick(self, inter, i):
         g = inter.guild
@@ -365,8 +383,6 @@ class Jobs(commands.Cog):
     @app_commands.rename(place="место")
     @app_commands.autocomplete(place=job_auto)
     async def who_cmd(self, inter: discord.Interaction, place: str | None = None):
-        if not self.bot.in_family(inter.user) and not self.bot.has(inter.user, config.FAMILY_PLUS):
-            return await inter.response.send_message("Только для семьи и друзей.", ephemeral=True)
         await inter.response.send_message(self.speech(inter.guild, place)[:1900], ephemeral=True,
                                           allowed_mentions=discord.AllowedMentions.none())
 
@@ -384,8 +400,8 @@ class Jobs(commands.Cog):
     async def mark_cmd(self, inter: discord.Interaction, member: discord.Member, place: str, post: str | None = None):
         if not self.on(inter.guild):
             return await inter.response.send_message("Включи «💼 Кто где работает» в `/настройки`.", ephemeral=True)
-        if not self.bot.in_family(member):
-            return await inter.response.send_message("Он не в семье.", ephemeral=True)
+        if member.bot:
+            return await inter.response.send_message("Это бот.", ephemeral=True)
         j = find_job(jobs_of(self.bot, inter.guild), place)
         if not j:
             return await inter.response.send_message("Такого места нет в списке — `/работа места`.", ephemeral=True)
