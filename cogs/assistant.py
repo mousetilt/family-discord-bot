@@ -58,6 +58,10 @@ DAILY_CHAT = 120   # сообщений в сутки на человека бе
 TALK_SEC = 300     # сколько помним разговор с человеком
 VOICE_MSG_SEC = 120  # голосовые сообщения длиннее не распознаём (лимит Whisper общий с голосовым Швейцаром)
 ANSWER_SEC = 120   # сколько ждём ответ на свой вопрос без обращения «Швейцар»
+RELAY_SEC = 24 * 3600  # ответ на ЛС «от руководства» пересылаем отправителю, если пришёл за это время
+RELAY_SCHEMA = """CREATE TABLE IF NOT EXISTS dm_relay(
+    msg_id INTEGER PRIMARY KEY, guild_id INTEGER NOT NULL, recipient_id INTEGER NOT NULL, sender_id INTEGER NOT NULL,
+    question TEXT, ts INTEGER, answered INTEGER DEFAULT 0);"""
 PERMS = {"law": USERS, "profile": USERS, "top": USERS, "inactive": USERS, "people": USERS, "warns": USERS, "bl_check": USERS,
          "market": USERS, "queue": USERS, "roll": USERS, "digest": config.LEAD, "music_pause": USERS,
          "music_resume": USERS, "voice_mute": USERS, "voice_unmute": USERS, "remind": USERS,
@@ -366,6 +370,8 @@ class Assistant(commands.Cog):
         self.mine = {}      # id моего ответа → кому он был (чтобы понимать ответы-reply без «Швейцар»)
         self.undo = {}      # (guild_id, user_id) → [(когда, что, как откатить)] — «отмени последнее»
         self.invited = {}   # кто когда звал людей в войс через бота
+        if getattr(bot, "db", None) is not None:
+            bot.db.c.executescript(RELAY_SCHEMA)  # ЛС от имени человека → чей ответ кому переслать
 
     # ---------- память разговора ----------
     def remember(self, ctx, request, reply, ask=False):
@@ -691,6 +697,45 @@ class Assistant(commands.Cog):
             return None
         return text
 
+    def relay_add(self, msg_id, gid, recipient_id, sender_id, question):
+        db = self.bot.db
+        db.q("INSERT OR REPLACE INTO dm_relay(msg_id, guild_id, recipient_id, sender_id, question, ts) "
+             "VALUES(?,?,?,?,?,?)", msg_id, gid, recipient_id, sender_id, question[:500], int(time.time()))
+        db.q("DELETE FROM dm_relay WHERE ts<?", int(time.time()) - 7 * 86400)
+
+    def relay_for(self, message):
+        """Чьё сообщение «от руководства» ждёт ответа от автора этой ЛС: ответ-reply на него, иначе — последнее
+        неотвеченное за сутки. Только первый ответ — дальше человек говорит уже со Швейцаром."""
+        db = self.bot.db
+        ref = getattr(getattr(message, "reference", None), "message_id", None)
+        if ref:
+            r = db.one("SELECT * FROM dm_relay WHERE msg_id=? AND recipient_id=?", ref, message.author.id)
+            if r:
+                return r
+        return db.one("SELECT * FROM dm_relay WHERE recipient_id=? AND answered=0 AND ts>? ORDER BY ts DESC LIMIT 1",
+                      message.author.id, int(time.time()) - RELAY_SEC)
+
+    async def relay_answer(self, message, text):
+        r = self.relay_for(message)
+        if not r:
+            return False
+        if addressing.called(text) and not getattr(message, "reference", None):
+            return False  # «Швейцар, …» — это уже ему, а не ответ на вопрос
+        g = self.bot.get_guild(r["guild_id"])
+        sender = g.get_member(r["sender_id"]) if g else None
+        if not sender:
+            return False
+        self.bot.db.q("UPDATE dm_relay SET answered=1 WHERE msg_id=?", r["msg_id"])
+        q = " ".join(str(r["question"] or "").split())
+        e = self.bot.embed(f"💬 Ответ от {message.author.display_name}",
+                           f"**Ты спрашивал:** {q[:300]}{'…' if len(q) > 300 else ''}\n\n"
+                           f"**Ответ:** {text[:1500]}", config.COLOR, g)
+        e.set_footer(text=f"{message.author} · ответить — напиши ему в ЛС или «Швейцар, напиши …»")
+        ok = await safe_dm(sender, content=message.author.mention, embed=e)
+        await message.channel.send(f"✅ Передал {sender.display_name}." if ok else
+                                   f"⚠️ Не смог передать {sender.display_name} — у него закрыта личка.")
+        return True
+
     async def on_dm(self, message):
         """Личка: всё, что пишут боту, — ему. Права и характер — как на сервере семьи человека.
         Голосовое сообщение в ЛС распознаётся (Whisper) и идёт помощнику как текст."""
@@ -701,6 +746,8 @@ class Assistant(commands.Cog):
         nick = self.bot.get_cog("NickCheck")
         if text and nick and nick.waiting(message.author.id) and len(text) <= 40 and "\n" not in text:
             return  # это ответ ником на просьбу контроля ника — его разбирает cogs/nickcheck.py
+        if text and await self.relay_answer(message, text):
+            return  # это ответ на сообщение «от руководства» — переслали отправителю
         member = self.dm_home(message.author)
         if not member:
             if time.monotonic() - self.last.get(message.author.id, 0) > 600:
@@ -1584,11 +1631,18 @@ class Assistant(commands.Cog):
                     else:
                         ok = 0
                         for m in people:
-                            ok += bool(await safe_dm(m, embed=bot.embed(f"✉️ Сообщение от руководства семьи "
-                                                                        f"{bot.family(g)['name']}",
-                                                                        text + f"\n\n— {me.display_name}",
-                                                                        config.COLOR, g)))
-                        out.append(f"✉️ Доставлено в ЛС: {ok} из {len(people)}.")
+                            e = bot.embed(f"✉️ Сообщение от руководства семьи {bot.family(g)['name']}",
+                                          text + f"\n\n— {me.display_name}", config.COLOR, g)
+                            e.add_field(name="💬 Ответ", value=f"Напиши ответ прямо сюда — передам "
+                                                                 f"{me.display_name}.", inline=False)
+                            try:
+                                sent = await m.send(embed=e)
+                            except discord.HTTPException:
+                                continue
+                            ok += 1
+                            if m.id != me.id:
+                                self.relay_add(sent.id, g.id, m.id, me.id, text)
+                        out.append(f"✉️ Доставлено в ЛС: {ok} из {len(people)}. Ответы перешлю тебе в ЛС.")
                 elif t == "chronicle":
                     ch = bot.get_cog("Chronicle")
                     text = str(a.get("text") or "").strip()[:800]
