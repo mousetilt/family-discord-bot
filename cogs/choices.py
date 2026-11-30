@@ -18,7 +18,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from core import config
-from core.botcore import staff_only
+from core.botcore import attach_image, image_error, staff_only
 
 log = logging.getLogger("family-bot.choices")
 
@@ -205,9 +205,9 @@ class ChoiceModal(discord.ui.Modal, title="Распределение"):
     opts = discord.ui.TextInput(label="Варианты через запятую (2–5)", max_length=200,
                                 placeholder="📰 Вести, 🪖 Армия")
 
-    def __init__(self, cog, everyone):
+    def __init__(self, cog, everyone, image=None):
         super().__init__(timeout=1800)
-        self.cog, self.everyone = cog, everyone
+        self.cog, self.everyone, self.image = cog, everyone, image
 
     async def on_submit(self, inter: discord.Interaction):
         opts = parse_options(self.opts.value)
@@ -215,7 +215,8 @@ class ChoiceModal(discord.ui.Modal, title="Распределение"):
             return await inter.response.send_message("❌ Нужно минимум 2 варианта через запятую, например: "
                                                      "«📰 Вести, 🪖 Армия».", ephemeral=True)
         await inter.response.defer(ephemeral=True, thinking=True)
-        msg = await self.cog.publish(inter.guild, inter.user, self.head.value, self.body.value, opts, self.everyone)
+        msg = await self.cog.publish(inter.guild, inter.user, self.head.value, self.body.value, opts, self.everyone,
+                                     self.image)
         await inter.followup.send(msg, ephemeral=True)
 
 
@@ -226,7 +227,7 @@ class Choices(commands.Cog):
         self.locks = {}
         self.dirty = set()  # id распределений, где таблицу в ЛС пора поправить
 
-    async def publish(self, guild, author, title, text, opts, everyone=False):
+    async def publish(self, guild, author, title, text, opts, everyone=False, image=None):
         bot = self.bot
         c = bot.ch(guild, "news")
         if not c:
@@ -242,9 +243,13 @@ class Choices(commands.Cog):
                     inline=False)
         news = bot.role(guild, "n_news")
         content = "@everyone" if everyone else (news.mention if news else None)
+        kw = {}
+        f = await attach_image(e, image)
+        if f:
+            kw["file"] = f
         try:
             m = await c.send(content=content, embed=e, view=post_view(post),
-                             allowed_mentions=discord.AllowedMentions(everyone=True, roles=True))
+                             allowed_mentions=discord.AllowedMentions(everyone=True, roles=True), **kw)
         except discord.HTTPException as ex:
             bot.db.q("DELETE FROM choice_posts WHERE id=?", pid)
             return f"❌ Не смог опубликовать: {ex}"
@@ -371,13 +376,18 @@ class Choices(commands.Cog):
     @app_commands.default_permissions(manage_messages=True)
     @app_commands.command(name="распределение",
                           description="Объявление с кнопками выбора (кто куда идёт) — таблица придёт тебе в ЛС")
-    @app_commands.rename(everyone="пинг_всех")
+    @app_commands.rename(everyone="пинг_всех", image="картинка")
+    @app_commands.describe(image="Фото к объявлению (необязательно)")
     @staff_only(config.LEAD)
-    async def choice_cmd(self, inter: discord.Interaction, everyone: bool = False):
+    async def choice_cmd(self, inter: discord.Interaction, everyone: bool = False,
+                         image: discord.Attachment | None = None):
+        err = image_error(image)
+        if err:
+            return await inter.response.send_message(err, ephemeral=True)
         if not self.bot.feature(inter.guild, "events:choice"):
             return await inter.response.send_message("Распределение выключено в `/настройки` → «Сборы».",
                                                      ephemeral=True)
-        await inter.response.send_modal(ChoiceModal(self, everyone))
+        await inter.response.send_modal(ChoiceModal(self, everyone, image))
 
 
 async def setup(bot):

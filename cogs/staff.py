@@ -8,7 +8,7 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from core import config
-from core.botcore import answer_after, guarded, now, now_iso, safe_dm, staff_only
+from core.botcore import answer_after, attach_image, guarded, image_error, now, now_iso, safe_dm, staff_only
 
 
 LIMIT_ACTS = {"expel": ("Исключить", "🚪", discord.ButtonStyle.danger),
@@ -55,10 +55,11 @@ class AnnounceModal(discord.ui.Modal, title="Объявление"):
     head = discord.ui.TextInput(label="Заголовок", max_length=200)
     body = discord.ui.TextInput(label="Текст", style=discord.TextStyle.paragraph, max_length=3500)
 
-    def __init__(self, ping_everyone, voice=False):
+    def __init__(self, ping_everyone, voice=False, image=None):
         super().__init__()
         self.ping_everyone = ping_everyone
         self.voice = voice
+        self.image = image  # картинка из /объявление картинка:
 
     async def on_submit(self, inter: discord.Interaction):
         bot = inter.client
@@ -69,7 +70,11 @@ class AnnounceModal(discord.ui.Modal, title="Объявление"):
         e.timestamp = now()
         news = bot.role(inter.guild, "n_news")
         content = "@everyone" if self.ping_everyone else (news.mention if news else None)
-        await c.send(content=content, embed=e, allowed_mentions=discord.AllowedMentions(everyone=True, roles=True))
+        kw = {}
+        f = await attach_image(e, self.image)
+        if f:
+            kw["file"] = f
+        await c.send(content=content, embed=e, allowed_mentions=discord.AllowedMentions(everyone=True, roles=True), **kw)
         await inter.followup.send("✅ Опубликовано." + (" Зачитываю в голосовых каналах…" if self.voice else ""),
                                   ephemeral=True)
         music = bot.get_cog("Music")
@@ -154,10 +159,15 @@ class Staff(commands.Cog):
     # ---------- команды ----------
     @app_commands.default_permissions(manage_messages=True)
     @app_commands.command(name="объявление", description="Опубликовать объявление в #объявления")
-    @app_commands.rename(everyone="пинг_всех", voice="зачитать_в_войсах")
+    @app_commands.rename(everyone="пинг_всех", voice="зачитать_в_войсах", image="картинка")
+    @app_commands.describe(image="Фото к объявлению (необязательно) — будет крупно под текстом")
     @staff_only(config.LEAD)
-    async def announce(self, inter: discord.Interaction, everyone: bool = False, voice: bool = False):
-        await inter.response.send_modal(AnnounceModal(everyone, voice))
+    async def announce(self, inter: discord.Interaction, everyone: bool = False, voice: bool = False,
+                       image: discord.Attachment | None = None):
+        err = image_error(image)
+        if err:
+            return await inter.response.send_message(err, ephemeral=True)
+        await inter.response.send_modal(AnnounceModal(everyone, voice, image))
 
     @app_commands.default_permissions(manage_nicknames=True)
     @app_commands.command(name="ранг", description="Установить ранг (Новичок / Член семьи / Старший состав)")

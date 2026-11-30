@@ -109,6 +109,34 @@ async def safe_dm(user, *args, **kwargs):
         return False
 
 
+IMAGE_MAX = 10 * 1024 * 1024
+
+
+def image_error(att):
+    """Проверка картинки к объявлению: None — годится, иначе текст ошибки."""
+    if att is None:
+        return None
+    ctype = (getattr(att, "content_type", "") or "").lower()
+    name = (getattr(att, "filename", "") or "").lower()
+    if not (ctype.startswith("image/") or name.endswith((".png", ".jpg", ".jpeg", ".gif", ".webp"))):
+        return "❌ Прикрепи картинку (png, jpg, gif или webp)."
+    if (getattr(att, "size", 0) or 0) > IMAGE_MAX:
+        return "❌ Картинка больше 10 МБ — сожми её или пришли поменьше."
+    return None
+
+
+async def attach_image(embed, att):
+    """Картинку из слэш-команды — в embed (крупно, под текстом). → файл для send(file=…) или None."""
+    if att is None:
+        return None
+    try:
+        f = await att.to_file()
+    except discord.HTTPException:
+        return None
+    embed.set_image(url=f"attachment://{f.filename}")
+    return f
+
+
 FOREIGN_COMMANDS = {"семья"}  # единственные команды на серверах, где семья не подключена
 
 
