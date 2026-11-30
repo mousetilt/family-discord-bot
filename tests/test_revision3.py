@@ -198,7 +198,7 @@ class CommandGroups(unittest.TestCase):
                 self.assertNotIn(n, roots)
         self.assertEqual(sorted(roots), sorted(roots2))
         self.assertTrue(same)
-        self.assertLessEqual(len(roots), 75)  # было 86 — запас под новые фичи
+        self.assertLessEqual(len(roots), 80)  # предел Discord — 100; держим запас под новые фичи
         from cogs.hub import ACTIONS
         for key, (_, _, cmd, _) in ACTIONS.items():
             if not cmd:

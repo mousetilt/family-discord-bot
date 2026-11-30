@@ -79,7 +79,7 @@ PERMS = {"law": USERS, "profile": USERS, "top": USERS, "inactive": USERS, "peopl
          "fine_add": config.TREASURY + ["hr_head"], "fine_list": config.TREASURY + ["hr_head"],
          "paid_claim": config.FAMILY_RANKS, "undo": USERS, "vacation": config.FAMILY_RANKS,
          "vacation_end": config.FAMILY_RANKS, "room": config.FAMILY_PLUS, "mentor_assign": config.MENTORS,
-         "relation_set": config.DIPLO, "protocol": config.LEAD, "bot_request": ["leader", "deputy"],
+         "relation_set": config.DIPLO, "protocol": config.LEAD, "bot_request": ["leader", "deputy"], "ask_yesno": config.LEAD,
          "law_doc": USERS, "brief": USERS, "insights": USERS, "case_add": config.LEAD + ["senior"],
          "forum_check": config.FAMILY_RANKS}  # себя — любой из семьи; другого — руководство и старший состав (проверка внутри)
 LABEL = {"law": "⚖️ Юрист", "profile": "🪪 Профиль", "top": "🏆 Топ активности", "inactive": "💤 Неактив", "people": "👥 Кто в семье",
@@ -106,7 +106,7 @@ LABEL = {"law": "⚖️ Юрист", "profile": "🪪 Профиль", "top": "�
          "fine_list": "🧾 Неоплаченные штрафы", "fine_paid": "✅ Оплата штрафа", "paid_claim": "🧾 Заявка в казну", "undo": "↩️ Отменить последнее",
          "vacation": "🌴 Отпуск", "vacation_end": "👋 Из отпуска", "room": "🔊 Моя комната",
          "mentor_assign": "🧑‍🏫 Наставник", "relation_set": "🤝 Отношения с семьёй", "protocol": "📝 Протокол собрания",
-         "bot_request": "🛠 Заказ доработки бота",
+         "bot_request": "🛠 Заказ доработки бота", "ask_yesno": "❓ Вопрос «да/нет» в ЛС",
          "forum_check": "🔎 Проверка по форуму", "law_doc": "📄 Черновик документа",
          "brief": "🧠 Сквозной разбор", "case_add": "⚖️ Завести дело", "insights": "📊 Разбор по цифрам"}
 
@@ -239,6 +239,11 @@ ACT_MGMT = f"""ДЕЙСТВИЯ УПРАВЛЕНИЯ:
 - mentor_assign: {{"user":id новичка,"names":["как назвал"],"mentor":id наставника или null — подобрать}}
 - protocol: {{"on":true|false}} — вести протокол собрания в войсе автора («веди протокол», «запиши собрание»)
   и закончить его («закончи протокол»): бот предупредит всех вслух, что идёт запись
+- ask_yesno: {{"text":"вопрос целиком, с датой и временем","group":"армия"|"Вести"|"МВД"|"вся семья"|null,
+  "users":[id],"names":["как назвал"]}} — СПРОСИТЬ людей в ЛС с кнопками «Да»/«Нет» («спроси всех, кто идёт в армию,
+  готовы ли 1 декабря в 20:00», «узнай у Пети и Васи, будут ли завтра»). group — те, кто выбрал вариант в распределении
+  или отметился в «кто где работает». На «нет» бот сам спросит «почему», ответы придут автору. Просто сообщение без
+  вопроса «да/нет» — это dm
 - bot_request: {{"text":"подробно: что бот должен научиться делать"}} — заказать НОВУЮ возможность или доработку
   самого бота, которой сейчас нет («научись…», «добавь в бота…», «сделай, чтобы бот умел…»). Код напишет Claude,
   в бот попадёт только после кнопки владельца. Только Глава/заместитель главного сервера
@@ -1149,6 +1154,9 @@ class Assistant(commands.Cog):
             rep = self.report_target(g, a)
             return (f"{LABEL[t]}: {who or '?'} — «{str(a.get('question', ''))[:200]}» · "
                     f"ответ в ЛС → {rep.display_name if rep else 'автору'}")
+        if t == "ask_yesno":
+            whom = who or (str(a.get("group") or "").strip() or "?")
+            return f"{LABEL[t]}: {whom} — «{str(a.get('text', ''))[:200]}» (ответы и причины «нет» — тебе в ЛС)"
         if t == "dm":
             n = len(self.bot.family_members(g)) if a.get("source") == "family" else 0
             return f"{LABEL[t]} {who or (f'всей семье ({min(n, 40)} чел.)' if n else '?')}: «{str(a.get('text', ''))[:200]}»"
@@ -1853,6 +1861,19 @@ class Assistant(commands.Cog):
                     dip = bot.get_cog("Diplomacy")
                     out.append(await dip.set_relation(g, a.get("family"), str(a.get("status") or ""), a.get("note"), me)
                                if dip else "❌ Дипломатия не загружена.")
+                elif t == "ask_yesno":
+                    ak = bot.get_cog("Asks")
+                    if not ak:
+                        out.append("❌ Модуль вопросов не загружен.")
+                    elif a.get("users") or a.get("names"):
+                        people = [m for m in self.find_members(g, a) if not m.bot]
+                        out.append(await ak.send(g, me, a.get("text"), people,
+                                                 ", ".join(m.display_name for m in people)[:200]) if people else
+                                   "❌ Не нашёл, кого спросить — назови точный ник.")
+                    else:
+                        from cogs.asks import group_members
+                        people, label = group_members(bot, g, a.get("group") or "")
+                        out.append(await ak.send(g, me, a.get("text"), people, label) if people else f"❌ {label}.")
                 elif t == "bot_request":
                     dr = bot.get_cog("DevRequests")
                     out.append(await dr.order(g, me, str(a.get("text") or "")) if dr else
