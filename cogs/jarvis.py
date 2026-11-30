@@ -18,7 +18,9 @@ import io
 import logging
 import random
 import re
+import select
 import struct
+import threading
 import time
 import types
 import wave
@@ -183,6 +185,23 @@ def parse_rtp(data, secret_key):
     return ssrc, pt_bytes
 
 
+def udp_reader(sock, cb, stop):
+    """Поток: читает UDP-сокет голосового соединения disnake и отдаёт пакеты в cb. Выходит, когда слушатель
+    отписался (stop) или сокет закрыли (переподключение/выход из войса)."""
+    while not stop.is_set():
+        try:
+            ready, _, _ = select.select([sock], [], [], 0.5)
+            if not ready:
+                continue
+            data = sock.recv(4096)
+        except BlockingIOError:
+            continue
+        except (OSError, ValueError):
+            return  # сокет закрыт — у нового соединения будет свой поток
+        if data and not stop.is_set():
+            cb(data)
+
+
 class Listener:
     def __init__(self, cog, guild, channel_id, owner, temp=False):
         self.cog, self.bot = cog, cog.bot
@@ -249,11 +268,17 @@ class Listener:
             t.cancel()
 
     def subscribe(self, vc):
-        """Повесить слушатель пакетов на текущее голосовое соединение (после переподключения — на новое)."""
+        """Повесить слушатель пакетов на текущее голосовое соединение (после переподключения — на новое).
+        discord.py — штатный слушатель (add_socket_listener). disnake (наш голос) такого не умеет: читаем его
+        UDP-сокет сами, в отдельном потоке через select — не через loop.sock_recv (из-за него была гонка, issue #5)."""
         conn = getattr(vc, "_connection", None)
-        if conn is None or not hasattr(conn, "add_socket_listener"):
-            return False
-        if self.sub and self.sub[0] is conn:
+        if conn is not None and hasattr(conn, "add_socket_listener"):
+            src = conn
+        else:
+            src = getattr(vc, "socket", None)
+            if src is None or not hasattr(src, "recv") or getattr(src, "fileno", lambda: -1)() < 0:
+                return False
+        if self.sub and self.sub[0] is src:
             return True
         self.unsubscribe()
         loop, q = asyncio.get_running_loop(), self.inbox
@@ -264,22 +289,30 @@ class Listener:
             except asyncio.QueueFull:
                 pass  # не успеваем разбирать — лишнее выкидываем, а не копим память
 
-        def cb(data):  # вызывается из потока discord.py
+        def cb(data):  # вызывается из чужого потока
             try:
                 loop.call_soon_threadsafe(put, data)
             except RuntimeError:
                 pass  # цикл уже закрыт (бот выключается)
 
-        conn.add_socket_listener(cb)
-        self.sub = (conn, cb)
+        if src is conn:
+            conn.add_socket_listener(cb)
+            self.sub = (conn, cb)
+        else:
+            stop = threading.Event()
+            threading.Thread(target=udp_reader, args=(src, cb, stop), daemon=True, name="jarvis-udp").start()
+            self.sub = (src, stop)
         return True
 
     def unsubscribe(self):
         if self.sub:
-            conn, cb = self.sub
+            src, x = self.sub
             self.sub = None
             try:
-                conn.remove_socket_listener(cb)
+                if isinstance(x, threading.Event):
+                    x.set()
+                else:
+                    src.remove_socket_listener(x)
             except Exception:
                 pass
 

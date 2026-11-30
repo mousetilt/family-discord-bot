@@ -44,5 +44,22 @@ class SocketListener(unittest.IsolatedAsyncioTestCase):
         li.unsubscribe()
         self.assertEqual(b.cbs, [])
 
+    async def test_disnake_udp_socket(self):
+        """disnake без add_socket_listener: читаем его UDP-сокет своим потоком (раньше — 0 пакетов)."""
+        import socket
+        rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        rx.bind(("127.0.0.1", 0))
+        rx.setblocking(False)
+        vc = type("VC", (), {"socket": rx, "_connection": object()})()
+        li = self.make()
+        self.assertTrue(li.subscribe(vc))
+        self.assertTrue(li.subscribe(vc))
+        tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        tx.sendto(b"voice", rx.getsockname())
+        self.assertEqual(await asyncio.wait_for(li.inbox.get(), 3), b"voice")
+        li.unsubscribe()
+        rx.close()
+        tx.close()
+
     async def test_no_connection(self):
         self.assertFalse(self.make().subscribe(object()))
