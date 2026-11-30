@@ -167,6 +167,10 @@ class DevRequests(commands.Cog):
         self.bot.db.q(f"UPDATE dev_requests SET {', '.join(f'{k}=?' for k in kw)} WHERE id=?", *kw.values(), rid)
 
     async def step_queued(self, ew, token, repo, r):
+        st, iss = await ew.gh("GET", f"/repos/{repo}/issues/{r['issue']}", token)
+        if st == 200 and isinstance(iss, dict) and iss.get("state") == "closed":
+            self.set(r["id"], status="merged")  # заказ закрыли на GitHub сами (влили руками) — PR уже не нужен
+            return
         st, ref = await ew.gh("GET", f"/repos/{repo}/git/ref/heads/{branch(r['issue'])}", token)
         if st != 200 or not isinstance(ref, dict) or "object" not in ref:
             if time.time() - r["created"] > WAIT_CODE:
