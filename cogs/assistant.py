@@ -28,7 +28,7 @@ MOD = config.LEAD + ["hr_head"]
 INFO = "\u200b"   # пометка «это ответ-справка»: показываем целиком и зачитываем в голосе
 # справки — только чтение, выполняются сразу
 ASK = {"law", "profile", "top", "inactive", "people", "warns", "bl_check", "market", "digest", "queue", "roll", "recruit_stats",
-       "car_list", "events",
+       "car_list", "events", "jobs",
        "web_search", "missed", "draft",
        "treasury_balance", "treasury_debtors", "salary_rates", "fine_list", "forum_check", "law_doc", "brief", "insights"}
 # казна (cogs/treasury.py): запись — после «Выполнить», справки — сразу
@@ -43,7 +43,7 @@ GARAGE_BY = config.LEAD + ["senior", "treasurer"]  # ведут автопарк
 CHANNEL_ONLY = {"purge", "slowmode", "poll"}  # работают с текущим каналом — в ЛС их не выполняем
 # болтать со Швейцаром может вся семья и друзья; им доступны только безобидные вещи
 EVERYONE = config.FAMILY_PLUS
-FOR_ALL = {"events", "forum_check", "law_doc", "paid_claim", "vacation", "vacation_end", "room", "car_list", "web_search", "missed", "law", "roll", "queue", "top", "profile", "remind", "market", "music_play", "music_skip", "music_stop",
+FOR_ALL = {"jobs", "events", "forum_check", "law_doc", "paid_claim", "vacation", "vacation_end", "room", "car_list", "web_search", "missed", "law", "roll", "queue", "top", "profile", "remind", "market", "music_play", "music_skip", "music_stop",
            "music_pause", "music_resume", "music_volume", "listen", "listen_stop", "leave", "invite", "forget"}
 INVITE_GAP = 10 * 60  # один человек зовёт кого-то в войс через бота не чаще раза в 10 минут
 # живые отговорки вместо казённых фраз
@@ -67,7 +67,7 @@ PERMS = {"law": USERS, "profile": USERS, "top": USERS, "inactive": USERS, "peopl
          "chronicle": config.LEAD, "invite": USERS, "forget": USERS,
          "leave": USERS, "listen": USERS, "listen_stop": USERS, "move": USERS, "disconnect": USERS, "say": USERS, "music_play": USERS, "music_skip": USERS,
          "music_stop": USERS, "music_volume": USERS, "gather": config.ORGANIZERS, "announce": config.LEAD + ["events"],  # как /запланировать
-         "alarm": config.LEAD, "car_list": USERS, **{t: GARAGE_BY for t in ("car_add", "car_give", "car_status", "car_remove")},
+         "alarm": config.LEAD, "car_list": USERS, "jobs": config.FAMILY_PLUS, **{t: GARAGE_BY for t in ("car_add", "car_give", "car_status", "car_remove")},
          "events": USERS, "web_search": USERS, "missed": USERS, "draft": config.LEAD + ["events", "hr_head", "recruiter", "diplomat"],
          "accept": config.HR, "recruit_stats": config.HR + ["treasurer"], "mute": MOD, "unmute": MOD, "warn": MOD, "purge": MOD, "rank": config.LEAD,
          "promote_newbies": config.HR,  # как accept: кадры и руководство
@@ -91,7 +91,7 @@ LABEL = {"law": "⚖️ Юрист", "profile": "🪪 Профиль", "top": "�
          "music_play": "🎵 Включить", "music_skip": "⏭ Пропустить трек", "music_stop": "⏹ Выключить музыку",
          "music_volume": "🔊 Громкость", "gather": "📣 Сбор", "announce": "📢 Объявление", "alarm": "🚨 Тревога",
          "mute": "🔇 Мут", "unmute": "🔊 Снять мут", "warn": "⚖️ Выговор", "purge": "🧹 Очистить чат",
-         "rank": "🔁 Ранг", "accept": "🛂 Принять в семью", "promote_newbies": "🎓 Новичков — в Члены семьи", "car_list": "🚗 Автопарк", "car_add": "🚗 Добавить машину",
+         "rank": "🔁 Ранг", "accept": "🛂 Принять в семью", "promote_newbies": "🎓 Новичков — в Члены семьи", "car_list": "🚗 Автопарк", "jobs": "💼 Кто где работает", "car_add": "🚗 Добавить машину",
          "car_give": "🔁 Передать машину", "car_status": "🔧 Статус машины", "car_remove": "🗑 Списать машину",
          "events": "📅 Ближайшие сборы", "web_search": "🔎 Поиск", "missed": "🕰 Что я пропустил", "draft": "📝 Черновик",
          "recruit_stats": "📊 Статистика рекрутёров", "treasury_in": "➕ Приход в казну", "treasury_out": "➖ Расход из казны",
@@ -171,6 +171,8 @@ CORE = f"""Ты «Швейцар» — свой человек и помощни
 ACT_ALL = """ДЕЙСТВИЯ, доступные всем (поле "type"):
 - music_play: {"query":"песня или ссылка"}; music_skip; music_stop; music_pause; music_resume;
   music_volume: {"percent":5..150}; queue — что играет
+- jobs: {"place":"МВД" или null,"user":id или null,"names":["как назвал"]} — кто из семьи где работает в игре
+  («кто у нас в МВД», «к кому обратиться в больнице», «где работает Петя»); отвечай только по этой справке
 - law: {"question":"..."} — ЛЮБОЙ вопрос про законы, штрафы, правила проекта и устав; сам по памяти не отвечай
 - web_search: {"query":"что искать"} — свежие факты, новости, курсы, погода, что угодно из интернета, чего ты
   точно не знаешь. Анекдоты, шутки, тосты, стишки — рассказывай САМ в "reply", без поиска
@@ -1369,6 +1371,12 @@ class Assistant(commands.Cog):
             rows = gat.upcoming(g, days) if gat else []
             return ("📅 **Ближайшие сборы**\n" + "\n".join(rows[:15])) if rows else \
                 f"📅 Сборов на ближайшие {days} дн. нет. Объявить — «Швейцар, сбор в 20:00 …» или `/сбор`."
+        if t == "jobs":
+            jb = bot.get_cog("Jobs")
+            if not jb:
+                return "Модуль «кто где работает» не загружен."
+            who = self.one(g, a) if (a.get("user") or a.get("names")) else None
+            return jb.speech(g, str(a.get("place") or "").strip() or None, who)
         if t == "car_list":
             gar = bot.get_cog("Garage")
             return await gar.speech(g, me, a, self.one(g, a)) if gar else "Автопарк не загружен."

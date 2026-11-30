@@ -338,6 +338,11 @@
   варианты через запятую) → объявление в `news` с постоянными кнопками `chs:<id>:<i>` (выбор, замена) и `chr:<id>`
   (итоги LEAD/автору). Имена в таблице — упоминания (клик → профиль). `chn:<id>` «🔔 Напомнить не выбравшим» (`Choices.remind`, автор/LEAD, раз в 3 ч, `choice:remind:<id>`) — ЛС с кнопками выбора; `choose` работает и из ЛС (гильдия — из распределения, `refresh_post`). Таблицы `choice_posts`/`choice_votes`. Автору в ЛС — одно живое сообщение (`refresh_dm`, правка
   через `dirty`), таблица с ником/статиком из анкеты, «не выбрали» (`family_members`) и CSV.
+- **Кто где работает** (`cogs/jobs.py`, модуль `jobs`): канал `jobs` «💼・кто-где-работает» (В ИГРЕ, видят FAMILY_PLUS,
+  AUTO_CHANNELS) — панель `panel:jobs` (embed по местам + кнопки `job:<i>` и `jobx:post|clear`), правится сразу
+  (`Jobs.refresh`, склейка нажатий) и раз в час. Таблица `member_jobs` (guild_id, user_id, job, post). Места — `jobs:list`
+  (`/работа места`, переносимое), по умолчанию `DEFAULT_JOBS`; место удалили — отметка видна в «Другие места».
+  `/работа кто|места|отметить`, речь `jobs` {place, user} (ASK, FOR_ALL). Эмодзи мест — в тексте кнопки, не в поле emoji.
 - **Заказы доработок** (`cogs/devrequests.py` + `.github/workflows/claude-request.yml`): `/бот заказ`, речь `bot_request`
   (только leader/deputy/владелец ГЛАВНОГО сервера) → issue + метка `bot-request` (отдельным запросом — событие labeled)
   → Action: Claude (секрет `CLAUDE_CODE_OAUTH_TOKEN`) пишет код в `claude/req-<N>` и пушит → `watch_loop` (3 мин) сам
