@@ -2,6 +2,7 @@
 """ИИ-юрист: ответы по ООС-правилам проекта и IC-законам сервера, разбор ситуаций, составление документов.
 Без ИИ-ключа работает как поиск по базе знаний с цитатами пунктов."""
 import asyncio
+import datetime as dt
 import io
 import logging
 import time
@@ -13,25 +14,43 @@ from discord.ext import commands, tasks
 from core import config
 from core.ai import AIUnavailable
 from core.kb import FetchBlocked, LoginRequired, fetch_url, new_session, read_file
-from core.forum import SECTIONS
+from core.forum import SECTIONS, thread_id
 from core.vision import read_images
 from core.legal import SECTION_TEMPLATE, TEMPLATES, pick_template, verify
 
 log = logging.getLogger("family-bot.lawyer")
+REFRESH_SKIP_H = 24  # /база обновить без «всё заново» пропускает документы, обновлённые за это время
 KB_STAFF = config.LEAD + ["hr_head"]
 CAT_CHOICES = [app_commands.Choice(name=v, value=k) for k, v in config.KB_CATEGORIES.items()]
 
 BASE_PROMPT = (
     f"Ты — ИИ-юрист семьи «{config.FAMILY}» на RP-проекте «Россия Онлайн» (сервер {config.GAME_SERVER}). "
-    "Отвечай по-русски, по делу. Опирайся ТОЛЬКО на документы ниже. Различай два мира:\n"
-    "1) ООС-правила проекта — правила для игроков; нарушения наказывает администрация (бан, деморган, варн, мут);\n"
-    "2) IC-законы сервера (Конституция, кодексы) — внутриигровое законодательство для отыгрыша (штрафы, сроки, суд).\n"
-    "Всегда указывай источник: название документа и номер пункта/статьи, коротко цитируй ключевую фразу. "
-    "Если ответа в документах нет — прямо скажи, что в базе этого нет, и посоветуй добавить документ. "
-    "Никогда не выдумывай номера статей и наказания — каждую ссылку бот сверит с базой и пометит выдуманную. "
-    "Если среди документов есть «Практика: …» (решения судов и ответы прокуратуры) — опирайся на них как на "
-    "прецеденты: «в деле №… суд решил…», со ссылкой на тему."
+    "Отвечай по-русски, чётко и по делу — юрист здесь ты, без «обратитесь к юристу».\n\n"
+    "ИСТОЧНИКИ — ТОЛЬКО документы ниже (база семьи). Реальные законы РФ здесь НЕ действуют: у сервера свои "
+    "Конституция, кодексы и указы, номера статей и наказания в них другие. Знания о реальных законах не подставляй. "
+    "Нормы нет в документах — так и скажи: «в базе сервера этого нет» — и подскажи, какой документ добавить.\n\n"
+    "ДВА МИРА — сначала определи, о каком речь, и не смешивай:\n"
+    "1) ООС-правила проекта — правила для игроков (DM, NonRP, MG, PG, читы, оскорбления, багоюз…); наказывает "
+    "администрация: бан, деморган, варн, мут, кик. Это не суд и не штраф в игре.\n"
+    "2) IC-законодательство сервера — Конституция, УК, КоАП, ПДД, ТК, федеральные законы, указы, постановления; "
+    "это внутриигровое: штраф, арест/лишение свободы, лишение прав/лицензии, суд, прокуратура.\n"
+    "Ситуация задевает оба — разбери двумя отдельными блоками.\n\n"
+    "КАК ЧИТАТЬ НОРМЫ:\n"
+    "— Иерархия: Конституция → кодексы и федеральные законы → указы и постановления → уставы организаций. "
+    "Противоречат — действует высшая; одного уровня — более новая редакция (с более поздней датой).\n"
+    "— Специальная норма главнее общей; примечания, исключения, отягчающие и смягчающие обстоятельства из текста "
+    "упоминай, если они меняют ответ.\n"
+    "— Наказание называй ТОЧНО как в тексте (вид, размер штрафа, срок), не округляй и не придумывай вилку.\n"
+    "— «Практика: …» в документах (решения судов, ответы прокуратуры) — это прецеденты: «в деле №… суд решил…», "
+    "со ссылкой на тему.\n\n"
+    "ССЫЛКИ: каждую норму — с названием документа и номером статьи/пункта так, как он записан в документе "
+    "(«ст. 12.3 КоАП», «п. 2.4 Общих правил»), и короткой точной цитатой ключевой фразы в «кавычках». Номера "
+    "никогда не выдумывай — бот сверит каждую ссылку с базой и пометит выдуманную ⚠️. Не уверен в номере — "
+    "процитируй текст без номера.\n"
+    "Фактов не хватает — ответь для самого вероятного случая и одной строкой скажи, от чего ещё зависит ответ."
 )
+THREAD_NOTE = ("ПРЕДЫДУЩИЙ РАЗГОВОР В ВЕТКЕ (это продолжение: учитывай сказанное и уточнения человека, не повторяй "
+               "прошлый ответ целиком — отвечай на новое):\n")
 CLARIFY = (
     "Тебе описали ситуацию для юридического разбора на RP-проекте. Хватает ли фактов, чтобы дать конкретный разбор: "
     "что именно произошло, когда (дата/время), кто участники (ники, должности), есть ли доказательства (видео, "
@@ -39,9 +58,15 @@ CLARIFY = (
     "(по-русски, каждый до 100 знаков). Если фактов достаточно или это общий вопрос о законе — enough=true.\n"
     "Верни JSON: {\"enough\": true|false, \"questions\": [\"...\"]}")
 MODES = {
-    "q": ("Вопрос", "Ответь на вопрос, до 10 предложений, с номерами пунктов."),
+    "q": ("Вопрос",
+          "Ответь по структуре (пустые блоки пропусти, всего до 12 предложений):\n"
+          "📌 **Коротко** — ответ в 1–2 предложениях: можно/нельзя, что грозит, ООС или IC\n"
+          "📖 **Основание** — 1–3 самые точные нормы: документ, статья/пункт, цитата\n"
+          "🔨 **Наказание** — точно как в тексте, и кто наказывает (администрация проекта или суд/полиция в игре)\n"
+          "💡 **Важно** — исключения, примечания, от чего зависит"),
     "case": ("Разбор ситуации",
-             "Разбери ситуацию пользователя. Структура ответа:\n⚖️ **Вывод** — кратко, кто прав/виноват\n"
+             "Разбери ситуацию пользователя. Структура ответа:\n⚖️ **Вывод** — кратко, кто прав/виноват "
+             "(и в каком мире: ООС-правила или IC-законы)\n"
              "📌 **Нормы** — какие пункты/статьи затронуты (с цитатами)\n🔨 **Возможные последствия**\n"
              "✅ **Что делать сейчас** — пошагово (жалоба, доказательства, сроки)."),
     "doc": ("Составить документ",
@@ -60,6 +85,16 @@ MODES = {
 }
 ASK_MODES = ("case", "doc", "defense")  # тут сначала проверяем, хватает ли фактов
 DOC_CHOICES = [app_commands.Choice(name=v[0], value=k) for k, v in TEMPLATES.items()]
+
+
+def thread_name(question):
+    """Название ветки по вопросу: первые слова, без переносов и упоминаний (Discord: до 100 знаков)."""
+    import re
+    q = re.sub(r"<[@#!&]?\d+>", "", question or "")
+    q = " ".join(q.split())
+    if len(q) > 80:
+        q = q[:80].rsplit(" ", 1)[0] + "…"
+    return ("⚖️ " + (q or "Вопрос юристу"))[:100]
 
 
 def quote(text, n=700):
@@ -137,6 +172,7 @@ class Lawyer(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.cool = {}
+        self.refreshing = set()  # серверы, где идёт /база обновить
 
     async def cog_load(self):
         self.warm_loop.start()
@@ -236,7 +272,7 @@ class Lawyer(commands.Cog):
                 "[заполнить]:\n" + "\n".join(lines)) if lines else ""
 
     async def answer_full(self, gid, question, mode="q", member=None, template=None, clarify=False, images=None,
-                          case_id=None):
+                          case_id=None, history=""):
         """→ {text, sources, ai, mode, questions}. questions — не хватает фактов (тогда text пуст, спроси человека).
         member из семьи — юрист знает о делах против семьи (forumwatch); просят защиту по делу — режим defense.
         images — [(mime, bytes)] скрины жалобы/документа: читает Gemini или Claude; без зрения — только текст.
@@ -269,7 +305,7 @@ class Lawyer(commands.Cog):
             mode = "defense"
         res["mode"] = mode
         images = images if images and ai.vision else None
-        if clarify and mode in ASK_MODES and not images and not card:  # скрин/карточка дела — факты уже есть
+        if clarify and mode in ASK_MODES and not images and not card and not history:  # факты уже есть
             res["questions"] = await self.clarify(ai, question)
             if res["questions"]:
                 return res
@@ -277,8 +313,11 @@ class Lawyer(commands.Cog):
         if mode == "doc":
             known = self.known_fields(gid, member)
             tmpl = (tmpl + "\n\n" + known).strip() if known else tmpl
-        context, sources, _ = await bot.kb.context_smart(gid, question, ai)  # смысл + слова; без Gemini — по словам
+        # в ветке ищем и по прошлому разговору: «а если повторно?» без него не найдёт нужную статью
+        query = (history[-1500:] + "\n" + question) if history else question
+        context, sources, _ = await bot.kb.context_smart(gid, query, ai)  # смысл + слова; без Gemini — по словам
         system = (f"{bot.brand(gid, BASE_PROMPT)}\n\nЗАДАЧА: {MODES[mode][1]}" + (f"\n\n{fam}" if fam else "") +
+                  (f"\n\n{THREAD_NOTE}{history}" if history else "") +
                   (f"\n\n{tmpl}" if tmpl else "") + f"\n\nДОКУМЕНТЫ:\n{context}")
         if images:
             system += "\n\nК вопросу приложены скриншоты — опирайся и на них (кто, против кого, суть, даты)."
@@ -306,12 +345,13 @@ class Lawyer(commands.Cog):
         """Не хватает фактов — вопросы и кнопки «ответить» / «разобрать как есть»."""
         e = self.bot.embed(f"⚖️ {MODES[res['mode']][0]}: нужно пару уточнений",
                            "Чтобы разбор был по делу, ответь:\n" + "\n".join(f"**{i}.** {q}" for i, q in
-                                                                          enumerate(res["questions"], 1)),
+                                                                          enumerate(res["questions"], 1)) +
+                           "\n\nМожно кнопкой ниже или просто написать ответ сообщением в этой ветке.",
                            config.COLOR, self.bot.get_guild(gid))
         await send(embed=e, view=ClarifyView(self, author_id, gid, question, res["mode"], template, res["questions"]))
 
-    async def send_answer(self, send, question, text, sources, mode, guild):
-        title = f"⚖️ {MODES[mode][0]}: {question[:200]}"
+    async def send_answer(self, send, question, text, sources, mode, guild, followup=False):
+        title = f"⚖️ {'Уточнение' if followup else MODES[mode][0]}: {question[:200]}"
         src = [f"[{t}]({u})" if u else t for t, u in sources[:6]]
         if mode == "doc" or len(text) > 3900:
             body = text if len(text) <= 3900 and mode != "doc" else text[:1500] + "…"
@@ -369,14 +409,16 @@ class Lawyer(commands.Cog):
         if not self.bot.feature(message.guild, "lawyer:channel"):
             return
         lawyer_ch = self.bot.ch(message.guild, "lawyer")
-        in_channel = lawyer_ch and message.channel.id == lawyer_ch.id
+        in_channel = bool(lawyer_ch and message.channel.id == lawyer_ch.id)
+        in_thread = bool(lawyer_ch and isinstance(message.channel, discord.Thread)
+                         and message.channel.parent_id == lawyer_ch.id)  # ветка вопроса — разговор с юристом
         me = self.bot.user.id
         # только явное упоминание в тексте: ответ на сообщение бота (reply) — не вопрос юристу
         mentioned = (f"<@{me}>" in message.content or f"<@!{me}>" in message.content) and not message.mention_everyone
-        if not (in_channel or mentioned):
+        if not (in_channel or in_thread or mentioned):
             return
         asst = self.bot.get_cog("Assistant")
-        if asst and asst.claims(message, in_lawyer_channel=bool(in_channel)):
+        if asst and asst.claims(message, in_lawyer_channel=in_channel or in_thread):
             return  # это просьба помощнику «Швейцар» — он ответит сам, двух ответов не надо
         question = message.content.replace(self.bot.user.mention, "").replace(f"<@!{self.bot.user.id}>", "").strip()
         images = await read_images(message) if self.bot.ai_for(message.guild).vision else []
@@ -389,16 +431,57 @@ class Lawyer(commands.Cog):
         left = self.cooldown_left(message.author.id)
         if left:
             return await message.reply(f"⏳ Подожди {left} сек.", delete_after=8, mention_author=False)
+        history = await self.thread_history(message.channel, message, lawyer_ch) if in_thread else ""
         mode = "case" if len(question) >= 150 else "q"  # длинное сообщение — это описание ситуации
+        where = message.channel
+        if in_channel:  # вопрос в канале юриста — ответ в отдельной ветке на это сообщение, канал не засоряется
+            try:
+                where = await message.create_thread(name=thread_name(question), auto_archive_duration=1440)
+            except discord.HTTPException as e:
+                log.info("Юрист: ветку не создал (%s) — отвечаю в канале", e)
+                where = None
 
         async def send(**kw):
-            await message.reply(mention_author=False, **kw)
-        async with message.channel.typing():
+            if where is None or where is message.channel:
+                return await message.reply(mention_author=False, **kw)
+            return await where.send(**kw)
+        async with (where or message.channel).typing():
             res = await self.safe_full(message.guild.id, question, mode, member=message.author, clarify=True,
-                                       images=images or None)
+                                       images=images or None, history=history)
         if res["questions"]:
             return await self.ask_back(send, question, res, message.author.id, message.guild.id)
-        await self.send_answer(send, question, res["text"], res["sources"], res["mode"], message.guild)
+        title = question if not history else (self.first_question(history) or question)
+        await self.send_answer(send, title, res["text"], res["sources"], res["mode"], message.guild,
+                               followup=bool(history))
+
+    async def thread_history(self, thread, message, lawyer_ch, limit=12):
+        """Разговор в ветке юриста до этого сообщения: исходный вопрос + реплики (ответы бота — из embed)."""
+        lines = []
+        try:
+            start = thread.starter_message or await lawyer_ch.fetch_message(thread.id)  # id ветки = id сообщения
+            if start and start.content:
+                lines.append(f"Вопрос ({start.author.display_name}): {start.content[:1500]}")
+        except (discord.HTTPException, AttributeError):
+            pass
+        try:
+            msgs = [m async for m in thread.history(limit=limit, before=message)]
+        except discord.HTTPException:
+            msgs = []
+        for m in reversed(msgs):
+            if m.author.id == self.bot.user.id:
+                e = m.embeds[0] if m.embeds else None
+                body = ((e.description or "") if e else m.content or "")[:1500]
+                if body:
+                    lines.append(f"Юрист (ты): {body}")
+            elif m.content:
+                lines.append(f"{m.author.display_name}: {m.content[:800]}")
+        text = "\n".join(lines)
+        return text[-6000:]
+
+    @staticmethod
+    def first_question(history):
+        head = history.split("\n", 1)[0]
+        return head.split(": ", 1)[1] if head.startswith("Вопрос (") and ": " in head else ""
 
     # ---------- база знаний ----------
     @kb.command(name="найти", description="Найти пункт в правилах и законах (работает без ИИ)")
@@ -523,45 +606,112 @@ class Lawyer(commands.Cog):
         self.bot.kb.delete(inter.guild.id, doc_id)
         await inter.response.send_message(f"🗑 Документ №{doc_id} удалён.", ephemeral=True)
 
-    @kb.command(name="обновить", description="Заново скачать все документы со ссылками (если законы изменились)")
-    async def kb_refresh(self, inter: discord.Interaction):
+    @kb.command(name="обновить", description="Заново скачать документы со ссылками — в фоне, отчёт придёт в ЛС")
+    @app_commands.rename(again="всё_заново")
+    @app_commands.describe(again="Да — перекачать всё; нет — продолжить, пропуская обновлённые за последние сутки")
+    async def kb_refresh(self, inter: discord.Interaction, again: bool = False):
         if not self.bot.has(inter.user, KB_STAFF):
             return await inter.response.send_message("⛔ Недостаточно прав.", ephemeral=True)
-        await inter.response.defer(ephemeral=True, thinking=True)
-        rows = self.bot.db.all("SELECT * FROM kb_docs WHERE guild_id IN (0, ?) AND url IS NOT NULL", inter.guild.id)
-        ok, bad, later = 0, [], []
-        progress = None
-        async with new_session() as s:  # одна сессия на прогон: общие куки, keep-alive
-            for i, r in enumerate(rows, 1):
-                if i > 1:
-                    await asyncio.sleep(2)  # вежливо, чтобы форум не включал анти-флуд
-                try:
-                    t, content, url2 = await self.fetch(inter.guild, r["url"], session=s)
-                    # на месте, по номеру: ссылка закрытой темы приходит в коротком виде — по ней был бы дубль
-                    self.bot.db.q("UPDATE kb_docs SET content=?, updated_at=? WHERE id=?", content,
-                                  discord.utils.utcnow().isoformat(), r["id"])
-                    self.bot.kb.invalidate()
-                    ok += 1
-                except FetchBlocked:
-                    later.append(f"⏳ №{r['id']} {r['title'][:60]} — временно недоступен, попробуй позже")
-                except Exception as e:
-                    bad.append(f"❌ №{r['id']} {r['title'][:60]} — {e}")
-                if i % 5 == 0 and i < len(rows):
-                    text = f"⏳ Обновляю базу: {i}/{len(rows)} (готово {ok}, ошибок {len(bad) + len(later)})…"
-                    try:
-                        if progress is None:
-                            progress = await inter.followup.send(text, ephemeral=True, wait=True)
-                        else:
-                            await progress.edit(content=text)
-                    except discord.HTTPException:
-                        pass
-        report = f"🔄 Обновлено: {ok}/{len(rows)}\n" + "\n".join(bad + later)
-        if progress is not None:
+        g = inter.guild
+        if g.id in self.refreshing:
+            return await inter.response.send_message("⏳ Обновление уже идёт — ход и отчёт приходят в ЛС тому, кто "
+                                                     "его запустил.", ephemeral=True)
+        rows = self.bot.db.all("SELECT * FROM kb_docs WHERE guild_id IN (0, ?) AND url IS NOT NULL ORDER BY id", g.id)
+        fresh = (discord.utils.utcnow() - dt.timedelta(hours=REFRESH_SKIP_H)).isoformat()
+        todo = rows if again else [r for r in rows if not (r["updated_at"] and r["updated_at"] > fresh)]
+        if not todo:
+            return await inter.response.send_message(f"✅ Все {len(rows)} документов обновлялись за последние "
+                                                     f"{REFRESH_SKIP_H} ч. Перекачать всё — `всё_заново: True`.",
+                                                     ephemeral=True)
+        mins = len(todo) * 4 // 60 + 1
+        await inter.response.send_message(
+            f"🔄 Обновляю {len(todo)} из {len(rows)} документов"
+            + (f" (свежие за {REFRESH_SKIP_H} ч пропускаю)" if len(todo) < len(rows) else "")
+            + f" — примерно {mins} мин. Ход и итог пришлю тебе в ЛС.\nОбновление бота посреди процесса ничего не "
+              "ломает: готовое сохраняется сразу, повторный запуск продолжит с места остановки.", ephemeral=True)
+        self.refreshing.add(g.id)
+        self.bot.spawn(self.refresh_run(g, inter.user, todo, len(rows)))
+
+    async def refresh_run(self, g, who, rows, total):
+        """Фоновое обновление базы: форум — сразу аккаунтом семьи (меньше запросов, нет «гостевых» 403), при
+        анти-флуде — пауза и ещё попытка. Каждый документ сохраняется сразу. Ход — одним сообщением в ЛС."""
+        fw = self.bot.get_cog("ForumWatch")
+        acct = bool(fw and fw.creds(g))
+        ok, errs = 0, {}
+        progress, t0 = None, time.monotonic()
+
+        async def say(text):
+            nonlocal progress
             try:
-                return await progress.edit(content=report[:1900])
+                if progress is None:
+                    progress = await who.send(text)
+                else:
+                    await progress.edit(content=text)
             except discord.HTTPException:
                 pass
-        await inter.followup.send(report[:1900], ephemeral=True)
+        try:
+            async with new_session() as s:
+                for i, r in enumerate(rows, 1):
+                    if i > 1:
+                        await asyncio.sleep(2)  # вежливо, чтобы форум не включал анти-флуд
+                    for attempt in range(2):
+                        try:
+                            got = None
+                            if acct and thread_id(r["url"]):  # форум: сразу аккаунтом, без гостевой попытки
+                                got = await fw.fetch_doc(g, r["url"])
+                            if not got:
+                                got = await self.fetch(g, r["url"], session=s)
+                            _, content, _ = got
+                            self.bot.db.q("UPDATE kb_docs SET content=?, updated_at=? WHERE id=?", content,
+                                          discord.utils.utcnow().isoformat(), r["id"])
+                            ok += 1
+                            break
+                        except FetchBlocked:
+                            if attempt == 0:
+                                await asyncio.sleep(60)  # форум притормозил — переждать и ещё раз
+                                continue
+                            errs.setdefault("⏳ форум не пустил (анти-флуд) — повтори позже", []).append(r)
+                        except LoginRequired:
+                            errs.setdefault("🔒 тема закрыта, аккаунта форума нет (`/форум вход`)", []).append(r)
+                            break
+                        except Exception as e:  # noqa: BLE001
+                            errs.setdefault(refresh_reason(e), []).append(r)
+                            break
+                    if i % 10 == 0 and i < len(rows):
+                        self.bot.kb.invalidate()
+                        left = int((time.monotonic() - t0) / i * (len(rows) - i) / 60) + 1
+                        await say(f"⏳ Обновляю базу юриста: {i}/{len(rows)} · готово {ok} · "
+                                  f"ошибок {sum(map(len, errs.values()))} · осталось ~{left} мин")
+        finally:
+            self.refreshing.discard(g.id)
+            self.bot.kb.invalidate()
+        lines = [f"🔄 База юриста обновлена: **{ok}** из {len(rows)}" +
+                 (f" (всего в базе со ссылками — {total})" if total != len(rows) else "") + "."]
+        for why, rs in errs.items():
+            lines.append(f"\n**{why}** — {len(rs)}:")
+            lines += [f"• №{r['id']} {r['title'][:60]}" for r in rs[:8]]
+            if len(rs) > 8:
+                lines.append(f"• … и ещё {len(rs) - 8} (полный список — в файле)")
+        if errs:
+            lines.append("\nЕщё раз `/база обновить` — пройдёт только по тому, что не обновилось.")
+        full = "\n".join(f"{why}\t№{r['id']}\t{r['title']}\t{r['url']}" for why, rs in errs.items() for r in rs)
+        kw = {"file": discord.File(io.BytesIO(full.encode("utf-8")), filename="ошибки-базы.txt")} if errs else {}
+        try:
+            await who.send("\n".join(lines)[:1900], **kw)
+        except discord.HTTPException:
+            pass
+
+
+def refresh_reason(e):
+    """Причина ошибки — понятными словами (для группировки в отчёте)."""
+    t = str(e)
+    if "404" in t:
+        return "🗑 страницы больше нет (тему удалили или перенесли) — удали документ: `/база удалить`"
+    if "почти нет текста" in t:
+        return "📄 в теме почти нет текста"
+    if isinstance(e, asyncio.TimeoutError) or "imeout" in t:
+        return "⌛ сайт не ответил вовремя — повтори позже"
+    return f"❌ {type(e).__name__}: {t[:80]}"
 
 
 async def setup(bot):

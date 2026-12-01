@@ -628,7 +628,7 @@ class Assistant(commands.Cog):
         me = self.bot.user.id
         if in_lawyer_channel is None:
             law = self.bot.ch(message.guild, "lawyer")
-            in_lawyer_channel = bool(law and message.channel.id == law.id)
+            in_lawyer_channel = bool(law and law.id in (message.channel.id, getattr(message.channel, "parent_id", 0)))
         if in_lawyer_channel and forum_intent(text.replace(f"<@{me}>", "").replace(f"<@!{me}>", "")):
             return True  # «проверь меня по форуму» в канале юриста — это проверка дел, а не вопрос по законам
         if not (f"<@{me}>" in text or f"<@!{me}>" in text) or message.mention_everyone:
@@ -649,8 +649,8 @@ class Assistant(commands.Cog):
         if message.reference or any(not u.bot for u in message.mentions) or message.mention_everyone:
             return False  # ответ другому человеку или разговор с конкретным человеком
         law = self.bot.ch(g, "lawyer")
-        if law and message.channel.id == law.id:
-            return False
+        if law and law.id in (message.channel.id, getattr(message.channel, "parent_id", 0)):
+            return False  # канал юриста и его ветки — там отвечает юрист
         ai = self.bot.ai_for(g)
         if not ai.on:
             return False
