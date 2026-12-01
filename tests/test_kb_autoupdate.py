@@ -88,5 +88,40 @@ class Flow(unittest.TestCase):
         ch.send.assert_awaited()
 
 
+class Practice(unittest.TestCase):
+    """«Практика» — жалоба + решение: перезаписывать её постами автора нельзя (так терялось решение)."""
+
+    def setUp(self):
+        bot = self.bot = MagicMock()
+        bot.db = DB(":memory:")
+        self.g = MagicMock()
+        self.g.id = 5
+        bot.home_guilds = [self.g]
+        bot.is_home.return_value = True
+        self.cog = lw.Lawyer(bot)
+        ok = "Раздел: Жалобы. Итог: рассмотрено. Тема: u\nЗаявление (A):\nтекст\n\nРешение / ответ (B):\nотказано"
+        for i, (cat, content, ts) in enumerate([("practice", ok, "2000-01-01"), ("practice", "только жалоба", None),
+                                                ("law", OLD, "2000-01-01")], 1):
+            bot.db.q("INSERT INTO kb_docs(guild_id, title, url, category, content, updated_at) VALUES(5,?,?,?,?,?)",
+                     f"д{i}", f"https://forum.russia.online/threads/{i}/", cat, content, ts)
+
+    def test_due_only_broken_practice(self):
+        due = [r["title"] for r in self.cog.due_docs(self.g, 10)]
+        self.assertEqual(due, ["д2", "д3"])  # целая практика не перекачивается, повреждённая — первой
+
+    def test_practice_via_forumwatch_and_silent(self):
+        fw = MagicMock()
+        fw.practice_doc = AsyncMock(return_value="Раздел: X. Итог: Y. Тема: u\nЗаявление:\nт\n\nРешение / ответ:\nр")
+        fw.fetch_doc = AsyncMock()
+        self.bot.get_cog.return_value = fw
+        r = self.bot.db.one("SELECT * FROM kb_docs WHERE title='д2'")
+        text = asyncio.run(self.cog.fetch_for(self.g, r, None, True))
+        fw.practice_doc.assert_awaited_once_with(self.g, 2)
+        fw.fetch_doc.assert_not_awaited()
+        self.assertFalse(self.cog.save_fetched(r, text))  # восстановили молча
+        self.assertTrue(self.bot.db.one("SELECT content FROM kb_docs WHERE title='д2'")["content"].startswith("Раздел:"))
+        self.assertEqual(self.bot.db.one("SELECT COUNT(*) n FROM kb_changes")["n"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -21,6 +21,8 @@ from core.legal import SECTION_TEMPLATE, TEMPLATES, change_report, pick_template
 log = logging.getLogger("family-bot.lawyer")
 REFRESH_SKIP_H = 24  # /база обновить без «всё заново» пропускает документы, обновлённые за это время
 AUTO_BATCH = 40      # авто-проверка базы: документов за один заход (раз в 30 мин) — весь круг за сутки, без нагрузки
+# «Практика», которую перезаписали постами автора (нет шапки «Раздел: … Итог: …» и решения) — восстановить
+PRACTICE_BROKEN = "(category='practice' AND content NOT LIKE 'Раздел:%')"
 CHANGES_SCHEMA = """CREATE TABLE IF NOT EXISTS kb_changes(
     id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, doc_id INTEGER, title TEXT, url TEXT,
     report TEXT, ts INTEGER, posted INTEGER DEFAULT 0);"""
@@ -179,6 +181,9 @@ class Lawyer(commands.Cog):
         self.refreshing = set()  # серверы, где идёт /база обновить
         if getattr(bot, "db", None) is not None:
             bot.db.c.executescript(CHANGES_SCHEMA)
+            # «изменения» практики (жалобы/решения) в канал юриста не шлём — убрать то, что накопилось до починки
+            bot.db.q("DELETE FROM kb_changes WHERE posted=0 AND doc_id IN "
+                     "(SELECT id FROM kb_docs WHERE category='practice')")
 
     async def cog_load(self):
         self.warm_loop.start()
@@ -189,6 +194,19 @@ class Lawyer(commands.Cog):
         self.auto_loop.cancel()
 
     # ---------- база сама следит за изменениями ----------
+    async def fetch_for(self, g, r, session, acct):
+        """Скачать документ базы так, как он устроен. «Практика» (жалоба + решение) — сборкой форум-монитора, а не
+        постами автора: иначе решение теряется. → текст."""
+        fw = self.bot.get_cog("ForumWatch")
+        tid = thread_id(r["url"]) if r["url"] else None
+        if r["category"] == "practice":
+            if not (fw and tid):
+                raise ValueError("практику обновляет форум-монитор")
+            return await fw.practice_doc(g, tid)
+        got = await fw.fetch_doc(g, r["url"]) if acct and fw and tid else None
+        got = got or await self.fetch(g, r["url"], session=session)
+        return got[1]
+
     def save_fetched(self, r, content):
         """Записать скачанный документ; изменился по смыслу — запомнить, что именно (для отчёта в канал юриста).
         → True, если изменился. Подозрительно короткий ответ (страница ошибки) базу не затирает."""
@@ -200,6 +218,8 @@ class Lawyer(commands.Cog):
             self.bot.db.q("UPDATE kb_docs SET updated_at=? WHERE id=?", now, r["id"])  # проверен — дальше по кругу
             return False
         self.bot.db.q("UPDATE kb_docs SET content=?, updated_at=? WHERE id=?", content, now, r["id"])
+        if r["category"] == "practice":
+            return False  # жалобы и решения — не законы: обновляем молча, в канал юриста не пишем
         report = change_report(old, content) if old and old != content else []
         if not report:
             return False
@@ -214,8 +234,10 @@ class Lawyer(commands.Cog):
         """Документы со ссылками, не проверявшиеся сутки: свои + общие (общие проверяет только главный сервер)."""
         cutoff = (discord.utils.utcnow() - dt.timedelta(hours=REFRESH_SKIP_H)).isoformat()
         gids = (0, g.id) if self.bot.is_home(g) else (g.id, g.id)
-        return self.bot.db.all("SELECT * FROM kb_docs WHERE guild_id IN (?, ?) AND url IS NOT NULL AND "
-                               "(updated_at IS NULL OR updated_at<?) ORDER BY updated_at LIMIT ?", *gids, cutoff, limit)
+        return self.bot.db.all(
+            "SELECT * FROM kb_docs WHERE guild_id IN (?, ?) AND url IS NOT NULL AND "
+            f"({PRACTICE_BROKEN} OR (category<>'practice' AND (updated_at IS NULL OR updated_at<?))) "
+            f"ORDER BY {PRACTICE_BROKEN} DESC, updated_at LIMIT ?", *gids, cutoff, limit)
 
     @tasks.loop(minutes=30)
     async def auto_loop(self):
@@ -246,9 +268,7 @@ class Lawyer(commands.Cog):
                 if i:
                     await asyncio.sleep(3)
                 try:
-                    got = await fw.fetch_doc(g, r["url"]) if acct and thread_id(r["url"]) else None
-                    got = got or await self.fetch(g, r["url"], session=s)
-                    self.save_fetched(r, got[1])
+                    self.save_fetched(r, await self.fetch_for(g, r, s, acct))
                 except FetchBlocked:
                     break  # форум притормозил — остальное в следующий заход
                 except Exception as e:  # noqa: BLE001 — недоступен: отметим проверенным, ошибку не копим каждый день
@@ -732,9 +752,12 @@ class Lawyer(commands.Cog):
         if g.id in self.refreshing:
             return await inter.response.send_message("⏳ Обновление уже идёт — ход и отчёт приходят в ЛС тому, кто "
                                                      "его запустил.", ephemeral=True)
-        rows = self.bot.db.all("SELECT * FROM kb_docs WHERE guild_id IN (0, ?) AND url IS NOT NULL ORDER BY id", g.id)
+        rows = self.bot.db.all(f"SELECT *, {PRACTICE_BROKEN} AS broken FROM kb_docs WHERE guild_id IN (0, ?) "
+                               "AND url IS NOT NULL ORDER BY id", g.id)
+        # «Практику» (жалобы + решения) ведёт форум-монитор — перекачиваем только повреждённую
+        rows = [r for r in rows if r["category"] != "practice" or r["broken"]]
         fresh = (discord.utils.utcnow() - dt.timedelta(hours=REFRESH_SKIP_H)).isoformat()
-        todo = rows if again else [r for r in rows if not (r["updated_at"] and r["updated_at"] > fresh)]
+        todo = rows if again else [r for r in rows if r["broken"] or not (r["updated_at"] and r["updated_at"] > fresh)]
         if not todo:
             return await inter.response.send_message(f"✅ Все {len(rows)} документов обновлялись за последние "
                                                      f"{REFRESH_SKIP_H} ч. Перекачать всё — `всё_заново: True`.",
@@ -772,12 +795,7 @@ class Lawyer(commands.Cog):
                         await asyncio.sleep(2)  # вежливо, чтобы форум не включал анти-флуд
                     for attempt in range(2):
                         try:
-                            got = None
-                            if acct and thread_id(r["url"]):  # форум: сразу аккаунтом, без гостевой попытки
-                                got = await fw.fetch_doc(g, r["url"])
-                            if not got:
-                                got = await self.fetch(g, r["url"], session=s)
-                            if self.save_fetched(r, got[1]):
+                            if self.save_fetched(r, await self.fetch_for(g, r, s, acct)):
                                 changed += 1
                             ok += 1
                             break

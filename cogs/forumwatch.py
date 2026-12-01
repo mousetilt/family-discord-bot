@@ -679,6 +679,20 @@ class ForumWatch(commands.Cog):
         self.bot.kb.add(g.id, title[:200], thread_url(tid), category, content, 0)
         return None
 
+    async def practice_doc(self, g, tid):
+        """Тема-практика заново (как при сборе): заявление + последний ответ, раздел и итог. Для восстановления
+        документов «Практика», которые перезаписали постами одного автора. → текст."""
+        async with self.net_lock:
+            cl = self.client(g, self.creds(g))
+            meta, posts = await cl.thread(tid)
+            if meta["pages"] > 1:
+                posts = posts[:1] + (await cl.thread(tid, latest=True))[1]
+        if not posts or not posts[0]["text"]:
+            raise ValueError("В теме почти нет текста.")
+        fid = meta["forum_id"]
+        return self.practice_text(SECTIONS.get(fid, ("",))[0], status_from(fid, meta["prefix"], meta["locked"]),
+                                  thread_url(tid), posts)
+
     @staticmethod
     def practice_text(sec, status, url, posts):
         first = posts[0]
