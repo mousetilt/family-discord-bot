@@ -16,10 +16,14 @@ from core.ai import AIUnavailable
 from core.kb import FetchBlocked, LoginRequired, fetch_url, new_session, read_file
 from core.forum import SECTIONS, thread_id
 from core.vision import read_images
-from core.legal import SECTION_TEMPLATE, TEMPLATES, pick_template, verify
+from core.legal import SECTION_TEMPLATE, TEMPLATES, change_report, pick_template, verify
 
 log = logging.getLogger("family-bot.lawyer")
 REFRESH_SKIP_H = 24  # /база обновить без «всё заново» пропускает документы, обновлённые за это время
+AUTO_BATCH = 40      # авто-проверка базы: документов за один заход (раз в 30 мин) — весь круг за сутки, без нагрузки
+CHANGES_SCHEMA = """CREATE TABLE IF NOT EXISTS kb_changes(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, doc_id INTEGER, title TEXT, url TEXT,
+    report TEXT, ts INTEGER, posted INTEGER DEFAULT 0);"""
 KB_STAFF = config.LEAD + ["hr_head"]
 CAT_CHOICES = [app_commands.Choice(name=v, value=k) for k, v in config.KB_CATEGORIES.items()]
 
@@ -173,12 +177,124 @@ class Lawyer(commands.Cog):
         self.bot = bot
         self.cool = {}
         self.refreshing = set()  # серверы, где идёт /база обновить
+        if getattr(bot, "db", None) is not None:
+            bot.db.c.executescript(CHANGES_SCHEMA)
 
     async def cog_load(self):
         self.warm_loop.start()
+        self.auto_loop.start()
 
     async def cog_unload(self):
         self.warm_loop.cancel()
+        self.auto_loop.cancel()
+
+    # ---------- база сама следит за изменениями ----------
+    def save_fetched(self, r, content):
+        """Записать скачанный документ; изменился по смыслу — запомнить, что именно (для отчёта в канал юриста).
+        → True, если изменился. Подозрительно короткий ответ (страница ошибки) базу не затирает."""
+        old = r["content"] or ""
+        now = discord.utils.utcnow().isoformat()
+        if old and len(content) < len(old) * 0.3:
+            log.info("Юрист: «%s» пришёл подозрительно коротким (%s из %s знаков) — не затираю", r["title"],
+                     len(content), len(old))
+            self.bot.db.q("UPDATE kb_docs SET updated_at=? WHERE id=?", now, r["id"])  # проверен — дальше по кругу
+            return False
+        self.bot.db.q("UPDATE kb_docs SET content=?, updated_at=? WHERE id=?", content, now, r["id"])
+        report = change_report(old, content) if old and old != content else []
+        if not report:
+            return False
+        # общий документ (guild_id=0) меняется у всех семей — каждой в её канал юриста
+        targets = [g.id for g in self.bot.home_guilds] if not r["guild_id"] else [r["guild_id"]]
+        for gid in targets:
+            self.bot.db.q("INSERT INTO kb_changes(guild_id, doc_id, title, url, report, ts) VALUES(?,?,?,?,?,?)",
+                          gid, r["id"], r["title"], r["url"], "\n".join(report), int(time.time()))
+        return True
+
+    def due_docs(self, g, limit):
+        """Документы со ссылками, не проверявшиеся сутки: свои + общие (общие проверяет только главный сервер)."""
+        cutoff = (discord.utils.utcnow() - dt.timedelta(hours=REFRESH_SKIP_H)).isoformat()
+        gids = (0, g.id) if self.bot.is_home(g) else (g.id, g.id)
+        return self.bot.db.all("SELECT * FROM kb_docs WHERE guild_id IN (?, ?) AND url IS NOT NULL AND "
+                               "(updated_at IS NULL OR updated_at<?) ORDER BY updated_at LIMIT ?", *gids, cutoff, limit)
+
+    @tasks.loop(minutes=30)
+    async def auto_loop(self):
+        """Раз в сутки каждый документ со ссылкой перекачивается (по AUTO_BATCH за заход, чтобы не грузить форум).
+        Изменения копятся и уходят одним сообщением в канал юриста, когда круг пройден (или копятся > 6 ч)."""
+        for g in list(self.bot.home_guilds):
+            if not self.bot.feature(g, "lawyer:update") or g.id in self.refreshing:
+                continue
+            try:
+                await self.auto_check(g)
+                await self.post_changes(g)
+            except Exception:  # noqa: BLE001
+                log.exception("Юрист: сбой авто-проверки базы")
+
+    @auto_loop.before_loop
+    async def _auto_wait(self):
+        await self.bot.wait_until_ready()
+        await asyncio.sleep(300)  # после старта — сначала всё остальное
+
+    async def auto_check(self, g):
+        rows = self.due_docs(g, AUTO_BATCH)
+        if not rows:
+            return
+        fw = self.bot.get_cog("ForumWatch")
+        acct = bool(fw and fw.creds(g))
+        async with new_session() as s:
+            for i, r in enumerate(rows):
+                if i:
+                    await asyncio.sleep(3)
+                try:
+                    got = await fw.fetch_doc(g, r["url"]) if acct and thread_id(r["url"]) else None
+                    got = got or await self.fetch(g, r["url"], session=s)
+                    self.save_fetched(r, got[1])
+                except FetchBlocked:
+                    break  # форум притормозил — остальное в следующий заход
+                except Exception as e:  # noqa: BLE001 — недоступен: отметим проверенным, ошибку не копим каждый день
+                    log.info("Юрист: авто-проверка «%s» — %s", r["title"][:60], str(e)[:120])
+                    self.bot.db.q("UPDATE kb_docs SET updated_at=? WHERE id=?",
+                                  discord.utils.utcnow().isoformat(), r["id"])
+        self.bot.kb.invalidate()
+
+    async def post_changes(self, g, force=False):
+        """Накопленные изменения базы → одно сообщение в канал юриста (длинное — с файлом)."""
+        rows = self.bot.db.all("SELECT * FROM kb_changes WHERE guild_id=? AND posted=0 ORDER BY id", g.id)
+        if not rows:
+            return
+        circle_done = not self.due_docs(g, 1)
+        stale = time.time() - rows[0]["ts"] > 6 * 3600
+        if not (force or circle_done or stale):
+            return
+        ch = self.bot.ch(g, "lawyer") or self.bot.ch(g, "botcmd")
+        if not ch:
+            return
+        docs = {}
+        for r in rows:
+            docs.setdefault(r["doc_id"], r)  # один документ мог поменяться дважды — показываем последнее
+            docs[r["doc_id"]] = r
+        e = self.bot.embed(f"📚 Обновилась база юриста — изменено документов: {len(docs)}",
+                           "Юрист уже отвечает по новой редакции. Что поменялось:", config.COLOR, g)
+        full, budget = [], 5000
+        for r in docs.values():
+            name = f"[{r['title'][:80]}]({r['url']})" if r["url"] else r["title"][:80]
+            body = r["report"]
+            full.append(f"{r['title']}\n{r['url'] or ''}\n{body}\n")
+            if len(e.fields) < 20 and budget > 200:
+                val = (name + "\n" + body)[:min(1024, budget)]
+                e.add_field(name=f"📄 {r['title'][:240]}", value=val, inline=False)
+                budget -= len(val)
+        kw = {}
+        if len(e.fields) < len(docs) or budget <= 200:
+            e.set_footer(text="Полный список изменений — в файле")
+            kw["file"] = discord.File(io.BytesIO("\n".join(full).encode("utf-8")), filename="изменения-базы.txt")
+        try:
+            await ch.send(embed=e, **kw)
+        except discord.HTTPException as ex:
+            log.warning("Юрист: отчёт об изменениях базы не ушёл — %s", ex)
+            return
+        self.bot.db.q(f"UPDATE kb_changes SET posted=1 WHERE id IN ({','.join(str(r['id']) for r in rows)})")
+        self.bot.db.q("DELETE FROM kb_changes WHERE posted=1 AND ts<?", int(time.time()) - 30 * 86400)
 
     @tasks.loop(minutes=20)
     async def warm_loop(self):
@@ -637,7 +753,7 @@ class Lawyer(commands.Cog):
         анти-флуде — пауза и ещё попытка. Каждый документ сохраняется сразу. Ход — одним сообщением в ЛС."""
         fw = self.bot.get_cog("ForumWatch")
         acct = bool(fw and fw.creds(g))
-        ok, errs = 0, {}
+        ok, changed, errs = 0, 0, {}
         progress, t0 = None, time.monotonic()
 
         async def say(text):
@@ -661,9 +777,8 @@ class Lawyer(commands.Cog):
                                 got = await fw.fetch_doc(g, r["url"])
                             if not got:
                                 got = await self.fetch(g, r["url"], session=s)
-                            _, content, _ = got
-                            self.bot.db.q("UPDATE kb_docs SET content=?, updated_at=? WHERE id=?", content,
-                                          discord.utils.utcnow().isoformat(), r["id"])
+                            if self.save_fetched(r, got[1]):
+                                changed += 1
                             ok += 1
                             break
                         except FetchBlocked:
@@ -686,7 +801,13 @@ class Lawyer(commands.Cog):
             self.refreshing.discard(g.id)
             self.bot.kb.invalidate()
         lines = [f"🔄 База юриста обновлена: **{ok}** из {len(rows)}" +
-                 (f" (всего в базе со ссылками — {total})" if total != len(rows) else "") + "."]
+                 (f" (всего в базе со ссылками — {total})" if total != len(rows) else "") + "." +
+                 (f" Изменились по тексту: **{changed}** — что именно, написал в канал юриста." if changed else
+                  " По тексту ничего не поменялось.")]
+        try:
+            await self.post_changes(g, force=True)
+        except Exception:  # noqa: BLE001
+            log.exception("Юрист: отчёт об изменениях")
         for why, rs in errs.items():
             lines.append(f"\n**{why}** — {len(rs)}:")
             lines += [f"• №{r['id']} {r['title'][:60]}" for r in rs[:8]]

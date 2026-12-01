@@ -130,6 +130,47 @@ def diff_line(title, old, new):
     return f"«{title}» — " + ("; ".join(parts) if parts else "текст поправлен (без смены номеров статей)")
 
 
+def _head(body, n=70):
+    """«Статья 12.5. Незаконная охота …» → коротко, для списка изменений."""
+    body = " ".join(str(body or "").split())
+    return body[:n] + ("…" if len(body) > n else "")
+
+
+def _lines(text):
+    """Значимые строки (короткие «12:00», «Ответить», счётчики — шум страницы, не меняют смысл)."""
+    return [" ".join(x.split()) for x in norm(text).splitlines() if len(x.strip()) > 25]
+
+
+def change_report(old, new, limit=6):
+    """Что поменялось в документе для людей: [строки] или [] (по смыслу ничего). Есть статьи/пункты — по ним
+    (появились · пропали · изменены, с заголовками), нет — по строкам текста (что добавлено и что убрано)."""
+    a, b = article_map(old or ""), article_map(new or "")
+    out = []
+    if a or b:
+        added = sorted((k for k in b if k not in a), key=_nat)
+        removed = sorted((k for k in a if k not in b), key=_nat)
+        changed = sorted((k for k in b if k in a and a[k] != b[k]), key=_nat)
+        for sign, label, keys, src in (("➕", "появилось", added, b), ("➖", "пропало", removed, a),
+                                       ("✏️", "изменено", changed, b)):
+            if not keys:
+                continue
+            shown = "; ".join(_head(src[k]) for k in keys[:limit])
+            more = f" … и ещё {len(keys) - limit}" if len(keys) > limit else ""
+            out.append(f"{sign} {label} ({len(keys)}): {shown}{more}")
+        if out:
+            return out
+    lo, ln = _lines(old or ""), _lines(new or "")
+    so, sn = set(lo), set(ln)
+    plus = [x for x in ln if x not in so]
+    minus = [x for x in lo if x not in sn]
+    for sign, label, xs in (("➕", "появилось", plus), ("➖", "пропало", minus)):
+        if xs:
+            shown = "; ".join(f"«{_head(x, 90)}»" for x in xs[:min(limit, 3)])
+            more = f" … и ещё {len(xs) - 3} строк" if len(xs) > 3 else ""
+            out.append(f"{sign} {label}: {shown}{more}")
+    return out
+
+
 # ---------- шаблоны документов ----------
 _HEAD = ("Кому: {to}\nОт: [Имя Фамилия], static [заполнить], [организация и должность — если есть]\n"
          "Связь: Discord [заполнить], телефон в игре [заполнить]\n")
