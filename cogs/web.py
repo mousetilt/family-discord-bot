@@ -1,0 +1,688 @@
+# -*- coding: utf-8 -*-
+"""Сайт-панель бота (Фаза 6, тестовая версия). Веб-сервер — прямо в процессе бота (aiohttp), та же база, что у
+команд: поменял на сайте — сразу видно в Discord, и наоборот. Команды Discord НЕ убираются — сайт дополнительный.
+
+Хостинг: bot-hosting.net даёт порт (переменная SERVER_PORT) и бесплатный HTTPS-адрес (вкладка «Домены»,
+у нас — https://shveicar.apps.bot-hosting.cloud). Вход — «Войти через Discord» (OAuth2, только scope identify:
+сайт узнаёт ID и имя, паролей не видит). Client Secret приложения Discord владелец вводит сам: «Окружение» хоста
+(DISCORD_CLIENT_SECRET) или модалкой `/бот сайт` (хранится зашифрованным, core/secret.py, в копии базы не уходит).
+
+Кто что видит: владелец сервера, Глава и заместитель — свою семью (те же права, что у /настройки).
+Владелец бота (владелец главного сервера + dev:user) — ещё и раздел «Бот»: все семьи, ошибки, версия.
+Сессия — подписанная кука (HMAC, ключ из окружения хоста), форма — с CSRF-токеном. Ничего не выполняет, кроме
+фиксированных действий над настройками (как и панель maintenance.py)."""
+import base64
+import hashlib
+import hmac
+import html
+import json
+import logging
+import os
+import secrets as pysecrets
+import time
+import urllib.parse
+
+import aiohttp
+import discord
+from aiohttp import web
+from discord import app_commands
+from discord.ext import commands
+
+from core import secret
+from core.family import (FIELDS, MODULES, NUMBER_GROUPS, NUMBERS, TEXTS, action_on, module_on, set_action,
+                         set_module)
+
+log = logging.getLogger("web")
+
+API = "https://discord.com/api/v10"
+SESSION_DAYS = 7
+COOKIE = "shv_s"
+STATE_COOKIE = "shv_st"
+DEFAULT_URL = "https://shveicar.apps.bot-hosting.cloud"  # псевдоним на bot-hosting.net (вкладка «Домены»)
+TABS = (("overview", "🏠", "Обзор"), ("modules", "🧩", "Модули"), ("numbers", "🔢", "Числа"),
+        ("texts", "📜", "Тексты"), ("profile", "🪪", "Профиль семьи"), ("ai", "🤖", "ИИ"))
+
+
+def esc(x):
+    return html.escape(str(x if x is not None else ""), quote=True)
+
+
+def port():
+    for k in ("WEB_PORT", "SERVER_PORT"):
+        v = (os.getenv(k) or "").strip()
+        if v.isdigit():
+            return int(v)
+    return None
+
+
+# ─────────────── подпись сессии ───────────────
+def _key():
+    return hmac.new(secret._key(), b"family-bot/web-session/v1", hashlib.sha256).digest()
+
+
+def sign(data):
+    raw = base64.urlsafe_b64encode(json.dumps(data, separators=(",", ":")).encode()).decode().rstrip("=")
+    sig = hmac.new(_key(), raw.encode(), hashlib.sha256).hexdigest()[:40]
+    return f"{raw}.{sig}"
+
+
+def unsign(value):
+    try:
+        raw, sig = str(value).rsplit(".", 1)
+        if not hmac.compare_digest(sig.encode(), hmac.new(_key(), raw.encode(), hashlib.sha256).hexdigest()[:40].encode()):
+            return None
+        data = json.loads(base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4)))
+        return data if isinstance(data, dict) and data.get("e", 0) > time.time() else None
+    except Exception:  # noqa: BLE001 — битая/чужая кука
+        return None
+
+
+def csrf_of(sess):
+    return hmac.new(_key(), f"csrf:{sess['u']}:{sess['e']}".encode(), hashlib.sha256).hexdigest()[:32]
+
+
+# ─────────────── оформление ───────────────
+CSS = """
+:root{--bg:#0d1017;--panel:#151a24;--panel2:#1b2130;--line:#262e40;--text:#e8ebf2;--muted:#8d97ab;
+--gold:#d9b25f;--gold2:#f1d18a;--ok:#3ecf8e;--bad:#f0616d;--warn:#f2b84b;--r:14px}
+*{box-sizing:border-box}html,body{margin:0;background:var(--bg);color:var(--text);
+font:15px/1.5 Inter,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+a{color:var(--gold2);text-decoration:none}a:hover{text-decoration:underline}
+.top{display:flex;align-items:center;gap:14px;padding:14px 24px;border-bottom:1px solid var(--line);
+background:rgba(13,16,23,.85);backdrop-filter:blur(8px);position:sticky;top:0;z-index:5}
+.brand{display:flex;align-items:center;gap:10px;font-weight:700;font-size:17px;color:var(--text)}
+.brand .logo{width:34px;height:34px;border-radius:10px;background:linear-gradient(135deg,var(--gold),#8a6a2a);
+display:grid;place-items:center;font-size:18px}
+.top .sp{flex:1}.me{display:flex;align-items:center;gap:10px;color:var(--muted)}
+.me img,.av{width:32px;height:32px;border-radius:50%;object-fit:cover;background:var(--panel2)}
+.wrap{max-width:1180px;margin:0 auto;padding:28px 20px 80px}
+.layout{display:grid;grid-template-columns:240px 1fr;gap:24px}
+@media(max-width:860px){.layout{grid-template-columns:1fr}.side{position:static!important}}
+.side{position:sticky;top:84px;align-self:start;display:flex;flex-direction:column;gap:4px}
+.side a{display:flex;gap:10px;align-items:center;padding:10px 12px;border-radius:10px;color:var(--text)}
+.side a:hover{background:var(--panel);text-decoration:none}.side a.on{background:var(--panel2);
+box-shadow:inset 3px 0 0 var(--gold)}
+.gh{display:flex;align-items:center;gap:14px;margin-bottom:18px}
+.gh img,.gh .gi{width:56px;height:56px;border-radius:16px;background:var(--panel2);display:grid;place-items:center;
+font-size:24px;object-fit:cover}
+h1{font-size:26px;margin:0}h2{font-size:19px;margin:0 0 4px}.muted{color:var(--muted)}.small{font-size:13px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--r);padding:18px 20px;margin-bottom:16px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:16px}
+.srv{display:flex;gap:14px;align-items:center;color:var(--text);transition:.15s}
+.srv:hover{border-color:var(--gold);text-decoration:none;transform:translateY(-2px)}
+.stat{font-size:28px;font-weight:700}.stats{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:14px}
+.btn{display:inline-flex;align-items:center;gap:8px;border:0;border-radius:10px;padding:11px 18px;font:inherit;
+font-weight:600;cursor:pointer;background:var(--gold);color:#1a1405}.btn:hover{background:var(--gold2);text-decoration:none}
+.btn.ghost{background:transparent;color:var(--text);border:1px solid var(--line)}
+.btn.discord{background:#5865f2;color:#fff;font-size:16px;padding:14px 22px}
+.save{position:sticky;bottom:16px;display:flex;justify-content:flex-end;gap:12px;align-items:center;padding:12px 16px;
+background:rgba(21,26,36,.95);border:1px solid var(--line);border-radius:var(--r);backdrop-filter:blur(6px)}
+.mod-h{display:flex;align-items:center;gap:12px;justify-content:space-between}
+.acts{margin-top:12px;display:flex;flex-direction:column;gap:8px}
+.act{display:flex;gap:12px;align-items:flex-start;justify-content:space-between;padding:8px 0;border-top:1px dashed var(--line)}
+.sw{position:relative;flex:none;width:44px;height:24px}.sw input{opacity:0;width:0;height:0}
+.sw span{position:absolute;inset:0;border-radius:24px;background:#394256;cursor:pointer;transition:.15s}
+.sw span:before{content:"";position:absolute;width:18px;height:18px;left:3px;top:3px;border-radius:50%;
+background:#fff;transition:.15s}.sw input:checked+span{background:var(--ok)}
+.sw input:checked+span:before{transform:translateX(20px)}
+.off .acts{opacity:.45}
+label.f{display:block;margin:12px 0 4px;font-weight:600}
+input[type=text],input[type=number],textarea,select{width:100%;padding:10px 12px;border-radius:10px;
+border:1px solid var(--line);background:var(--bg);color:var(--text);font:inherit}
+textarea{min-height:180px;resize:vertical;font-family:ui-monospace,Consolas,monospace;font-size:13.5px}
+input:focus,textarea:focus{outline:2px solid var(--gold);border-color:transparent}
+.flash{padding:12px 16px;border-radius:10px;margin-bottom:16px;background:rgba(62,207,142,.12);
+border:1px solid rgba(62,207,142,.4)}.flash.err{background:rgba(240,97,109,.12);border-color:rgba(240,97,109,.4)}
+.pill{display:inline-block;padding:2px 10px;border-radius:20px;font-size:12px;font-weight:600;background:var(--panel2)}
+.pill.ok{color:var(--ok)}.pill.bad{color:var(--bad)}.pill.warn{color:var(--warn)}
+.hero{text-align:center;padding:70px 20px}.hero h1{font-size:40px;margin-bottom:10px}
+.hero .logo{width:84px;height:84px;font-size:44px;margin:0 auto 22px;border-radius:24px;
+background:linear-gradient(135deg,var(--gold),#8a6a2a);display:grid;place-items:center}
+.feat{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:14px;margin-top:46px;text-align:left}
+table{width:100%;border-collapse:collapse}td,th{padding:9px 8px;border-bottom:1px solid var(--line);text-align:left;
+vertical-align:top}th{color:var(--muted);font-weight:600;font-size:13px}
+.foot{color:var(--muted);font-size:12px;text-align:center;margin-top:40px}
+"""
+
+
+def page(title, body, user=None, bot_name="Швейцар"):
+    me = ""
+    if user:
+        av = f'<img src="{esc(user.get("a"))}" alt="">' if user.get("a") else '<div class="av"></div>'
+        me = (f'<div class="me">{av}<span>{esc(user.get("n"))}</span>'
+              f'<a class="btn ghost" href="/logout">Выйти</a></div>')
+    return f"""<!doctype html><html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>{esc(title)} · {esc(bot_name)}</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&display=swap" rel="stylesheet">
+<style>{CSS}</style></head><body>
+<div class="top"><a class="brand" href="/"><div class="logo">🎩</div>{esc(bot_name)}</a><div class="sp"></div>{me}</div>
+<div class="wrap">{body}<div class="foot">Тестовая версия панели · все команды в Discord работают как раньше</div></div>
+<script>document.querySelectorAll('input[name^="m:"]').forEach(function(x){{x.addEventListener('change',
+function(){{x.closest('.card').classList.toggle('off',!x.checked)}})}})</script></body></html>"""
+
+
+def switch(name, on, extra=""):
+    return (f'<label class="sw"><input type="checkbox" name="{esc(name)}" value="1"{" checked" if on else ""}'
+            f'{extra}><span></span></label>')
+
+
+def guild_icon(g, cls="gi"):
+    if getattr(g, "icon", None):
+        return f'<img src="{esc(g.icon.url)}" alt="">'
+    return f'<div class="{cls}">🏛</div>'
+
+
+# ─────────────── ког ───────────────
+class SecretModal(discord.ui.Modal, title="Сайт: Client Secret Discord"):
+    value = discord.ui.TextInput(label="Client Secret (Developer Portal → OAuth2)", max_length=100, min_length=10)
+
+    def __init__(self, cog):
+        super().__init__()
+        self.cog = cog
+
+    async def on_submit(self, inter: discord.Interaction):
+        val = str(self.value.value or "").strip()
+        try:
+            self.cog.bot.db.set("web:secret", secret.encrypt(val))
+        except Exception:  # noqa: BLE001
+            return await inter.response.send_message("❌ Не смог зашифровать — нет ключа в окружении хоста.",
+                                                     ephemeral=True)
+        log.warning("Сайт: Client Secret изменён (%s)", inter.user)
+        await inter.response.send_message("✅ Сохранил (зашифровано). Проверь вход: " + self.cog.base_url(),
+                                          ephemeral=True)
+
+
+class SecretView(discord.ui.View):
+    def __init__(self, cog):
+        super().__init__(timeout=600)
+        self.cog = cog
+
+    @discord.ui.button(label="Ввести Client Secret", emoji="🔑", style=discord.ButtonStyle.primary)
+    async def put(self, inter: discord.Interaction, _):
+        if inter.user.id not in self.cog.owner_ids():
+            return await inter.response.send_message("⛔ Только владелец бота.", ephemeral=True)
+        await inter.response.send_modal(SecretModal(self.cog))
+
+
+class Web(commands.Cog):
+    def __init__(self, bot):
+        self.bot = bot
+        self.runner = None
+        self.started = None  # порт, если сервер поднят
+        self.fail = None
+
+    # ---------- запуск ----------
+    async def cog_load(self):
+        p = port()
+        if not p or os.getenv("WEB_DISABLE"):
+            return
+        self.bot.spawn(self.start(p), name="web")
+
+    async def start(self, p):
+        app = web.Application(client_max_size=256 * 1024, middlewares=[self.guard])
+        r = app.router
+        r.add_get("/", self.h_index)
+        r.add_get("/login", self.h_login)
+        r.add_get("/callback", self.h_callback)
+        r.add_get("/logout", self.h_logout)
+        r.add_get("/health", self.h_health)
+        r.add_get("/admin", self.h_admin)
+        r.add_get("/g/{gid}", self.h_guild)
+        r.add_post("/g/{gid}/{what}", self.h_save)
+        try:
+            self.runner = web.AppRunner(app, access_log=None)
+            await self.runner.setup()
+            await web.TCPSite(self.runner, "0.0.0.0", p).start()
+            self.started = p
+            log.info("Сайт: слушаю порт %s", p)
+        except Exception as e:  # noqa: BLE001 — порт занят и т.п.: бот работает и без сайта
+            self.fail = str(e)[:200]
+            log.warning("Сайт не поднялся на порту %s: %s", p, e)
+
+    async def cog_unload(self):
+        if self.runner:
+            await self.runner.cleanup()
+            self.runner = None
+
+    # ---------- настройки ----------
+    def owner_ids(self):
+        home = self.bot.get_guild(self.bot.home_id) if self.bot.home_id else None
+        ids = {home.owner_id} if home else set()
+        dev = self.bot.db.get("dev:user")
+        if dev and str(dev).isdigit():
+            ids.add(int(dev))
+        return ids
+
+    def client_secret(self):
+        env = (os.getenv("DISCORD_CLIENT_SECRET") or "").strip()
+        if env:
+            return env
+        raw = self.bot.db.get("web:secret")
+        return secret.decrypt(raw) if raw else None
+
+    def base_url(self):
+        return (self.bot.db.get("web:url") or os.getenv("WEB_URL") or DEFAULT_URL).rstrip("/")
+
+    def redirect_uri(self):
+        return self.base_url() + "/callback"
+
+    def bot_name(self):
+        u = getattr(self.bot, "user", None)
+        return getattr(u, "display_name", None) or "Швейцар"
+
+    # ---------- доступ ----------
+    def can_manage(self, g, uid):
+        m = g.get_member(uid)
+        if not m:
+            return False
+        return uid == g.owner_id or self.bot.has(m, ["leader", "deputy"])
+
+    def my_guilds(self, uid):
+        return [g for g in self.bot.home_guilds if self.can_manage(g, uid)]
+
+    def session(self, request):
+        return unsign(request.cookies.get(COOKIE, ""))
+
+    @web.middleware
+    async def guard(self, request, handler):
+        try:
+            resp = await handler(request)
+        except web.HTTPException:
+            raise
+        except Exception:  # noqa: BLE001
+            log.exception("Сайт: ошибка страницы %s", request.path)
+            return self.html(page("Ошибка", '<div class="card"><h2>Что-то сломалось</h2><p class="muted">Ошибка '
+                                  'записана, разработчик увидит её. Попробуй ещё раз позже.</p>'
+                                  '<a class="btn" href="/">На главную</a></div>', bot_name=self.bot_name()), 500)
+        resp.headers.setdefault("X-Frame-Options", "DENY")
+        resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+        resp.headers.setdefault("Referrer-Policy", "same-origin")
+        return resp
+
+    def html(self, text, status=200):
+        return web.Response(text=text, content_type="text/html", charset="utf-8", status=status)
+
+    def secure(self):
+        return self.base_url().startswith("https://")
+
+    # ---------- страницы ----------
+    async def h_health(self, request):
+        return web.json_response({"ok": True, "ready": self.bot.is_ready()})
+
+    async def h_index(self, request):
+        sess = self.session(request)
+        if not sess:
+            return self.html(self.landing())
+        uid = sess["u"]
+        gs = self.my_guilds(uid)
+        cards = []
+        for g in gs:
+            fam = self.bot.family(g)
+            cards.append(f'<a class="card srv" href="/g/{g.id}">{guild_icon(g)}<div><b>{esc(g.name)}</b>'
+                         f'<div class="muted small">Семья {esc(fam["gen"])} · {g.member_count or 0} участников</div>'
+                         f'</div></a>')
+        body = ['<h1>Твои семьи</h1><p class="muted">Где ты владелец сервера, Глава или заместитель.</p>']
+        if cards:
+            body.append('<div class="grid">' + "".join(cards) + "</div>")
+        else:
+            body.append('<div class="card"><h2>Пока пусто</h2><p class="muted">Здесь появятся серверы, где бот '
+                        'подключён к семье, а ты — владелец, Глава или заместитель. Подключить семью: '
+                        '<code>/семья подключить</code> в Discord.</p></div>')
+        if uid in self.owner_ids():
+            body.append('<div class="card" style="margin-top:18px"><h2>🛠 Владелец бота</h2><p class="muted">Все '
+                        'семьи, ошибки, версия.</p><a class="btn" href="/admin">Открыть раздел «Бот»</a></div>')
+        return self.html(page("Мои семьи", "".join(body), sess, self.bot_name()))
+
+    def landing(self):
+        ok = bool(self.client_secret())
+        btn = ('<a class="btn discord" href="/login">Войти через Discord</a>' if ok else
+               '<span class="pill warn">Вход ещё не настроен владельцем бота</span>')
+        feats = [("🧩", "Модули", "Включай и выключай любые функции бота для своей семьи"),
+                 ("🔢", "Числа и сроки", "Выговоры, испытательный срок, экзамен, лимиты ИИ"),
+                 ("📜", "Тексты", "Правила, «о семье», чек-лист наставника, вопросы анкеты"),
+                 ("🔒", "Безопасно", "Вход через Discord: сайт не видит пароль, только твой ID и имя")]
+        f = "".join(f'<div class="card"><div style="font-size:26px">{i}</div><h2>{esc(t)}</h2>'
+                    f'<div class="muted">{esc(d)}</div></div>' for i, t, d in feats)
+        body = (f'<div class="hero"><div class="logo">🎩</div><h1>{esc(self.bot_name())}</h1>'
+                '<p class="muted" style="font-size:18px">Панель управления ботом для RP-семей. Всё, что есть в '
+                f'<code>/настройки</code>, — на одной странице.</p><div style="margin-top:28px">{btn}</div>'
+                f'<div class="feat">{f}</div></div>')
+        return page("Вход", body, None, self.bot_name())
+
+    async def h_login(self, request):
+        cs = self.client_secret()
+        if not cs or not self.bot.application_id:
+            return self.html(self.landing())
+        state = pysecrets.token_urlsafe(24)
+        q = urllib.parse.urlencode({"client_id": self.bot.application_id, "response_type": "code",
+                                    "scope": "identify", "redirect_uri": self.redirect_uri(), "state": state,
+                                    "prompt": "none"})
+        resp = web.HTTPFound(f"https://discord.com/oauth2/authorize?{q}")
+        resp.set_cookie(STATE_COOKIE, state, max_age=600, httponly=True, secure=self.secure(), samesite="Lax")
+        raise resp
+
+    async def h_callback(self, request):
+        state, code = request.query.get("state", ""), request.query.get("code", "")
+        if not code or not state or not hmac.compare_digest(state.encode(), request.cookies.get(STATE_COOKIE, "").encode()):
+            return self.html(page("Вход", '<div class="card"><h2>Вход не удался</h2><p class="muted">Ссылка '
+                                  'устарела или открыта в другом браузере. Попробуй ещё раз.</p>'
+                                  '<a class="btn" href="/login">Войти снова</a></div>', bot_name=self.bot_name()), 400)
+        try:
+            user = await self.exchange(code)
+        except Exception as e:  # noqa: BLE001
+            log.warning("Сайт: вход через Discord не удался — %s", str(e)[:200])
+            return self.html(page("Вход", '<div class="card"><h2>Discord не пустил</h2><p class="muted">Скорее всего '
+                                  'адрес возврата не добавлен в Developer Portal или Client Secret неверный — '
+                                  'владелец бота увидит подсказку в <code>/бот сайт</code>.</p>'
+                                  '<a class="btn" href="/">На главную</a></div>', bot_name=self.bot_name()), 502)
+        av = (f"https://cdn.discordapp.com/avatars/{user['id']}/{user['avatar']}.png?size=64"
+              if user.get("avatar") else None)
+        sess = {"u": int(user["id"]), "n": (user.get("global_name") or user.get("username") or "")[:40], "a": av,
+                "e": int(time.time()) + SESSION_DAYS * 86400}
+        resp = web.HTTPFound("/")
+        resp.set_cookie(COOKIE, sign(sess), max_age=SESSION_DAYS * 86400, httponly=True, secure=self.secure(),
+                        samesite="Lax")
+        resp.del_cookie(STATE_COOKIE)
+        log.info("Сайт: вошёл %s", sess["u"])
+        raise resp
+
+    async def exchange(self, code):
+        data = {"client_id": str(self.bot.application_id), "client_secret": self.client_secret(),
+                "grant_type": "authorization_code", "code": code, "redirect_uri": self.redirect_uri()}
+        timeout = aiohttp.ClientTimeout(total=15)
+        async with aiohttp.ClientSession(timeout=timeout) as s:
+            async with s.post(f"{API}/oauth2/token", data=data) as r:
+                if r.status != 200:
+                    raise RuntimeError(f"token {r.status}")
+                tok = (await r.json())["access_token"]
+            async with s.get(f"{API}/users/@me", headers={"Authorization": f"Bearer {tok}"}) as r:
+                if r.status != 200:
+                    raise RuntimeError(f"me {r.status}")
+                return await r.json()
+
+    async def h_logout(self, request):
+        resp = web.HTTPFound("/")
+        resp.del_cookie(COOKIE)
+        raise resp
+
+    def need(self, request):
+        sess = self.session(request)
+        if not sess:
+            raise web.HTTPFound("/")
+        return sess
+
+    def guild_for(self, request, sess):
+        try:
+            g = self.bot.get_guild(int(request.match_info["gid"]))
+        except (ValueError, KeyError):
+            g = None
+        if not g or g not in self.bot.home_guilds or not self.can_manage(g, sess["u"]):
+            raise web.HTTPFound("/")
+        return g
+
+    async def h_guild(self, request):
+        sess = self.need(request)
+        g = self.guild_for(request, sess)
+        tab = request.query.get("tab", "overview")
+        if tab not in {t for t, _, _ in TABS}:
+            tab = "overview"
+        side = "".join(f'<a class="{"on" if t == tab else ""}" href="/g/{g.id}?tab={t}">{i} {esc(n)}</a>'
+                       for t, i, n in TABS)
+        side += '<a href="/">↩️ Все семьи</a>'
+        flash = ""
+        if request.query.get("saved"):
+            flash = f'<div class="flash">✅ {esc(request.query.get("saved"))}</div>'
+        elif request.query.get("err"):
+            flash = f'<div class="flash err">❌ {esc(request.query.get("err"))}</div>'
+        content = getattr(self, f"t_{tab}")(g, sess)
+        body = (f'<div class="gh">{guild_icon(g)}<div><h1>{esc(g.name)}</h1><div class="muted">Семья '
+                f'{esc(self.bot.family(g)["gen"])}</div></div></div><div class="layout"><nav class="side">{side}</nav>'
+                f'<main>{flash}{content}</main></div>')
+        return self.html(page(g.name, body, sess, self.bot_name()))
+
+    def form(self, g, sess, what, inner, note=""):
+        return (f'<form method="post" action="/g/{g.id}/{what}"><input type="hidden" name="csrf" '
+                f'value="{csrf_of(sess)}">{inner}<div class="save"><span class="muted small">{esc(note)}</span>'
+                f'<button class="btn" type="submit">💾 Сохранить</button></div></form>')
+
+    # ---------- вкладки ----------
+    def t_overview(self, g, sess):
+        db = self.bot.db
+        fam = len(self.bot.family_members(g))
+        total = len(MODULES)
+        on = sum(module_on(db, g.id, m) for m in MODULES)
+        ai = self.bot.ai_for(g)
+        stats = [("Участников сервера", g.member_count or 0), ("В семье (по рангам)", fam),
+                 ("Модулей включено", f"{on}/{total}"), ("ИИ", ai.name if ai.on else "выключен")]
+        st = "".join(f'<div class="card"><div class="muted small">{esc(k)}</div><div class="stat">{esc(v)}</div></div>'
+                     for k, v in stats)
+        offs = [MODULES[m][0] for m in MODULES if not module_on(db, g.id, m)]
+        tail = (f'<div class="card"><h2>Выключено</h2><div class="muted">{esc(", ".join(offs))}</div></div>'
+                if offs else "")
+        return (f'<div class="stats">{st}</div>{tail}<div class="card"><h2>Как это работает</h2><p class="muted">'
+                'Сайт меняет те же настройки, что <code>/настройки</code> в Discord, — изменения применяются сразу, '
+                'бота перезапускать не нужно. О каждом сохранении бот пишет в канал бот-команд семьи.</p></div>')
+
+    def t_modules(self, g, sess):
+        db = self.bot.db
+        cards = []
+        for m, (title, acts) in MODULES.items():
+            on = module_on(db, g.id, m)
+            rows = "".join(f'<div class="act"><div>{esc(label)}</div>{switch(f"a:{m}:{a}", action_on(db, g.id, m, a))}'
+                           f'</div>' for a, label in acts.items())
+            cards.append(f'<div class="card{"" if on else " off"}"><div class="mod-h"><h2>{esc(title)}</h2>'
+                         f'{switch(f"m:{m}", on)}</div><div class="acts">{rows}</div></div>')
+        return self.form(g, sess, "modules", "".join(cards),
+                         "Верхний переключатель — модуль целиком, ниже — его действия")
+
+    def t_numbers(self, g, sess):
+        parts = []
+        for _, (title, keys) in NUMBER_GROUPS.items():
+            f = "".join(f'<label class="f">{esc(NUMBERS[k][0])}</label><input type="number" name="n:{k}" '
+                        f'min="{NUMBERS[k][2]}" max="{NUMBERS[k][3]}" value="{self.bot.num(g, k)}">'
+                        f'<div class="muted small">{NUMBERS[k][2]}–{NUMBERS[k][3]}, по умолчанию {NUMBERS[k][1]}</div>'
+                        for k in keys)
+            parts.append(f'<div class="card"><h2>{esc(title)}</h2>{f}</div>')
+        return self.form(g, sess, "numbers", "".join(parts), "Значения вне диапазона поправятся сами")
+
+    def t_texts(self, g, sess):
+        from cogs.control import text_default
+        parts = []
+        for k, (title, hint) in TEXTS.items():
+            own = bool(self.bot.db.gget(g.id, f"text:{k}"))
+            parts.append(f'<div class="card"><div class="mod-h"><h2>{esc(title)}</h2><span class="pill '
+                         f'{"ok" if own else ""}">{"свой" if own else "стандартный"}</span></div>'
+                         f'<div class="muted small">{esc(hint)}</div><textarea name="t:{k}" maxlength="4000">'
+                         f'{esc(text_default(self.bot, g, k)[:4000])}</textarea></div>')
+        return self.form(g, sess, "texts", "".join(parts), "Очисти поле — вернётся стандартный текст")
+
+    def t_profile(self, g, sess):
+        p = self.bot.family(g)
+        f = "".join(f'<label class="f">{esc(label)}</label><input type="text" name="p:{k}" maxlength="40" '
+                    f'value="{esc(p[k])}">' for k, (label, _) in FIELDS.items())
+        return self.form(g, sess, "profile", f'<div class="card"><h2>Профиль семьи</h2>{f}</div>',
+                         "Подставляется во все тексты бота")
+
+    def t_ai(self, g, sess):
+        from cogs.control import mask
+        from core.ai import KEYED, NAMES
+        ai = self.bot.ai_for(g)
+        rows = []
+        for prov in KEYED:
+            name = NAMES.get(prov, prov)
+            key = self.bot.db.gget(g.id, f"ai:{prov}")
+            rows.append(f"<tr><td>{esc(name)}</td><td>{esc(mask(key)) if key else '—'}</td></tr>")
+        claude = f"{self.bot.num(g, 'claude_daily')} вызовов в день"
+        return (f'<div class="card"><h2>Сейчас: {esc(ai.name if ai.on else "ИИ выключен")}</h2><p class="muted">'
+                f'Лимит Claude: {esc(claude)} (вкладка «Числа»).</p><table><tr><th>Провайдер</th><th>Ключ семьи'
+                f'</th></tr>{"".join(rows)}</table></div><div class="card"><h2>Ключи</h2><p class="muted">Ключи — '
+                'секрет, поэтому пока вводятся только в Discord: <code>/ии ключ</code> (окно видишь только ты). '
+                'Основной ИИ — <code>/ии основной</code>.</p></div>')
+
+    # ---------- сохранение ----------
+    async def h_save(self, request):
+        sess = self.need(request)
+        g = self.guild_for(request, sess)
+        what = request.match_info.get("what")
+        data = await request.post()
+        if not hmac.compare_digest(str(data.get("csrf", "")).encode(), csrf_of(sess).encode()):
+            raise web.HTTPFound(f"/g/{g.id}?err=" + urllib.parse.quote("Форма устарела — обнови страницу"))
+        fn = {"modules": self.save_modules, "numbers": self.save_numbers, "texts": self.save_texts,
+              "profile": self.save_profile}.get(what)
+        if not fn:
+            raise web.HTTPFound(f"/g/{g.id}")
+        changes, err = fn(g, data)
+        tab = what
+        if err:
+            raise web.HTTPFound(f"/g/{g.id}?tab={tab}&err=" + urllib.parse.quote(err))
+        if changes:
+            log.warning("Сайт «%s»: %s → %s", g.name, sess["u"], "; ".join(changes)[:300])
+            self.bot.spawn(self.announce(g, sess, changes), name="web-announce")
+            if what in ("numbers", "texts"):
+                from cogs.control import refresh_after_settings
+                self.bot.spawn(refresh_after_settings(self.bot, g), name="web-refresh")
+        msg = f"Сохранено: {len(changes)} изм." if changes else "Ничего не поменялось"
+        raise web.HTTPFound(f"/g/{g.id}?tab={tab}&saved=" + urllib.parse.quote(msg))
+
+    def save_modules(self, g, data):
+        db, out = self.bot.db, []
+        for m, (title, acts) in MODULES.items():
+            want = data.get(f"m:{m}") == "1"
+            if want != module_on(db, g.id, m):
+                set_module(db, g.id, m, want)
+                out.append(f"{title}: {'вкл' if want else 'выкл'}")
+            for a, label in acts.items():
+                w = data.get(f"a:{m}:{a}") == "1"
+                if w != action_on(db, g.id, m, a):
+                    set_action(db, g.id, m, a, w)
+                    out.append(f"{title} → {label.split(' (')[0][:60]}: {'вкл' if w else 'выкл'}")
+        return out, None
+
+    def save_numbers(self, g, data):
+        out = []
+        for k, (label, _, lo, hi) in NUMBERS.items():
+            raw = str(data.get(f"n:{k}", "")).strip()
+            if not raw:
+                continue
+            try:
+                v = max(lo, min(hi, int(raw)))
+            except ValueError:
+                return out, f"«{label}» — не число"
+            if v != self.bot.num(g, k):
+                self.bot.db.gset(g.id, f"set:{k}", v)
+                if k == "probation_days":
+                    self.bot.db.gset(g.id, "probation:days", v)
+                out.append(f"{label}: {v}")
+        return out, None
+
+    def save_texts(self, g, data):
+        from cogs.control import text_default
+        out = []
+        for k, (title, _) in TEXTS.items():
+            if f"t:{k}" not in data:
+                continue
+            val = str(data.get(f"t:{k}") or "").replace("\r\n", "\n").strip()[:4000]
+            if val == text_default(self.bot, g, k).strip():
+                continue  # не трогали
+            if k == "situational" and val and len([ln for ln in val.splitlines() if ln.strip()]) < 2:
+                return out, "В вопросах анкеты нужно хотя бы 2 вопроса — по одному в строке"
+            if val:
+                self.bot.db.gset(g.id, f"text:{k}", val)
+            else:
+                self.bot.db.gdel(g.id, f"text:{k}")
+            out.append(f"{title}: {'свой' if val else 'стандартный'}")
+        return out, None
+
+    def save_profile(self, g, data):
+        p, vals = self.bot.family(g), {}
+        for k, (label, _) in FIELDS.items():
+            v = " ".join(str(data.get(f"p:{k}", "")).split())[:40]
+            if not v:
+                return [], f"«{label}» — обязательное поле"
+            vals[k] = v
+        out = []
+        for k, v in vals.items():
+            if v != p[k]:
+                self.bot.db.gset(g.id, f"family:{k}", v)
+                out.append(f"{FIELDS[k][0]}: {v}")
+        return out, None
+
+    async def announce(self, g, sess, changes):
+        ch = self.bot.ch(g, "botcmd")
+        if not ch:
+            return
+        text = "\n".join(f"• {c}" for c in changes[:15]) + (f"\n… и ещё {len(changes) - 15}" if len(changes) > 15 else "")
+        try:
+            await ch.send(f"🌐 <@{sess['u']}> поменял настройки на сайте:\n{text}"[:1900],
+                          allowed_mentions=discord.AllowedMentions.none())
+        except discord.HTTPException:
+            pass
+
+    # ---------- раздел «Бот» (владелец) ----------
+    async def h_admin(self, request):
+        sess = self.need(request)
+        if sess["u"] not in self.owner_ids():
+            raise web.HTTPFound("/")
+        from cogs.maintenance import START_TS, load_changelog
+        cl = load_changelog()
+        up = int(time.time() - START_TS)
+        stats = [("Версия", cl[0]["v"] if cl else "?"), ("Аптайм", f"{up // 3600} ч {up % 3600 // 60} мин"),
+                 ("Серверов", len(self.bot.guilds)), ("Пинг", f"{round(self.bot.latency * 1000)} мс")]
+        st = "".join(f'<div class="card"><div class="muted small">{esc(k)}</div><div class="stat">{esc(v)}</div></div>'
+                     for k, v in stats)
+        rows = []
+        for g in sorted(self.bot.guilds, key=lambda x: -(x.member_count or 0)):
+            fam = self.bot.is_family(g)
+            kind = ("главный" if self.bot.is_home(g) and self.bot.home_id else "семья") if fam else "без семьи"
+            ai = self.bot.ai_for(g) if fam else None
+            rows.append(f"<tr><td>{esc(g.name)}</td><td><span class='pill {'ok' if fam else ''}'>{kind}</span></td>"
+                        f"<td>{g.member_count or 0}</td><td>{esc(ai.name if ai and ai.on else '—')}</td></tr>")
+        errs = self.bot.db.all("SELECT title, count, last_ts FROM bot_errors ORDER BY last_ts DESC LIMIT 15") \
+            if self.bot.db.one("SELECT name FROM sqlite_master WHERE name='bot_errors'") else []
+        er = "".join(f"<tr><td>{esc(r['title'])[:160]}</td><td>{r['count']}</td><td>"
+                     f"{time.strftime('%d.%m %H:%M', time.gmtime((r['last_ts'] or 0) + 3 * 3600))}</td></tr>"
+                     for r in errs) or "<tr><td colspan=3 class='muted'>Ошибок нет 🎉</td></tr>"
+        body = (f'<h1>🛠 Бот</h1><p class="muted">Видно только владельцу бота.</p><div class="stats">{st}</div>'
+                f'<div class="card"><h2>Серверы</h2><table><tr><th>Сервер</th><th>Тип</th><th>Людей</th><th>ИИ</th>'
+                f'</tr>{"".join(rows)}</table></div><div class="card"><h2>Последние ошибки</h2><table><tr>'
+                f'<th>Ошибка</th><th>Раз</th><th>Когда (МСК)</th></tr>{er}</table></div>'
+                '<a class="btn ghost" href="/">↩️ Назад</a>')
+        return self.html(page("Бот", body, sess, self.bot_name()))
+
+    # ---------- /бот сайт ----------
+    @app_commands.command(name="сайт", description="Сайт-панель бота: адрес, вход через Discord, настройка (владелец)")
+    @app_commands.describe(адрес="Свой адрес сайта (https://…); «сброс» — стандартный")
+    @app_commands.default_permissions(administrator=True)
+    async def site_cmd(self, inter: discord.Interaction, адрес: str = None):
+        if not (inter.guild and self.bot.is_home(inter.guild) and (
+                inter.user.id in self.owner_ids() or self.bot.has(inter.user, ["leader", "deputy"]))):
+            return await inter.response.send_message("⛔ Только руководство главного сервера бота.", ephemeral=True)
+        note = ""
+        if адрес:
+            a = адрес.strip().rstrip("/")
+            if a.lower() in ("сброс", "reset"):
+                self.bot.db.q("DELETE FROM settings WHERE key='web:url'")
+                note = "↩️ Адрес — стандартный.\n"
+            elif a.startswith(("https://", "http://")) and " " not in a and len(a) < 200:
+                self.bot.db.set("web:url", a)
+                note = "✅ Адрес сохранён.\n"
+            else:
+                return await inter.response.send_message("❌ Адрес должен начинаться с https://", ephemeral=True)
+        has = bool(self.client_secret())
+        state = (f"🟢 работает (порт {self.started})" if self.started else
+                 f"🔴 не поднялся: {self.fail}" if self.fail else
+                 "⚫ на хосте нет порта (SERVER_PORT)")
+        lines = [note + f"**🌐 Сайт-панель** — {state}", f"Адрес: {self.base_url()}",
+                 f"Вход через Discord: {'🟢 настроен' if has else '🔴 нужен Client Secret'}", "",
+                 "**Чтобы заработал вход (один раз):**",
+                 "1. discord.com/developers/applications → этот бот → **OAuth2**.",
+                 f"2. В **Redirects** нажми «Add Redirect» и вставь:\n`{self.redirect_uri()}`\n→ Save Changes.",
+                 "3. Там же **Client Secret** → «Reset Secret» → скопируй → кнопка ниже (или во вкладку «Окружение» "
+                 "хоста как `DISCORD_CLIENT_SECRET`).",
+                 "Команды в Discord остаются все — сайт дополнительный."]
+        await inter.response.send_message("\n".join(lines), view=SecretView(self), ephemeral=True)
+
+
+async def setup(bot):
+    await bot.add_cog(Web(bot))

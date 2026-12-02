@@ -147,7 +147,7 @@ class RestoreConfirm(discord.ui.View):
 
 
 SECRET_GUILD_KEYS = ("forum:pass", "forum:cookies", "ai:groq", "ai:gemini", "ai:claude", "dev:gh_token")
-SECRET_KEYS = ("dev:gh_token", "forum:pass", "forum:cookies")
+SECRET_KEYS = ("dev:gh_token", "forum:pass", "forum:cookies", "web:secret")
 
 
 def make_backup(path, only_gid=None, home_gid=None):
