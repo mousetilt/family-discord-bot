@@ -114,9 +114,9 @@ def price(db, tier, months, cur):
 def claude_cap(db):
     """Сколько ответов Claude в день даёт «Про» на ключе хоста (настраивает владелец бота на /admin/billing)."""
     try:
-        return max(1, int(db.get("bill:claude_cap") or 150))
+        return max(1, int(db.get("bill:claude_cap") or 300))
     except ValueError:
-        return 150
+        return 300
 
 
 # ---------- подписка ----------
