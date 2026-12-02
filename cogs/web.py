@@ -33,6 +33,8 @@ from discord.ext import commands
 
 from core import secret
 from core.webpub import PublicPages
+from core.webvoice import VoicePages
+from core import webstyle
 from core.family import (FIELDS, MODULES, NUMBER_GROUPS, NUMBERS, TEXTS, action_on, module_on, set_action,
                          set_module)
 
@@ -57,7 +59,7 @@ MOD_NUMBERS = {  # числа, которые показываем прямо в
 }
 TABS = (("overview", "🏠", "Обзор"), ("check", "🩺", "Проверка"), ("modules", "🧩", "Модули"),
         ("numbers", "🔢", "Числа"), ("texts", "📜", "Тексты"), ("roles", "🎭", "Роли"), ("channels", "💬", "Каналы"),
-        ("roster", "👥", "Состав"), ("stats", "📊", "Статистика"), ("journal", "🗒", "Журнал"),
+        ("roster", "👥", "Состав"), ("stats", "📊", "Статистика"), ("voice", "🎙", "Войс"), ("journal", "🗒", "Журнал"),
         ("post", "📢", "Сообщения"), ("more", "🧰", "Ещё"), ("profile", "🪪", "Профиль семьи"), ("ai", "🤖", "ИИ"))
 MANAGE = 0x8 | 0x20  # administrator | manage_guild — где человек может добавить бота
 INVITE_PERMS = 8     # бот собирает сервер (роли, каналы, права) — просим администратора, человек может снять галочки
@@ -150,7 +152,8 @@ font-size:24px;object-fit:cover}
 h1{font-size:26px;margin:0}h2{font-size:19px;margin:0 0 4px}.muted{color:var(--muted)}.small{font-size:13px}
 .card{background:var(--panel);border:1px solid var(--line);border-radius:var(--r);padding:18px 20px;margin-bottom:16px}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:16px}
-.srv>div{min-width:0;flex:1}
+.srv>div:not(.gi){min-width:0;flex:1}.srv .gi,.srv>img{flex:none;width:48px;height:48px;border-radius:14px;
+background:var(--panel2);display:grid;place-items:center;font-size:22px;object-fit:cover}
 .srv{display:flex;gap:14px;align-items:center;color:var(--text);transition:.15s}
 .srv:hover{border-color:var(--gold);text-decoration:none;transform:translateY(-2px)}
 .stat{font-size:28px;font-weight:700}.stats{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:14px}
@@ -247,6 +250,8 @@ textarea.plain{font-family:inherit;font-size:15px}
 input[type=datetime-local]{width:100%;padding:9px 12px;border-radius:10px;border:1px solid var(--line);background:var(--bg);
 color:var(--text);font:inherit;color-scheme:dark}
 .stat.s{font-size:19px;line-height:1.3;margin-top:6px}
+input[type=time]{width:100%;padding:9px 12px;border-radius:10px;border:1px solid var(--line);background:var(--bg);
+color:var(--text);font:inherit;color-scheme:dark}
 input[type=date]{width:100%;padding:9px 12px;border-radius:10px;border:1px solid var(--line);background:var(--bg);
 color:var(--text);font:inherit;color-scheme:dark}
 table.nw td{white-space:nowrap}table.nw td:first-child{white-space:normal;min-width:120px}input.num{width:110px;flex:none}
@@ -288,13 +293,13 @@ def page(title, body, user=None, bot_name="Швейцар", invite=None):
 <meta name="robots" content="noindex"><title>{esc(title)} · {esc(bot_name)}</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&display=swap" rel="stylesheet">
-<style>{CSS}</style></head><body>
+<style>{CSS}{webstyle.CSS}</style></head><body>
 <div class="top"><a class="brand" href="/"><div class="logo">🎩</div>{esc(bot_name)}</a>{NAV}<div class="sp"></div>{me}</div>
 <div class="wrap">{body}<div class="foot"><div class="flinks"><a href="/commands">Команды</a><a href="/faq">Вопросы</a>
 <a href="/changelog">Что нового</a><a href="/status">Статус</a><a href="/support">Поддержка</a>
 <a href="/privacy">Конфиденциальность</a><a href="/terms">Условия</a></div>Все команды в Discord работают как раньше</div></div>
 <script>document.querySelectorAll('input[name^="m:"]').forEach(function(x){{x.addEventListener('change',
-function(){{x.closest('.card').classList.toggle('off',!x.checked)}})}})</script></body></html>"""
+function(){{x.closest('.card').classList.toggle('off',!x.checked)}})}})</script><script>{webstyle.JS}</script></body></html>"""
 
 
 def switch(name, on, extra=""):
@@ -340,7 +345,7 @@ class SecretView(discord.ui.View):
         await inter.response.send_modal(SecretModal(self.cog))
 
 
-class Web(commands.Cog, PublicPages):
+class Web(commands.Cog, PublicPages, VoicePages):
     def __init__(self, bot):
         self.bot = bot
         self.runner = None
@@ -384,6 +389,7 @@ class Web(commands.Cog, PublicPages):
         r.add_get("/g/{gid}/export", self.h_export)
         r.add_get("/g/{gid}/stats.csv", self.h_stats_csv)
         r.add_get("/me/{gid}", self.h_me)
+        r.add_get("/g/{gid}/voice.json", self.h_voice_json)
         for path, h in (("/commands", self.h_commands), ("/faq", self.h_faq), ("/changelog", self.h_changelog),
                         ("/status", self.h_status), ("/support", self.h_support), ("/privacy", self.h_privacy),
                         ("/terms", self.h_terms)):
@@ -509,7 +515,9 @@ class Web(commands.Cog, PublicPages):
             cards.append(f'<a class="card srv" href="/g/{g.id}">{guild_icon(g)}<div><b>{esc(g.name)}</b>'
                          f'<div class="muted small">Семья {esc(fam["gen"])} · {g.member_count or 0} участников</div>'
                          f'</div><span class="btn go">Управлять</span></a>')
-        body = [f'<h1>Привет, {esc(sess.get("n") or "друг")} 👋</h1><p class="muted">Выбери сервер.</p>']
+        home_g = next((x for x in self.bot.home_guilds if x.get_member(uid)), None)
+        body = [self.hello_card(home_g, sess) if home_g else
+                f'<h1>Привет, {esc(sess.get("n") or "друг")} 👋</h1><p class="muted">Выбери сервер.</p>']
         if cards:
             body.append('<h2 class="section">Твои семьи</h2><div class="grid">' + "".join(cards) + "</div>")
         connect, add = [], []
@@ -723,7 +731,7 @@ class Web(commands.Cog, PublicPages):
         offs = [MODULES[m][0] for m in MODULES if not module_on(db, g.id, m)]
         tail = (f'<div class="card"><h2>Выключено</h2><div class="muted">{esc(", ".join(offs))}</div></div>'
                 if offs else "")
-        return (f'<div class="stats">{st}</div>{self.tips(g, sess)}{self.audit_block(g)}{tail}<div class="card"><h2>Как это работает</h2><p class="muted">'
+        return (self.hello_card(g, sess) + f'<div class="stats">{st}</div>{self.tips(g, sess)}{self.audit_block(g)}{tail}<div class="card"><h2>Как это работает</h2><p class="muted">'
                 'Сайт меняет те же настройки, что <code>/настройки</code> в Discord, — изменения применяются сразу, '
                 'бота перезапускать не нужно. О каждом сохранении бот пишет в канал бот-команд семьи.</p></div>')
 
@@ -739,6 +747,21 @@ class Web(commands.Cog, PublicPages):
                       f'<td class="kind">{esc(r["user_name"] or r["user_id"])}</td><td>{esc(r["text"])}</td></tr>'
                       for r in rows)
         return (f'<div class="card"><h2>🕘 Изменения на сайте</h2><div class="tbl"><table>{trs}</table></div></div>')
+
+    def hello_card(self, g, sess):
+        """Шапка: «Добрый вечер, Даша 👋», подкол Швейцара по её цифрам и сводка недели."""
+        from core.webfun import greeting
+        m = g.get_member(sess["u"]) if g else None
+        name = getattr(m, "display_name", None) or sess.get("n") or "друг"
+        try:
+            gr = greeting(self.bot, g, sess["u"], str(name), owner=sess["u"] in self.owner_ids())
+        except Exception:  # noqa: BLE001
+            log.exception("Сайт: приветствие")
+            return f'<h1>Привет, {esc(name)} 👋</h1>'
+        chips = "".join(f'<div class="chip"><span>{esc(k)}</span><b>{esc(v)}</b></div>' for k, v in gr["chips"])
+        return (f'<div class="hello"><div class="hello-in"><div class="hi">{esc(gr["hello"])} <span class="wave">👋'
+                f'</span></div><div class="jab"><span class="hat">🎩</span><span class="typed" data-text="'
+                f'{esc(gr["jab"])}">{esc(gr["jab"])}</span></div><div class="chips">{chips}</div></div></div>')
 
     def tips(self, g, sess):
         """Советы бота: что стоит донастроить (и кнопка, если бот может сделать сам)."""

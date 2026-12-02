@@ -12,7 +12,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from core import config, stats
+from core import config, stats, voicelog
 from core.botcore import fmt_hours, guarded, now, parse_dt, staff_only
 
 log = logging.getLogger("family-bot.activity")
@@ -65,12 +65,29 @@ class Activity(commands.Cog):
             try:
                 stats.ensure(bot.db)
                 stats.prune(bot.db)
+                voicelog.ensure(bot.db)
+                voicelog.prune(bot.db)
             except Exception:  # noqa: BLE001
                 log.exception("Статистика: таблицы")
         self.weekly.start()
+        self.snapshots.start()
 
     def cog_unload(self):
         self.weekly.cancel()
+        self.snapshots.cancel()
+
+    @tasks.loop(minutes=30)
+    async def snapshots(self):
+        """Снимок войса для «записи» на сайте: от него проигрыватель знает, кто где сидел."""
+        for g in list(self.bot.home_guilds):
+            try:
+                voicelog.snapshot(self.bot.db, g)
+            except Exception:  # noqa: BLE001
+                log.exception("Запись войса: снимок")
+
+    @snapshots.before_loop
+    async def _snap_wait(self):
+        await self.bot.wait_until_ready()
 
     # ---------- учёт ----------
     def counted(self, guild, channel):
@@ -116,6 +133,11 @@ class Activity(commands.Cog):
 
     @commands.Cog.listener()
     async def on_voice_state_update(self, member, before, after):
+        try:
+            if self.bot.is_family(member.guild):
+                voicelog.record(self.bot.db, member, before, after)
+        except Exception:  # noqa: BLE001 — запись для сайта не должна ломать учёт
+            log.exception("Запись войса")
         if member.bot or before.channel == after.channel:
             return
         self.flush(member)

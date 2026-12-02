@@ -226,7 +226,13 @@ control.py, + сообщение в бот-команды (`announce`). Нову
 Вкладки «Сообщения» (`t_post`, `/g/<id>/send` — эмбед в канал или в таблицу `scheduled` автоматизации,
 `/unschedule/<id>`), «Ещё» (`t_more/save_more`: jobs:list, nick:template, dues:*, salary:<ранг>, recruit:rate:*).
 «Мой профиль» — `/me/<id>` (любой участник семьи, `person(me=True)`: без ссылок на чужие профили). Журнал изменений
-сайта — таблица `web_audit` (пишет `announce`), блок на «Обзоре». Вёрстка адаптивная (≤860px — вкладки лентой). Тесты — `tests/test_web.py`. Команды Discord НЕ убираем — сайт дополнительный.
+сайта — таблица `web_audit` (пишет `announce`), блок на «Обзоре».
+«Запись войса» — `core/voicelog.py`: таблица `voice_ev` (join/leave/mute/unmute/deaf/undeaf/smute/sdeaf/stream/video,
+flags — состояние при входе; снимки `snap`+`here` раз в 30 мин и на старте, `Activity.snapshots`), 30 дней;
+`state_at`, `replay`. Проигрыватель — `core/webvoice.py` (`VoicePages`: вкладка `voice`, `/g/<id>/voice.json` для
+живого режима; JS без библиотек). Приветствие — `core/webfun.py` (`greeting`: подкол по цифрам, фраза меняется раз в
+день). Анимации — `core/webstyle.py` (CSS+JS во всех страницах; prefers-reduced-motion — без анимаций). JS страниц
+проверять `node --check`. Вёрстка адаптивная (≤860px — вкладки лентой). Тесты — `tests/test_web.py`. Команды Discord НЕ убираем — сайт дополнительный.
 Фаза 5 — `cogs/garage.py` (модуль `garage`): таблицы `vehicles` (user_id NULL — общая; status ok/repair/gone) и `vehicle_log`; ведут `GARAGE` (LEAD+senior+treasurer), смотрят все. Номера нормализуются (`norm_plate`: латинские двойники → кириллица). `/автопарк список|добавить|передать|статус|списать|история` с автодополнением машины. Канал `garage` «🚗・автопарк» (AUTO_CHANNELS) с живой панелью `CHANNEL_PANELS`. Речь `car_list` (справка), `car_add/give/status/remove` (с подтверждением).
 Фаза 4 — `cogs/automation.py` (модуль `auto`: search · missed · drafts · schedule · relay(выкл)) + сторож в `maintenance.py`:
 - Поиск: `AI.grounded()` — Gemini с инструментом `google_search` (бесплатно на ключе Gemini; модели без поиска → `_no_search`), запасной — официальное API мгновенных ответов DuckDuckGo. НЕ скрейпить сайты и НЕ обходить антибот (DDG HTML отдаёт 202-челлендж, Википедия без контактов в User-Agent — 403; контакты владельца без спроса не подставлять). Речь `web_search`, `/поиск`, кулдаун 15 с.

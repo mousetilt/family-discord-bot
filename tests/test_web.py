@@ -342,7 +342,9 @@ class Pages(unittest.TestCase):
                 r = await c.get(url)
                 self.assertEqual(r.status, 200, url)
                 t = await r.text()
-                self.assertNotIn("<script>", t.split("<body>", 1)[1].replace("<script>document", ""), url)
+                self.assertNotIn("<#100> <script>", t, url)  # текст журнала экранирован
+                if "journal" in url:
+                    self.assertIn("&lt;script&gt;", t, url)
             t = await (await c.get(f"/g/5?tab=stats&u={OWNER}&p=month")).text()
             self.assertIn("С кем был в войсе", t)
             r = await c.get("/g/5/stats.csv?p=week&who=all")
@@ -486,6 +488,36 @@ class Pages(unittest.TestCase):
             c.session.cookie_jar.update_cookies({w.COOKIE: w.sign(sess)})
             r = await c.get("/me/5", allow_redirects=False)
             self.assertEqual(r.status, 302)
+        self.run_app(fn)
+
+    def test_voice_replay(self):
+        async def fn(c, bot, cog):
+            from types import SimpleNamespace as NS
+            from core import voicelog
+            g = bot.home_guilds[0]
+            vc = MagicMock()
+            vc.id, vc.name, vc.position, vc.user_limit, vc.category = 100, "Гостиная </script>", 1, 0, None
+            g.voice_channels = [vc]
+            g.categories = []
+            voicelog.ensure(bot.db)
+            m = NS(id=OWNER, guild=NS(id=5))
+            now = time.time()
+            base = dict(self_mute=False, self_deaf=False, mute=False, deaf=False, self_stream=False, self_video=False)
+            voicelog.record(bot.db, m, NS(channel=None, **base), NS(channel=vc, **base), ts=now - 600)
+            voicelog.record(bot.db, m, NS(channel=vc, **base), NS(channel=vc, **dict(base, self_mute=True)), ts=now - 300)
+            sess = {"k": "s", "u": LEAD, "n": "Глава", "e": int(now) + 600}
+            c.session.cookie_jar.update_cookies({w.COOKIE: w.sign(sess)})
+            r = await c.get("/g/5?tab=voice")
+            t = await r.text()
+            self.assertEqual(r.status, 200)
+            self.assertIn('id="vdata"', t)
+            self.assertNotIn("Гостиная </script>", t)  # имя канала не ломает страницу
+            self.assertIn('"mute"', t)
+            r = await c.get("/g/5?tab=voice&day=2026-12-01&from=20:00&to=21:00")
+            self.assertEqual(r.status, 200)
+            j = await (await c.get(f"/g/5/voice.json?x=1&since={now - 400}")).json()
+            self.assertEqual([e[3] for e in j["events"]], ["mute"])
+            self.assertIn(str(OWNER), j["users"])
         self.run_app(fn)
 
     def test_servers_to_add(self):
