@@ -12,7 +12,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from core import config, stats, voicelog
+from core import backfill, config, stats, voicelog
 from core.botcore import fmt_hours, guarded, now, parse_dt, staff_only
 
 log = logging.getLogger("family-bot.activity")
@@ -60,6 +60,7 @@ class PaperButton(discord.ui.DynamicItem[discord.ui.Button], template=r"paper:pu
 class Activity(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
+        self.backfilled = set()  # семьи, для которых уже запущено восстановление истории
         self.chan = {}  # (guild, user) → канал текущей сессии войса (для подробной статистики сайта)
         if getattr(bot, "db", None) is not None:
             try:
@@ -84,6 +85,20 @@ class Activity(commands.Cog):
                 voicelog.snapshot(self.bot.db, g)
             except Exception:  # noqa: BLE001
                 log.exception("Запись войса: снимок")
+            if g.id not in self.backfilled:  # история до начала записи — из журнала и каналов (один раз)
+                self.backfilled.add(g.id)
+                self.bot.spawn(self.backfill(g))
+
+    async def backfill(self, g):
+        try:
+            backfill.stats_since(self.bot.db, g.id)  # ДО восстановления войса: оно сдвигает начало записи назад
+            afk = self.bot.ch(g, "afk")
+            n, s = backfill.voice_from_journal(self.bot.db, g.id, afk.id if afk else None)
+            if n or s:
+                log.info("Запись войса %s: из журнала %d событий, %d сессий", g.name, n, s)
+        except Exception:  # noqa: BLE001
+            log.exception("Запись войса: история из журнала")
+        await backfill.messages_from_history(self.bot, g)
 
     @snapshots.before_loop
     async def _snap_wait(self):

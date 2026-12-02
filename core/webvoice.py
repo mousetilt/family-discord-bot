@@ -244,6 +244,17 @@ class VoicePages:
         b = min(b, a + MAX_RANGE, now)
         return a, b, False
 
+    def voice_origin(self, g):
+        """Пометка: старая история поднята из журнала действий (точность та же, но серверный мут — без канала)."""
+        try:
+            t = int(self.bot.db.gget(g.id, "backfill:from") or 0)
+        except (TypeError, ValueError):
+            t = 0
+        if not t:
+            return ""
+        d = time.strftime("%d.%m", time.gmtime(t + 3 * 3600))
+        return f" История до включения записи восстановлена из журнала действий (с {d})."
+
     def t_voice(self, g, sess):
         voicelog.ensure(self.bot.db)
         q = self.q
@@ -286,7 +297,7 @@ class VoicePages:
             f'<div class="vp"><div class="vside" id="vside"></div><div class="vmain"><div class="card" style="padding:'
             f'8px"><div class="vfeed" id="vfeed"></div></div><p class="muted small">Пробел — пауза, ← → — к событию. '
             f'Клик по шкале или событию — перемотка. Жёлтая заливка на шкале — сколько людей в войсе, синие '
-            f'черточки — события.</p></div></div>'
+            f'черточки — события.{self.voice_origin(g)}</p></div></div>'
             f'<div class="card" style="margin-top:16px"><div class="mod-h"><h2>🧭 Кто где был</h2><span class="muted small">'
             f'полоса — канал, штриховка — микрофон выключен, клик — перемотка</span></div><div class="gantt" id="vgantt">'
             f'</div><div class="glegend" id="vlegend"></div></div>')
