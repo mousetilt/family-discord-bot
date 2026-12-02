@@ -100,11 +100,18 @@ def unsign(value):
         return None
 
 
-def magic_link(base, member):
-    """Одноразовая ссылка входа (из /семья сайт): Discord уже знает, кто нажал, — Client Secret не нужен."""
+def safe_path(to):
+    """Куда вернуть после входа: только свой путь («/me/5»), не чужой сайт."""
+    to = str(to or "")
+    return to if to.startswith("/") and not to.startswith("//") and "\\" not in to and len(to) < 200 else "/"
+
+
+def magic_link(base, member, to=None):
+    """Одноразовая ссылка входа (из /семья сайт, /помощник кабинет): Discord уже знает, кто нажал."""
     av = getattr(getattr(member, "display_avatar", None), "url", None)
     tok = sign({"k": "m", "u": member.id, "n": str(getattr(member, "display_name", ""))[:40],
-                "a": str(av) if av else None, "j": pysecrets.token_hex(8), "e": int(time.time()) + MAGIC_MIN * 60})
+                "a": str(av) if av else None, "j": pysecrets.token_hex(8), "e": int(time.time()) + MAGIC_MIN * 60,
+                "r": safe_path(to)})
     return f"{base}/magic?t={tok}"
 
 
@@ -242,6 +249,13 @@ img.prev{display:block;max-width:100%;max-height:260px;border-radius:10px;margin
 input[type=file]{width:100%;padding:10px;border:1px dashed var(--line);border-radius:10px;background:var(--bg);color:var(--muted)}
 .btns{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
 .btn.sm{padding:6px 12px;font-size:13px}
+.badges{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}
+.badge{display:flex;align-items:center;gap:6px;padding:6px 12px 6px 8px;border-radius:999px;font-weight:600;font-size:13px;
+ background:linear-gradient(135deg,rgba(217,178,95,.18),rgba(88,101,242,.14));border:1px solid rgba(217,178,95,.35);
+ animation:pop .5s cubic-bezier(.3,1.6,.5,1) both;cursor:default}
+.badge:nth-child(2){animation-delay:.08s}.badge:nth-child(3){animation-delay:.16s}.badge:nth-child(4){animation-delay:.24s}
+.badge .be{font-size:18px}.badge:hover{box-shadow:0 0 18px rgba(217,178,95,.35)}
+@keyframes pop{from{opacity:0;transform:scale(.6)}}
 a.play{display:inline-grid;place-items:center;width:22px;height:22px;border-radius:50%;background:var(--gold);color:#1a1405;
  font-size:10px;margin-left:6px;vertical-align:middle;text-decoration:none;transition:transform .15s}
 a.play:hover{transform:scale(1.2);text-decoration:none}
@@ -500,8 +514,8 @@ class Web(commands.Cog, PublicPages, VoicePages):
         s = unsign(request.cookies.get(COOKIE, ""))
         return s if s and s.get("k") == "s" else None
 
-    def login_resp(self, sess):
-        resp = web.HTTPFound("/")
+    def login_resp(self, sess, to="/"):
+        resp = web.HTTPFound(safe_path(to))
         resp.set_cookie(COOKIE, sign(sess), max_age=SESSION_DAYS * 86400, httponly=True, secure=self.secure(),
                         samesite="Lax")
         return resp
@@ -520,12 +534,17 @@ class Web(commands.Cog, PublicPages, VoicePages):
         self.used[d["j"]] = d["e"]
         log.info("Сайт: вход по ссылке %s", d["u"])
         raise self.login_resp({"k": "s", "u": int(d["u"]), "n": d.get("n") or "", "a": d.get("a"),
-                               "e": int(now) + SESSION_DAYS * 86400})
+                               "e": int(now) + SESSION_DAYS * 86400}, d.get("r") or "/")
 
     @web.middleware
     async def guard(self, request, handler):
         try:
             resp = await handler(request)
+        except web.HTTPNotFound:
+            return self.html(page("Не найдено", '<div class="hero"><div class="logo">🎩</div><h1>404</h1><p class="lead">'
+                                  'Швейцар обошёл все этажи — такой комнаты нет. Может, её снесли при последнем '
+                                  'ремонте?</p><div class="cta"><a class="btn" href="/">На главную</a></div></div>',
+                                  self.session(request), self.bot_name(), self.invite()), 404)
         except web.HTTPException:
             raise
         except Exception:  # noqa: BLE001
@@ -846,7 +865,8 @@ class Web(commands.Cog, PublicPages, VoicePages):
         chips = "".join(f'<div class="chip"><span>{esc(k)}</span><b>{esc(v)}</b></div>' for k, v in gr["chips"])
         return (f'<div class="hello"><div class="hello-in"><div class="hi">{esc(gr["hello"])} <span class="wave">👋'
                 f'</span></div><div class="jab"><span class="hat">🎩</span><span class="typed" data-text="'
-                f'{esc(gr["jab"])}">{esc(gr["jab"])}</span></div><div class="chips">{chips}</div></div></div>')
+                f'{esc(gr["jab"])}">{esc(gr["jab"])}</span></div><div class="chips">{chips}</div>'
+                f'{self.badges_html(g, sess["u"])}</div></div>')
 
     def tips(self, g, sess):
         """Советы бота: что стоит донастроить (и кнопка, если бот может сделать сам)."""
@@ -1144,6 +1164,18 @@ class Web(commands.Cog, PublicPages, VoicePages):
                 f'{csv_q}">⬇️ CSV</a></div>{note}<div class="tbl"><table class="nw"><tr><th>Ник</th><th>Ранг</th><th>Войс</th>'
                 f'<th>Сообщ.</th><th>Дней</th><th>Последний войс</th></tr>{body}</table></div></div>')
 
+    def badges_html(self, g, uid):
+        from core.webfun import badges, facts
+        try:
+            bs = badges(facts(self.bot, g, uid))
+        except Exception:  # noqa: BLE001
+            return ""
+        if not bs:
+            return ""
+        items = "".join(f'<div class="badge" title="{esc(d)}"><span class="be">{e}</span><span>{esc(t)}</span></div>'
+                        for e, t, d in bs)
+        return f'<div class="badges">{items}</div>'
+
     def avatar(self, g, uid, size=40):
         m = g.get_member(int(uid)) if uid else None
         av = getattr(getattr(m, "display_avatar", None), "url", None) if m else None
@@ -1250,6 +1282,7 @@ class Web(commands.Cog, PublicPages, VoicePages):
             pass
         action = f"/me/{g.id}" if me else None
         return (f'<div class="mod-h" style="margin-bottom:12px"><h2>👤 {esc(name)}</h2>{back}</div>{job}'
+                + self.badges_html(g, uid)
                 + self.filter_form(g, "stats", "" if me else extra, action) + f'<div class="stats">{st}</div>{chart}'
                 f'<div class="grid"><div class="card"><h2>С кем был в войсе</h2><div class="tbl"><table>{trs}</table>'
                 f'</div></div><div class="card"><h2>Где</h2><div class="tbl"><table><tr><th>Канал</th><th>Войс</th>'
@@ -2013,6 +2046,26 @@ class Web(commands.Cog, PublicPages, VoicePages):
                 f'<th>Ошибка</th><th>Раз</th><th>Когда (МСК)</th></tr>{er}</table></div>'
                 + self.tickets_block(sess) + '<a class="btn ghost" href="/">↩️ Назад</a>')
         return self.html(page("Бот", body, sess, self.bot_name(), self.invite()))
+
+    # ---------- /помощник кабинет ----------
+    @app_commands.command(name="кабинет", description="Твой личный кабинет на сайте: статистика, с кем сидел, выговоры")
+    @app_commands.guild_only()
+    async def cabinet_cmd(self, inter: discord.Interaction):
+        g = inter.guild
+        if not g or not self.bot.is_family(g):
+            return await inter.response.send_message("Кабинет есть только на сервере семьи.", ephemeral=True)
+        if not self.started:
+            return await inter.response.send_message("🌐 Сайт сейчас не запущен — попробуй позже.", ephemeral=True)
+        lead = self.can_manage(g, inter.user.id)
+        v = discord.ui.View()
+        v.add_item(discord.ui.Button(label="Мой кабинет", emoji="👤",
+                                     url=magic_link(self.base_url(), inter.user, f"/me/{g.id}")))
+        if lead:
+            v.add_item(discord.ui.Button(label="Панель семьи", emoji="🎛",
+                                         url=magic_link(self.base_url(), inter.user, f"/g/{g.id}")))
+        await inter.response.send_message(
+            "🎩 Личная ссылка — работает 10 минут и один раз, никому не пересылай. Дальше сайт помнит тебя неделю.\n"
+            f"Сайт: {self.base_url()}", view=v, ephemeral=True)
 
     # ---------- /бот сайт ----------
     @app_commands.command(name="сайт", description="Сайт-панель бота: адрес, вход через Discord, настройка (владелец)")

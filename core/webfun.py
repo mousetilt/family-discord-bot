@@ -124,3 +124,31 @@ def greeting(bot, g, uid, name, owner=False, now=None):
         if f["buddy"]:
             chips.append(("🤝 Чаще всего с", name_of(f["buddy"][0])))
     return {"hello": f"{part_of_day(now)}, {name}", "jab": jab, "chips": chips}
+
+
+def badges(f):
+    """Значки за неделю по цифрам (для профиля): [(эмодзи, название, за что)]."""
+    if not f:
+        return []
+    out = []
+    if f["place"] == 1 and f["voice"] >= 3600:
+        out.append(("👑", "Король войса", "Больше всех в войсе за неделю"))
+    elif f["place"] and f["place"] <= 3 and f["voice"] >= 3600:
+        out.append(("🏅", "Тройка лидеров", f"#{f['place']} по войсу за неделю"))
+    if f["voice"] >= 20 * 3600:
+        out.append(("🏠", "Живёт в войсе", "20+ часов за неделю"))
+    if f["night"] >= 3 * 3600:
+        out.append(("🦉", "Сова", "3+ часа в войсе с полуночи до 6 утра"))
+    if f["msgs"] >= 300:
+        out.append(("🗣", "Болтун", "300+ сообщений за неделю"))
+    elif f["msgs"] >= 100:
+        out.append(("💬", "На связи", "100+ сообщений за неделю"))
+    if f["days"] >= 7:
+        out.append(("🔥", "Каждый день", "Был активен все 7 дней"))
+    if f["buddy"] and f["buddy"][1] >= 5 * 3600:
+        out.append(("🤝", "Неразлучные", "5+ часов в войсе с одним человеком"))
+    if not f["warns"] and f["voice"] >= 5 * 3600:
+        out.append(("😇", "Святой", "Активен и без выговоров"))
+    if f["voice"] == 0 and f["msgs"] == 0:
+        out.append(("👻", "Призрак", "Ни слова и ни минуты за неделю"))
+    return out

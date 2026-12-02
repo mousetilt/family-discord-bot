@@ -80,6 +80,14 @@ if(!reduce){document.querySelectorAll('.stat,.nums b,.chip b').forEach(function(
 document.querySelectorAll('.typed').forEach(function(el){if(reduce)return;var s=el.dataset.text||el.textContent;el.textContent='';
  el.classList.add('on');var i=0;setTimeout(function step(){el.textContent=s.slice(0,++i);if(i<s.length)setTimeout(step,18+Math.random()*30);
  else setTimeout(function(){el.classList.remove('on')},2500)},500)});
+// пасхалка: 5 кликов по шляпе или код Konami — шляпный дождь 🎩
+function rain(){if(reduce)return;for(var i=0;i<40;i++){(function(i){var h=document.createElement('div');h.textContent=['🎩','🎩','✨','👑'][i%4];
+ h.style.cssText='position:fixed;top:-40px;left:'+(Math.random()*100)+'vw;font-size:'+(18+Math.random()*26)+'px;z-index:98;pointer-events:none;transition:transform '+(2+Math.random()*2)+'s linear,opacity .5s;';
+ document.body.appendChild(h);setTimeout(function(){h.style.transform='translateY(110vh) rotate('+(Math.random()*720-360)+'deg)'},30+i*40);
+ setTimeout(function(){h.remove()},5000)})(i)}}
+var clicks=0,ct=null;document.querySelectorAll('.brand .logo,.hero .logo').forEach(function(l){l.style.cursor='pointer';
+ l.addEventListener('click',function(e){e.preventDefault();clicks++;clearTimeout(ct);ct=setTimeout(function(){clicks=0},900);if(clicks>=5){clicks=0;rain()}})});
+var K=[38,38,40,40,37,39,37,39,66,65],kp=0;document.addEventListener('keydown',function(e){kp=(e.keyCode===K[kp])?kp+1:0;if(kp===K.length){kp=0;rain()}});
 // полоска загрузки при переходах
 var bar=document.createElement('div');bar.id='loadbar';document.body.appendChild(bar);
 function go(){bar.style.opacity=1;bar.style.width='35%';setTimeout(function(){bar.style.width='75%'},350)}

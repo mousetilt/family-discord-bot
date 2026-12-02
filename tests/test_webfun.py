@@ -55,6 +55,14 @@ class Greeting(unittest.TestCase):
         self.assertIn("штраф", lines[0])
         self.assertIn("выговоров", lines[1])
 
+    def test_badges(self):
+        bot, g = make(voice_me=21 * 3600, voice_other=3600)
+        names = [b[1] for b in webfun.badges(webfun.facts(bot, g, 1))]
+        self.assertIn("Король войса", names)
+        self.assertIn("Живёт в войсе", names)
+        bot, g = make()
+        self.assertEqual([b[1] for b in webfun.badges(webfun.facts(bot, g, 1))], ["Призрак"])
+
     def test_part_of_day(self):
         self.assertEqual(webfun.part_of_day(1764565200 + 3600), "Доброе утро")  # 08:00 МСК
 

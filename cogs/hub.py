@@ -836,7 +836,15 @@ class Hub(commands.Cog):
         e = help_home(self.bot, inter.user)
         if self.emblem and e.title and self.bot.is_home(inter.guild):  # герб — бренд домашней семьи
             e.title = f"{self.emblem} {e.title}"
-        await inter.response.send_message(embed=e, view=HelpView(self.bot, inter.user), ephemeral=True)
+        view = HelpView(self.bot, inter.user)
+        web = self.bot.get_cog("Web")
+        if web and getattr(web, "started", None) and inter.guild:
+            try:
+                view.add_item(discord.ui.Button(label="Сайт: мой кабинет и настройки", emoji="🌐",
+                                                url=f"{web.base_url()}/me/{inter.guild.id}"))
+            except Exception:  # noqa: BLE001 — в окне нет места под кнопку — не страшно
+                pass
+        await inter.response.send_message(embed=e, view=view, ephemeral=True)
 
     @app_commands.command(name="помощь", description="Что умеет бот: что сказать, куда нажать")
     @app_commands.guild_only()

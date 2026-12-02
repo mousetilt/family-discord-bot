@@ -316,6 +316,11 @@ class Pages(unittest.TestCase):
             self.assertEqual((sess["k"], sess["u"]), ("s", LEAD))
             r = await c.get(path, allow_redirects=False)
             self.assertEqual(r.status, 400)  # одноразовая
+            to = w.magic_link("https://site", m, "/me/5").replace("https://site", "")
+            self.assertEqual((await c.get(to, allow_redirects=False)).headers["Location"], "/me/5")
+            evil = w.magic_link("https://site", m, "//evil.example/x").replace("https://site", "")
+            self.assertEqual((await c.get(evil, allow_redirects=False)).headers["Location"], "/")
+            self.assertEqual(w.safe_path("/\\evil"), "/")
             # токен ссылки — не сессия: в куку его не подсунуть
             tok = path.split("t=", 1)[1]
             c.session.cookie_jar.clear()
