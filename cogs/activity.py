@@ -12,7 +12,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from core import config
+from core import config, stats
 from core.botcore import fmt_hours, guarded, now, parse_dt, staff_only
 
 log = logging.getLogger("family-bot.activity")
@@ -60,6 +60,13 @@ class PaperButton(discord.ui.DynamicItem[discord.ui.Button], template=r"paper:pu
 class Activity(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
+        self.chan = {}  # (guild, user) → канал текущей сессии войса (для подробной статистики сайта)
+        if getattr(bot, "db", None) is not None:
+            try:
+                stats.ensure(bot.db)
+                stats.prune(bot.db)
+            except Exception:  # noqa: BLE001
+                log.exception("Статистика: таблицы")
         self.weekly.start()
 
     def cog_unload(self):
@@ -71,11 +78,24 @@ class Activity(commands.Cog):
         return channel is not None and (not afk or channel.id != afk.id)
 
     def flush(self, member):
-        start = self.bot.voice_sessions.pop((member.guild.id, member.id), None)
+        key = (member.guild.id, member.id)
+        start = self.bot.voice_sessions.pop(key, None)
+        ch = self.chan.pop(key, None)
         if start:
-            sec = int((now() - start).total_seconds())
+            end = now()
+            sec = int((end - start).total_seconds())
             if sec > 0:
                 self.bot.db.touch(member.guild, member.id, voice=sec)
+                if ch is None and member.voice and member.voice.channel:
+                    ch = member.voice.channel.id
+                try:
+                    stats.add_voice(self.bot.db, member.guild.id, member.id, ch, start.timestamp(), end.timestamp())
+                except Exception:  # noqa: BLE001 — статистика сайта не должна ломать учёт
+                    log.exception("Статистика: сессия войса")
+
+    def begin(self, member, channel):
+        self.bot.voice_sessions[(member.guild.id, member.id)] = now()
+        self.chan[(member.guild.id, member.id)] = channel.id
 
     def flush_all(self, guild):
         for gid, uid in list(self.bot.voice_sessions):
@@ -83,7 +103,7 @@ class Activity(commands.Cog):
             if m:
                 self.flush(m)
                 if m.voice and self.counted(guild, m.voice.channel):
-                    self.bot.voice_sessions[(gid, uid)] = now()
+                    self.begin(m, m.voice.channel)
 
     @commands.Cog.listener()
     async def on_ready(self):
@@ -91,8 +111,8 @@ class Activity(commands.Cog):
             for vc in g.voice_channels:
                 if self.counted(g, vc):
                     for m in vc.members:
-                        if not m.bot:
-                            self.bot.voice_sessions.setdefault((g.id, m.id), now())
+                        if not m.bot and (g.id, m.id) not in self.bot.voice_sessions:
+                            self.begin(m, vc)
 
     @commands.Cog.listener()
     async def on_voice_state_update(self, member, before, after):
@@ -100,13 +120,17 @@ class Activity(commands.Cog):
             return
         self.flush(member)
         if self.counted(member.guild, after.channel):
-            self.bot.voice_sessions[(member.guild.id, member.id)] = now()
+            self.begin(member, after.channel)
 
     @commands.Cog.listener()
     async def on_message(self, message):
         if message.author.bot or not message.guild:
             return
         self.bot.db.touch(message.guild, message.author.id, msgs=1)
+        try:
+            stats.add_msg(self.bot.db, message.guild.id, message.author.id, message.channel.id)
+        except Exception:  # noqa: BLE001
+            log.exception("Статистика: сообщение")
 
     @commands.Cog.listener()
     async def on_member_remove(self, member):
@@ -119,7 +143,7 @@ class Activity(commands.Cog):
         bot, db, g = self.bot, self.bot.db, member.guild
         self.flush(member)
         if member.voice and self.counted(g, member.voice.channel):
-            bot.voice_sessions[(g.id, member.id)] = now()
+            self.begin(member, member.voice.channel)
         a = db.one("SELECT * FROM activity WHERE guild_id=? AND user_id=?", g.id, member.id)
         w = db.one("SELECT COUNT(*) n FROM warns WHERE guild_id=? AND user_id=? AND active=1", g.id, member.id)["n"]
         app = db.one("SELECT * FROM applications WHERE guild_id=? AND user_id=? AND status='accepted' ORDER BY id DESC",

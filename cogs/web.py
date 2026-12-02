@@ -15,11 +15,14 @@ import base64
 import hashlib
 import hmac
 import html
+import inspect
+import io
 import json
 import logging
 import os
 import secrets as pysecrets
 import time
+import re
 import urllib.parse
 
 import aiohttp
@@ -41,7 +44,7 @@ STATE_COOKIE = "shv_st"
 DEFAULT_URL = "https://shveicar.apps.bot-hosting.cloud"  # псевдоним на bot-hosting.net (вкладка «Домены»)
 TABS = (("overview", "🏠", "Обзор"), ("check", "🩺", "Проверка"), ("modules", "🧩", "Модули"),
         ("numbers", "🔢", "Числа"), ("texts", "📜", "Тексты"), ("roles", "🎭", "Роли"), ("channels", "💬", "Каналы"),
-        ("roster", "👥", "Состав"), ("profile", "🪪", "Профиль семьи"), ("ai", "🤖", "ИИ"))
+        ("roster", "👥", "Состав"), ("stats", "📊", "Статистика"), ("journal", "🗒", "Журнал"), ("profile", "🪪", "Профиль семьи"), ("ai", "🤖", "ИИ"))
 MANAGE = 0x8 | 0x20  # administrator | manage_guild — где человек может добавить бота
 INVITE_PERMS = 8     # бот собирает сервер (роли, каналы, права) — просим администратора, человек может снять галочки
 MAGIC_MIN = 10  # ссылка входа из /семья сайт живёт столько минут и срабатывает один раз
@@ -190,6 +193,23 @@ img{max-width:100%}
 @media(max-width:560px){.top .add{display:none}}
 .srv .go{margin-left:auto;flex:none}.srv.dim{opacity:.85}
 .section{margin:26px 0 10px}
+.filters{display:flex;flex-wrap:wrap;gap:10px;align-items:flex-end}.filters>div{flex:1 1 150px}
+.filters .btn{flex:none}
+.bars{display:flex;align-items:flex-end;gap:2px;height:120px;padding-top:8px}
+.bars div{flex:1;background:linear-gradient(180deg,var(--gold2),var(--gold));border-radius:3px 3px 0 0;min-height:2px}
+.bars div.z{background:var(--panel2)}
+.barx{display:flex;justify-content:space-between;color:var(--muted);font-size:11px;margin-top:4px}
+.meter{height:8px;border-radius:6px;background:var(--panel2);overflow:hidden;margin-top:4px}
+.meter i{display:block;height:100%;background:var(--gold)}
+td a{color:var(--text)}td a:hover{color:var(--gold2)}
+.kind{white-space:nowrap}
+
+.item{padding:14px 0;border-top:1px dashed var(--line)}.card>.item:first-of-type{border-top:0}
+.row2{display:flex;gap:12px;align-items:flex-end}.row2>div:first-child{flex:1}.colw{flex:none;width:70px}
+input[type=color]{width:100%;height:42px;border-radius:10px;border:1px solid var(--line);background:var(--bg);padding:3px}
+input[type=password]{width:100%;padding:10px 12px;border-radius:10px;border:1px solid var(--line);background:var(--bg);
+color:var(--text);font:inherit;margin-top:8px}
+select[multiple]{min-height:84px}
 """
 
 
@@ -270,7 +290,11 @@ class Web(commands.Cog):
         self.started = None  # порт, если сервер поднят
         self.fail = None
         self.uguilds = {}  # uid → {"t": время, "list": [серверы, где человек админ]} — из входа через Discord
-        self.used = {}  # одноразовые ссылки входа, уже использованные: nonce → срок
+        self.used = {}
+        self.q = {}
+        if getattr(bot, "db", None) is not None:
+            from core import stats
+            stats.ensure(bot.db)  # одноразовые ссылки входа, уже использованные: nonce → срок
 
     # ---------- запуск ----------
     async def cog_load(self):
@@ -288,6 +312,7 @@ class Web(commands.Cog):
         r.add_get("/logout", self.h_logout)
         r.add_get("/magic", self.h_magic)
         r.add_get("/g/{gid}/export", self.h_export)
+        r.add_get("/g/{gid}/stats.csv", self.h_stats_csv)
         r.add_get("/health", self.h_health)
         r.add_get("/admin", self.h_admin)
         r.add_get("/g/{gid}", self.h_guild)
@@ -569,6 +594,7 @@ class Web(commands.Cog):
             flash = f'<div class="flash">✅ {esc(request.query.get("saved"))}</div>'
         elif request.query.get("err"):
             flash = f'<div class="flash err">❌ {esc(request.query.get("err"))}</div>'
+        self.q = request.query  # фильтры вкладок статистики и журнала
         content = getattr(self, f"t_{tab}")(g, sess)
         body = (f'<div class="gh">{guild_icon(g)}<div><h1>{esc(g.name)}</h1><div class="muted">Семья '
                 f'{esc(self.bot.family(g)["gen"])}</div></div></div><div class="layout"><nav class="side">{side}</nav>'
@@ -623,33 +649,91 @@ class Web(commands.Cog):
             out.append((k, config.ROLE_NAMES.get(k, k), r, bool(self.bot.db.gget(g.id, f"rolemap:{k}"))))
         return out
 
+    def extra_ids(self, g, k):
+        return [int(x) for x in str(self.bot.db.gget(g.id, f"rolex:{k}") or "").split(",") if x.strip().isdigit()]
+
+    def can_edit_role(self, g, r):
+        me = getattr(g, "me", None)
+        try:
+            return bool(r and me and not r.managed and not r.is_default() and r < me.top_role)
+        except TypeError:
+            return False
+
     def t_roles(self, g, sess):
+        from core.webmeta import ROLE_GROUPS, ROLE_INFO
         roles = [r for r in sorted(g.roles, key=lambda r: -r.position) if not r.managed and not r.is_default()]
-        rows = []
+        groups = {name: [] for name in ROLE_GROUPS}
         for k, name, cur, own in self.role_rows(g):
+            grp, about = ROLE_INFO.get(k, ("Служебные", ""))
+            extra = set(self.extra_ids(g, k))
             opts = '<option value="">— бот создаст свою при сборке —</option>' + "".join(
                 f'<option value="{r.id}"{" selected" if cur and cur.id == r.id else ""}>{esc(r.name)}</option>'
                 for r in roles)
-            tag = ('<span class="pill ok">привязана</span>' if own and cur else
+            xopts = "".join(f'<option value="{r.id}"{" selected" if r.id in extra else ""}>{esc(r.name)}</option>'
+                            for r in roles if not (cur and r.id == cur.id))
+            tag = ('<span class="pill ok">ваша роль</span>' if own and cur else
                    '<span class="pill">создана ботом</span>' if cur else '<span class="pill warn">нет</span>')
-            rows.append(f'<label class="f">{esc(name)} {tag}</label><select name="r:{k}">{opts}</select>')
-        return self.form(g, sess, "roles", '<div class="card"><h2>Роли семьи</h2><p class="muted small">Какой роли '
-                         'сервера соответствует каждая роль бота. Привязанные бот не переименовывает и права не '
-                         'трогает.</p>' + "".join(rows) + '</div>', "То же, что /семья роли")
+            edit = ""
+            if cur and self.can_edit_role(g, cur):
+                color = f"#{cur.colour.value:06x}" if getattr(cur.colour, "value", 0) else "#99aab5"
+                edit = (f'<div class="row2"><div><label class="f small">Название на сервере (можно с эмодзи)</label>'
+                        f'<input type="text" name="rn:{k}" maxlength="100" value="{esc(cur.name)}"></div>'
+                        f'<div class="colw"><label class="f small">Цвет</label><input type="color" name="rc:{k}" '
+                        f'value="{color}"></div></div>')
+            groups.setdefault(grp, []).append(
+                f'<div class="item"><div class="mod-h"><b>{esc(name)}</b>{tag}</div><div class="muted small">'
+                f'{esc(about)}</div><label class="f small">Роль на сервере</label><select name="r:{k}">{opts}</select>'
+                f'<label class="f small">Ещё роли с тем же значением <span class="muted">(Ctrl/⌘ — несколько)</span>'
+                f'</label><select name="rx:{k}" multiple size="3">{xopts}</select>{edit}</div>')
+        cards = "".join(f'<div class="card"><h2>{esc(grp)}</h2>{"".join(items)}</div>'
+                        for grp, items in groups.items() if items)
+        # все роли сервера: к чему бот их относит
+        ref = {}
+        for k, name, cur, own in self.role_rows(g):
+            for rid in ([cur.id] if cur else []) + self.extra_ids(g, k):
+                ref.setdefault(rid, []).append(name)
+        rows = "".join(f'<tr><td>{esc(r.name)}</td><td>{len(getattr(r, "members", []) or [])}</td><td>'
+                       f'{esc(", ".join(ref.get(r.id, [])) or "—")}</td></tr>' for r in roles)
+        overview = (f'<div class="card"><h2>Все роли сервера</h2><p class="muted small">Как бот понимает каждую роль. '
+                    f'«—» — бот её не учитывает (например, игровые роли).</p><div class="tbl"><table><tr><th>Роль</th>'
+                    f'<th>Людей</th><th>Для бота это</th></tr>{rows}</table></div></div>')
+        intro = ('<div class="card"><h2>🎭 Роли</h2><p class="muted">У каждой семьи своя иерархия. Укажи, какая роль '
+                 'вашего сервера — это «Глава», «Старший состав» и т.д. Если у вас несколько ролей одного уровня '
+                 '(например, «Капитан» и «Лейтенант» — оба старший состав), добавь их в «Ещё роли». Ваши роли бот не '
+                 'переименовывает и права не меняет — только то, что ты поменяешь здесь сам.</p></div>')
+        return intro + self.form(g, sess, "roles", cards, "Права бота сразу считаются по новым ролям") + overview
 
     def t_channels(self, g, sess):
         from core import config
-        rows = []
+        from core.webmeta import CHANNEL_PURPOSE
+        texts = sorted((c for c in getattr(g, "text_channels", []) or []), key=lambda c: c.position)
+        voices = sorted((c for c in getattr(g, "voice_channels", []) or []), key=lambda c: c.position)
+        cards = []
         for cat in config.STRUCTURE:
+            items = []
             for spec in cat.get("channels", []):
-                key, name = spec[1], spec[2]
+                ctype, key, name = spec[0], spec[1], spec[2]
                 cid = self.bot.db.gget(g.id, f"ch:{key}")
                 c = g.get_channel(int(cid)) if cid and str(cid).isdigit() else None
-                shown = ("#" + esc(c.name)) if c else '<span class="muted">нет</span>'
-                rows.append(f"<tr><td>{esc(name)}</td><td>{shown}</td></tr>")
-        return (f'<div class="card"><h2>Каналы бота</h2><p class="muted small">Привязать другие каналы — мастер '
-                f'<code>/настройка</code> → «Каналы».</p><div class="tbl"><table><tr><th>Назначение</th><th>Канал</th>'
-                f'</tr>{"".join(rows)}</table></div></div>')
+                own = bool(self.bot.db.gget(g.id, f"chmap:{key}"))
+                pool = texts if ctype == "text" else voices
+                opts = '<option value="">— не привязан (создаст «Собрать сервер») —</option>' + "".join(
+                    f'<option value="{x.id}"{" selected" if c and c.id == x.id else ""}>'
+                    f'{"#" if ctype == "text" else "🔊 "}{esc(x.name)}</option>' for x in pool)
+                tag = ('<span class="pill ok">ваш канал</span>' if own and c else
+                       '<span class="pill">создан ботом</span>' if c else '<span class="pill warn">нет</span>')
+                ren = (f'<label class="f small">Название (можно с эмодзи)</label><input type="text" name="cn:{key}" '
+                       f'maxlength="100" value="{esc(c.name)}">') if c else ""
+                items.append(f'<div class="item"><div class="mod-h"><b>{esc(CHANNEL_PURPOSE.get(key, name))}</b>{tag}'
+                             f'</div><div class="muted small">у бота по умолчанию: {esc(name)}</div>'
+                             f'<label class="f small">Канал на сервере</label><select name="c:{key}">{opts}</select>'
+                             f'{ren}</div>')
+            if items:
+                cards.append(f'<div class="card"><h2>{esc(cat["name"])}</h2>{"".join(items)}</div>')
+        intro = ('<div class="card"><h2>💬 Каналы</h2><p class="muted">Здесь — зачем каждый канал нужен боту. Можно '
+                 'привязать свой канал (любой игры и с любым названием) вместо созданного ботом и переименовать '
+                 'канал прямо отсюда. Привязанные каналы бот не пересоздаёт и права в них не меняет.</p></div>')
+        return intro + self.form(g, sess, "channels", "".join(cards), "Переименование — сразу на сервере")
 
     def t_roster(self, g, sess):
         from core import config
@@ -676,6 +760,221 @@ class Web(commands.Cog):
         return (f'<div class="card"><h2>Состав: {len(people)}</h2><p class="muted small">Войс и сообщения — за эту '
                 f'неделю.</p><div class="tbl"><table><tr><th>Ник</th><th>Ранг</th><th>Войс</th><th>Сообщ.</th>'
                 f'<th>Выговоры</th><th>Был</th></tr>{body}</table></div></div>')
+
+    # ---------- статистика и журнал ----------
+    def period(self):
+        from core import stats
+        q = self.q
+        kind = q.get("p", "week")
+        return (kind,) + stats.period(kind, q.get("from"), q.get("to"))
+
+    def name_of(self, g, uid):
+        m = g.get_member(int(uid)) if uid else None
+        return m.display_name if m else (f"ушёл с сервера ({uid})" if uid else "—")
+
+    def rank_of(self, g, uid):
+        from core import config
+        m = g.get_member(int(uid))
+        if not m:
+            return "—"
+        i = self.bot.rank_index(m)
+        order = list(config.ROSTER_ORDER)
+        return "Владелец" if i < 0 else config.ROLE_NAMES.get(order[i], "—") if i < len(order) else "не в семье"
+
+    def filter_form(self, g, tab, extra=""):
+        q = self.q
+        kind = q.get("p", "week")
+        opts = "".join(f'<option value="{k}"{" selected" if k == kind else ""}>{n}</option>' for k, n in (
+            ("day", "Сегодня"), ("week", "7 дней"), ("month", "30 дней"), ("all", "Всё время"),
+            ("custom", "Свой период")))
+        return (f'<form class="card filters" method="get" action="/g/{g.id}"><input type="hidden" name="tab" '
+                f'value="{tab}"><div><label class="f small">Период</label><select name="p">{opts}</select></div>'
+                f'<div><label class="f small">С (для своего)</label><input type="date" name="from" '
+                f'value="{esc(q.get("from", ""))}"></div><div><label class="f small">По</label><input type="date" '
+                f'name="to" value="{esc(q.get("to", ""))}"></div>{extra}'
+                f'<button class="btn" type="submit">Показать</button></form>')
+
+    def stats_rows(self, g):
+        from core import stats
+        kind, frm, to, label = self.period()
+        live = stats.live_sessions(self.bot, g, frm, to)
+        tot = stats.totals(self.bot.db, g.id, frm, to, extra=live)
+        if kind == "all":  # за всё время — ещё и общий счётчик (он ведётся дольше подробной статистики)
+            for r in self.bot.db.all("SELECT user_id, voice_seconds, messages FROM activity WHERE guild_id=?", g.id):
+                d = tot.setdefault(r["user_id"], {"voice": 0, "msgs": 0, "days": 0, "last": 0})
+                d["voice"] = max(d["voice"], r["voice_seconds"] or 0)
+                d["msgs"] = max(d["msgs"], r["messages"] or 0)
+        who = self.q.get("who", "family")
+        fam = {m.id for m in self.bot.family_members(g)}
+        if who == "family":
+            for uid in fam:
+                tot.setdefault(uid, {"voice": 0, "msgs": 0, "days": 0, "last": 0})
+            tot = {u: d for u, d in tot.items() if u in fam}
+        find = (self.q.get("q") or "").strip().lower()
+        rows = []
+        for uid, d in tot.items():
+            name = self.name_of(g, uid)
+            if find and find not in name.lower():
+                continue
+            rows.append((uid, name, d))
+        sort = self.q.get("sort", "voice")
+        key = {"voice": lambda x: -x[2]["voice"], "msgs": lambda x: -x[2]["msgs"], "days": lambda x: -x[2]["days"],
+               "name": lambda x: x[1].lower()}.get(sort, lambda x: -x[2]["voice"])
+        rows.sort(key=key)
+        return rows, label
+
+    def t_stats(self, g, sess):
+        from core import stats
+        if self.q.get("u"):
+            return self.person(g, sess, int(self.q.get("u")) if str(self.q.get("u")).isdigit() else 0)
+        q = self.q
+        who = q.get("who", "family")
+        sort = q.get("sort", "voice")
+        extra = (f'<div><label class="f small">Кого</label><select name="who"><option value="family"'
+                 f'{" selected" if who == "family" else ""}>Семья</option><option value="all"'
+                 f'{" selected" if who == "all" else ""}>Все на сервере</option></select></div>'
+                 f'<div><label class="f small">Сортировка</label><select name="sort">' + "".join(
+                     f'<option value="{k}"{" selected" if k == sort else ""}>{n}</option>' for k, n in (
+                         ("voice", "Войс"), ("msgs", "Сообщения"), ("days", "Активные дни"), ("name", "Имя"))) +
+                 f'</select></div><div><label class="f small">Поиск</label><input type="text" name="q" '
+                 f'value="{esc(q.get("q", ""))}" placeholder="ник"></div>')
+        rows, label = self.stats_rows(g)
+        tv = sum(d["voice"] for _, _, d in rows)
+        tm = sum(d["msgs"] for _, _, d in rows)
+        active = sum(1 for _, _, d in rows if d["voice"] or d["msgs"])
+        top = max((d["voice"] for _, _, d in rows), default=0) or 1
+        cards = [("Войс всего", stats.hours(tv)), ("Сообщений", tm), ("Активных", f"{active} из {len(rows)}"),
+                 ("Период", label)]
+        st = "".join(f'<div class="card"><div class="muted small">{esc(k)}</div><div class="stat">{esc(v)}</div></div>'
+                     for k, v in cards)
+        trs = []
+        for uid, name, d in rows[:500]:
+            last = time.strftime("%d.%m %H:%M", time.gmtime(d["last"] + 3 * 3600)) if d.get("last") else "—"
+            pct = int(100 * d["voice"] / top)
+            trs.append(f'<tr><td><a href="/g/{g.id}?tab=stats&u={uid}&p={esc(q.get("p", "week"))}'
+                       f'&from={esc(q.get("from", ""))}&to={esc(q.get("to", ""))}">{esc(name)}</a></td>'
+                       f'<td>{esc(self.rank_of(g, uid))}</td><td>{stats.hours(d["voice"])}<div class="meter">'
+                       f'<i style="width:{pct}%"></i></div></td><td>{d["msgs"]}</td><td>{d["days"]}</td><td>{last}</td></tr>')
+        body = "".join(trs) or '<tr><td colspan="6" class="muted">За этот период данных нет</td></tr>'
+        csv_q = urllib.parse.urlencode({k: q.get(k, "") for k in ("p", "from", "to", "who", "q", "sort")})
+        note = ('<p class="muted small">Подробная статистика (сессии, «с кем», по дням) пишется с версии 2026.12.02 — '
+                'за прошлое есть только общие счётчики («Всё время»).</p>')
+        return (self.filter_form(g, "stats", extra) + f'<div class="stats">{st}</div>'
+                f'<div class="card"><div class="mod-h"><h2>Люди</h2><a class="btn ghost" href="/g/{g.id}/stats.csv?'
+                f'{csv_q}">⬇️ CSV</a></div>{note}<div class="tbl"><table><tr><th>Ник</th><th>Ранг</th><th>Войс</th>'
+                f'<th>Сообщ.</th><th>Дней</th><th>Последний войс</th></tr>{body}</table></div></div>')
+
+    def person(self, g, sess, uid):
+        from core import stats
+        kind, frm, to, label = self.period()
+        db = self.bot.db
+        live = stats.live_sessions(self.bot, g, frm, to)
+        tot = stats.totals(db, g.id, frm, to, extra=live).get(uid, {"voice": 0, "msgs": 0, "days": 0, "last": 0})
+        name = self.name_of(g, uid)
+        back = f'<a class="btn ghost" href="/g/{g.id}?tab=stats&p={esc(self.q.get("p", "week"))}">↩️ Ко всем</a>'
+        extra = f'<input type="hidden" name="u" value="{uid}">'
+        cards = [("Войс", stats.hours(tot["voice"])), ("Сообщений", tot["msgs"]), ("Активных дней", tot["days"]),
+                 ("Ранг", self.rank_of(g, uid))]
+        st = "".join(f'<div class="card"><div class="muted small">{esc(k)}</div><div class="stat">{esc(v)}</div></div>'
+                     for k, v in cards)
+        days = stats.daily(db, g.id, uid, frm, to, extra=live)
+        mx = max((v for _, v, _ in days), default=0) or 1
+        bars = "".join(f'<div class="{"" if v else "z"}" style="height:{max(2, int(100 * v / mx))}%" '
+                       f'title="{k}: {stats.hours(v)}, сообщений {n}"></div>' for k, v, n in days)
+        chart = (f'<div class="card"><h2>Войс по дням</h2><div class="bars">{bars}</div><div class="barx"><span>'
+                 f'{days[0][0] if days else ""}</span><span>{days[-1][0] if days else ""}</span></div></div>'
+                 if days else "")
+        tog = stats.together(db, g.id, uid, frm, to, extra=live)[:20]
+        tmax = tog[0][1] if tog else 1
+        trs = "".join(f'<tr><td><a href="/g/{g.id}?tab=stats&u={o}&p={esc(self.q.get("p", "week"))}">'
+                      f'{esc(self.name_of(g, o))}</a></td><td>{stats.hours(sec)}<div class="meter"><i style="width:'
+                      f'{int(100 * sec / tmax)}%"></i></div></td></tr>' for o, sec in tog) or \
+            '<tr><td colspan="2" class="muted">Ни с кем не пересекался в войсе</td></tr>'
+        chans = sorted(stats.by_channel(db, g.id, uid, frm, to, extra=live).items(),
+                       key=lambda x: -(x[1]["voice"] * 10 + x[1]["msgs"]))[:20]
+        crs = "".join(f'<tr><td>{esc(getattr(g.get_channel(int(c or 0)), "name", "удалённый канал"))}</td>'
+                      f'<td>{stats.hours(v["voice"]) if v["voice"] else "—"}</td><td>{v["msgs"] or "—"}</td></tr>'
+                      for c, v in chans) or '<tr><td colspan="3" class="muted">Нет данных</td></tr>'
+        log_rows = db.all("SELECT * FROM member_log WHERE guild_id=? AND (user_id=? OR actor_id=?) AND ts>=? AND ts<? "
+                          "ORDER BY ts DESC LIMIT 60", g.id, uid, uid, frm, to) \
+            if db.one("SELECT name FROM sqlite_master WHERE name='member_log'") else []
+        lrs = "".join(self.log_tr(g, r) for r in log_rows) or \
+            '<tr><td colspan="3" class="muted">Нет записей (журнал: модуль «Журнал действий»)</td></tr>'
+        warns = db.all("SELECT * FROM warns WHERE guild_id=? AND user_id=? ORDER BY id DESC LIMIT 20", g.id, uid)
+        wrs = "".join(f'<tr><td>{esc((w["created_at"] or "")[:10])}</td><td>{esc(w["reason"] or "")}</td><td>'
+                      f'{"активен" if w["active"] else "снят"}</td></tr>' for w in warns) or \
+            '<tr><td colspan="3" class="muted">Выговоров нет</td></tr>'
+        return (f'<div class="mod-h" style="margin-bottom:12px"><h2>👤 {esc(name)}</h2>{back}</div>'
+                + self.filter_form(g, "stats", extra) + f'<div class="stats">{st}</div>{chart}'
+                f'<div class="grid"><div class="card"><h2>С кем был в войсе</h2><div class="tbl"><table>{trs}</table>'
+                f'</div></div><div class="card"><h2>Где</h2><div class="tbl"><table><tr><th>Канал</th><th>Войс</th>'
+                f'<th>Сообщ.</th></tr>{crs}</table></div></div></div>'
+                f'<div class="card"><h2>Что делал ({esc(label)})</h2><div class="tbl"><table>{lrs}</table></div></div>'
+                f'<div class="card"><h2>Выговоры</h2><div class="tbl"><table>{wrs}</table></div></div>')
+
+    def log_text(self, g, text):
+        t = esc(text)
+        t = re.sub(r"&lt;@!?(\d+)&gt;", lambda m: "<b>" + esc(self.name_of(g, int(m.group(1)))) + "</b>", t)
+        t = re.sub(r"&lt;#(\d+)&gt;", lambda m: "#" + esc(getattr(g.get_channel(int(m.group(1))), "name", "канал")), t)
+        t = re.sub(r"&lt;t:(\d+)(:\w)?&gt;", lambda m: time.strftime("%H:%M", time.gmtime(int(m.group(1)) + 10800)), t)
+        t = re.sub(r"`([^`]*)`", r"<span class='muted'>(\1)</span>", t)
+        return t.replace("**", "")
+
+    def log_tr(self, g, r):
+        from cogs.journal import KINDS
+        when = time.strftime("%d.%m %H:%M", time.gmtime(r["ts"] + 3 * 3600))
+        return (f'<tr><td class="kind">{when}</td><td class="kind">{esc(KINDS.get(r["kind"], r["kind"]))}</td>'
+                f'<td>{self.log_text(g, r["text"] or "")}</td></tr>')
+
+    def t_journal(self, g, sess):
+        from cogs.journal import KINDS
+        db = self.bot.db
+        if not db.one("SELECT name FROM sqlite_master WHERE name='member_log'"):
+            return '<div class="card"><h2>Журнал пуст</h2></div>'
+        q = self.q
+        kind, frm, to, label = self.period()
+        k = q.get("k", "")
+        uid = int(q.get("who")) if str(q.get("who", "")).isdigit() else None
+        sql, args = "SELECT * FROM member_log WHERE guild_id=? AND ts>=? AND ts<?", [g.id, frm, to]
+        if k in KINDS:
+            sql += " AND kind=?"
+            args.append(k)
+        if uid:
+            sql += " AND (user_id=? OR actor_id=?)"
+            args += [uid, uid]
+        find = (q.get("q") or "").strip()
+        if find:
+            sql += " AND text LIKE ?"
+            args.append(f"%{find[:50]}%")
+        rows = db.all(sql + " ORDER BY ts DESC LIMIT 400", *args)
+        people = sorted({m for m in self.bot.family_members(g)}, key=lambda m: m.display_name.lower())
+        extra = ('<div><label class="f small">Что</label><select name="k"><option value="">Всё</option>' + "".join(
+            f'<option value="{x}"{" selected" if x == k else ""}>{esc(n)}</option>' for x, n in KINDS.items()) +
+            '</select></div><div><label class="f small">Кто</label><select name="who"><option value="">Все</option>'
+            + "".join(f'<option value="{m.id}"{" selected" if uid == m.id else ""}>{esc(m.display_name)}</option>'
+                      for m in people) +
+            f'</select></div><div><label class="f small">Текст</label><input type="text" name="q" '
+            f'value="{esc(find)}" placeholder="слово"></div>')
+        trs = "".join(self.log_tr(g, r) for r in rows) or '<tr><td colspan="3" class="muted">Ничего не найдено</td></tr>'
+        return (self.filter_form(g, "journal", extra) + f'<div class="card"><h2>Журнал: {len(rows)}'
+                f'{"+" if len(rows) == 400 else ""} записей ({esc(label)})</h2><p class="muted small">Кто куда '
+                'заходил, кто что менял, кого переносили и мьютили. Хранится столько дней, сколько стоит в «Числа» → '
+                f'«Журнал действий».</p><div class="tbl"><table><tr><th>Когда</th><th>Что</th><th>Событие</th></tr>'
+                f'{trs}</table></div></div>')
+
+    async def h_stats_csv(self, request):
+        import csv
+        sess = self.need(request)
+        g = self.guild_for(request, sess)
+        self.q = request.query
+        rows, label = self.stats_rows(g)
+        buf = io.StringIO()
+        wr = csv.writer(buf, delimiter=";")
+        wr.writerow(["ID", "Ник", "Ранг", "Войс (часы)", "Сообщения", "Активных дней", "Период"])
+        for uid, name, d in rows:
+            wr.writerow([uid, name, self.rank_of(g, uid), round(d["voice"] / 3600, 2), d["msgs"], d["days"], label])
+        return web.Response(body=("\ufeff" + buf.getvalue()).encode("utf-8"), content_type="text/csv", headers={
+            "Content-Disposition": "attachment; filename=stats.csv"})
 
     def t_modules(self, g, sess):
         db = self.bot.db
@@ -732,17 +1031,28 @@ class Web(commands.Cog):
         from cogs.control import mask
         from core.ai import KEYED, NAMES
         ai = self.bot.ai_for(g)
+        prim = self.bot.db.gget(g.id, "ai:primary") or ""
+        links = {"groq": "https://console.groq.com/keys", "gemini": "https://aistudio.google.com/app/apikey",
+                 "claude": "https://console.anthropic.com/settings/keys"}
+        free = {"groq": "бесплатно", "gemini": "бесплатно", "claude": "платно"}
         rows = []
         for prov in KEYED:
-            name = NAMES.get(prov, prov)
             key = self.bot.db.gget(g.id, f"ai:{prov}")
-            rows.append(f"<tr><td>{esc(name)}</td><td>{esc(mask(key)) if key else '—'}</td></tr>")
-        claude = f"{self.bot.num(g, 'claude_daily')} вызовов в день"
-        return (f'<div class="card"><h2>Сейчас: {esc(ai.name if ai.on else "ИИ выключен")}</h2><p class="muted">'
-                f'Лимит Claude: {esc(claude)} (вкладка «Числа»).</p><table><tr><th>Провайдер</th><th>Ключ семьи'
-                f'</th></tr>{"".join(rows)}</table></div><div class="card"><h2>Ключи</h2><p class="muted">Ключи — '
-                'секрет, поэтому пока вводятся только в Discord: <code>/ии ключ</code> (окно видишь только ты). '
-                'Основной ИИ — <code>/ии основной</code>.</p></div>')
+            rows.append(f'<div class="item"><div class="mod-h"><b>{esc(NAMES.get(prov, prov))}</b><span class="pill '
+                        f'{"ok" if key else ""}">{esc(mask(key)) if key else "нет ключа"}</span></div>'
+                        f'<div class="muted small">{free.get(prov, "")} · взять ключ: <a href="{links.get(prov, "#")}" '
+                        f'target="_blank" rel="noopener">{esc(links.get(prov, ""))}</a></div>'
+                        f'<input type="password" name="k:{prov}" autocomplete="off" placeholder="Новый ключ — вставь '
+                        f'сюда · пусто — не менять · «-» — удалить"></div>')
+        popts = '<option value="">По умолчанию (бесплатный)</option>' + "".join(
+            f'<option value="{p}"{" selected" if prim == p else ""}>{esc(NAMES.get(p, p))}</option>' for p in KEYED)
+        inner = (f'<div class="card"><h2>Сейчас работает: {esc(ai.name if ai.on else "ИИ выключен")}</h2>'
+                 f'<label class="f">Основной ИИ</label><select name="primary">{popts}</select>'
+                 f'<p class="muted small">Лимит Claude в день — вкладка «Числа». Кончится лимит или деньги — бот сам '
+                 f'перейдёт на бесплатный.</p></div><div class="card"><h2>🔑 Ключи семьи</h2><p class="muted small">'
+                 'Ключ проверяется перед сохранением. Хранится только у бота, на сайте показывается замаскированным.'
+                 f'</p>{"".join(rows)}</div>')
+        return self.form(g, sess, "ai", inner, "Ключи проверяются — это займёт пару секунд")
 
     # ---------- сохранение ----------
     async def h_save(self, request):
@@ -753,10 +1063,14 @@ class Web(commands.Cog):
         if not hmac.compare_digest(str(data.get("csrf", "")).encode(), csrf_of(sess).encode()):
             raise web.HTTPFound(f"/g/{g.id}?err=" + urllib.parse.quote("Форма устарела — обнови страницу"))
         fn = {"modules": self.save_modules, "numbers": self.save_numbers, "texts": self.save_texts,
-              "profile": self.save_profile, "roles": self.save_roles}.get(what)
+              "profile": self.save_profile, "roles": self.save_roles, "channels": self.save_channels,
+              "ai": self.save_ai}.get(what)
         if not fn:
             raise web.HTTPFound(f"/g/{g.id}")
-        changes, err = fn(g, data)
+        res = fn(g, data)
+        if inspect.isawaitable(res):
+            res = await res
+        changes, err = res
         tab = what
         if err:
             raise web.HTTPFound(f"/g/{g.id}?tab={tab}&err=" + urllib.parse.quote(err))
@@ -818,26 +1132,129 @@ class Web(commands.Cog):
             out.append(f"{title}: {'свой' if val else 'стандартный'}")
         return out, None
 
-    def save_roles(self, g, data):
-        db, out = self.bot.db, []
+    async def save_roles(self, g, data):
+        db, out, errs = self.bot.db, [], []
+        getall = getattr(data, "getall", None)
         for k, name, cur, own in self.role_rows(g):
-            if f"r:{k}" not in data:
+            if f"r:{k}" in data:
+                raw = str(data.get(f"r:{k}") or "").strip()
+                if not raw:
+                    if own:
+                        db.gdel(g.id, f"role:{k}")
+                        db.gdel(g.id, f"rolemap:{k}")
+                        out.append(f"{name}: привязка снята")
+                        cur = None
+                else:
+                    role = g.get_role(int(raw)) if raw.isdigit() else None
+                    if not role or role.managed or role.is_default():
+                        return out, f"{name}: такую роль привязать нельзя"
+                    if not (cur and cur.id == role.id):  # созданную ботом роль не превращаем в «вашу»
+                        db.gset(g.id, f"role:{k}", role.id)
+                        db.gset(g.id, f"rolemap:{k}", 1)
+                        out.append(f"{name} → {role.name}")
+                        cur = role
+            # ещё роли с тем же значением
+            if getall is not None:
+                vals = getall(f"rx:{k}", [])
+            else:
+                v = data.get(f"rx:{k}")
+                vals = v if isinstance(v, list) else ([v] if v else [])
+            want = []
+            for raw in vals:
+                r = g.get_role(int(raw)) if str(raw).isdigit() else None
+                if r and not r.managed and not r.is_default() and not (cur and r.id == cur.id) and r.id not in want:
+                    want.append(r.id)
+            if f"r:{k}" in data and sorted(want) != sorted(self.extra_ids(g, k)):
+                if want:
+                    db.gset(g.id, f"rolex:{k}", ",".join(map(str, want)))
+                else:
+                    db.gdel(g.id, f"rolex:{k}")
+                out.append(f"{name}: ещё ролей — {len(want)}")
+            # название и цвет — прямо на сервере
+            if cur and self.can_edit_role(g, cur):
+                new = " ".join(str(data.get(f"rn:{k}") or "").split())[:100]
+                col = str(data.get(f"rc:{k}") or "")
+                kw = {}
+                if new and new != cur.name:
+                    kw["name"] = new
+                if re.fullmatch(r"#[0-9a-fA-F]{6}", col):
+                    cv = int(col[1:], 16)
+                    if cv != getattr(cur.colour, "value", 0) and not (cv == 0x99aab5 and not cur.colour.value):
+                        kw["colour"] = discord.Colour(cv)
+                if kw:
+                    try:
+                        await cur.edit(reason="Сайт-панель", **kw)
+                        out.append(f"{name}: " + ", ".join(("название «" + kw["name"] + "»") if x == "name" else "цвет"
+                                                           for x in kw))
+                    except discord.HTTPException as e:
+                        errs.append(f"{name}: Discord не дал изменить ({e.status})")
+        return out + [f"⚠️ {x}" for x in errs], None
+
+    async def save_channels(self, g, data):
+        from core import config
+        db, out, errs = self.bot.db, [], []
+        for cat in config.STRUCTURE:
+            for spec in cat.get("channels", []):
+                ctype, key, name = spec[0], spec[1], spec[2]
+                if f"c:{key}" not in data:
+                    continue
+                cid = db.gget(g.id, f"ch:{key}")
+                cur = g.get_channel(int(cid)) if cid and str(cid).isdigit() else None
+                raw = str(data.get(f"c:{key}") or "").strip()
+                if not raw:
+                    if cur:
+                        db.gdel(g.id, f"ch:{key}")
+                        db.gdel(g.id, f"chmap:{key}")
+                        out.append(f"{name}: отвязан")
+                    continue
+                c = g.get_channel(int(raw)) if raw.isdigit() else None
+                if not c:
+                    return out, f"{name}: канал не найден"
+                is_voice = getattr(c, "type", None) in (discord.ChannelType.voice, discord.ChannelType.stage_voice)
+                if (ctype == "voice") != is_voice:
+                    return out, f"{name}: нужен {'голосовой' if ctype == 'voice' else 'текстовый'} канал"
+                if not (cur and cur.id == c.id):
+                    db.gset(g.id, f"ch:{key}", c.id)
+                    db.gset(g.id, f"chmap:{key}", 1)
+                    out.append(f"{name} → {c.name}")
+                    continue  # переименование — уже для нового канала, в следующий раз
+                new = str(data.get(f"cn:{key}") or "").strip()[:100]
+                if new and new != c.name:
+                    try:
+                        await c.edit(name=new, reason="Сайт-панель")
+                        out.append(f"{name}: переименован в «{new}»")
+                    except discord.HTTPException as e:
+                        errs.append(f"{name}: Discord не дал переименовать ({e.status}; не чаще 2 раз в 10 минут)")
+        return out + [f"⚠️ {x}" for x in errs], None
+
+    async def save_ai(self, g, data):
+        from core.ai import AI, KEYED, NAMES
+        db, out = self.bot.db, []
+        prim = str(data.get("primary") or "")
+        if prim in KEYED and prim != (db.gget(g.id, "ai:primary") or ""):
+            db.gset(g.id, "ai:primary", prim)
+            out.append(f"Основной ИИ: {NAMES.get(prim, prim)}")
+        elif prim == "" and db.gget(g.id, "ai:primary"):
+            db.gdel(g.id, "ai:primary")
+            out.append("Основной ИИ: по умолчанию")
+        for prov in KEYED:
+            val = "".join(str(data.get(f"k:{prov}") or "").split())[:300]
+            if not val:
                 continue
-            raw = str(data.get(f"r:{k}") or "").strip()
-            if not raw:
-                if own:
-                    db.gdel(g.id, f"role:{k}")
-                    db.gdel(g.id, f"rolemap:{k}")
-                    out.append(f"{name}: привязка снята")
+            if val == "-":
+                db.gdel(g.id, f"ai:{prov}")
+                out.append(f"{NAMES.get(prov, prov)}: ключ удалён")
                 continue
-            role = g.get_role(int(raw)) if raw.isdigit() else None
-            if not role or role.managed or role.is_default():
-                return out, f"{name}: такую роль привязать нельзя"
-            if cur and cur.id == role.id:
-                continue  # без изменений (созданную ботом роль не превращаем в «привязанную»)
-            db.gset(g.id, f"role:{k}", role.id)
-            db.gset(g.id, f"rolemap:{k}", 1)
-            out.append(f"{name} → {role.name}")
+            try:
+                err = await AI(db, keys={prov: val}, scope=g.id).probe(prov)
+            except Exception as e:  # noqa: BLE001
+                err = str(e)[:100]
+            if err:
+                return out, f"{NAMES.get(prov, prov)}: ключ не подошёл — {str(err)[:150]}"
+            db.gset(g.id, f"ai:{prov}", val)
+            out.append(f"{NAMES.get(prov, prov)}: ключ проверен и сохранён")
+        if out:
+            log.warning("ИИ «%s»: изменено с сайта", g.name)
         return out, None
 
     def save_profile(self, g, data):

@@ -3,7 +3,7 @@ import asyncio
 import os
 import time
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 from aiohttp.test_utils import TestClient, TestServer
 
@@ -27,7 +27,13 @@ def make_bot():
     g.roles = [role]
     g.get_role.side_effect = lambda rid: role if rid == 300 else None
     g.get_channel.return_value = None
-    g.get_member.side_effect = lambda uid: MagicMock() if uid in (OWNER, LEAD) else None
+    def member(uid):
+        if uid not in (OWNER, LEAD):
+            return None
+        m = MagicMock()
+        m.id, m.display_name, m.voice = uid, f"Человек {uid}", None
+        return m
+    g.get_member.side_effect = member
     bot.home_guilds = [g]
     bot.guilds = [g]
     bot.home_id = 5
@@ -36,6 +42,7 @@ def make_bot():
     bot.family.side_effect = lambda guild: fam.profile(bot.db, 5)
     bot.num.side_effect = lambda guild, k: fam.number(bot.db, 5, k)
     bot.family_members.return_value = []
+    bot.rank_index.return_value = 11
     bot.ai_for.return_value.on = False
     bot.user.display_name = "Швейцар"
     bot.application_id = 777
@@ -55,6 +62,64 @@ class Sign(unittest.TestCase):
         self.assertIsNone(w.unsign(v[:-1] + ("0" if v[-1] != "0" else "1")))
         self.assertIsNone(w.unsign(w.sign({"u": 1, "e": int(time.time()) - 1})))  # просрочена
         self.assertIsNone(w.unsign("мусор"))
+
+
+class Flexible(unittest.TestCase):
+    """Роли с доп. значением, каналы по назначению, ключи ИИ с сайта."""
+
+    def setUp(self):
+        self.bot, self.g = make_bot()
+        self.cog = w.Web(self.bot)
+
+    def test_extra_roles(self):
+        r2 = MagicMock()
+        r2.id, r2.name, r2.managed = 301, "Капитан", False
+        r2.is_default.return_value = False
+        main = self.g.get_role(300)
+        self.g.get_role.side_effect = lambda rid: {300: main, 301: r2}.get(rid)
+        self.g.me = None  # бот не может править роли — только привязка
+        out, err = asyncio.run(self.cog.save_roles(self.g, {"r:senior": "300", "rx:senior": ["301", "300", "999"]}))
+        self.assertIsNone(err)
+        self.assertEqual(self.bot.db.gget(5, "rolex:senior"), "301")  # основная и несуществующая — не в «ещё»
+        from core.botcore import FamilyBot
+        ids = FamilyBot.role_ids(self.bot, 5, ["senior"])
+        self.assertEqual(ids, {300, 301})
+
+    def test_channels(self):
+        import discord
+        ch = MagicMock()
+        ch.id, ch.name, ch.type = 900, "мой-чат", discord.ChannelType.text
+        vc = MagicMock()
+        vc.id, vc.name, vc.type = 901, "Войс", discord.ChannelType.voice
+        self.g.get_channel.side_effect = lambda cid: {900: ch, 901: vc}.get(cid)
+        out, err = asyncio.run(self.cog.save_channels(self.g, {"c:chat": "900"}))
+        self.assertIsNone(err)
+        self.assertEqual((self.bot.db.gget(5, "ch:chat"), self.bot.db.gget(5, "chmap:chat")), ("900", "1"))
+        out, err = asyncio.run(self.cog.save_channels(self.g, {"c:lounge": "900"}))
+        self.assertIn("голосовой", err)  # текстовый канал на место голосового — нельзя
+        ch.edit = AsyncMock()
+        asyncio.run(self.cog.save_channels(self.g, {"c:chat": "900", "cn:chat": "💬・болталка"}))
+        ch.edit.assert_awaited_once()
+        self.assertIn("💬", self.cog.t_channels(self.g, {"k": "s", "u": LEAD, "e": 9e9}) or "💬")
+
+    def test_ai_keys(self):
+        from core import ai as ai_mod
+        orig = ai_mod.AI.probe
+        try:
+            ai_mod.AI.probe = AsyncMock(return_value=None)
+            out, err = asyncio.run(self.cog.save_ai(self.g, {"primary": "gemini", "k:gemini": " AIza123 "}))
+            self.assertIsNone(err)
+            self.assertEqual(self.bot.db.gget(5, "ai:gemini"), "AIza123")
+            self.assertEqual(self.bot.db.gget(5, "ai:primary"), "gemini")
+            self.assertFalse(any("AIza" in x for x in out))  # ключ в отчёт (бот-команды) не попадает
+            ai_mod.AI.probe = AsyncMock(return_value="401")
+            out, err = asyncio.run(self.cog.save_ai(self.g, {"k:groq": "bad"}))
+            self.assertIn("не подошёл", err)
+            self.assertIsNone(self.bot.db.gget(5, "ai:groq"))
+            out, err = asyncio.run(self.cog.save_ai(self.g, {"k:gemini": "-", "primary": ""}))
+            self.assertIsNone(self.bot.db.gget(5, "ai:gemini"))
+        finally:
+            ai_mod.AI.probe = orig
 
 
 class NewNumbers(unittest.TestCase):
@@ -144,6 +209,7 @@ class Pages(unittest.TestCase):
             app.router.add_post("/g/{gid}/{what}", cog.h_save)
             app.router.add_get("/magic", cog.h_magic)
             app.router.add_get("/g/{gid}/export", cog.h_export)
+            app.router.add_get("/g/{gid}/stats.csv", cog.h_stats_csv)
             async with TestClient(TestServer(app)) as c:
                 await fn(c, bot, cog)
         asyncio.run(go())
@@ -198,6 +264,33 @@ class Pages(unittest.TestCase):
             c.session.cookie_jar.update_cookies({w.COOKIE: tok})
             r = await c.get("/")
             self.assertIn("Панель управления", await r.text())
+        self.run_app(fn)
+
+    def test_stats_and_journal(self):
+        async def fn(c, bot, cog):
+            from core import stats
+            now = int(time.time())
+            stats.add_voice(bot.db, 5, OWNER, 100, now - 7200, now - 3600)
+            stats.add_voice(bot.db, 5, LEAD, 100, now - 7000, now - 3000)
+            stats.add_msg(bot.db, 5, OWNER, 50)
+            bot.db.c.executescript("CREATE TABLE IF NOT EXISTS member_log(id INTEGER PRIMARY KEY, guild_id INTEGER, "
+                                   "user_id INTEGER, actor_id INTEGER, kind TEXT, text TEXT, ts INTEGER)")
+            bot.db.q("INSERT INTO member_log(guild_id, user_id, actor_id, kind, text, ts) VALUES(5,?,?,?,?,?)",
+                     OWNER, LEAD, "voice", "🎙 <@10> `Влад` зашёл в <#100> <script>", now - 100)
+            sess = {"k": "s", "u": LEAD, "n": "Глава", "e": int(time.time()) + 600}
+            c.session.cookie_jar.update_cookies({w.COOKIE: w.sign(sess)})
+            for url in ("/g/5?tab=stats&who=all", "/g/5?tab=stats&p=custom&from=2026-01-01&to=2026-12-31&who=all",
+                        f"/g/5?tab=stats&u={OWNER}&p=month", "/g/5?tab=journal&k=voice", f"/g/5?tab=journal&who={OWNER}&q=зашёл"):
+                r = await c.get(url)
+                self.assertEqual(r.status, 200, url)
+                t = await r.text()
+                self.assertNotIn("<script>", t.split("<body>", 1)[1].replace("<script>document", ""), url)
+            t = await (await c.get(f"/g/5?tab=stats&u={OWNER}&p=month")).text()
+            self.assertIn("С кем был в войсе", t)
+            r = await c.get("/g/5/stats.csv?p=week&who=all")
+            body = (await r.read()).decode("utf-8-sig")
+            self.assertIn("Войс (часы)", body)
+            self.assertIn(str(OWNER), body)
         self.run_app(fn)
 
     def test_servers_to_add(self):

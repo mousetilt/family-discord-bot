@@ -452,7 +452,14 @@ class FamilyBot(commands.Bot):
         return guild.get_channel(int(cid)) if cid else None
 
     def role_ids(self, guild, keys):
-        return {int(self.db.gget(guild, f"role:{k}") or 0) for k in keys} - {0}
+        """ID ролей сервера для ролей бота: основная (role:<k>) + дополнительные с тем же значением (rolex:<k>, сайт)."""
+        out = set()
+        for k in keys:
+            for raw in [self.db.gget(guild, f"role:{k}")] + str(self.db.gget(guild, f"rolex:{k}") or "").split(","):
+                raw = str(raw or "").strip()
+                if raw.isdigit():
+                    out.add(int(raw))
+        return out
 
     def has(self, member, keys):
         if not isinstance(member, discord.Member):
@@ -482,10 +489,9 @@ class FamilyBot(commands.Bot):
             return 99
         if member.id == member.guild.owner_id:
             return -1
-        ids = [self.db.gget(member.guild, f"role:{k}") for k in config.ROSTER_ORDER]
-        have = {str(r.id) for r in member.roles}
-        for i, rid in enumerate(ids):
-            if rid and rid in have:
+        have = {r.id for r in member.roles}
+        for i, k in enumerate(config.ROSTER_ORDER):
+            if self.role_ids(member.guild, [k]) & have:
                 return i
         return 99
 
