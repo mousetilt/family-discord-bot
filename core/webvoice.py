@@ -129,7 +129,7 @@ function render(){var by={};for(var uid in state){var c=state[uid][0];(by[c]=by[
    var html=rowHTML(u,fl);if(el.dataset.h!==html){el.innerHTML=html;el.dataset.h=html}
    el.classList.toggle('hl',focus===u);el.classList.toggle('pulse',recent[u]&&now-recent[u]<1500)});});
  document.getElementById('vtime').textContent=hms(t);document.getElementById('vdate').textContent=dmy(t)+' · МСК';
- document.getElementById('vcount').textContent=total;
+ document.getElementById('vcount').textContent=total;window.vcur=t;window.vS=S;window.vE=E;
  var p=(t-S)/Math.max(1,E-S);document.getElementById('vhead').style.left=(p*100)+'%';
  feedMark()}
 // ---------- лента ----------
@@ -152,6 +152,7 @@ function drawTL(){var w=cv.clientWidth,h=cv.clientHeight,dpr=window.devicePixelR
  x.fillStyle=g;x.beginPath();x.moveTo(0,h);occ.forEach(function(o,i){x.lineTo(i*bw,h-6-(h-16)*o/mo)});x.lineTo(w,h);x.fill();
  x.fillStyle='rgba(88,101,242,.9)';bins.forEach(function(c,i){if(c){var bh=Math.max(2,10*c/mb);x.fillRect(i*bw,0,Math.max(1,bw-1),bh)}})}
 function go(ts){ts=Math.max(S,Math.min(E,ts));seek(ts);render()}
+window.vgo=go;
 document.getElementById('vtl').addEventListener('click',function(ev){var r=this.getBoundingClientRect();go(S+(ev.clientX-r.left)/r.width*(E-S))});
 var drag=false;document.getElementById('vtl').addEventListener('pointerdown',function(){drag=true});
 window.addEventListener('pointerup',function(){drag=false});
@@ -285,9 +286,12 @@ class VoicePages:
             f'<div class="vp"><div class="vside" id="vside"></div><div class="vmain"><div class="card" style="padding:'
             f'8px"><div class="vfeed" id="vfeed"></div></div><p class="muted small">Пробел — пауза, ← → — к событию. '
             f'Клик по шкале или событию — перемотка. Жёлтая заливка на шкале — сколько людей в войсе, синие '
-            f'черточки — события.</p></div></div>')
-        return (f'<style>{CSS}</style>{controls}{player}<script type="application/json" id="vdata">{blob}</script>'
-                f'<script>{JS}</script>')
+            f'черточки — события.</p></div></div>'
+            f'<div class="card" style="margin-top:16px"><div class="mod-h"><h2>🧭 Кто где был</h2><span class="muted small">'
+            f'полоса — канал, штриховка — микрофон выключен, клик — перемотка</span></div><div class="gantt" id="vgantt">'
+            f'</div><div class="glegend" id="vlegend"></div></div>')
+        return (f'<style>{CSS}{GANTT_CSS}</style>{controls}{player}<script type="application/json" id="vdata">{blob}'
+                f'</script><script>{JS}</script><script>{GANTT_JS}</script>')
 
     async def h_voice_json(self, request):
         """Живой режим: новые события после since."""
@@ -304,3 +308,51 @@ class VoicePages:
         evs = [[round(r["ts"], 1), r["user_id"], r["channel_id"], r["kind"], r["flags"] or 0] for r in rows]
         return web.json_response({"now": time.time(), "events": evs,
                                   "users": self.voice_users(g, {e[1] for e in evs})})
+
+GANTT_CSS = """
+.gantt{position:relative;margin-top:10px;display:flex;flex-direction:column;gap:6px}
+.grow{display:grid;grid-template-columns:150px 1fr;gap:10px;align-items:center}
+.gname{font-size:13px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.gtrack{position:relative;height:20px;border-radius:6px;background:var(--bg);overflow:hidden;cursor:pointer}
+.gseg{position:absolute;top:2px;bottom:2px;border-radius:4px;opacity:.9;transition:opacity .15s,transform .15s;
+ animation:grow .8s cubic-bezier(.2,.7,.2,1) both;transform-origin:left}
+.gseg:hover{opacity:1;transform:scaleY(1.25);z-index:2}
+.gseg.m{background-image:repeating-linear-gradient(45deg,rgba(0,0,0,.35) 0 4px,transparent 4px 8px)!important}
+.gcur{position:absolute;top:0;bottom:0;width:2px;background:var(--gold);box-shadow:0 0 8px var(--gold);pointer-events:none;
+ left:150px;transition:left .1s linear}
+.glegend{display:flex;flex-wrap:wrap;gap:10px;margin-top:12px;font-size:12px;color:var(--muted)}
+.glegend span{display:flex;align-items:center;gap:6px}.glegend i{width:12px;height:12px;border-radius:3px;display:inline-block}
+@media(max-width:560px){.grow{grid-template-columns:90px 1fr}}
+"""
+
+GANTT_JS = r"""
+(function(){
+var D=JSON.parse(document.getElementById('vdata').textContent),S=D.start,E=D.end,box=document.getElementById('vgantt');
+if(!box)return;var chName={};D.channels.forEach(function(c){chName[c.id]=c.name});
+var PAL=['#d9b25f','#5865f2','#3ecf8e','#f0616d','#a970ff','#2bc4e8','#ff9f43','#ff6bcb','#9be15d','#f9d71c','#6c8cff','#00d2a8'],cIdx={};
+D.channels.forEach(function(c,i){cIdx[c.id]=i});
+function col(id){var i=cIdx[id];return i===undefined?'#8d97ab':PAL[i%PAL.length]}
+function hms(ts){return new Date((ts+10800)*1000).toISOString().substr(11,5)}
+var cur={},segs={};function open(u,ch,fl,ts){cur[u]={ch:ch,fl:fl,ts:ts}}
+function close(u,ts){var c=cur[u];if(!c)return;if(ts>c.ts)(segs[u]=segs[u]||[]).push({a:c.ts,b:ts,ch:c.ch,m:!!(c.fl&5)});delete cur[u]}
+for(var k in D.init)open(k,D.init[k][0],D.init[k][1],S);
+D.events.forEach(function(e){var u=String(e[1]),k=e[3],ts=e[0];
+ if(k==='join'){close(u,ts);open(u,e[2],e[4],ts)}else if(k==='leave'){close(u,ts)}
+ else if(cur[u]){var fl=e[4];if(fl!==cur[u].fl){var ch=cur[u].ch;close(u,ts);open(u,ch,fl,ts)}}});
+for(var u in cur)close(u,E);
+var users=Object.keys(segs).sort(function(a,b){var ta=segs[a].reduce(function(s,x){return s+x.b-x.a},0),tb=segs[b].reduce(function(s,x){return s+x.b-x.a},0);return tb-ta});
+if(!users.length){box.innerHTML='<div class="muted">За этот отрезок в войсе никого не было</div>';return}
+var used={},h='';users.forEach(function(u){var n=(D.users[u]||{}).n||('id '+u);
+ h+='<div class="grow"><div class="gname" title="'+n.replace(/"/g,'&quot;')+'">'+n.replace(/</g,'&lt;')+'</div><div class="gtrack" data-u="'+u+'">';
+ segs[u].forEach(function(s,i){used[s.ch]=1;var l=(s.a-S)/(E-S)*100,w=Math.max(.3,(s.b-s.a)/(E-S)*100);
+  h+='<div class="gseg'+(s.m?' m':'')+'" style="left:'+l+'%;width:'+w+'%;background:'+col(s.ch)+';animation-delay:'+(i*0.02)+'s" title="'+
+  ((chName[s.ch]||'канал')+' · '+hms(s.a)+'–'+hms(s.b)+(s.m?' · микрофон выкл':'')).replace(/"/g,'&quot;')+'" data-a="'+s.a+'"></div>'});
+ h+='</div></div>'});
+box.innerHTML=h+'<div class="gcur" id="gcur"></div>';
+document.getElementById('vlegend').innerHTML=Object.keys(used).map(function(c){return '<span><i style="background:'+col(c)+'"></i>'+(chName[c]||'канал').replace(/</g,'&lt;')+'</span>'}).join('');
+box.addEventListener('click',function(e){var tr=e.target.closest('.gtrack');if(!tr||!window.vgo)return;var r=tr.getBoundingClientRect();
+ window.vgo(S+(e.clientX-r.left)/r.width*(E-S));document.getElementById('vtime').scrollIntoView({behavior:'smooth',block:'center'})});
+var gc=document.getElementById('gcur');function loop(){var t=window.vcur||S,tr=box.querySelector('.gtrack');if(tr){var br=box.getBoundingClientRect(),r=tr.getBoundingClientRect();
+ gc.style.left=(r.left-br.left+(t-S)/(E-S)*r.width)+'px'}requestAnimationFrame(loop)}loop();
+})();
+"""
