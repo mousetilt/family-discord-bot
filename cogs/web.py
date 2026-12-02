@@ -32,6 +32,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from core import secret
+from core.webpub import PublicPages
 from core.family import (FIELDS, MODULES, NUMBER_GROUPS, NUMBERS, TEXTS, action_on, module_on, set_action,
                          set_module)
 
@@ -42,6 +43,15 @@ SESSION_DAYS = 7
 COOKIE = "shv_s"
 STATE_COOKIE = "shv_st"
 DEFAULT_URL = "https://shveicar.apps.bot-hosting.cloud"  # псевдоним на bot-hosting.net (вкладка «Домены»)
+MOD_NUMBERS = {  # числа, которые показываем прямо в карточке модуля (вкладка «Модули»)
+    "assistant": ("follow_sec", "claude_daily"),
+    "persona": ("visit_from", "visit_to", "alone_min", "greet_hours"),
+    "hr": ("probation_days", "warn_limit", "warn_days", "exam_questions", "exam_pass", "exam_time", "exam_retry",
+           "app_ping_hours", "auto_idle_days"),
+    "reports": ("digest_days",),
+    "events": ("choice_remind_hours",),
+    "journal": ("journal_days",),
+}
 TABS = (("overview", "🏠", "Обзор"), ("check", "🩺", "Проверка"), ("modules", "🧩", "Модули"),
         ("numbers", "🔢", "Числа"), ("texts", "📜", "Тексты"), ("roles", "🎭", "Роли"), ("channels", "💬", "Каналы"),
         ("roster", "👥", "Состав"), ("stats", "📊", "Статистика"), ("journal", "🗒", "Журнал"), ("profile", "🪪", "Профиль семьи"), ("ai", "🤖", "ИИ"))
@@ -210,7 +220,30 @@ input[type=color]{width:100%;height:42px;border-radius:10px;border:1px solid var
 input[type=password]{width:100%;padding:10px 12px;border-radius:10px;border:1px solid var(--line);background:var(--bg);
 color:var(--text);font:inherit;margin-top:8px}
 select[multiple]{min-height:84px}
+img.prev{display:block;max-width:100%;max-height:260px;border-radius:10px;margin:10px 0;border:1px solid var(--line)}
+input[type=file]{width:100%;padding:10px;border:1px dashed var(--line);border-radius:10px;background:var(--bg);color:var(--muted)}
+.btns{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
+.btn.sm{padding:6px 12px;font-size:13px}
+.stat.s{font-size:19px;line-height:1.3;margin-top:6px}
+input[type=date]{width:100%;padding:9px 12px;border-radius:10px;border:1px solid var(--line);background:var(--bg);
+color:var(--text);font:inherit;color-scheme:dark}
+table.nw td{white-space:nowrap}table.nw td:first-child{white-space:normal;min-width:120px}input.num{width:110px;flex:none}
+.tip{display:flex;gap:12px;align-items:center;justify-content:space-between;padding:10px 0;border-top:1px dashed var(--line)}
+.tip:first-of-type{border-top:0}
+.nav{display:flex;gap:4px;margin-left:12px}.nav a{color:var(--muted);padding:8px 10px;border-radius:8px;font-weight:600}
+.nav a:hover{color:var(--text);background:var(--panel);text-decoration:none}
+.flinks{display:flex;flex-wrap:wrap;gap:6px 16px;justify-content:center;margin-bottom:10px}.flinks a{color:var(--muted)}
+.faq summary{cursor:pointer;font-weight:600;font-size:16px;list-style:none}.faq summary::-webkit-details-marker{display:none}
+.faq summary:before{content:"＋ ";color:var(--gold)}.faq[open] summary:before{content:"－ "}
+.faq p{margin:10px 0 0}
+ul{padding-left:20px}li{margin:4px 0}
+@media(max-width:860px){.top{flex-wrap:wrap}.nav{order:5;width:100%;margin:0;overflow-x:auto;scrollbar-width:none}
+ .nav::-webkit-scrollbar{display:none}.nav a{white-space:nowrap;padding:6px 10px}}
 """
+
+
+NAV = ('<nav class="nav"><a href="/commands">Команды</a><a href="/faq">Вопросы</a><a href="/changelog">Что нового</a>'
+       '<a href="/support">Поддержка</a></nav>')
 
 
 def invite_url(app_id, gid=None):
@@ -234,8 +267,10 @@ def page(title, body, user=None, bot_name="Швейцар", invite=None):
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&display=swap" rel="stylesheet">
 <style>{CSS}</style></head><body>
-<div class="top"><a class="brand" href="/"><div class="logo">🎩</div>{esc(bot_name)}</a><div class="sp"></div>{me}</div>
-<div class="wrap">{body}<div class="foot">Тестовая версия панели · все команды в Discord работают как раньше</div></div>
+<div class="top"><a class="brand" href="/"><div class="logo">🎩</div>{esc(bot_name)}</a>{NAV}<div class="sp"></div>{me}</div>
+<div class="wrap">{body}<div class="foot"><div class="flinks"><a href="/commands">Команды</a><a href="/faq">Вопросы</a>
+<a href="/changelog">Что нового</a><a href="/status">Статус</a><a href="/support">Поддержка</a>
+<a href="/privacy">Конфиденциальность</a><a href="/terms">Условия</a></div>Все команды в Discord работают как раньше</div></div>
 <script>document.querySelectorAll('input[name^="m:"]').forEach(function(x){{x.addEventListener('change',
 function(){{x.closest('.card').classList.toggle('off',!x.checked)}})}})</script></body></html>"""
 
@@ -283,7 +318,7 @@ class SecretView(discord.ui.View):
         await inter.response.send_modal(SecretModal(self.cog))
 
 
-class Web(commands.Cog):
+class Web(commands.Cog, PublicPages):
     def __init__(self, bot):
         self.bot = bot
         self.runner = None
@@ -292,6 +327,7 @@ class Web(commands.Cog):
         self.uguilds = {}  # uid → {"t": время, "list": [серверы, где человек админ]} — из входа через Discord
         self.used = {}
         self.q = {}
+        self.ticket_ts = {}
         if getattr(bot, "db", None) is not None:
             from core import stats
             stats.ensure(bot.db)  # одноразовые ссылки входа, уже использованные: nonce → срок
@@ -304,19 +340,7 @@ class Web(commands.Cog):
         self.bot.spawn(self.start(p), name="web")
 
     async def start(self, p):
-        app = web.Application(client_max_size=256 * 1024, middlewares=[self.guard])
-        r = app.router
-        r.add_get("/", self.h_index)
-        r.add_get("/login", self.h_login)
-        r.add_get("/callback", self.h_callback)
-        r.add_get("/logout", self.h_logout)
-        r.add_get("/magic", self.h_magic)
-        r.add_get("/g/{gid}/export", self.h_export)
-        r.add_get("/g/{gid}/stats.csv", self.h_stats_csv)
-        r.add_get("/health", self.h_health)
-        r.add_get("/admin", self.h_admin)
-        r.add_get("/g/{gid}", self.h_guild)
-        r.add_post("/g/{gid}/{what}", self.h_save)
+        app = self.make_app()
         try:
             self.runner = web.AppRunner(app, access_log=None)
             await self.runner.setup()
@@ -326,6 +350,31 @@ class Web(commands.Cog):
         except Exception as e:  # noqa: BLE001 — порт занят и т.п.: бот работает и без сайта
             self.fail = str(e)[:200]
             log.warning("Сайт не поднялся на порту %s: %s", p, e)
+
+    def make_app(self):
+        app = web.Application(client_max_size=6 * 1024 * 1024, middlewares=[self.guard])
+        r = app.router
+        r.add_get("/", self.h_index)
+        r.add_get("/login", self.h_login)
+        r.add_get("/callback", self.h_callback)
+        r.add_get("/logout", self.h_logout)
+        r.add_get("/magic", self.h_magic)
+        r.add_get("/g/{gid}/export", self.h_export)
+        r.add_get("/g/{gid}/stats.csv", self.h_stats_csv)
+        for path, h in (("/commands", self.h_commands), ("/faq", self.h_faq), ("/changelog", self.h_changelog),
+                        ("/status", self.h_status), ("/support", self.h_support), ("/privacy", self.h_privacy),
+                        ("/terms", self.h_terms)):
+            r.add_get(path, h)
+        r.add_post("/support", self.h_support_post)
+        r.add_post("/admin/ticket/{tid}", self.h_ticket_answer)
+        r.add_get("/health", self.h_health)
+        r.add_get("/admin", self.h_admin)
+        r.add_get("/g/{gid}", self.h_guild)
+        r.add_get("/g/{gid}/img/{key}", self.h_img)
+        r.add_post("/g/{gid}/img/{key}", self.h_img_post)
+        r.add_post("/g/{gid}/suggest", self.h_suggest)
+        r.add_post("/g/{gid}/{what}", self.h_save)
+        return app
 
     async def cog_unload(self):
         if self.runner:
@@ -615,14 +664,69 @@ class Web(commands.Cog):
         ai = self.bot.ai_for(g)
         stats = [("Участников сервера", g.member_count or 0), ("В семье (по рангам)", fam),
                  ("Модулей включено", f"{on}/{total}"), ("ИИ", ai.name if ai.on else "выключен")]
-        st = "".join(f'<div class="card"><div class="muted small">{esc(k)}</div><div class="stat">{esc(v)}</div></div>'
+        st = "".join(f'<div class="card"><div class="muted small">{esc(k)}</div><div class="stat{' s' if len(str(v)) > 9 else ''}">{esc(v)}</div></div>'
                      for k, v in stats)
         offs = [MODULES[m][0] for m in MODULES if not module_on(db, g.id, m)]
         tail = (f'<div class="card"><h2>Выключено</h2><div class="muted">{esc(", ".join(offs))}</div></div>'
                 if offs else "")
-        return (f'<div class="stats">{st}</div>{tail}<div class="card"><h2>Как это работает</h2><p class="muted">'
+        return (f'<div class="stats">{st}</div>{self.tips(g, sess)}{tail}<div class="card"><h2>Как это работает</h2><p class="muted">'
                 'Сайт меняет те же настройки, что <code>/настройки</code> в Discord, — изменения применяются сразу, '
                 'бота перезапускать не нужно. О каждом сохранении бот пишет в канал бот-команд семьи.</p></div>')
+
+    def tips(self, g, sess):
+        """Советы бота: что стоит донастроить (и кнопка, если бот может сделать сам)."""
+        db, out = self.bot.db, []
+        ai = self.bot.ai_for(g)
+        if not ai.on:
+            out.append(("🤖 ИИ выключен — Швейцар и юрист молчат. Вставь бесплатный ключ Gemini или Groq.",
+                        f'<a class="btn sm" href="/g/{g.id}?tab=ai">Открыть «ИИ»</a>'))
+        sug = self.role_suggestions(g)
+        if sug:
+            names = ", ".join(f"{r.name} → {self.role_label(k)}" for k, r in list(sug.items())[:6])
+            out.append((f"🎭 Похоже, у вас уже есть подходящие роли: {names}. Привязать их?",
+                        f'<form method="post" action="/g/{g.id}/suggest"><input type="hidden" name="csrf" '
+                        f'value="{csrf_of(sess)}"><button class="btn sm" type="submit">✨ Привязать</button></form>'))
+        if not self.bot.family_members(g):
+            out.append(("👥 В семье по ролям — никого. Проверь вкладку «Роли»: какая роль у вас «Член семьи».",
+                        f'<a class="btn sm" href="/g/{g.id}?tab=roles">Роли</a>'))
+        if not db.gget(g.id, "text:rules"):
+            out.append(("📜 Правила семьи — стандартные. Впиши свои: бот покажет их в канале правил и юрист будет "
+                         "на них опираться.", f'<a class="btn sm" href="/g/{g.id}?tab=texts">Тексты</a>'))
+        if not self.bot.ch(g, "botcmd"):
+            out.append(("🔧 Нет канала бот-команд — туда бот пишет отчёты и что поменяли на сайте.",
+                        f'<a class="btn sm" href="/g/{g.id}?tab=channels">Каналы</a>'))
+        if not out:
+            return ""
+        rows = "".join(f'<div class="tip"><div>{esc(t)}</div><div>{b}</div></div>' for t, b in out)
+        return f'<div class="card"><h2>💡 Советы</h2>{rows}</div>'
+
+    def role_suggestions(self, g):
+        """Подсказки ролей по названиям — кроме ролей, которые бот уже и так использует (созданные им самим)."""
+        try:
+            from cogs.families import suggestions
+            sug = suggestions(self.bot, g)
+        except Exception:  # noqa: BLE001
+            return {}
+        return {k: r for k, r in sug.items() if str(self.bot.db.gget(g.id, f"role:{k}") or "") != str(r.id)}
+
+    def role_label(self, key):
+        from core import config
+        return config.ROLE_NAMES.get(key, key)
+
+    async def h_suggest(self, request):
+        sess = self.need(request)
+        g = self.guild_for(request, sess)
+        data = await request.post()
+        if not hmac.compare_digest(str(data.get("csrf", "")).encode(), csrf_of(sess).encode()):
+            raise web.HTTPFound(f"/g/{g.id}")
+        done = []
+        for k, role in self.role_suggestions(g).items():
+            self.bot.db.gset(g.id, f"role:{k}", role.id)
+            self.bot.db.gset(g.id, f"rolemap:{k}", 1)
+            done.append(f"{self.role_label(k)} → {role.name}")
+        if done:
+            self.bot.spawn(self.announce(g, sess, done), name="web-announce")
+        raise web.HTTPFound(f"/g/{g.id}?tab=roles&saved=" + urllib.parse.quote(f"Привязано ролей: {len(done)}"))
 
     def t_check(self, g, sess):
         from core import health
@@ -845,7 +949,7 @@ class Web(commands.Cog):
         top = max((d["voice"] for _, _, d in rows), default=0) or 1
         cards = [("Войс всего", stats.hours(tv)), ("Сообщений", tm), ("Активных", f"{active} из {len(rows)}"),
                  ("Период", label)]
-        st = "".join(f'<div class="card"><div class="muted small">{esc(k)}</div><div class="stat">{esc(v)}</div></div>'
+        st = "".join(f'<div class="card"><div class="muted small">{esc(k)}</div><div class="stat{' s' if len(str(v)) > 9 else ''}">{esc(v)}</div></div>'
                      for k, v in cards)
         trs = []
         for uid, name, d in rows[:500]:
@@ -861,7 +965,7 @@ class Web(commands.Cog):
                 'за прошлое есть только общие счётчики («Всё время»).</p>')
         return (self.filter_form(g, "stats", extra) + f'<div class="stats">{st}</div>'
                 f'<div class="card"><div class="mod-h"><h2>Люди</h2><a class="btn ghost" href="/g/{g.id}/stats.csv?'
-                f'{csv_q}">⬇️ CSV</a></div>{note}<div class="tbl"><table><tr><th>Ник</th><th>Ранг</th><th>Войс</th>'
+                f'{csv_q}">⬇️ CSV</a></div>{note}<div class="tbl"><table class="nw"><tr><th>Ник</th><th>Ранг</th><th>Войс</th>'
                 f'<th>Сообщ.</th><th>Дней</th><th>Последний войс</th></tr>{body}</table></div></div>')
 
     def person(self, g, sess, uid):
@@ -875,7 +979,7 @@ class Web(commands.Cog):
         extra = f'<input type="hidden" name="u" value="{uid}">'
         cards = [("Войс", stats.hours(tot["voice"])), ("Сообщений", tot["msgs"]), ("Активных дней", tot["days"]),
                  ("Ранг", self.rank_of(g, uid))]
-        st = "".join(f'<div class="card"><div class="muted small">{esc(k)}</div><div class="stat">{esc(v)}</div></div>'
+        st = "".join(f'<div class="card"><div class="muted small">{esc(k)}</div><div class="stat{' s' if len(str(v)) > 9 else ''}">{esc(v)}</div></div>'
                      for k, v in cards)
         days = stats.daily(db, g.id, uid, frm, to, extra=live)
         mx = max((v for _, v, _ in days), default=0) or 1
@@ -914,6 +1018,7 @@ class Web(commands.Cog):
 
     def log_text(self, g, text):
         t = esc(text)
+        t = re.sub(r"(&lt;@!?\d+&gt;)\s*`[^`]*`", lambda m: m.group(1), t)
         t = re.sub(r"&lt;@!?(\d+)&gt;", lambda m: "<b>" + esc(self.name_of(g, int(m.group(1)))) + "</b>", t)
         t = re.sub(r"&lt;#(\d+)&gt;", lambda m: "#" + esc(getattr(g.get_channel(int(m.group(1))), "name", "канал")), t)
         t = re.sub(r"&lt;t:(\d+)(:\w)?&gt;", lambda m: time.strftime("%H:%M", time.gmtime(int(m.group(1)) + 10800)), t)
@@ -983,10 +1088,23 @@ class Web(commands.Cog):
             on = module_on(db, g.id, m)
             rows = "".join(f'<div class="act"><div>{esc(label)}</div>{switch(f"a:{m}:{a}", action_on(db, g.id, m, a))}'
                            f'</div>' for a, label in acts.items())
-            cards.append(f'<div class="card{"" if on else " off"}"><div class="mod-h"><h2>{esc(title)}</h2>'
-                         f'{switch(f"m:{m}", on)}</div><div class="acts">{rows}</div></div>')
-        return self.form(g, sess, "modules", "".join(cards),
-                         "Верхний переключатель — модуль целиком, ниже — его действия")
+            nums = "".join(
+                f'<div class="act"><div>{esc(NUMBERS[k][0])}<div class="muted small">{NUMBERS[k][2]}–{NUMBERS[k][3]}, '
+                f'по умолчанию {NUMBERS[k][1]}</div></div><input class="num" type="number" name="n:{k}" '
+                f'min="{NUMBERS[k][2]}" max="{NUMBERS[k][3]}" value="{self.bot.num(g, k)}"></div>'
+                for k in MOD_NUMBERS.get(m, ()) if k in NUMBERS)
+            cards.append(f'<div class="card mod{"" if on else " off"}" data-q="{esc((title + " " + " ".join(acts.values())).lower())}">'
+                         f'<div class="mod-h"><h2>{esc(title)}</h2>{switch(f"m:{m}", on)}</div><div class="acts">'
+                         f'{rows}{nums}<div class="btns"><button type="button" class="btn ghost sm" '
+                         f'onclick="allm(this,1)">Все действия вкл</button><button type="button" class="btn ghost sm" '
+                         f'onclick="allm(this,0)">Все выкл</button></div></div></div>')
+        tools = ('<div class="card filters"><div><input type="text" placeholder="🔎 Найти функцию: музыка, выговор, '
+                 'форум…" oninput="modq(this.value)"></div></div><script>function modq(q){q=q.toLowerCase();'
+                 'document.querySelectorAll(".card.mod").forEach(function(c){c.style.display=c.dataset.q.indexOf(q)<0&&'
+                 'c.innerText.toLowerCase().indexOf(q)<0?"none":""})}function allm(b,v){b.closest(".card").querySelectorAll('
+                 '\'input[name^="a:"]\').forEach(function(x){x.checked=!!v})}</script>')
+        return tools + self.form(g, sess, "modules", "".join(cards),
+                                 "Верхний переключатель — модуль целиком, ниже — действия и числа")
 
     def t_numbers(self, g, sess):
         parts = []
@@ -1007,13 +1125,97 @@ class Web(commands.Cog):
                          f'{"ok" if own else ""}">{"свой" if own else "стандартный"}</span></div>'
                          f'<div class="muted small">{esc(hint)}</div><textarea name="t:{k}" maxlength="4000">'
                          f'{esc(text_default(self.bot, g, k)[:4000])}</textarea></div>')
-        return self.form(g, sess, "texts", "".join(parts), "Очисти поле — вернётся стандартный текст")
+        return self.form(g, sess, "texts", "".join(parts), "Очисти поле — вернётся стандартный текст") + \
+            self.images_block(g, sess)
+
+    def images_block(self, g, sess):
+        from core import uploads
+        cards = []
+        for key, (title, default, _) in uploads.KINDS.items():
+            own = uploads.path(self.bot.db, g.id, key)
+            state = "без картинки" if own == "none" else "своя" if own else "стандартная"
+            mode = uploads.mode(self.bot.db, g.id, key)
+            prev = ("" if own == "none" else f'<img class="prev" src="/g/{g.id}/img/{key}?v={int(time.time())}" alt="">')
+            mopts = "".join(f'<option value="{m}"{" selected" if m == mode else ""}>{n}</option>'
+                            for m, n in (("image", "Большая картинка под текстом"), ("thumb", "Значок справа")))
+            cards.append(
+                f'<div class="card"><div class="mod-h"><h2>🖼 {esc(title)}</h2><span class="pill">{state}</span></div>'
+                f'{prev}<form method="post" action="/g/{g.id}/img/{key}" enctype="multipart/form-data">'
+                f'<input type="hidden" name="csrf" value="{csrf_of(sess)}"><label class="f small">Новая картинка '
+                f'(PNG, JPG, GIF, WEBP, до 8 МБ)</label><input type="file" name="file" accept="image/*">'
+                f'<label class="f small">Как показывать</label><select name="mode">{mopts}</select>'
+                f'<div class="btns"><button class="btn" name="do" value="upload" type="submit">⬆️ Сохранить</button>'
+                f'<button class="btn ghost" name="do" value="default" type="submit">↩️ Стандартная</button>'
+                f'<button class="btn ghost" name="do" value="none" type="submit">🚫 Без картинки</button></div></form>'
+                f'</div>')
+        return ('<h2 class="section">Картинки</h2><p class="muted small">Бот сразу перевыложит сообщение в канале с '
+                'новой картинкой.</p>' + "".join(cards))
+
+    async def h_img(self, request):
+        from core import uploads
+        sess = self.need(request)
+        g = self.guild_for(request, sess)
+        key = request.match_info.get("key")
+        if key not in uploads.KINDS:
+            raise web.HTTPNotFound()
+        pic = uploads.resolve(self.bot.db, g.id, key)
+        if not pic:
+            raise web.HTTPNotFound()
+        return web.FileResponse(pic[0], headers={"Cache-Control": "no-store"})
+
+    async def h_img_post(self, request):
+        from core import uploads
+        sess = self.need(request)
+        g = self.guild_for(request, sess)
+        key = request.match_info.get("key")
+        back = f"/g/{g.id}?tab=texts"
+        if key not in uploads.KINDS:
+            raise web.HTTPFound(back)
+        data = await request.post()
+        if not hmac.compare_digest(str(data.get("csrf", "")).encode(), csrf_of(sess).encode()):
+            raise web.HTTPFound(back + "&err=" + urllib.parse.quote("Форма устарела — обнови страницу"))
+        do = str(data.get("do") or "upload")
+        mode = str(data.get("mode") or "")
+        title = uploads.KINDS[key][0]
+        changes = []
+        if mode in ("image", "thumb") and mode != uploads.mode(self.bot.db, g.id, key):
+            self.bot.db.gset(g.id, f"img:{key}:mode", mode)
+            changes.append(f"{title}: {'большая' if mode == 'image' else 'значок'}")
+        if do == "default":
+            uploads.reset(self.bot.db, g.id, key)
+            changes.append(f"{title}: стандартная")
+        elif do == "none":
+            uploads.reset(self.bot.db, g.id, key, none=True)
+            changes.append(f"{title}: без картинки")
+        else:
+            f = data.get("file")
+            raw = f.file.read(uploads.MAX_BYTES + 1) if getattr(f, "file", None) else b""
+            if raw:
+                err = uploads.save(self.bot.db, g.id, key, raw)
+                if err:
+                    raise web.HTTPFound(back + "&err=" + urllib.parse.quote(f"{title}: {err}"))
+                changes.append(f"{title}: новая")
+        if changes:
+            ss = self.bot.get_cog("ServerSetup")
+            if ss:
+                self.bot.spawn(ss.repost_text(g, key), name="web-img")
+            self.bot.spawn(self.announce(g, sess, changes), name="web-announce")
+        raise web.HTTPFound(back + "&saved=" + urllib.parse.quote(", ".join(changes) or "Ничего не поменялось"))
 
     def t_profile(self, g, sess):
         p = self.bot.family(g)
         f = "".join(f'<label class="f">{esc(label)}</label><input type="text" name="p:{k}" maxlength="40" '
                     f'value="{esc(p[k])}">' for k, (label, _) in FIELDS.items())
-        return (self.form(g, sess, "profile", f'<div class="card"><h2>Профиль семьи</h2>{f}</div>',
+        me = getattr(g, "me", None)
+        nick = getattr(me, "nick", None) or ""
+        names = self.bot.db.gget(g.id, "bot:names") or ""
+        botc = (f'<div class="card"><h2>🎩 Бот на вашем сервере</h2><label class="f">Ник бота на сервере (пусто — '
+                f'обычное имя)</label><input type="text" name="nick" maxlength="32" value="{esc(nick)}" '
+                f'placeholder="{esc(self.bot_name())}"><label class="f">Как ещё его звать в чате (через запятую)</label>'
+                f'<input type="text" name="names" maxlength="120" value="{esc(names)}" placeholder="Барон, Кеша">'
+                '<div class="muted small">«Барон, включи музыку» — бот поймёт, как «Швейцар, …». Работает в падежах и с '
+                'одной опечаткой. Обычное имя тоже продолжает работать.</div></div>')
+        return (self.form(g, sess, "profile", f'<div class="card"><h2>Профиль семьи</h2>{f}</div>{botc}',
                           "Подставляется во все тексты бота") +
                 '<div class="card" style="margin-top:16px"><h2>📤 Настройки семьи файлом</h2><p class="muted">Модули, '
                 'числа, тексты, ставки — без ключей и паролей. Загрузить на другом сервере: <code>/семья импорт</code>.'
@@ -1085,6 +1287,11 @@ class Web(commands.Cog):
 
     def save_modules(self, g, data):
         db, out = self.bot.db, []
+        if any(str(k).startswith("n:") for k in data):
+            nums, err = self.save_numbers(g, data)
+            if err:
+                return [], err
+            out += nums
         for m, (title, acts) in MODULES.items():
             want = data.get(f"m:{m}") == "1"
             if want != module_on(db, g.id, m):
@@ -1257,7 +1464,7 @@ class Web(commands.Cog):
             log.warning("ИИ «%s»: изменено с сайта", g.name)
         return out, None
 
-    def save_profile(self, g, data):
+    async def save_profile(self, g, data):
         p, vals = self.bot.family(g), {}
         for k, (label, _) in FIELDS.items():
             v = " ".join(str(data.get(f"p:{k}", "")).split())[:40]
@@ -1269,6 +1476,24 @@ class Web(commands.Cog):
             if v != p[k]:
                 self.bot.db.gset(g.id, f"family:{k}", v)
                 out.append(f"{FIELDS[k][0]}: {v}")
+        if "names" in data:
+            from core.addressing import names_of
+            new = ", ".join(n.capitalize() for n in names_of(data.get("names")))
+            if new != (self.bot.db.gget(g.id, "bot:names") or ""):
+                if new:
+                    self.bot.db.gset(g.id, "bot:names", new)
+                else:
+                    self.bot.db.gdel(g.id, "bot:names")
+                out.append(f"Как ещё звать бота: {new or '—'}")
+        me = getattr(g, "me", None)
+        if "nick" in data and me is not None:
+            nick = " ".join(str(data.get("nick") or "").split())[:32]
+            if nick != (getattr(me, "nick", None) or ""):
+                try:
+                    await me.edit(nick=nick or None)
+                    out.append(f"Ник бота: {nick or 'обычный'}")
+                except discord.HTTPException as e:
+                    out.append(f"⚠️ Ник бота не сменился ({e.status}) — нужно право «Изменять никнейм»")
         return out, None
 
     async def announce(self, g, sess, changes):
@@ -1292,7 +1517,7 @@ class Web(commands.Cog):
         up = int(time.time() - START_TS)
         stats = [("Версия", cl[0]["v"] if cl else "?"), ("Аптайм", f"{up // 3600} ч {up % 3600 // 60} мин"),
                  ("Серверов", len(self.bot.guilds)), ("Пинг", f"{round(self.bot.latency * 1000)} мс")]
-        st = "".join(f'<div class="card"><div class="muted small">{esc(k)}</div><div class="stat">{esc(v)}</div></div>'
+        st = "".join(f'<div class="card"><div class="muted small">{esc(k)}</div><div class="stat{' s' if len(str(v)) > 9 else ''}">{esc(v)}</div></div>'
                      for k, v in stats)
         rows = []
         for g in sorted(self.bot.guilds, key=lambda x: -(x.member_count or 0)):
@@ -1310,7 +1535,7 @@ class Web(commands.Cog):
                 f'<div class="card"><h2>Серверы</h2><table><tr><th>Сервер</th><th>Тип</th><th>Людей</th><th>ИИ</th>'
                 f'</tr>{"".join(rows)}</table></div><div class="card"><h2>Последние ошибки</h2><table><tr>'
                 f'<th>Ошибка</th><th>Раз</th><th>Когда (МСК)</th></tr>{er}</table></div>'
-                '<a class="btn ghost" href="/">↩️ Назад</a>')
+                + self.tickets_block(sess) + '<a class="btn ghost" href="/">↩️ Назад</a>')
         return self.html(page("Бот", body, sess, self.bot_name(), self.invite()))
 
     # ---------- /бот сайт ----------

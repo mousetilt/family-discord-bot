@@ -13,7 +13,7 @@ PREFIXES = ("mod:", "set:", "text:", "salary:", "recruit:rate:", "alias:", "pers
             "relay:mode", "relay:rss")
 KEYS = {"family:name", "family:gen", "family:server", "family:title", "family:project", "nick:template",
         "probation:days", "tts:voice", "ai:primary", "dues:amount", "dues:period", "forum:titles", "forum:ignore",
-        "forum:interval", "forum:surname", "music:autoplay", "jobs:list"}
+        "forum:interval", "forum:surname", "music:autoplay", "jobs:list", "bot:names"}
 SECRET_WORDS = ("pass", "cookie", "token", "ai:groq", "ai:gemini", "ai:claude")
 MAX_BYTES = 512 * 1024
 

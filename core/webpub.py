@@ -1,0 +1,297 @@
+# -*- coding: utf-8 -*-
+"""Публичные страницы сайта-панели (как у больших ботов): команды с поиском, частые вопросы, «что нового», статус,
+поддержка (обращение → владельцу бота в ЛС, ответ — с сайта, приходит человеку в ЛС), конфиденциальность и условия.
+Подмешивается в ког Web (cogs/web.py): методы используют self.bot, self.html, self.session, page()."""
+import html
+import time
+
+import discord
+
+SUPPORT_GAP = 600  # одно обращение от человека — не чаще раза в 10 минут
+SUPPORT_SCHEMA = """CREATE TABLE IF NOT EXISTS web_tickets(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, user_name TEXT, guild_id INTEGER, topic TEXT,
+    text TEXT NOT NULL, ts INTEGER NOT NULL, answer TEXT, answered_by INTEGER, answered_ts INTEGER);"""
+TOPICS = {"bug": "🐞 Ошибка / не работает", "idea": "💡 Идея / пожелание", "setup": "⚙️ Помощь с настройкой",
+          "other": "💬 Другое"}
+
+FAQ = [
+    ("Бот бесплатный?",
+     "Да. ИИ работает на бесплатных ключах Groq и Google Gemini — их семья получает сама за минуту (ссылки — во "
+     "вкладке «ИИ» панели). Платный Claude — только по желанию и на ключе семьи."),
+    ("Как добавить бота на сервер?",
+     "Нажми «➕ Добавить на сервер» вверху или войди через Discord — на главной будут серверы, где ты владелец или "
+     "администратор, с кнопкой «Добавить». Discord спросит, какие права дать боту."),
+    ("Бот добавлен, но почти ничего не делает",
+     "Так и задумано: на новом сервере бот ничего не меняет сам. Владелец сервера пишет в Discord "
+     "<code>/семья подключить</code>, после одобрения — <code>/настройка</code> (мастер: роли, каналы, модули, ИИ) "
+     "или всё то же самое на этом сайте."),
+    ("Кто может управлять ботом на сайте?",
+     "Владелец сервера, Глава и заместитель (роли можно привязать свои — вкладка «Роли»). Остальные видят только "
+     "общие страницы."),
+    ("У нас свои роли и каналы, другая игра",
+     "Ничего пересоздавать не нужно. Во вкладке «Роли» укажи, какая ваша роль — Глава, старший состав и т.д. (можно "
+     "несколько ролей одного уровня), во вкладке «Каналы» — какие ваши каналы для чего. Привязанное бот не "
+     "переименовывает и права не трогает. Название игры — «Профиль семьи» → «Проект»."),
+    ("Почему Швейцар не отвечает в чате?",
+     "Проверь: 1) обращаешься по имени («Швейцар, …») или ответом на его сообщение; 2) модуль «Швейцар в чате» "
+     "включён (вкладка «Модули»); 3) у семьи есть ключ ИИ (вкладка «ИИ»); 4) у бота есть право писать в канал. "
+     "Вкладка «Проверка» покажет, что не так."),
+    ("Как работает голосовой Швейцар?",
+     "Команда <code>/швейцар</code> в Discord — бот заходит в войс и слушает, распознаёт речь через бесплатный "
+     "Whisper (нужен ключ Groq). Обращение — «Швейцар, …»."),
+    ("Можно поменять тексты, правила, вопросы анкеты?",
+     "Да — вкладка «Тексты». Сроки, лимиты и пороги — «Числа». Любую функцию можно выключить — «Модули»."),
+    ("Что бот хранит обо мне?",
+     "Только то, что нужно для работы семьи: активность (войс, сообщения), выговоры, заявки, заметки Швейцара. "
+     "Подробно — на странице «Конфиденциальность». Свои заметки можно стереть: <code>/помощник забудь_меня</code>."),
+    ("Как отключить бота от семьи?",
+     "<code>/семья отключить</code> — бот перестаёт работать на сервере, данные сохраняются (можно вернуть). Удалить "
+     "всё — напиши в поддержку."),
+    ("Команды не видны или «Приложение не отвечает»",
+     "Перезапусти Discord (Ctrl+R) — список команд обновляется. Если бот не отвечает — смотри «Статус»; бот на "
+     "бесплатном хостинге и иногда перезапускается на пару минут."),
+    ("Нашёл ошибку или есть идея",
+     "Страница «Поддержка» — обращение сразу приходит разработчику, ответ придёт тебе в ЛС от бота."),
+]
+
+
+def esc(x):
+    return html.escape(str(x if x is not None else ""), quote=True)
+
+
+class PublicPages:
+    """Методы публичных страниц для кога Web."""
+
+    def pub(self, title, body, request, status=200):
+        from cogs.web import page
+        return self.html(page(title, body, self.session(request), self.bot_name(), self.invite()), status)
+
+    # ---------- команды ----------
+    def command_list(self):
+        out = []
+        try:
+            cmds = list(self.bot.tree.get_commands())
+        except Exception:  # noqa: BLE001
+            return out
+
+        def walk(c, prefix=""):
+            subs = getattr(c, "commands", None)
+            name = f"{prefix}{c.name}"
+            if subs:
+                for sc in subs:
+                    walk(sc, name + " ")
+            elif isinstance(c, discord.app_commands.Command):
+                admin = bool(getattr(c, "default_permissions", None)) or bool(
+                    getattr(getattr(c, "parent", None), "default_permissions", None))
+                out.append((name, c.description or "", admin))
+        for c in cmds:
+            if isinstance(c, (discord.app_commands.Command, discord.app_commands.Group)):
+                walk(c)
+        return sorted(out)
+
+    async def h_commands(self, request):
+        cmds = self.command_list()
+        rows = "".join(f'<tr class="cmd"><td><code>/{esc(n)}</code></td><td>{esc(d)}</td><td>'
+                       f'{"<span class=pill>руководство</span>" if a else ""}</td></tr>' for n, d, a in cmds)
+        body = (f'<h1>📖 Команды</h1><p class="muted">Всего: {len(cmds)}. Большинство действий можно сказать словами: '
+                '«Швейцар, …» — бот сам поймёт, какую команду выполнить.</p><div class="card"><input type="text" '
+                'id="cmdq" placeholder="🔎 Поиск: выговор, казна, музыка…" oninput="filt(this.value)"><div class="tbl" '
+                f'style="margin-top:12px"><table><tr><th>Команда</th><th>Что делает</th><th></th></tr>{rows}</table>'
+                '</div></div><script>function filt(q){q=q.toLowerCase();document.querySelectorAll("tr.cmd").forEach('
+                'function(r){r.style.display=r.innerText.toLowerCase().indexOf(q)<0?"none":""})}</script>')
+        return self.pub("Команды", body, request)
+
+    # ---------- частые вопросы ----------
+    async def h_faq(self, request):
+        items = "".join(f'<details class="card faq"><summary>{esc(q)}</summary><p class="muted">{a}</p></details>'
+                        for q, a in FAQ)
+        body = (f'<h1>❓ Частые вопросы</h1>{items}<div class="card"><h2>Не нашёл ответ?</h2><p class="muted">Напиши — '
+                'ответ придёт в ЛС от бота.</p><a class="btn" href="/support">✉️ В поддержку</a></div>')
+        return self.pub("Частые вопросы", body, request)
+
+    # ---------- что нового ----------
+    async def h_changelog(self, request):
+        from cogs.maintenance import load_changelog
+        parts = []
+        for e in load_changelog()[:40]:
+            lis = "".join(f"<li>{esc(x)}</li>" for x in (e.get("added") or []))
+            fx = "".join(f"<li>{esc(x)}</li>" for x in (e.get("fixed") or []))
+            parts.append(f'<div class="card"><div class="mod-h"><h2>{esc(e.get("title", ""))}</h2><span class="pill">'
+                         f'{esc(e["v"])}</span></div>' + (f"<ul>{lis}</ul>" if lis else "") +
+                         (f'<div class="muted small">Исправлено:</div><ul class="muted">{fx}</ul>' if fx else "") +
+                         "</div>")
+        return self.pub("Что нового", "<h1>🆕 Что нового</h1>" + "".join(parts), request)
+
+    # ---------- статус ----------
+    async def h_status(self, request):
+        from cogs.maintenance import START_TS, load_changelog
+        up = int(time.time() - START_TS)
+        cl = load_changelog()
+        ready = self.bot.is_ready()
+        try:
+            ping = round(self.bot.latency * 1000)
+        except Exception:  # noqa: BLE001
+            ping = 0
+        ai = self.bot.ai_for(self.bot.get_guild(self.bot.home_id)) if self.bot.home_id else None
+        rows = [("Бот", "🟢 работает" if ready else "🟡 запускается"), ("Пинг Discord", f"{ping} мс"),
+                ("Работает без перезапуска", f"{up // 86400} д {up % 86400 // 3600} ч {up % 3600 // 60} мин"),
+                ("Серверов", len(self.bot.guilds)), ("ИИ", "🟢 есть" if ai and ai.on else "⚫ нет"),
+                ("Версия", cl[0]["v"] if cl else "?")]
+        st = "".join(f'<div class="card"><div class="muted small">{esc(k)}</div><div class="stat">{esc(v)}</div></div>'
+                     for k, v in rows)
+        return self.pub("Статус", f'<h1>📡 Статус</h1><div class="stats">{st}</div><p class="muted small">Бот на '
+                                  'бесплатном хостинге: при обновлении он перезапускается на 1–2 минуты.</p>', request)
+
+    # ---------- поддержка ----------
+    def ensure_tickets(self):
+        self.bot.db.c.executescript(SUPPORT_SCHEMA)
+
+    async def h_support(self, request):
+        from cogs.web import csrf_of
+        sess = self.session(request)
+        msg = ""
+        if request.query.get("sent"):
+            msg = '<div class="flash">✅ Отправлено! Ответ придёт тебе в ЛС от бота.</div>'
+        elif request.query.get("err"):
+            msg = f'<div class="flash err">❌ {esc(request.query.get("err"))}</div>'
+        if not sess:
+            form = ('<div class="card"><h2>Войди, чтобы написать</h2><p class="muted">Так мы знаем, кому ответить — ответ '
+                    'придёт в ЛС от бота.</p><a class="btn discord" href="/login">Войти через Discord</a></div>')
+        else:
+            mine = [g for g in self.bot.home_guilds if g.get_member(sess["u"])]
+            gopts = '<option value="">— не про конкретный сервер —</option>' + "".join(
+                f'<option value="{g.id}">{esc(g.name)}</option>' for g in mine)
+            topts = "".join(f'<option value="{k}">{esc(v)}</option>' for k, v in TOPICS.items())
+            form = (f'<form class="card" method="post" action="/support"><input type="hidden" name="csrf" '
+                    f'value="{csrf_of(sess)}"><label class="f">Тема</label><select name="topic">{topts}</select>'
+                    f'<label class="f">Сервер</label><select name="guild">{gopts}</select>'
+                    '<label class="f">Что случилось / что хочешь</label><textarea name="text" maxlength="3000" required '
+                    'placeholder="Опиши как можно подробнее: что делал, что ожидал, что получилось"></textarea>'
+                    '<div style="margin-top:14px"><button class="btn" type="submit">✉️ Отправить</button></div></form>')
+        body = (f'<h1>🛟 Поддержка</h1><p class="muted">Сначала загляни в <a href="/faq">частые вопросы</a> — там '
+                f'ответы на самое частое.</p>{msg}{form}')
+        return self.pub("Поддержка", body, request)
+
+    async def h_support_post(self, request):
+        from aiohttp import web
+
+        from cogs.web import csrf_of
+        import hmac
+        sess = self.need(request)
+        data = await request.post()
+        if not hmac.compare_digest(str(data.get("csrf", "")).encode(), csrf_of(sess).encode()):
+            raise web.HTTPFound("/support?err=" + "Форма%20устарела")
+        text = str(data.get("text") or "").strip()[:3000]
+        if len(text) < 5:
+            raise web.HTTPFound("/support?err=" + "Напиши%20подробнее")
+        last = self.ticket_ts.get(sess["u"], 0)
+        if time.time() - last < SUPPORT_GAP:
+            raise web.HTTPFound("/support?err=" + "Одно%20обращение%20в%2010%20минут")
+        self.ticket_ts[sess["u"]] = time.time()
+        topic = str(data.get("topic") or "other")
+        topic = topic if topic in TOPICS else "other"
+        gid = int(data.get("guild")) if str(data.get("guild") or "").isdigit() else None
+        self.ensure_tickets()
+        self.bot.db.q("INSERT INTO web_tickets(user_id, user_name, guild_id, topic, text, ts) VALUES(?,?,?,?,?,?)",
+                      sess["u"], sess.get("n") or "", gid, topic, text, int(time.time()))
+        tid = self.bot.db.one("SELECT MAX(id) id FROM web_tickets")["id"]
+        self.bot.spawn(self.notify_ticket(tid), name="web-ticket")
+        raise web.HTTPFound("/support?sent=1")
+
+    async def notify_ticket(self, tid):
+        r = self.bot.db.one("SELECT * FROM web_tickets WHERE id=?", tid)
+        if not r:
+            return
+        g = self.bot.get_guild(r["guild_id"]) if r["guild_id"] else None
+        text = (f"🛟 **Обращение №{tid}** с сайта — {TOPICS.get(r['topic'], r['topic'])}\nОт: <@{r['user_id']}> "
+                f"({r['user_name']})" + (f" · сервер «{g.name}»" if g else "") + f"\n\n{r['text'][:1500]}\n\n"
+                f"Ответить: {self.base_url()}/admin#t{tid}")
+        for uid in self.owner_ids():
+            try:
+                u = self.bot.get_user(uid) or await self.bot.fetch_user(uid)
+                await u.send(text, allowed_mentions=discord.AllowedMentions.none())
+            except Exception:  # noqa: BLE001
+                pass
+
+    def tickets_block(self, sess):
+        from cogs.web import csrf_of
+        self.ensure_tickets()
+        rows = self.bot.db.all("SELECT * FROM web_tickets ORDER BY answer IS NOT NULL, id DESC LIMIT 30")
+        if not rows:
+            return '<div class="card"><h2>🛟 Обращения</h2><p class="muted">Пока нет.</p></div>'
+        items = []
+        for r in rows:
+            g = self.bot.get_guild(r["guild_id"]) if r["guild_id"] else None
+            when = time.strftime("%d.%m %H:%M", time.gmtime(r["ts"] + 3 * 3600))
+            head = (f'<div class="mod-h"><b>№{r["id"]} · {esc(TOPICS.get(r["topic"], r["topic"]))}</b><span class="pill '
+                    f'{"ok" if r["answer"] else "warn"}">{"отвечено" if r["answer"] else "ждёт ответа"}</span></div>'
+                    f'<div class="muted small">{esc(r["user_name"])} ({r["user_id"]}) · {when}'
+                    f'{(" · " + esc(g.name)) if g else ""}</div><p style="white-space:pre-wrap">{esc(r["text"])}</p>')
+            if r["answer"]:
+                tail = f'<div class="muted small">Ответ:</div><p style="white-space:pre-wrap">{esc(r["answer"])}</p>'
+            else:
+                tail = (f'<form method="post" action="/admin/ticket/{r["id"]}"><input type="hidden" name="csrf" '
+                        f'value="{csrf_of(sess)}"><textarea name="answer" maxlength="1800" style="min-height:90px" '
+                        'placeholder="Ответ — придёт человеку в ЛС от бота" required></textarea><div style="margin-top:8px">'
+                        '<button class="btn" type="submit">Ответить</button></div></form>')
+            items.append(f'<div class="item" id="t{r["id"]}">{head}{tail}</div>')
+        return f'<div class="card"><h2>🛟 Обращения</h2>{"".join(items)}</div>'
+
+    async def h_ticket_answer(self, request):
+        from aiohttp import web
+
+        from cogs.web import csrf_of
+        import hmac
+        sess = self.need(request)
+        if sess["u"] not in self.owner_ids():
+            raise web.HTTPFound("/")
+        data = await request.post()
+        if not hmac.compare_digest(str(data.get("csrf", "")).encode(), csrf_of(sess).encode()):
+            raise web.HTTPFound("/admin")
+        try:
+            tid = int(request.match_info["tid"])
+        except (KeyError, ValueError):
+            raise web.HTTPFound("/admin")
+        ans = str(data.get("answer") or "").strip()[:1800]
+        self.ensure_tickets()
+        r = self.bot.db.one("SELECT * FROM web_tickets WHERE id=?", tid)
+        if not r or not ans:
+            raise web.HTTPFound("/admin")
+        self.bot.db.q("UPDATE web_tickets SET answer=?, answered_by=?, answered_ts=? WHERE id=?", ans, sess["u"],
+                      int(time.time()), tid)
+        self.bot.spawn(self.send_answer(r["user_id"], tid, r["text"], ans), name="web-ticket-answer")
+        raise web.HTTPFound(f"/admin#t{tid}")
+
+    async def send_answer(self, uid, tid, question, answer):
+        try:
+            u = self.bot.get_user(uid) or await self.bot.fetch_user(uid)
+            await u.send(f"🛟 **Ответ поддержки на обращение №{tid}**\n> {question[:300]}\n\n{answer}")
+        except Exception:  # noqa: BLE001 — закрыты ЛС: ответ виден на сайте владельцу, человеку не дошёл
+            pass
+
+    # ---------- правовое ----------
+    async def h_privacy(self, request):
+        body = ('<h1>🔒 Конфиденциальность</h1><div class="card"><p>Бот работает внутри Discord-серверов, куда его '
+                'добавили, и хранит только то, что нужно для работы семьи:</p><ul>'
+                '<li>ID и ники участников, их роли в семье, анкеты и заявки на вступление;</li>'
+                '<li>активность: время в голосовых каналах и количество сообщений (текст сообщений не хранится, кроме '
+                'суточного кэша для журнала удалений);</li>'
+                '<li>выговоры, штрафы, взносы, отметки на сборах и в распределениях;</li>'
+                '<li>заметки Швейцара о людях (их можно стереть командой <code>/помощник забудь_меня</code>);</li>'
+                '<li>настройки сервера и ключи ИИ семьи (хранятся только у бота и никому не показываются).</li></ul>'
+                '<p>При входе на сайт через Discord бот узнаёт только твой ID, имя, аватар и список серверов (чтобы '
+                'показать, где можно управлять). Пароль Discord сайт не видит. Данные не продаются и не передаются '
+                'третьим лицам, кроме сервисов ИИ (Groq, Google Gemini, по выбору семьи — Anthropic Claude), которым '
+                'уходит текст обращения к боту для ответа.</p><p>Удалить данные — <a href="/support">напиши в '
+                'поддержку</a>.</p></div>')
+        return self.pub("Конфиденциальность", body, request)
+
+    async def h_terms(self, request):
+        body = ('<h1>📄 Условия использования</h1><div class="card"><ul>'
+                '<li>Бот предоставляется бесплатно и «как есть», без гарантий бесперебойной работы.</li>'
+                '<li>Не используй бота для нарушения правил Discord, игровых проектов и законов.</li>'
+                '<li>Ответы ИИ (в том числе ИИ-юриста) — подсказка, а не официальная позиция администрации проекта.</li>'
+                '<li>Владелец бота может отключить бота на сервере, который нарушает эти условия.</li>'
+                '<li>Добавляя бота, владелец сервера соглашается с этими условиями и '
+                '<a href="/privacy">политикой конфиденциальности</a>.</li></ul></div>')
+        return self.pub("Условия", body, request)

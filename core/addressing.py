@@ -43,22 +43,46 @@ def is_name(word):
     return any(_dist(s, NAME) <= (1 if len(s) <= 7 else 2) for s in stems)
 
 
-def called(text):
-    """Обратились к боту по имени (где угодно во фразе) или «бот, …» в начале."""
+def names_of(raw):
+    """Свои имена бота у семьи (сайт → «Профиль», ключ bot:names): «Барон, Кеша» → ["барон", "кеша"]."""
+    out = []
+    for x in str(raw or "").replace(";", ",").split(","):
+        w = x.strip().lower().replace("ё", "е")
+        if len(w) >= 3 and _WORD.fullmatch(w) and w not in out:
+            out.append(w)
+    return out[:10]
+
+
+def is_extra(word, names):
+    """Слово — одно из своих имён семьи (в падеже, ласкательно или с одной опечаткой)?"""
+    w = str(word or "").lower().replace("ё", "е")
+    for n in names or ():
+        if w == n:
+            return True
+        if len(n) >= 4 and w.startswith(n) and len(w) - len(n) <= 4:
+            return True
+        if len(n) >= 5 and abs(len(w) - len(n)) <= 1 and _dist(w, n) <= 1:
+            return True
+    return False
+
+
+def called(text, names=()):
+    """Обратились к боту по имени (где угодно во фразе) или «бот, …» в начале. names — свои имена семьи."""
     text = str(text or "")
     if _START_BOT.match(text):
         return True
-    return any(is_name(w) for w in _WORD.findall(text[:400]))
+    return any(is_name(w) or is_extra(w, names) for w in _WORD.findall(text[:400]))
 
 
-def strip_call(text):
+def strip_call(text, names=()):
     """Убрать обращение в начале («Швецар, включи…» → «включи…»)."""
     text = str(text or "")
     m = _START_BOT.match(text)
     if m:
         return text[m.end():].strip()
     m = _START.match(text)
-    if m and is_name(_WORD.match(text.strip()).group(0)):
+    first = _WORD.match(text.strip())
+    if m and first and (is_name(first.group(0)) or is_extra(first.group(0), names)):
         return text[m.end():].strip()
     return text.strip()
 

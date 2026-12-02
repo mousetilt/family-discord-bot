@@ -216,7 +216,13 @@ control.py, + сообщение в бот-команды (`announce`). Нову
 и `msg_day` (сообщения по дням и каналам, `Activity.on_message`), хранится 400 дней; `totals/together/by_channel/daily`,
 `period(kind, from, to)` (МСК). Вкладки `stats` (+ `?u=` — человек, `/g/<id>/stats.csv`) и `journal` (`member_log`).
 Доп. роли — `rolex:<ключ>` (через запятую): `FamilyBot.role_ids` и `rank_index` учитывают их везде (права бота).
-Назначения каналов и ролей словами — `core/webmeta.py`. Ключи ИИ с сайта — `Web.save_ai` (через `AI.probe`). Вёрстка адаптивная (≤860px — вкладки лентой). Тесты — `tests/test_web.py`. Команды Discord НЕ убираем — сайт дополнительный.
+Назначения каналов и ролей словами — `core/webmeta.py`. Ключи ИИ с сайта — `Web.save_ai` (через `AI.probe`).
+Публичные страницы — `core/webpub.py` (`PublicPages`, подмешан в `Web`): /commands /faq (`FAQ`) /changelog /status
+/support (таблица `web_tickets`, ЛС владельцу, ответ — /admin → `send_answer` в ЛС) /privacy /terms. Сборка роутов —
+`Web.make_app()` (тесты берут её же). Картинки панелей — `core/uploads.py` (папка `uploads/` на хосте, в .gitignore;
+`img:<ключ>` / `img:<ключ>:mode`), `ServerSetup.text_panel/repost_text`. Свои имена бота — `bot:names`
+(`addressing.names_of/is_extra`, `called(text, names)`, `Assistant.names`; голос пока только «Швейцар»). Ник бота —
+вкладка «Профиль». Модули: `MOD_NUMBERS` — числа в карточке модуля. Советы — `Web.tips`, `/g/<id>/suggest`. Вёрстка адаптивная (≤860px — вкладки лентой). Тесты — `tests/test_web.py`. Команды Discord НЕ убираем — сайт дополнительный.
 Фаза 5 — `cogs/garage.py` (модуль `garage`): таблицы `vehicles` (user_id NULL — общая; status ok/repair/gone) и `vehicle_log`; ведут `GARAGE` (LEAD+senior+treasurer), смотрят все. Номера нормализуются (`norm_plate`: латинские двойники → кириллица). `/автопарк список|добавить|передать|статус|списать|история` с автодополнением машины. Канал `garage` «🚗・автопарк» (AUTO_CHANNELS) с живой панелью `CHANNEL_PANELS`. Речь `car_list` (справка), `car_add/give/status/remove` (с подтверждением).
 Фаза 4 — `cogs/automation.py` (модуль `auto`: search · missed · drafts · schedule · relay(выкл)) + сторож в `maintenance.py`:
 - Поиск: `AI.grounded()` — Gemini с инструментом `google_search` (бесплатно на ключе Gemini; модели без поиска → `_no_search`), запасной — официальное API мгновенных ответов DuckDuckGo. НЕ скрейпить сайты и НЕ обходить антибот (DDG HTML отдаёт 202-челлендж, Википедия без контактов в User-Agent — 403; контакты владельца без спроса не подставлять). Речь `web_search`, `/поиск`, кулдаун 15 с.

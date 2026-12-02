@@ -612,13 +612,20 @@ class Assistant(commands.Cog):
         return [], "в войсе сейчас пусто — некому передавать"
 
     # ---------- приём сообщений ----------
+    def names(self, guild):
+        """Свои имена бота у семьи (сайт → «Профиль семьи»): зовут «Барон, …» — тоже обращение."""
+        try:
+            return addressing.names_of(self.bot.db.gget(guild.id, "bot:names")) if guild else []
+        except Exception:  # noqa: BLE001
+            return []
+
     def claims(self, message, in_lawyer_channel=None):
         """Берёт ли помощник это сообщение. «Швейцар, …» — всегда; упоминание бота — везде, кроме канала юриста
         (там упоминание — вопрос юристу). Ответ на сообщение бота (reply) упоминанием не считается."""
         text = message.content or ""
         if not self.bot.has(message.author, EVERYONE) or not self.bot.feature(message.guild, "assistant:chat"):
             return False
-        if addressing.called(text):  # имя с опечатками и в падежах, «бот, …»
+        if addressing.called(text, self.names(message.guild)):  # имя с опечатками и в падежах, «бот, …», свои имена
             return True
         ref = message.reference
         if ref and ref.message_id in self.mine:
@@ -800,7 +807,7 @@ class Assistant(commands.Cog):
         text = message.content or ""
         if not self.claims(message) and not await self.followup(message):
             return
-        request = addressing.strip_call(text)
+        request = addressing.strip_call(text, self.names(message.guild))
         request = request.replace(self.bot.user.mention, "").replace(f"<@!{self.bot.user.id}>", "").strip()
         if not request and self.voice_attachment(message):
             # голосовое ответом на сообщение бота (или на его вопрос) — распознаём; просто так голосовые
@@ -809,7 +816,7 @@ class Assistant(commands.Cog):
                                      lambda **kw: message.reply(mention_author=False, **kw))
             if not heard:
                 return
-            request = addressing.strip_call(heard) or heard
+            request = addressing.strip_call(heard, self.names(message.guild)) or heard
         if not request and vision.has_images(message) and self.bot.ai_for(message.guild).is_claude:
             request = "Что на картинке? Разбери и предложи, что с этим сделать."
         if not request:

@@ -615,18 +615,35 @@ class ServerSetup(commands.Cog):
             except (discord.HTTPException, ValueError):
                 pass
 
+    def text_panel(self, guild, key):
+        """Панель «Правила» / «О семье»: текст семьи + её картинка (своя с сайта, стандартная или без)."""
+        from core import uploads
+        bot = self.bot
+        if key == "rules":
+            e = bot.embed(f"📜 Правила семьи {config.FAMILY}", bot.rules_text(guild)[:4000], config.COLOR, guild)
+        else:
+            e = bot.embed(f"🏛 Семья {config.FAMILY}", bot.welcome_text(guild)[:4000], config.GOLD, guild)
+        pic = uploads.resolve(bot.db, guild.id, key)
+        if not pic:
+            return {"embed": e}
+        path, name, mode = pic
+        (e.set_image if mode == "image" else e.set_thumbnail)(url=f"attachment://{name}")
+        return {"embed": e, "file": discord.File(path, filename=name)}
+
+    async def repost_text(self, guild, key):
+        """Сменили картинку на сайте — панель пересоздаём (картинку в готовом сообщении Discord не заменить)."""
+        async def make():
+            return self.text_panel(guild, key)
+        return await self.bot.panel_once(guild, key, key, True, make, version=3)
+
     async def post_panels(self, guild, repost):
         bot = self.bot
 
         async def rules():
-            e = bot.embed(f"📜 Правила семьи {config.FAMILY}", bot.rules_text(guild)[:4000], config.COLOR, guild)
-            e.set_image(url="attachment://banner.png")
-            return {"embed": e, "file": discord.File(config.ASSETS / "banner.png", filename="banner.png")}
+            return self.text_panel(guild, "rules")
 
         async def welcome():
-            e = bot.embed(f"🏛 Семья {config.FAMILY}", bot.welcome_text(guild)[:4000], config.GOLD, guild)
-            e.set_thumbnail(url="attachment://emblem.png")
-            return {"embed": e, "file": discord.File(config.ASSETS / "emblem.png", filename="emblem.png")}
+            return self.text_panel(guild, "welcome")
 
         async def selfroles():
             v = discord.ui.View(timeout=None)

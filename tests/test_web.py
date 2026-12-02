@@ -54,6 +54,10 @@ def make_bot():
     return bot, g
 
 
+def module_default(m):
+    return f"{m}" not in fam.DEFAULT_OFF
+
+
 class Sign(unittest.TestCase):
     def test_roundtrip_and_tamper(self):
         s = {"u": 1, "n": "a", "e": int(time.time()) + 60}
@@ -166,6 +170,34 @@ class Logic(unittest.TestCase):
         self.assertEqual(len(out), 3)
         self.assertEqual(self.cog.save_modules(self.g, data)[0], [])  # повтор — без изменений
 
+    def test_modules_with_numbers(self):
+        data = {f"m:{m}": "1" for m in fam.MODULES if module_default(m)}
+        data.update({f"a:{m}:{a}": "1" for m, (_, acts) in fam.MODULES.items() for a in acts
+                     if fam.action_on(self.bot.db, 5, m, a)})
+        data["n:alone_min"] = "45"
+        out, err = self.cog.save_modules(self.g, data)
+        self.assertIsNone(err)
+        self.assertEqual(fam.number(self.bot.db, 5, "alone_min"), 45)
+        self.assertEqual(len(out), 1)
+
+    def test_tips_and_suggest(self):
+        r = MagicMock()
+        r.id, r.name = 300, "Главный"
+        import cogs.families as fm
+        orig = fm.suggestions
+        try:
+            fm.suggestions = lambda bot, g: {"leader": r}
+            self.assertEqual(list(self.cog.role_suggestions(self.g)), ["leader"])
+            self.bot.db.gset(5, "role:leader", 300)  # бот её и так использует — не предлагаем
+            self.assertEqual(self.cog.role_suggestions(self.g), {})
+        finally:
+            fm.suggestions = orig
+        self.bot.ai_for.return_value.on = False
+        self.bot.ch.return_value = None
+        tips = self.cog.tips(self.g, {"k": "s", "u": LEAD, "e": 9e9})
+        self.assertIn("ИИ выключен", tips)
+        self.assertIn("Правила семьи", tips)
+
     def test_numbers_clamp(self):
         out, err = self.cog.save_numbers(self.g, {"n:warn_limit": "999", "n:exam_time": "abc"})
         self.assertIn("не число", err)
@@ -181,11 +213,28 @@ class Logic(unittest.TestCase):
 
     def test_profile(self):
         data = {f"p:{k}": "X" for k in fam.FIELDS}
-        out, err = self.cog.save_profile(self.g, data)
+        out, err = asyncio.run(self.cog.save_profile(self.g, data))
         self.assertIsNone(err)
         self.assertEqual(self.bot.db.gget(5, "family:name"), "X")
         data["p:name"] = " "
-        self.assertIn("обязательное", self.cog.save_profile(self.g, data)[1])
+        self.assertIn("обязательное", asyncio.run(self.cog.save_profile(self.g, data))[1])
+        data["p:name"] = "X"
+        data["names"] = "Барон, кеша, Барон, x"
+        self.g.me = None
+        out, err = asyncio.run(self.cog.save_profile(self.g, data))
+        self.assertEqual(self.bot.db.gget(5, "bot:names"), "Барон, Кеша")
+        from core import addressing
+        names = addressing.names_of(self.bot.db.gget(5, "bot:names"))
+        self.assertTrue(addressing.called("Барону привет", names))
+        self.assertTrue(addressing.called("кеш, включи музыку", names) or addressing.called("кеша, включи", names))
+        self.assertFalse(addressing.called("барабан стучит", names))
+        self.assertEqual(addressing.strip_call("Барон, включи музыку", names), "включи музыку")
+
+    def test_log_text(self):
+        t = self.cog.log_text(self.g, "🎙 <@10> `Человек 10` зашёл <script> `ушёл`")
+        self.assertEqual(t.count("Человек 10"), 1)
+        self.assertIn("&lt;script&gt;", t)
+        self.assertIn("(ушёл)", t)
 
     def test_secret_url(self):
         os.environ.pop("DISCORD_CLIENT_SECRET", None)
@@ -201,15 +250,7 @@ class Pages(unittest.TestCase):
         async def go():
             bot, g = make_bot()
             cog = w.Web(bot)
-            from aiohttp import web
-            app = web.Application(middlewares=[cog.guard])
-            app.router.add_get("/", cog.h_index)
-            app.router.add_get("/admin", cog.h_admin)
-            app.router.add_get("/g/{gid}", cog.h_guild)
-            app.router.add_post("/g/{gid}/{what}", cog.h_save)
-            app.router.add_get("/magic", cog.h_magic)
-            app.router.add_get("/g/{gid}/export", cog.h_export)
-            app.router.add_get("/g/{gid}/stats.csv", cog.h_stats_csv)
+            app = cog.make_app()
             async with TestClient(TestServer(app)) as c:
                 await fn(c, bot, cog)
         asyncio.run(go())
@@ -291,6 +332,79 @@ class Pages(unittest.TestCase):
             body = (await r.read()).decode("utf-8-sig")
             self.assertIn("Войс (часы)", body)
             self.assertIn(str(OWNER), body)
+        self.run_app(fn)
+
+    def test_public_pages_and_support(self):
+        async def fn(c, bot, cog):
+            bot.tree.get_commands.return_value = []
+            bot.latency = 0.05
+            bot.guilds = []
+            for url in ("/commands", "/faq", "/changelog", "/status", "/support", "/privacy", "/terms"):
+                r = await c.get(url)
+                self.assertEqual(r.status, 200, url)
+            self.assertIn("Войди, чтобы написать", await (await c.get("/support")).text())
+            sess = {"k": "s", "u": LEAD, "n": "Глава", "e": int(time.time()) + 600}
+            c.session.cookie_jar.update_cookies({w.COOKIE: w.sign(sess)})
+            bot.get_user.return_value.send = AsyncMock()
+            r = await c.post("/support", data={"csrf": w.csrf_of(sess), "topic": "bug", "text": "Не работает казна"},
+                             allow_redirects=False)
+            self.assertIn("sent=1", r.headers["Location"])
+            t = bot.db.one("SELECT * FROM web_tickets")
+            self.assertEqual((t["user_id"], t["topic"]), (LEAD, "bug"))
+            r = await c.post("/support", data={"csrf": w.csrf_of(sess), "text": "ещё раз"}, allow_redirects=False)
+            self.assertIn("err=", r.headers["Location"])  # не чаще раза в 10 минут
+            # ответ — только владелец бота
+            r = await c.post(f"/admin/ticket/{t['id']}", data={"csrf": w.csrf_of(sess), "answer": "ок"},
+                             allow_redirects=False)
+            self.assertIsNone(bot.db.one("SELECT answer FROM web_tickets")["answer"])
+            cog.owner_ids = lambda: {LEAD}
+            r = await c.post(f"/admin/ticket/{t['id']}", data={"csrf": w.csrf_of(sess), "answer": "Починили"},
+                             allow_redirects=False)
+            self.assertEqual(bot.db.one("SELECT answer FROM web_tickets")["answer"], "Починили")
+        self.run_app(fn)
+
+    def test_images(self):
+        async def fn(c, bot, cog):
+            import tempfile
+            from pathlib import Path
+            from core import uploads
+            tmp = tempfile.TemporaryDirectory()
+            old = uploads.DIR
+            uploads.DIR = Path(tmp.name)
+            try:
+                sess = {"k": "s", "u": LEAD, "n": "Глава", "e": int(time.time()) + 600}
+                c.session.cookie_jar.update_cookies({w.COOKIE: w.sign(sess)})
+                ss = MagicMock()
+                ss.repost_text = AsyncMock()
+                bot.get_cog.return_value = ss
+                r = await c.get("/g/5/img/rules")
+                self.assertEqual(r.status, 200)  # стандартная
+                from aiohttp import FormData
+                fd = FormData()
+                fd.add_field("csrf", w.csrf_of(sess))
+                fd.add_field("do", "upload")
+                fd.add_field("mode", "thumb")
+                fd.add_field("file", b"not an image", filename="x.png")
+                r = await c.post("/g/5/img/rules", data=fd, allow_redirects=False)
+                self.assertIn("err=", r.headers["Location"])
+                png = bytes([0x89]) + b"PNG" + bytes([13, 10, 26, 10]) + b"0" * 100
+                fd = FormData()
+                fd.add_field("csrf", w.csrf_of(sess))
+                fd.add_field("do", "upload")
+                fd.add_field("mode", "thumb")
+                fd.add_field("file", png, filename="x.png", content_type="image/png")
+                r = await c.post("/g/5/img/rules", data=fd, allow_redirects=False)
+                self.assertIn("saved=", r.headers["Location"])
+                self.assertEqual(bot.db.gget(5, "img:rules"), ".png")
+                self.assertEqual(uploads.mode(bot.db, 5, "rules"), "thumb")
+                self.assertEqual(await (await c.get("/g/5/img/rules")).read(), png)
+                r = await c.post("/g/5/img/rules", data={"csrf": w.csrf_of(sess), "do": "none"}, allow_redirects=False)
+                self.assertEqual(uploads.path(bot.db, 5, "rules"), "none")
+                self.assertEqual((await c.get("/g/5/img/rules")).status, 404)
+                self.assertIn("Картинки", await (await c.get("/g/5?tab=texts")).text())
+            finally:
+                uploads.DIR = old
+                tmp.cleanup()
         self.run_app(fn)
 
     def test_servers_to_add(self):
