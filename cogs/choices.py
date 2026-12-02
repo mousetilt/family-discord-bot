@@ -311,8 +311,10 @@ class Choices(commands.Cog):
             return await inter.response.send_message("🔒 Выбор уже закрыт.", ephemeral=True)
         key = f"choice:remind:{pid}"
         last = int(bot.db.gget(guild.id, key) or 0)
-        if time.time() - last < REMIND_GAP:
-            left = int((REMIND_GAP - (time.time() - last)) // 60) + 1
+        from core.family import safe_num
+        gap = safe_num(bot, guild, "choice_remind_hours") * 3600 if guild else REMIND_GAP
+        if time.time() - last < gap:
+            left = int((gap - (time.time() - last)) // 60) + 1
             return await inter.response.send_message(f"⏳ Уже напоминал недавно — следующее можно через {left} мин.",
                                                      ephemeral=True)
         _, _, missing, _ = table(bot, guild, post)

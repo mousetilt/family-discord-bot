@@ -128,12 +128,20 @@ NUMBERS = {
     "app_ping_hours": ("Пинг кадрам, если заявку не взяли за, часов (0 — выкл)", 2, 0, 72),
     "auto_idle_days": ("Автоперевод: не переводить, если не появлялся, дней (0 — не смотреть)", 5, 0, 60),
     "claude_daily": ("Claude: вызовов в день (0 — без лимита)", 300, 0, 20000),
+    "visit_from": ("Проведывать в войсе: с какого часа (МСК)", 8, 0, 23),
+    "visit_to": ("Проведывать в войсе: до какого часа (МСК)", 2, 0, 23),
+    "alone_min": ("Проведать, если человек один в войсе, минут", 20, 5, 240),
+    "greet_hours": ("Встречать одного человека в войсе не чаще, часов", 4, 1, 48),
+    "follow_sec": ("Продолжение разговора без «Швейцар», секунд", 90, 30, 600),
+    "choice_remind_hours": ("Напоминание не выбравшим (распределение) не чаще, часов", 3, 1, 48),
 }
 # в одной группе не больше 5 чисел: окно Discord вмещает максимум 5 полей (иначе оно не откроется)
 NUMBER_GROUPS = {"discipline": ("⚖️ Дисциплина и новички", ["warn_limit", "warn_days", "probation_days",
                                                             "auto_idle_days"]),
                  "periods": ("🗓 Сроки и напоминания", ["digest_days", "market_days", "journal_days",
-                                                       "app_ping_hours"]),
+                                                       "app_ping_hours", "choice_remind_hours"]),
+                 "persona": ("🎩 Швейцар: войс и разговор", ["visit_from", "visit_to", "alone_min", "greet_hours",
+                                                          "follow_sec"]),
                  "exam": ("🧠 Экзамен", ["exam_questions", "exam_pass", "exam_time", "exam_retry"]),
                  "ai": ("🤖 ИИ (платный Claude)", ["claude_daily"])}
 # Тексты семьи (/настройки → «📜 Тексты»): ключ text:<имя>. Пусто — текст по умолчанию из config (под семью).
@@ -155,6 +163,21 @@ def number(db, gid, key):
         return max(lo, min(hi, int(raw))) if raw not in (None, "") else default
     except (TypeError, ValueError):
         return default
+
+
+def safe_num(bot, guild, key):
+    """bot.num, но без падений (в тестах и до загрузки базы) — тогда значение по умолчанию."""
+    try:
+        return int(bot.num(guild, key))
+    except Exception:  # noqa: BLE001
+        return NUMBERS[key][1]
+
+
+def in_hours(hour, start, end):
+    """Час внутри окна [start, end) по кругу суток: (8, 2) — с 08:00 до 02:00; start == end — круглые сутки."""
+    if start == end:
+        return True
+    return start <= hour < end if start < end else (hour >= start or hour < end)
 
 
 def text(db, gid, key):

@@ -20,6 +20,7 @@ from discord.ext import commands, tasks
 
 from core import config
 from core.botcore import guarded, now
+from core.family import in_hours, safe_num
 
 log = logging.getLogger("family-bot.persona")
 MAX_NOTES = 15
@@ -173,7 +174,8 @@ class Persona(commands.Cog):
         t = time.monotonic()
         if member.bot or not self.bot.has(member, config.FAMILY_PLUS) or not self.bot.feature(guild, "persona:greet"):
             return
-        if t - self.last_greet.get(guild.id, -1e9) < GREET_GAP or t - self.greeted.get((guild.id, member.id), -1e9) < GREET_EVERY:
+        every = safe_num(self.bot, guild, "greet_hours") * 3600
+        if t - self.last_greet.get(guild.id, -1e9) < GREET_GAP or t - self.greeted.get((guild.id, member.id), -1e9) < every:
             return
         if random.random() > GREET_CHANCE:
             return
@@ -193,9 +195,9 @@ class Persona(commands.Cog):
     async def lonely(self):
         t = time.monotonic()
         h = msk().hour
-        awake = h >= VISIT_HOURS[0] or h < VISIT_HOURS[1]
         seen = set()
         for g in self.bot.home_guilds:
+            awake = in_hours(h, safe_num(self.bot, g, "visit_from"), safe_num(self.bot, g, "visit_to"))
             jv, music = self.bot.get_cog("Jarvis"), self.bot.get_cog("Music")
             if not jv or not music or not self.bot.feature(g, "persona:visit"):
                 continue
@@ -211,12 +213,12 @@ class Persona(commands.Cog):
                 if self.alone.get(m.id, (0, 0))[0] != ch.id:
                     self.alone[m.id] = (ch.id, t)
                     continue
-                if t - self.alone[m.id][1] < ALONE_MIN:
+                if t - self.alone[m.id][1] < safe_num(self.bot, g, "alone_min") * 60:
                     continue
                 li = jv.listeners.get(g.id)
                 if li and li.channel_id == ch.id:  # я уже сижу у него — не отмечаю как «занят в другом войсе»
                     continue
-                reason = ("ночь по Москве" if not awake else
+                reason = ("не время визитов (/настройки → Числа)" if not awake else
                           "я занят в другом войсе" if g.id in jv.listeners else
                           "играю музыку" if music.vc(g) and music.player(g).current else
                           "у него выключен звук (наушники)" if m.voice.self_deaf or m.voice.deaf else

@@ -57,6 +57,26 @@ class Sign(unittest.TestCase):
         self.assertIsNone(w.unsign("мусор"))
 
 
+class NewNumbers(unittest.TestCase):
+    def test_hours_window(self):
+        self.assertTrue(fam.in_hours(23, 8, 2))
+        self.assertTrue(fam.in_hours(1, 8, 2))
+        self.assertFalse(fam.in_hours(4, 8, 2))
+        self.assertTrue(fam.in_hours(10, 9, 18))
+        self.assertFalse(fam.in_hours(18, 9, 18))
+        self.assertTrue(fam.in_hours(3, 5, 5))  # одинаковые — круглые сутки
+
+    def test_groups_fit_modal(self):
+        for _, keys in fam.NUMBER_GROUPS.values():
+            self.assertLessEqual(len(keys), 5)  # окно Discord — максимум 5 полей
+        self.assertIn("follow_sec", fam.NUMBER_GROUPS["persona"][1])
+
+    def test_safe_num(self):
+        bot = MagicMock()
+        bot.num.side_effect = RuntimeError
+        self.assertEqual(fam.safe_num(bot, None, "alone_min"), 20)
+
+
 class Logic(unittest.TestCase):
     def setUp(self):
         self.bot, self.g = make_bot()

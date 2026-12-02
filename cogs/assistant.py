@@ -644,7 +644,8 @@ class Assistant(commands.Cog):
                 or not self.bot.has(message.author, EVERYONE) or not self.bot.feature(g, "assistant:chat"):
             return False
         t = self.talk.get((message.channel.id, message.author.id))
-        if not t or not t.get("turns") or time.monotonic() - t["t"] > addressing.FOLLOW_SEC:
+        from core.family import safe_num
+        if not t or not t.get("turns") or time.monotonic() - t["t"] > safe_num(self.bot, g, "follow_sec"):
             return False
         if message.reference or any(not u.bot for u in message.mentions) or message.mention_everyone:
             return False  # ответ другому человеку или разговор с конкретным человеком
