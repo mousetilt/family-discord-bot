@@ -247,6 +247,12 @@ class Logic(unittest.TestCase):
         self.assertFalse(addressing.called("барабан стучит", names))
         self.assertEqual(addressing.strip_call("Барон, включи музыку", names), "включи музыку")
 
+    def test_delta(self):
+        self.assertIn("▲ 20%", w.Web.delta(120, 100))
+        self.assertIn("▼ 50%", w.Web.delta(50, 100))
+        self.assertIn("новое", w.Web.delta(5, 0))
+        self.assertEqual(w.Web.delta(5, None), "")
+
     def test_log_text(self):
         t = self.cog.log_text(self.g, "🎙 <@10> `Человек 10` зашёл <script> `ушёл`")
         self.assertEqual(t.count("Человек 10"), 1)

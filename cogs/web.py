@@ -251,6 +251,7 @@ img.prev{display:block;max-width:100%;max-height:260px;border-radius:10px;margin
 input[type=file]{width:100%;padding:10px;border:1px dashed var(--line);border-radius:10px;background:var(--bg);color:var(--muted)}
 .btns{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
 .btn.sm{padding:6px 12px;font-size:13px}
+.dl{font-size:12px;color:var(--muted);margin-top:4px;font-weight:600}.dl.up{color:var(--ok)}.dl.down{color:var(--bad)}
 .badges{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}
 .badge{display:flex;align-items:center;gap:6px;padding:6px 12px 6px 8px;border-radius:999px;font-weight:600;font-size:13px;
  background:linear-gradient(135deg,rgba(217,178,95,.18),rgba(88,101,242,.14));border:1px solid rgba(217,178,95,.35);
@@ -1146,10 +1147,13 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages):
         tm = sum(d["msgs"] for _, _, d in rows)
         active = sum(1 for _, _, d in rows if d["voice"] or d["msgs"])
         top = max((d["voice"] for _, _, d in rows), default=0) or 1
-        cards = [("Войс всего", stats.hours(tv)), ("Сообщений", tm), ("Активных", f"{active} из {len(rows)}"),
-                 ("Период", label)]
-        st = "".join(f'<div class="card"><div class="muted small">{esc(k)}</div><div class="stat{' s' if len(str(v)) > 9 else ''}">{esc(v)}</div></div>'
-                     for k, v in cards)
+        prev = self.prev_period(g, rows)
+        cards = [("Войс всего", stats.hours(tv), self.delta(tv, prev.get("voice"))),
+                 ("Сообщений", tm, self.delta(tm, prev.get("msgs"))),
+                 ("Активных", f"{active} из {len(rows)}", self.delta(active, prev.get("active"))),
+                 ("Период", label, "")]
+        st = "".join(f'<div class="card"><div class="muted small">{esc(k)}</div><div class="stat{" s" if len(str(v)) > 9 else ""}">'
+                     f'{esc(v)}</div>{d}</div>' for k, v, d in cards)
         trs = []
         for uid, name, d in rows[:500]:
             last = time.strftime("%d.%m %H:%M", time.gmtime(d["last"] + 3 * 3600)) if d.get("last") else "—"
@@ -1189,6 +1193,31 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages):
         h = sum(map(ord, str(uid))) % 360
         return (f'<div class="av" style="width:{size}px;height:{size}px;background:hsl({h},55%,45%);display:grid;'
                 f'place-items:center;font-weight:700;color:#fff">{esc(name[:1].upper())}</div>')
+
+    def prev_period(self, g, rows):
+        """Те же цифры за предыдущий такой же отрезок (для ▲/▼). «Всё время» — не сравниваем."""
+        from core import stats
+        kind, frm, to, _ = self.period()
+        if kind == "all" or frm <= 0:
+            return {}
+        span = to - frm
+        tot = stats.totals(self.bot.db, g.id, frm - span, frm)
+        uids = {uid for uid, _, _ in rows}
+        sub = [d for u, d in tot.items() if u in uids]
+        return {"voice": sum(d["voice"] for d in sub), "msgs": sum(d["msgs"] for d in sub),
+                "active": sum(1 for d in sub if d["voice"] or d["msgs"])}
+
+    @staticmethod
+    def delta(now, before):
+        if before is None:
+            return ""
+        if not before:
+            return '<div class="dl up">▲ новое</div>' if now else ""
+        p = round((now - before) * 100 / before)
+        if p == 0:
+            return '<div class="dl">= как раньше</div>'
+        return (f'<div class="dl {"up" if p > 0 else "down"}">{"▲" if p > 0 else "▼"} {abs(p)}% к прошлому '
+                f'периоду</div>')
 
     def podium(self, g, rows):
         from core import stats
