@@ -38,6 +38,7 @@ from core import webstyle
 from core import webfamily
 from core.webfamily import FamilyPages
 from core.weblayout import LayoutPages
+from core.websetup import SetupPages
 from core.family import (FIELDS, MODULES, NUMBER_GROUPS, NUMBERS, TEXTS, action_on, module_on, set_action,
                          set_module)
 
@@ -60,7 +61,7 @@ MOD_NUMBERS = {  # числа, которые показываем прямо в
     "events": ("choice_remind_hours",),
     "journal": ("journal_days",),
 }
-TABS = (("overview", "🏠", "Обзор"), ("check", "🩺", "Проверка"), ("modules", "🧩", "Модули"),
+TABS = (("overview", "🏠", "Обзор"), ("setup", "🚀", "Мастер"), ("check", "🩺", "Проверка"), ("modules", "🧩", "Модули"),
         ("numbers", "🔢", "Числа"), ("texts", "📜", "Тексты"), ("roles", "🎭", "Роли"), ("channels", "💬", "Каналы"),
         ("roster", "👥", "Состав"), ("stats", "📊", "Статистика"), ("voice", "🎙", "Войс"), ("journal", "🗒", "Журнал"),
         ("post", "📢", "Сообщения"), ("more", "🧰", "Ещё"), ("profile", "🪪", "Профиль семьи"), ("ai", "🤖", "ИИ"))
@@ -404,7 +405,7 @@ class SecretView(discord.ui.View):
         await inter.response.send_modal(SecretModal(self.cog))
 
 
-class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages):
+class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, SetupPages):
     def __init__(self, bot):
         self.bot = bot
         self.runner = None
@@ -469,6 +470,12 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages):
         r.add_get("/g/{gid}/img/{key}", self.h_img)
         r.add_post("/g/{gid}/img/{key}", self.h_img_post)
         r.add_post("/g/{gid}/suggest", self.h_suggest)
+        r.add_get("/setup/{gid}", self.h_setup)
+        r.add_post("/setup/{gid}/connect", self.h_setup_connect)
+        r.add_post("/admin/fam/{gid}", self.h_admin_fam)
+        r.add_post("/g/{gid}/aiscan", self.h_aiscan)
+        r.add_post("/g/{gid}/build", self.h_build)
+        r.add_get("/g/{gid}/build.json", self.h_build_json)
         r.add_post("/g/{gid}/rolenew", self.h_role_new)
         r.add_post("/g/{gid}/send", self.h_send)
         r.add_post("/g/{gid}/unschedule/{sid}", self.h_unschedule)
@@ -597,14 +604,17 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages):
         known = self.uguilds.get(uid)
         for d in (known or {}).get("list", []):
             g = self.bot.get_guild(int(d["id"]))
-            if g and g in gs:
-                continue
+            if g and (g in gs or (g in self.bot.home_guilds and self.bot.is_family(g))):
+                continue  # своя семья — выше; чужая подключённая семья — не «не подключена»
             icon = (f'<img src="https://cdn.discordapp.com/icons/{esc(d["id"])}/{esc(d["icon"])}.png?size=128" alt="">'
                     if d.get("icon") else '<div class="gi">🏛</div>')
             name = f'<div><b>{esc(d["name"])}</b>'
-            if g:  # бот уже там, но семья не подключена
+            if g and g.owner_id == uid:  # бот уже там, семья не подключена — владелец настраивает с сайта
+                connect.append(f'<a class="card srv" href="/setup/{g.id}">{icon}{name}<div class="muted small">Бот уже '
+                               'здесь — осталось настроить</div></div><span class="btn go">🚀 Настроить</span></a>')
+            elif g:
                 connect.append(f'<div class="card srv dim">{icon}{name}<div class="muted small">Бот уже здесь. '
-                               'Владелец сервера пишет в Discord <code>/семья подключить</code>.</div></div></div>')
+                               'Настроить может владелец сервера — на этом сайте.</div></div></div>')
             else:
                 add.append(f'<a class="card srv" href="{esc(self.invite(d["id"]))}" target="_blank" rel="noopener">'
                            f'{icon}{name}<div class="muted small">Ты здесь администратор</div></div>'
@@ -619,7 +629,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages):
                         + "</div>")
         if add:
             body.append('<h2 class="section">Добавить бота на сервер</h2><p class="muted small">Серверы, где ты '
-                        'владелец или администратор. После добавления обнови страницу.</p><div class="grid">'
+                        'владелец или администратор. После добавления обнови страницу — появится «🚀 Настроить».</p><div class="grid">'
                         + "".join(add) + "</div>")
         if known is None and self.client_secret():
             body.append('<div class="card" style="margin-top:18px"><h2>Твои серверы</h2><p class="muted">Чтобы '
@@ -783,6 +793,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages):
         elif request.query.get("err"):
             flash = f'<div class="flash err">❌ {esc(request.query.get("err"))}</div>'
         self.q = request.query  # фильтры вкладок статистики и журнала
+        self.wiz_next = None
         content = getattr(self, f"t_{tab}")(g, sess)
         body = (f'<div class="gh">{guild_icon(g)}<div><h1>{esc(g.name)}</h1><div class="muted">Семья '
                 f'{esc(self.bot.family(g)["gen"])}</div></div></div><div class="layout"><nav class="side">{side}</nav>'
@@ -790,8 +801,10 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages):
         return self.html(page(g.name, body, sess, self.bot_name(), self.invite()))
 
     def form(self, g, sess, what, inner, note=""):
+        nxt = getattr(self, "wiz_next", None)  # мастер: после «Сохранить» — на следующий шаг
+        hid = f'<input type="hidden" name="next" value="{esc(nxt)}">' if nxt else ""
         return (f'<form method="post" action="/g/{g.id}/{what}"><input type="hidden" name="csrf" '
-                f'value="{csrf_of(sess)}">{inner}<div class="save"><span class="muted small">{esc(note)}</span>'
+                f'value="{csrf_of(sess)}">{hid}{inner}<div class="save"><span class="muted small">{esc(note)}</span>'
                 f'<button class="btn" type="submit">💾 Сохранить</button></div></form>')
 
     # ---------- вкладки ----------
@@ -1855,6 +1868,9 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages):
                 from cogs.control import refresh_after_settings
                 self.bot.spawn(refresh_after_settings(self.bot, g), name="web-refresh")
         msg = f"Сохранено: {len(changes)} изм." if changes else "Ничего не поменялось"
+        nxt = str(data.get("next") or "")
+        if nxt.startswith(f"/g/{g.id}?tab=setup&step="):
+            raise web.HTTPFound(safe_path(nxt) + "&saved=" + urllib.parse.quote(msg))
         raise web.HTTPFound(f"/g/{g.id}?tab={tab}&saved=" + urllib.parse.quote(msg))
 
     def save_modules(self, g, data):
@@ -2153,7 +2169,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages):
                 f'<h2 class="section">Серверы</h2><div class="grid">{"".join(cards)}</div>'
                 f'<div class="card" style="margin-top:16px"><h2>Последние ошибки</h2><table><tr>'
                 f'<th>Ошибка</th><th>Раз</th><th>Когда (МСК)</th></tr>{er}</table></div>'
-                + self.tickets_block(sess) + '<a class="btn ghost" href="/">↩️ Назад</a>')
+                + self.pending_block(sess) + self.tickets_block(sess) + '<a class="btn ghost" href="/">↩️ Назад</a>')
         return self.html(page("Бот", body, sess, self.bot_name(), self.invite()))
 
     # ---------- /помощник кабинет ----------

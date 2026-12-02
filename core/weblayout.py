@@ -12,7 +12,7 @@ import urllib.parse
 import discord
 from aiohttp import web
 
-from . import layout
+from . import layout, setupwiz
 
 log = logging.getLogger("family-bot.web")
 
@@ -112,9 +112,16 @@ class LayoutPages:
         bot_made = {int(db.gget(g.id, f"role:{k}")) for k in layout.KEYS
                     if str(db.gget(g.id, f"role:{k}") or "").isdigit() and not db.gget(g.id, f"rolemap:{k}")}
         cards, nsug = [], 0
+        ai = (setupwiz.saved(self.bot, g) or {}).get("roles") or {}
         for r in roles:
             lv, acc = cur.get(r.id, ("", []))
-            hint = layout.role_hint(r.name) if not lv and not acc and r.id not in bot_made else ("", [])
+            hint, why = ("", []), ""
+            if not lv and not acc and r.id not in bot_made:
+                x = ai.get(str(r.id))
+                if x:  # разбор ИИ (шаг «Анализ» мастера) главнее подсказки по названию
+                    hint, why = (x.get("lvl") or "", list(x.get("acc") or [])), "🤖 " + (x.get("why") or "")
+                else:
+                    hint = layout.role_hint(r.name)
             nsug += bool(hint[0] or hint[1])
             n = len(getattr(r, "members", []) or [])
             tags = []
@@ -128,7 +135,8 @@ class LayoutPages:
                 f'{color_of(r)}"></span><b>{esc(r.name)}</b><span class="muted small">· {n}</span>{"".join(tags)}</div>'
                 f'<select name="lv:{r.id}"{f" data-sug={chr(34)}{hint[0]}{chr(34)}" if hint[0] else ""}>'
                 f'{self.level_options(lv)}</select>{self.access_boxes(f"ac:{r.id}", acc, hint[1])}'
-                + (f'<div class="sug">💡 похоже: {esc(layout.describe(*hint))}</div>' if hint[0] or hint[1] else "")
+                + (f'<div class="sug">💡 похоже: {esc(layout.describe(*hint))}'
+                   f'{f" <span class=muted>— {esc(why)}</span>" if why else ""}</div>' if hint[0] or hint[1] else "")
                 + '</div>')
         rids = ",".join(str(r.id) for r in roles)
         # роли бота, которых на сервере нет: создавать ли при «Собрать сервер»
@@ -177,7 +185,10 @@ class LayoutPages:
         presets = "".join(f'<option value="{k}">{esc(n)}</option>' for k, (n, _) in layout.PERM_PRESETS.items())
         return (f'<details class="card"><summary><b>➕ Создать роль</b> <span class="muted small">— сразу на сервере, '
                 f'с уровнем и доступами</span></summary><form method="post" action="/g/{g.id}/rolenew">'
-                f'<input type="hidden" name="csrf" value="{csrf_of(sess)}"><div class="row2"><div><label class="f small">'
+                f'<input type="hidden" name="csrf" value="{csrf_of(sess)}">'
+                + (f'<input type="hidden" name="next" value="{esc(self.wiz_next)}">'.replace(
+                    "step=channels", "step=roles") if getattr(self, "wiz_next", None) else "")
+                + f'<div class="row2"><div><label class="f small">'
                 f'Название (можно с эмодзи)</label><input type="text" name="name" maxlength="100" required '
                 f'placeholder="🦅 Капитан"></div><div class="colw"><label class="f small">Цвет</label><input type="color" '
                 f'name="color" value="#5865f2"></div></div><label class="f small">Уровень в семье</label><select '
@@ -281,6 +292,9 @@ class LayoutPages:
                            mark_off=False)
         text = f"новая роль «{name}»: {layout.describe(lv, acc)}"
         self.bot.spawn(self.announce(g, sess, [text]), name="web-announce")
+        nxt = str(data.get("next") or "")
+        if nxt.startswith(f"/g/{g.id}?tab=setup&step="):
+            back = nxt  # из мастера — обратно на шаг «Роли»
         raise web.HTTPFound(back + "&saved=" + urllib.parse.quote("Роль создана: " + name))
 
     # ---------- каналы ----------
@@ -314,13 +328,18 @@ class LayoutPages:
             cat = getattr(c, "category", None)
             groups.setdefault((getattr(cat, "position", -1), getattr(cat, "id", 0), getattr(cat, "name", "")), []).append(c)
         rows, nsug, taken = [], 0, set(cur.values())
+        ai = (setupwiz.saved(self.bot, g) or {}).get("channels") or {}
         for (_, _, cname), items in sorted(groups.items(), key=lambda x: x[0][0]):
             rows.append(f'<div class="cg">{esc(cname) or "Без категории"}</div>')
             for c in sorted(items, key=lambda c: (is_voice(c), c.position)):
                 on = c.id in cur
                 own = on and db.gget(g.id, f"chmap:{cur[c.id]}")
                 tag = (' <span class="pill">создан ботом</span>' if on and not own else "")
-                hint = "" if on else layout.chan_hint(c.name, "voice" if is_voice(c) else "text", taken)
+                x = None if on else ai.get(str(c.id))
+                if x:  # разбор ИИ главнее подсказки по названию
+                    hint = x["key"] if x.get("key") not in taken else ""
+                else:
+                    hint = "" if on else layout.chan_hint(c.name, "voice" if is_voice(c) else "text", taken)
                 if hint:
                     taken.add(hint)
                     nsug += 1

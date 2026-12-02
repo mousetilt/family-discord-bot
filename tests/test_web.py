@@ -591,7 +591,7 @@ class Pages(unittest.TestCase):
             self.assertIn("Мой &lt;сервер&gt;", t)
             self.assertIn("guild_id=77", t)  # кнопка «Добавить» сразу на этот сервер
             self.assertNotIn("Чужой", t)  # не админ — не предлагаем
-            self.assertIn("/семья подключить", t)  # бот на «Семья», но STRANGER — не руководство семьи
+            self.assertNotIn("/setup/5", t)  # семья уже подключена, STRANGER — не руководство: не предлагаем
             self.assertNotIn('href="/g/5"', t)
         self.run_app(fn)
 

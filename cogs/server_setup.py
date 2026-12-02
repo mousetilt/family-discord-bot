@@ -710,6 +710,19 @@ class ServerSetup(commands.Cog):
             return await self.build(inter, repost, branding)
         await self.open_wizard(inter)
 
+    async def run_build(self, guild, progress, repost=False, branding=False):
+        """Сборка без Discord-окна (её же зовёт сайт): роли, каналы, права, оформление, панели всех модулей."""
+        await build_server(self.bot, guild, progress)
+        await apply_branding(self.bot, guild, progress, force=branding)
+        await self.post_panels(guild, repost)
+        for cog in self.bot.cogs.values():
+            if cog is not self and hasattr(cog, "post_panels"):
+                try:
+                    await cog.post_panels(guild, repost)
+                except Exception:
+                    log.exception("Панель модуля %s", type(cog).__name__)
+        await progress("✅ Панели отправлены")
+
     async def build(self, inter: discord.Interaction, repost=False, branding=False):
         """Сборка сервера (роли, каналы, права, оформление, панели) с прогрессом в эфемерном сообщении."""
         await inter.response.defer(ephemeral=True, thinking=True)
@@ -723,16 +736,7 @@ class ServerSetup(commands.Cog):
                 pass
 
         try:
-            await build_server(self.bot, inter.guild, progress)
-            await apply_branding(self.bot, inter.guild, progress, force=branding)
-            await self.post_panels(inter.guild, repost)
-            for cog in self.bot.cogs.values():
-                if cog is not self and hasattr(cog, "post_panels"):
-                    try:
-                        await cog.post_panels(inter.guild, repost)
-                    except Exception:
-                        log.exception("Панель модуля %s", type(cog).__name__)
-            await progress("✅ Панели отправлены")
+            await self.run_build(inter.guild, progress, repost, branding)
             await inter.edit_original_response(
                 content="🎉 **Сервер готов!**\n" + "\n".join(lines[-25:]) +
                         "\n\nВыдай себе роль 👑 Глава семьи. Стандартные каналы Discord («основной» и т.п.) можно удалить."

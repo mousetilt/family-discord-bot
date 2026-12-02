@@ -364,6 +364,8 @@ class Families(commands.Cog):
             description=(f"Привет, **{guild.name}**! Я бот для RP-семей «России Онлайн»: заявки с экзаменом, наставники, "
                          "ЧС, рынок, дипломатия, летопись, музыка, голосовой помощник и ИИ-юрист.\n\n"
                          "**Как запустить (владелец сервера):**\n"
+                         "🚀 Проще всего — на сайте: кнопка «Настроить на сайте» ниже. Там всё по шагам, с подсказками "
+                         "ИИ, без команд.\n\nИли в Discord:\n"
                          "1. Нажми «Подключить семью» ниже (или `/семья подключить`).\n"
                          "2. `/настройка` — мастер проведёт по шагам: профиль семьи, привязка своих ролей и каналов "
                          "(чтобы бот не плодил дубли), модули, бесплатный ключ ИИ и сборка сервера.\n"
@@ -372,6 +374,10 @@ class Families(commands.Cog):
             color=config.COLOR)
         v = discord.ui.View(timeout=None)
         v.add_item(ConnectButton())
+        web = self.bot.get_cog("Web")
+        site = web.base_url() + f"/setup/{guild.id}" if web and getattr(web, "started", False) else None
+        if site:
+            v.add_item(discord.ui.Button(label="Настроить на сайте", emoji="🚀", url=site))
         ch = guild.system_channel
         if not ch or not ch.permissions_for(guild.me).send_messages:
             ch = next((c for c in guild.text_channels if c.permissions_for(guild.me).send_messages), None)
@@ -388,8 +394,13 @@ class Families(commands.Cog):
                 owner = None
         if owner:
             try:
-                await owner.send(content=f"Меня добавили на твой сервер **{guild.name}**. Команды — на сервере:",
-                                 embed=e)
+                ov = discord.ui.View()
+                if site:  # владельцу — личная ссылка: вход на сайт без «Войти через Discord»
+                    from cogs.web import magic_link
+                    ov.add_item(discord.ui.Button(label="Настроить на сайте", emoji="🚀",
+                                                  url=magic_link(web.base_url(), owner, f"/setup/{guild.id}")))
+                await owner.send(content=f"Меня добавили на твой сервер **{guild.name}**. Настроить — на сайте или "
+                                         "командами на сервере:", embed=e, view=ov)
             except discord.HTTPException:
                 pass
 
@@ -423,12 +434,23 @@ class Families(commands.Cog):
             return await inter.response.send_message("⏳ Заявка уже у владельца бота — как только он ответит, я напишу "
                                                      "тебе в ЛС и сюда.", ephemeral=True)
         await inter.response.defer(ephemeral=True, thinking=True)
+        if not await self.send_request(g, inter.user, home):
+            bot.db.gdel(g, "family:requested")  # можно повторить, не дожидаясь суток
+            return await inter.followup.send("⏳ Не смог достучаться до владельца бота. Напиши ему сам — пусть "
+                                             "откроет ЛС; потом снова `/семья подключить`.", ephemeral=True)
+        await inter.followup.send("📨 Заявка отправлена владельцу бота. Как только он разрешит — я напишу тебе в ЛС, "
+                                  "и можно будет запускать `/настройка`.", ephemeral=True)
+
+    async def send_request(self, g, user, home, via=""):
+        """Заявка владельцу бота (бот-команды домашнего + ЛС владельцу) с кнопками. False — некуда доставить."""
+        bot = self.bot
         bot.db.gset(g, "family:requested", int(time.time()))
         e = discord.Embed(title="🏠 Новая семья просит подключить бота",
                           description=f"Сервер **{g.name}** (`{g.id}`) · участников: {g.member_count}\n"
-                                      f"Владелец: {inter.user} (`{inter.user.id}`)\n\n"
+                                      f"Владелец: {user} (`{user.id}`){via}\n\n"
                                       "Разрешить — у семьи заработает полный функционал (данные отдельные, ИИ — на "
-                                      "её ключах). Отказать — бот на сервере работать не будет.",
+                                      "её ключах). Отказать — бот на сервере работать не будет. Решить можно и на "
+                                      "сайте: раздел «Бот».",
                           color=config.COLOR)
         if g.icon:
             e.set_thumbnail(url=g.icon.url)
@@ -445,13 +467,61 @@ class Families(commands.Cog):
             except discord.HTTPException:
                 pass
         if not sent:  # некуда спросить — одобрять сами не будем (иначе одобрение можно обойти), ждём
-            bot.db.gdel(g, "family:requested")  # можно повторить, не дожидаясь суток
             log.error("Заявку семьи «%s» (%s) некуда доставить: ни канала бот-команд, ни ЛС владельца домашнего "
                       "сервера", g.name, g.id)
-            return await inter.followup.send("⏳ Не смог достучаться до владельца бота. Напиши ему сам — пусть "
-                                             "откроет ЛС; потом снова `/семья подключить`.", ephemeral=True)
-        await inter.followup.send("📨 Заявка отправлена владельцу бота. Как только он разрешит — я напишу тебе в ЛС, "
-                                  "и можно будет запускать `/настройка`.", ephemeral=True)
+        return sent
+
+    async def site_connect(self, g, user):
+        """Подключение с сайта (владелец сервера). → "ok" подключена · "sent" заявка ушла · "pending" уже ждёт ·
+        "fail" не смог доставить заявку."""
+        bot = self.bot
+        if bot.is_family(g):
+            return "ok"
+        home = bot.get_guild(bot.home_id) if bot.home_id else None
+        if home and home.id != g.id and not bot.db.gget(g, "family:approved"):
+            last = bot.db.gget(g, "family:requested")
+            if last and str(last).isdigit() and time.time() - int(last) < 86400:
+                return "pending"
+            if await self.send_request(g, user, home, via=" · заявка с сайта"):
+                return "sent"
+            return "fail"  # в Discord не доставили, но заявка видна владельцу бота на сайте (раздел «Бот»)
+        await self.enable_family(g, user)
+        return "ok"
+
+    async def resolve(self, g, ok, by):
+        """Решение по заявке (кнопка в Discord или сайт): включить семью / отказать и сообщить владельцу сервера."""
+        bot = self.bot
+        owner = g.owner or await self._fetch(g.owner_id)
+        if ok:
+            bot.db.gset(g, "family:approved", 1)
+            await self.enable_family(g, owner)
+            text = (f"🎉 Владелец бота разрешил подключить семью на сервере **{g.name}**! Дальше — сайт бота: "
+                    "«Настроить сервер» проведёт по шагам (или `/настройка` в Discord).")
+        else:
+            bot.db.gdel(g, "family:requested")
+            text = f"😔 Владелец бота не разрешил подключить семью на сервере **{g.name}**."
+        log.warning("Заявка семьи «%s»: %s (%s)", g.name, "одобрена" if ok else "отклонена", by)
+        if owner:
+            try:
+                await owner.send(text)
+            except discord.HTTPException:
+                pass
+        ch = g.system_channel
+        if ch and ch.permissions_for(g.me).send_messages:
+            try:
+                await ch.send(text)
+            except discord.HTTPException:
+                pass
+
+    def pending(self):
+        """Серверы с заявкой на подключение (для сайта)."""
+        out = []
+        for g in self.bot.guilds:
+            if self.bot.is_family(g):
+                continue
+            if self.bot.db.gget(g, "family:requested"):
+                out.append(g)
+        return out
 
     async def decide(self, inter, ok, gid):
         bot = self.bot
@@ -467,26 +537,7 @@ class Families(commands.Cog):
             return await inter.response.edit_message(content=f"✅ Семья «{g.name}» уже подключена.", view=None)
         await inter.response.edit_message(content=f"{'✅ Разрешено' if ok else '❌ Отказано'} — {inter.user.mention}",
                                           view=None)
-        owner = g.owner or await self._fetch(g.owner_id)
-        if ok:
-            bot.db.gset(g, "family:approved", 1)
-            await self.enable_family(g, owner)
-            text = (f"🎉 Владелец бота разрешил подключить семью на сервере **{g.name}**! Дальше — `/настройка`: мастер "
-                    "проведёт по шагам.")
-        else:
-            bot.db.gdel(g, "family:requested")
-            text = f"😔 Владелец бота не разрешил подключить семью на сервере **{g.name}**."
-        if owner:
-            try:
-                await owner.send(text)
-            except discord.HTTPException:
-                pass
-        ch = g.system_channel
-        if ch and ch.permissions_for(g.me).send_messages:
-            try:
-                await ch.send(text)
-            except discord.HTTPException:
-                pass
+        await self.resolve(g, ok, inter.user)
 
     async def _fetch(self, uid):
         try:
