@@ -806,8 +806,8 @@ class Applications(commands.Cog):
             self.stat(inter.guild, app_id, inter.user.id, "accepted")
             await self.accept(inter.guild, inter.user, a, member)
             a = db.one("SELECT * FROM applications WHERE id=?", app_id)
-            return await inter.edit_original_response(embed=app_embed(bot, a, member, inter.guild),
-                                                      view=app_view(app_id, True))
+            await inter.edit_original_response(embed=app_embed(bot, a, member, inter.guild), view=app_view(app_id, True))
+            return self.to_archive(inter.guild, app_id)
         a = db.one("SELECT * FROM applications WHERE id=?", app_id)
         try:  # сначала ответить на нажатие (у Discord на это 3 секунды), ЛС — потом
             await inter.response.edit_message(embed=app_embed(bot, a, member, inter.guild), view=app_view(app_id))
@@ -858,6 +858,46 @@ class Applications(commands.Cog):
         bot.emit(g, "accepted", member=member, by=by, nick=a["nick"], app_id=a["id"])
         self.refresh_panel(g)
 
+    # ---------- архив: в «заявках» — только актуальные ----------
+    ARCHIVE_DELAY = 20  # сек: нажавший успевает увидеть итог на карточке
+
+    def to_archive(self, g, app_id, delay=None):
+        self.bot.spawn(self.archive(g, app_id, self.ARCHIVE_DELAY if delay is None else delay), name="app-archive")
+
+    async def archive(self, g, app_id, delay=0):
+        """Решённая заявка: карточку — копией в архив (или кадровый журнал), из канала заявок — убрать."""
+        if delay:
+            await asyncio.sleep(delay)
+        bot, db = self.bot, self.bot.db
+        a = db.one("SELECT * FROM applications WHERE id=? AND guild_id=?", app_id, g.id)
+        review = bot.ch(g, "review")
+        if not a or a["status"] in OPEN or a["archived"] or not a["message_id"] or not review:
+            return False
+        dest = bot.ch(g, "app_archive") or bot.ch(g, "hrlog")
+        if not dest or dest.id == review.id:
+            return False
+        member = g.get_member(a["user_id"])
+        try:
+            new = await dest.send(embed=app_embed(bot, a, member, g), allowed_mentions=discord.AllowedMentions.none())
+        except discord.HTTPException:
+            return False
+        db.q("UPDATE applications SET archived=1, message_id=? WHERE id=?", new.id, app_id)
+        try:
+            await review.get_partial_message(a["message_id"]).delete()
+        except discord.HTTPException:
+            pass
+        return True
+
+    async def archive_old(self, g):
+        """Один раз на старте: перенести уже решённые карточки, которые остались в канале заявок."""
+        rows = self.bot.db.all("SELECT id FROM applications WHERE guild_id=? AND archived=0 AND message_id IS NOT NULL "
+                               "AND status IN ('accepted','denied') ORDER BY id LIMIT 200", g.id)
+        n = 0
+        for r in rows:
+            n += bool(await self.archive(g, r["id"]))
+            await asyncio.sleep(1)
+        return n
+
     def stat(self, g, app_id, reviewer_id, outcome):
         """Решение по заявке → статистика рекрутёров (cogs/recruit.py)."""
         rec = self.bot.get_cog("Recruit")
@@ -906,6 +946,7 @@ class Applications(commands.Cog):
                                                                        view=app_view(app_id, True))
             except discord.HTTPException:
                 pass
+            self.to_archive(g, app_id)
         note = "" if self.exam_passed(g, member.id) or not bot.feature(g, "hr:exam") else \
             " Экзамен не сдавал — пусть досдаст за испытательный срок: `/экзамен сдать`."
         return True, f"✅ {member.display_name} принят в семью вручную (заявка №{app_id}).{note}"
@@ -957,6 +998,7 @@ class Applications(commands.Cog):
                                                    view=app_view(app_id, True))
         except discord.HTTPException:
             pass
+        self.to_archive(inter.guild, app_id)
 
     # ---------- команды ----------
     @app_commands.default_permissions(move_members=True)

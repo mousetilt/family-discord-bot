@@ -7,6 +7,7 @@
 
 Кнопка панели вызывает СУЩЕСТВУЮЩУЮ слэш-команду (её же проверки прав). Что спросить у человека, раннер понимает из
 сигнатуры команды: участник → выбор участника, варианты → список, текст/число → модалка. Старые команды живут как были."""
+import asyncio
 import inspect
 import logging
 import typing
@@ -481,10 +482,34 @@ async def can_run(bot, inter, cmd):
     return ok
 
 
+class PrivateResponse(discord.InteractionResponse):
+    """Ответ команды, вызванной кнопкой панели, — всегда «видно только тебе»: в канале панели ничего не остаётся."""
+    __slots__ = ()
+
+    async def send_message(self, *args, **kwargs):
+        kwargs["ephemeral"] = True
+        return await super().send_message(*args, **kwargs)
+
+    async def defer(self, *, ephemeral=False, thinking=False):
+        if self._parent.type is discord.InteractionType.component and not thinking:
+            return await super().defer(ephemeral=ephemeral)  # «правлю сообщение кнопки» — нового сообщения нет
+        return await super().defer(ephemeral=True, thinking=thinking)
+
+
+def make_private(inter):
+    """Подменить inter.response до первого обращения (Interaction хранит его в слоте _cs_response)."""
+    try:
+        if not inter.response.is_done():
+            inter._cs_response = PrivateResponse(inter)
+    except (AttributeError, TypeError):
+        pass
+
+
 async def execute(bot, inter, cmd, kwargs):
     if not await can_run(bot, inter, cmd):
         return
     log.info("Панель: %s → /%s", inter.user, cmd.qualified_name)
+    make_private(inter)
     try:
         await cmd.callback(cmd.binding, inter, **kwargs)
     except Exception as e:
@@ -818,9 +843,55 @@ class Hub(commands.Cog):
         self.bot = bot
         self.emblem = None  # эмодзи приложения с гербом — работает на всех серверах семей без загрузки на каждый
 
+    # ---------- каналы панелей: только сама панель, остальное убираем ----------
+    CLEAN = {"panel": "hub_member", "lead_panel": "hub_lead"}  # канал → ключ панели в нём
+
+    def _panel_channel(self, msg):
+        g = msg.guild
+        if not g or not self.bot.is_family(g):
+            return None
+        for key, pk in self.CLEAN.items():
+            c = self.bot.ch(g, key)
+            if c and c.id == msg.channel.id:
+                return pk
+        return None
+
+    @commands.Cog.listener()
+    async def on_message(self, msg):
+        pk = self._panel_channel(msg)
+        if not pk:
+            return
+        mine = msg.author.id == getattr(self.bot.user, "id", 0) and msg.type is discord.MessageType.default
+        # человек написал — убираем сразу; сообщение бота — через 30 с, если оно не стало панелью (id панели
+        # записывается уже после отправки)
+        await asyncio.sleep(30 if mine else 2)
+        if str(msg.id) == str(self.bot.db.gget(msg.guild, f"panel:{pk}") or ""):
+            return
+        try:
+            await msg.delete()
+        except discord.HTTPException:
+            pass
+
+    async def sweep(self, guild):
+        """На старте: в каналах панелей убрать всё, кроме самой панели (то, что насыпалось раньше)."""
+        await asyncio.sleep(90)  # сначала ServerSetup перевыложит панели новой версии
+        for key, pk in self.CLEAN.items():
+            c = self.bot.ch(guild, key)
+            keep = str(self.bot.db.gget(guild, f"panel:{pk}") or "")
+            if not c or not keep:
+                continue
+            try:
+                async for m in c.history(limit=100):
+                    if str(m.id) != keep:
+                        await m.delete()
+            except discord.HTTPException:
+                pass
+
     @commands.Cog.listener()
     async def on_ready(self):
         """Эмодзи приложения (Discord хранит их у бота, а не у сервера): загружаем герб один раз."""
+        for g in list(self.bot.home_guilds):
+            self.bot.spawn(self.sweep(g), name="panel-sweep")
         if self.emblem:
             return
         try:
@@ -881,7 +952,18 @@ class Hub(commands.Cog):
                     pass
             bot.db.gdel(guild, "panel:hub_member")
         await bot.panel_once(guild, "hub_member", "panel", repost, member, version=8)  # v8: свои эмодзи, v2: канал только для семьи, v3: сдать экзамен, v7: без уровней/магазина/др
-        await bot.panel_once(guild, "hub_lead", "botcmd", repost, lead, version=6)  # v6: свои эмодзи, v3: ручной приём, срок
+        lead_ch = "lead_panel" if bot.ch(guild, "lead_panel") else "botcmd"
+        if lead_ch == "lead_panel" and not bot.db.gget(guild, "hub_lead:moved"):
+            # раньше панель руководства стояла в бот-командах — убираем её оттуда
+            old, c = bot.db.gget(guild, "panel:hub_lead"), bot.ch(guild, "botcmd")
+            if old and c:
+                try:
+                    await (await c.fetch_message(int(old))).delete()
+                except discord.HTTPException:
+                    pass
+            bot.db.gdel(guild, "panel:hub_lead")
+            bot.db.gset(guild, "hub_lead:moved", 1)
+        await bot.panel_once(guild, "hub_lead", lead_ch, repost, lead, version=6)  # v6: свои эмодзи, v3: ручной приём, срок
         for key, (_, _, mod) in CHANNEL_PANELS.items():
             if mod and not bot.feature(guild, mod):
                 continue

@@ -100,7 +100,7 @@ def find_category(bot, guild, cat):
 
 # Каналы, добавленные после первой сборки сервера: при старте бот создаёт их сам (один раз, без «Собрать сервер»).
 # Значение — модуль, без которого канал не нужен. Удалили канал руками — второй раз не создаём (флаг auto:<key>).
-AUTO_CHANNELS = {"panel": None, "treasury_log": "treasury", "garage": "garage", "jobs": "jobs", "audit": "journal", "voice_log": "journal",
+AUTO_CHANNELS = {"panel": None, "lead_panel": None, "app_archive": None, "treasury_log": "treasury", "garage": "garage", "jobs": "jobs", "audit": "journal", "voice_log": "journal",
                  "forumwatch": "forum", "friends_voice": None, "stream_creator": None, "meeting": None}
 OPTIONAL_CHANNELS = {"forumwatch": "forum"}  # при сборке сервера — только если модуль включён
 
@@ -625,6 +625,7 @@ class ServerSetup(commands.Cog):
                     apps = self.bot.get_cog("Applications")
                     if apps:
                         await apps.post_panels(g, False)  # панель заявок — тоже по версии
+                        self.bot.spawn(apps.archive_old(g), name="app-archive-old")  # решённые — из «заявок» в архив
             except Exception:
                 log.exception("Досоздание каналов на %s", g.name)
 
