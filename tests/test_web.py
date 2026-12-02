@@ -466,7 +466,7 @@ class Pages(unittest.TestCase):
             bot.db.c.executescript("CREATE TABLE IF NOT EXISTS scheduled(id INTEGER PRIMARY KEY AUTOINCREMENT, "
                                    "guild_id INTEGER NOT NULL, author_id INTEGER, title TEXT, text TEXT, ping_all INTEGER "
                                    "DEFAULT 0, voice INTEGER DEFAULT 0, run_at INTEGER NOT NULL, status TEXT DEFAULT "
-                                   "'wait', created INTEGER)")
+                                   "'wait', created INTEGER, image TEXT)")
             ch = MagicMock()
             ch.id, ch.name, ch.position = 700, "новости", 1
             ch.send = AsyncMock()
@@ -497,6 +497,64 @@ class Pages(unittest.TestCase):
             self.assertIn("Позже", await (await c.get("/g/5?tab=post")).text())
             await c.post(f"/g/5/unschedule/{row['id']}", data={"csrf": w.csrf_of(sess)}, allow_redirects=False)
             self.assertEqual(bot.db.one("SELECT status FROM scheduled")["status"], "cancel")
+        self.run_app(fn)
+
+    def test_send_image_file(self):
+        async def fn(c, bot, cog):
+            import tempfile
+            import aiohttp
+            from core import uploads
+            bot.db.c.executescript("CREATE TABLE IF NOT EXISTS scheduled(id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                                   "guild_id INTEGER NOT NULL, author_id INTEGER, title TEXT, text TEXT, ping_all INTEGER "
+                                   "DEFAULT 0, voice INTEGER DEFAULT 0, run_at INTEGER NOT NULL, status TEXT DEFAULT "
+                                   "'wait', created INTEGER, image TEXT)")
+            tmp = tempfile.TemporaryDirectory()
+            old, uploads.DIR = uploads.DIR, __import__("pathlib").Path(tmp.name)
+            try:
+                ch = MagicMock()
+                ch.id, ch.name, ch.position = 700, "новости", 1
+                ch.send = AsyncMock()
+                g = bot.home_guilds[0]
+                g.text_channels = [ch]
+                g.get_channel.side_effect = lambda cid: ch if cid == 700 else None
+                sess = {"k": "s", "u": LEAD, "n": "Глава", "e": int(time.time()) + 600}
+                c.session.cookie_jar.update_cookies({w.COOKIE: w.sign(sess)})
+                self.assertIn('enctype="multipart/form-data"', await (await c.get("/g/5?tab=post")).text())
+                png = bytes([0x89]) + b"PNG" + bytes([13, 10, 26, 10]) + b"0" * 100
+
+                def form(**kw):
+                    fd = aiohttp.FormData()
+                    for k, v in {"csrf": w.csrf_of(sess), "channel": "700", "title": "Сбор", "text": "т",
+                                 "when_kind": "now", **kw}.items():
+                        fd.add_field(k, v)
+                    return fd
+                fd = form()
+                fd.add_field("imagefile", png, filename="pic.png", content_type="image/png")
+                r = await c.post("/g/5/send", data=fd, allow_redirects=False)
+                self.assertIn("saved=", r.headers["Location"])
+                kw = ch.send.call_args.kwargs
+                self.assertEqual(kw["embed"].image.url, "attachment://image.png")
+                self.assertEqual(kw["file"].filename, "image.png")
+                fd = form()
+                fd.add_field("imagefile", b"not an image", filename="x.txt", content_type="text/plain")
+                r = await c.post("/g/5/send", data=fd, allow_redirects=False)
+                self.assertIn("err=", r.headers["Location"])
+                # запланированное — файл ждёт на хосте, при отмене удаляется
+                import datetime as dt
+                at = (dt.datetime.utcnow() + dt.timedelta(days=1, hours=3)).strftime("%Y-%m-%dT%H:%M")
+                fd = form(when_kind="later", at=at)
+                fd.add_field("imagefile", png, filename="pic.png", content_type="image/png")
+                r = await c.post("/g/5/send", data=fd, allow_redirects=False)
+                self.assertIn("saved=", r.headers["Location"])
+                row = bot.db.one("SELECT * FROM scheduled")
+                self.assertTrue(uploads.POST_RX.fullmatch(row["image"]))
+                self.assertEqual(uploads.take_post(5, row["image"], keep=True)[1], png)
+                await c.post(f"/g/5/unschedule/{row['id']}", data={"csrf": w.csrf_of(sess)}, allow_redirects=False)
+                self.assertIsNone(uploads.take_post(5, row["image"]))
+                self.assertIsNone(uploads.take_post(5, "../../etc.png"))
+            finally:
+                uploads.DIR = old
+                tmp.cleanup()
         self.run_app(fn)
 
     def test_my_profile(self):

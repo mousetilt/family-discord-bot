@@ -3,6 +3,9 @@
 (папка в .gitignore — обновление бота её не трогает). В guild_settings: img:<ключ> = расширение файла или «none»
 (без картинки); img:<ключ>:mode = image (большая) | thumb (значок справа)."""
 
+import re
+import secrets
+
 from . import config
 
 DIR = config.BASE_DIR / "uploads"
@@ -92,3 +95,51 @@ def resolve(db, gid, key):
         return own, f"{key}{own.suffix}", mode(db, gid, key)
     default = KINDS[key][1]
     return config.ASSETS / default, default, mode(db, gid, key)
+
+
+# ---------- картинки объявлений с сайта («Сообщения») ----------
+POST_RX = re.compile(r"[0-9a-f]{16}\.(png|jpg|gif|webp)")
+
+
+def check(data: bytes):
+    """→ (расширение, None) или (None, текст ошибки)."""
+    if not data:
+        return None, "файл пустой"
+    if len(data) > MAX_BYTES:
+        return None, "файл больше 8 МБ"
+    ext = sniff(data)
+    return (ext, None) if ext else (None, "это не картинка (нужен PNG, JPG, GIF или WEBP)")
+
+
+def save_post(gid, data: bytes):
+    """Картинка для запланированного объявления → (имя файла, None) или (None, ошибка)."""
+    ext, err = check(data)
+    if err:
+        return None, err
+    d = folder(gid) / "posts"
+    d.mkdir(parents=True, exist_ok=True)
+    name = secrets.token_hex(8) + ext
+    (d / name).write_bytes(data)
+    return name, None
+
+
+def take_post(gid, name, keep=False):
+    """(имя, байты) картинки объявления и удалить файл (keep — не удалять); нет/чужое имя — None."""
+    if not name or not POST_RX.fullmatch(str(name)):
+        return None
+    p = folder(gid) / "posts" / name
+    try:
+        data = p.read_bytes()
+        if not keep:
+            p.unlink()
+    except OSError:
+        return None
+    return "image" + p.suffix, data
+
+
+def drop_post(gid, name):
+    if name and POST_RX.fullmatch(str(name)):
+        try:
+            (folder(gid) / "posts" / name).unlink()
+        except OSError:
+            pass

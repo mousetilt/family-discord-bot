@@ -10,6 +10,7 @@
             → ИИ вытаскивает суть → пост в канал новостей сразу или черновиком на подтверждение (relay:*)."""
 import asyncio
 import datetime as dt
+import io
 import json
 import logging
 import time
@@ -19,7 +20,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from core import config
+from core import config, uploads
 from core.botcore import guarded, staff_only
 from core.parse import parse_when as _parse_when
 
@@ -214,6 +215,7 @@ class CancelSelect(discord.ui.Select):
         if r["author_id"] != inter.user.id and not inter.client.has(inter.user, config.LEAD):
             return await inter.response.send_message("⛔ Отменить может автор или руководство.", ephemeral=True)
         self.cog.bot.db.q("UPDATE scheduled SET status='cancel' WHERE id=?", rid)
+        uploads.drop_post(r["guild_id"], r["image"] if "image" in r.keys() else None)
         await inter.response.edit_message(content=f"🗑 Объявление №{rid} отменено.", view=None)
 
 
@@ -225,6 +227,8 @@ class Automation(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         bot.db.c.executescript(SCHEMA)
+        if "image" not in bot.db._cols("scheduled"):  # картинка объявления с сайта (файл в uploads/)
+            bot.db.c.execute("ALTER TABLE scheduled ADD COLUMN image TEXT")
         bot.db.c.commit()
         self._search_last = {}
         self.sched_loop.start()
@@ -370,7 +374,7 @@ class Automation(commands.Cog):
         e.set_footer(text="Это черновик — его видишь только ты. Опубликовать, переписать или запланировать — кнопками.")
         return e
 
-    async def post_announce(self, guild, author, title_, text, ping_all=False, voice=False):
+    async def post_announce(self, guild, author, title_, text, ping_all=False, voice=False, image=None):
         c = self.bot.ch(guild, "news")
         if not c:
             return None
@@ -378,8 +382,13 @@ class Automation(commands.Cog):
         if author:
             e.set_author(name=author.display_name, icon_url=author.display_avatar.url)
         news = self.bot.role(guild, "n_news")
+        file = None
+        if image:  # (имя файла, байты) — картинка, загруженная на сайте
+            file = discord.File(io.BytesIO(image[1]), filename=image[0])
+            e.set_image(url=f"attachment://{image[0]}")
         await c.send(content="@everyone" if ping_all else (news.mention if news else None), embed=e,
-                     allowed_mentions=discord.AllowedMentions(everyone=True, roles=True))
+                     allowed_mentions=discord.AllowedMentions(everyone=True, roles=True),
+                     **({"file": file} if file else {}))
         music = self.bot.get_cog("Music")
         if voice and music:
             await music.announce(guild, [x.id for x in music.voice_targets(guild)],
@@ -450,8 +459,10 @@ class Automation(commands.Cog):
             if not g or not self.bot.is_family(g):
                 continue
             author = g.get_member(r["author_id"] or 0)
+            image = uploads.take_post(g.id, r["image"]) if "image" in r.keys() else None
             try:
-                c = await self.post_announce(g, author, r["title"], r["text"], bool(r["ping_all"]), bool(r["voice"]))
+                c = await self.post_announce(g, author, r["title"], r["text"], bool(r["ping_all"]), bool(r["voice"]),
+                                             image=image)
             except Exception:
                 log.exception("Отложенное объявление №%s", r["id"])
                 c = None

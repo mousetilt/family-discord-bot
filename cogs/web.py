@@ -31,7 +31,7 @@ from aiohttp import web
 from discord import app_commands
 from discord.ext import commands
 
-from core import secret
+from core import secret, uploads
 from core.webpub import PublicPages
 from core.webvoice import VoicePages
 from core import webstyle
@@ -451,7 +451,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
                 OG["image"] = av
         except Exception:  # noqa: BLE001
             pass
-        app = web.Application(client_max_size=6 * 1024 * 1024, middlewares=[self.guard])
+        app = web.Application(client_max_size=9 * 1024 * 1024, middlewares=[self.guard])
         r = app.router
         r.add_get("/", self.h_index)
         r.add_get("/login", self.h_login)
@@ -1451,15 +1451,18 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         popts = ('<option value="">Без пинга</option><option value="here">@here — кто в сети</option>'
                  '<option value="everyone">@everyone — все</option>' +
                  "".join(f'<option value="{r.id}">@{esc(r.name)}</option>' for r in roles))
-        form = (f'<form class="card" method="post" action="/g/{g.id}/send"><input type="hidden" name="csrf" '
+        form = (f'<form class="card" method="post" action="/g/{g.id}/send" enctype="multipart/form-data"><input type="hidden" name="csrf" '
                 f'value="{csrf_of(sess)}"><h2>✍️ Новое сообщение</h2><div class="grid2"><div>'
                 f'<label class="f">Канал</label><select name="channel">{copts}</select>'
                 f'<label class="f">Заголовок</label><input type="text" name="title" maxlength="250" id="pt" '
                 f'placeholder="📢 Сбор в 20:00" oninput="pv()">'
                 f'<label class="f">Текст (можно **жирный**, *курсив*, эмодзи)</label><textarea name="text" class="plain" '
                 f'maxlength="4000" id="px" oninput="pv()" placeholder="Всем быть в войсе «Общий сбор»…"></textarea>'
-                f'<div class="row2"><div><label class="f">Картинка (ссылка https://…)</label><input type="text" '
-                f'name="image" maxlength="500" id="pi" oninput="pv()" placeholder="необязательно"></div>'
+                f'<div class="row2"><div><label class="f">Картинка — файл с компьютера или телефона</label>'
+                f'<input type="file" name="imagefile" accept="image/png,image/jpeg,image/gif,image/webp" id="pf" '
+                f'onchange="pv()"><input type="text" name="image" maxlength="500" id="pi" oninput="pv()" '
+                f'placeholder="…или ссылка https://" style="margin-top:6px"><div class="muted small">PNG, JPG, GIF, '
+                f'WEBP до 8 МБ</div></div>'
                 f'<div class="colw"><label class="f">Цвет</label><input type="color" name="color" value="#d9b25f" '
                 f'id="pc" oninput="pv()"></div></div><label class="f">Пинг</label><select name="ping">{popts}</select>'
                 f'<label class="f">Когда</label><select name="when_kind" onchange="document.getElementById(\'pw\')'
@@ -1473,10 +1476,12 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
                 '<script>function md(s){var e=document.createElement("div");e.innerText=s;s=e.innerHTML;'
                 's=s.replace(/\\*\\*(.+?)\\*\\*/g,"<b>$1</b>").replace(/\\*(.+?)\\*/g,"<i>$1</i>");return s}'
                 'function pv(){var t=document.getElementById("pt").value,x=document.getElementById("px").value,'
-                'i=document.getElementById("pi").value,c=document.getElementById("pc").value;'
+                'i=document.getElementById("pi").value,c=document.getElementById("pc").value,'
+                'f=document.getElementById("pf").files;'
                 'document.getElementById("pvt").innerHTML=md(t)||"Заголовок";document.getElementById("pvd").innerHTML='
                 'md(x)||"Текст сообщения";document.getElementById("pvbar").style.background=c;var im=document.'
-                'getElementById("pvi");if(/^https:\\/\\//.test(i)){im.src=i;im.style.display="block"}else{'
+                'getElementById("pvi");if(f&&f.length){if(im.dataset.u)URL.revokeObjectURL(im.dataset.u);im.dataset.u='
+                'URL.createObjectURL(f[0]);im.src=im.dataset.u;im.style.display="block"}else if(/^https:\\/\\//.test(i)){im.src=i;im.style.display="block"}else{'
                 'im.style.display="none"}}pv()</script>')
         try:
             rows = self.bot.db.all("SELECT * FROM scheduled WHERE guild_id=? AND status='wait' ORDER BY run_at", g.id)
@@ -1502,6 +1507,13 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         if not title and not text:
             raise web.HTTPFound(back + "&err=" + urllib.parse.quote("Пустое сообщение"))
         ping = str(data.get("ping") or "")
+        f = data.get("imagefile")
+        raw = f.file.read(uploads.MAX_BYTES + 1) if getattr(f, "file", None) else b""
+        ext = None
+        if raw:
+            ext, err = uploads.check(raw)
+            if err:
+                raise web.HTTPFound(back + "&err=" + urllib.parse.quote(f"Картинка: {err}"))
         if str(data.get("when_kind")) == "later":
             import datetime as dt
             try:
@@ -1511,9 +1523,10 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
                 raise web.HTTPFound(back + "&err=" + urllib.parse.quote("Укажи дату и время"))
             if ts < time.time() + 30 or ts > time.time() + 60 * 86400:
                 raise web.HTTPFound(back + "&err=" + urllib.parse.quote("Время — в будущем и не дальше 60 дней"))
-            self.bot.db.q("INSERT INTO scheduled(guild_id, author_id, title, text, ping_all, voice, run_at, created) "
-                          "VALUES(?,?,?,?,?,?,?,?)", g.id, sess["u"], title or "Объявление", text[:3500],
-                          int(ping == "everyone"), 0, ts, int(time.time()))
+            pic = uploads.save_post(g.id, raw)[0] if raw else None
+            self.bot.db.q("INSERT INTO scheduled(guild_id, author_id, title, text, ping_all, voice, run_at, created, "
+                          "image) VALUES(?,?,?,?,?,?,?,?,?)", g.id, sess["u"], title or "Объявление", text[:3500],
+                          int(ping == "everyone"), 0, ts, int(time.time()), pic)
             self.bot.spawn(self.announce(g, sess, [f"Запланировано объявление «{title[:60]}»"]), name="web-announce")
             raise web.HTTPFound(back + "&saved=" + urllib.parse.quote("Запланировано"))
         cid = str(data.get("channel") or "")
@@ -1524,7 +1537,11 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         e = discord.Embed(title=title or None, description=text or None,
                           colour=discord.Colour(int(col[1:], 16)) if re.fullmatch(r"#[0-9a-fA-F]{6}", col) else None)
         img = str(data.get("image") or "").strip()
-        if img.startswith("https://") and " " not in img:
+        file = None
+        if raw:
+            file = discord.File(io.BytesIO(raw), filename=f"image{ext}")
+            e.set_image(url=f"attachment://image{ext}")
+        elif img.startswith("https://") and " " not in img:
             e.set_image(url=img[:500])
         content, allowed = None, discord.AllowedMentions.none()
         if ping in ("here", "everyone"):
@@ -1532,7 +1549,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         elif ping.isdigit() and g.get_role(int(ping)):
             content, allowed = f"<@&{ping}>", discord.AllowedMentions(roles=True)
         try:
-            await ch.send(content=content, embed=e, allowed_mentions=allowed)
+            await ch.send(content=content, embed=e, allowed_mentions=allowed, **({"file": file} if file else {}))
         except discord.HTTPException as ex:
             raise web.HTTPFound(back + "&err=" + urllib.parse.quote(f"Discord не дал отправить ({ex.status}) — проверь "
                                                                      "права бота в канале"))
@@ -1547,8 +1564,10 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         if hmac.compare_digest(str(data.get("csrf", "")).encode(), csrf_of(sess).encode()):
             sid = request.match_info.get("sid", "")
             if sid.isdigit():
-                self.bot.db.q("UPDATE scheduled SET status='cancel' WHERE id=? AND guild_id=? AND status='wait'",
-                              int(sid), g.id)
+                r = self.bot.db.one("SELECT * FROM scheduled WHERE id=? AND guild_id=? AND status='wait'", int(sid), g.id)
+                if r:
+                    self.bot.db.q("UPDATE scheduled SET status='cancel' WHERE id=?", r["id"])
+                    uploads.drop_post(g.id, r["image"] if "image" in r.keys() else None)
         raise web.HTTPFound(f"/g/{g.id}?tab=post&saved=" + urllib.parse.quote("Отменено"))
 
     # ---------- «Ещё»: работы, ник, взносы, зарплаты, рекрутёры ----------
