@@ -232,7 +232,13 @@ flags — состояние при входе; снимки `snap`+`here` ра�
 `state_at`, `replay`. Проигрыватель — `core/webvoice.py` (`VoicePages`: вкладка `voice`, `/g/<id>/voice.json` для
 живого режима; JS без библиотек). Приветствие — `core/webfun.py` (`greeting`: подкол по цифрам, фраза меняется раз в
 день). Анимации — `core/webstyle.py` (CSS+JS во всех страницах; prefers-reduced-motion — без анимаций). JS страниц
-проверять `node --check`. Вёрстка адаптивная (≤860px — вкладки лентой). Тесты — `tests/test_web.py`. Команды Discord НЕ убираем — сайт дополнительный.
+проверять `node --check`.
+Ещё на сайте: значки недели (`webfun.badges`), публичная страница семьи `/f/<id>` (`core/webfamily.py`, `site:public`,
+приглашение `site:invite`), диаграмма «Кто где был» + сводка отрезка (`webvoice.GANTT_JS`), ▲/▼ к прошлому периоду
+(`Web.prev_period/delta`), «Короли войса», тепловая карта (`stats.heatmap`), «Сейчас в войсе», график 14 дней
+(`stats.family_daily`), `/помощник кабинет` и речь «дай ссылку на сайт» (`assistant.site_intent` → ЛС с magic-ссылкой,
+`magic_link(..., to)` + `safe_path`). Цвет/подпись эмбедов семьи — `family:color`/`family:footer` (`FamilyBot.embed`
+меняет только config.COLOR). Вёрстка адаптивная (≤860px — вкладки лентой). Тесты — `tests/test_web.py`. Команды Discord НЕ убираем — сайт дополнительный.
 Фаза 5 — `cogs/garage.py` (модуль `garage`): таблицы `vehicles` (user_id NULL — общая; status ok/repair/gone) и `vehicle_log`; ведут `GARAGE` (LEAD+senior+treasurer), смотрят все. Номера нормализуются (`norm_plate`: латинские двойники → кириллица). `/автопарк список|добавить|передать|статус|списать|история` с автодополнением машины. Канал `garage` «🚗・автопарк» (AUTO_CHANNELS) с живой панелью `CHANNEL_PANELS`. Речь `car_list` (справка), `car_add/give/status/remove` (с подтверждением).
 Фаза 4 — `cogs/automation.py` (модуль `auto`: search · missed · drafts · schedule · relay(выкл)) + сторож в `maintenance.py`:
 - Поиск: `AI.grounded()` — Gemini с инструментом `google_search` (бесплатно на ключе Gemini; модели без поиска → `_no_search`), запасной — официальное API мгновенных ответов DuckDuckGo. НЕ скрейпить сайты и НЕ обходить антибот (DDG HTML отдаёт 202-челлендж, Википедия без контактов в User-Agent — 403; контакты владельца без спроса не подставлять). Речь `web_search`, `/поиск`, кулдаун 15 с.

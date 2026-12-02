@@ -1752,6 +1752,15 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages):
                 f'<input type="text" name="names" maxlength="120" value="{esc(names)}" placeholder="Барон, Кеша">'
                 '<div class="muted small">«Барон, включи музыку» — бот поймёт, как «Швейцар, …». Работает в падежах и с '
                 'одной опечаткой. Обычное имя тоже продолжает работать.</div></div>')
+        fc = self.bot.db.gget(g.id, "family:color") or ""
+        cval = f"#{fc}" if len(fc) == 6 else "#7a1022"
+        foot = self.bot.db.gget(g.id, "family:footer") or ""
+        botc += (f'<div class="card"><h2>🎨 Оформление сообщений бота</h2><div class="row2"><div><label class="f">Подпись '
+                 f'внизу сообщений (пусто — стандартная)</label><input type="text" name="footer" maxlength="80" '
+                 f'value="{esc(foot)}" placeholder="Семья {esc(self.bot.family(g)["gen"])} · с любовью от Швейцара">'
+                 f'</div><div class="colw"><label class="f">Цвет</label><input type="color" name="fcolor" value="{cval}">'
+                 '</div></div><div class="muted small">Цвет полоски слева у сообщений бота (объявления, панели, отчёты) '
+                 'на вашем сервере.</div></div>')
         pub = self.bot.db.gget(g.id, "site:public") == "1"
         botc += (f'<div class="card"><div class="mod-h"><h2>🌍 Публичная страница семьи</h2>{switch("public", pub)}</div>'
                  '<p class="muted small">Страница для набора: название, «О семье», картинка, общие цифры (без ников и '
@@ -2019,6 +2028,19 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages):
             if v != p[k]:
                 self.bot.db.gset(g.id, f"family:{k}", v)
                 out.append(f"{FIELDS[k][0]}: {v}")
+        if "fcolor" in data:
+            col = str(data.get("fcolor") or "").lstrip("#").lower()
+            if re.fullmatch(r"[0-9a-f]{6}", col) and col != (self.bot.db.gget(g.id, "family:color") or "7a1022"):
+                self.bot.db.gset(g.id, "family:color", col)
+                out.append(f"Цвет сообщений: #{col}")
+        if "footer" in data:
+            ft = " ".join(str(data.get("footer") or "").split())[:80]
+            if ft != (self.bot.db.gget(g.id, "family:footer") or ""):
+                if ft:
+                    self.bot.db.gset(g.id, "family:footer", ft)
+                else:
+                    self.bot.db.gdel(g.id, "family:footer")
+                out.append(f"Подпись сообщений: {ft or 'стандартная'}")
         if "nick" in data:  # форма профиля целиком: галочка «публичная страница»
             want = data.get("public") == "1"
             if want != (self.bot.db.gget(g.id, "site:public") == "1"):

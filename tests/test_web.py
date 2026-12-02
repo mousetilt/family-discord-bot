@@ -89,6 +89,24 @@ class Flexible(unittest.TestCase):
         ids = FamilyBot.role_ids(self.bot, 5, ["senior"])
         self.assertEqual(ids, {300, 301})
 
+    def test_family_color_and_footer(self):
+        from core import config
+        from core.botcore import FamilyBot
+        self.g.me = None
+        data = {f"p:{k}": "X" for k in fam.FIELDS}
+        data.update({"fcolor": "#12ab34", "footer": "Семья X навсегда"})
+        out, err = asyncio.run(self.cog.save_profile(self.g, data))
+        self.assertEqual(self.bot.db.gget(5, "family:color"), "12ab34")
+        fb = MagicMock()
+        fb.db = self.bot.db
+        fb.brand.side_effect = lambda guild, text: text
+        fb.family_color = lambda guild: FamilyBot.family_color(fb, guild)
+        self.g.icon = None
+        e = FamilyBot.embed(fb, "Т", "о", config.COLOR, self.g)
+        self.assertEqual(e.colour.value, 0x12ab34)
+        self.assertEqual(e.footer.text, "Семья X навсегда")
+        self.assertEqual(FamilyBot.embed(fb, "Т", "о", 0x00ff00, self.g).colour.value, 0x00ff00)  # особый цвет — свой
+
     def test_channels(self):
         import discord
         ch = MagicMock()

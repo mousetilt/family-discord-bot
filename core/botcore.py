@@ -523,12 +523,27 @@ class FamilyBot(commands.Bot):
         return "—"
 
     # ---------- оформление ----------
+    def family_color(self, guild):
+        """Фирменный цвет семьи (сайт → «Профиль семьи»), иначе None."""
+        try:
+            raw = str(self.db.gget(getattr(guild, "id", guild), "family:color") or "")
+            return int(raw, 16) if len(raw) == 6 else None
+        except (ValueError, TypeError, AttributeError):
+            return None
+
     def embed(self, title=None, description=None, color=config.COLOR, guild=None):
+        if guild is not None and color == config.COLOR:
+            color = self.family_color(guild) or color  # главный цвет бота → цвет семьи
         e = discord.Embed(title=title, description=description, color=color)
         icon = guild.icon.url if guild and guild.icon else None
+        footer = config.FOOTER
         if guild is not None:
             e.title, e.description = self.brand(guild, e.title), self.brand(guild, e.description)
-        e.set_footer(text=self.brand(guild, config.FOOTER), icon_url=icon)
+            try:
+                footer = (self.db.gget(getattr(guild, "id", guild), "family:footer") or "").strip() or footer
+            except AttributeError:
+                pass
+        e.set_footer(text=self.brand(guild, footer), icon_url=icon)
         return e
 
     async def log(self, guild, text, key="logs", color=0x607D8B):
