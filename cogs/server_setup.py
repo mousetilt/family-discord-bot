@@ -327,7 +327,7 @@ async def apply_branding(bot, guild, progress, force=False):
     # аватар бота — его собственный (бот общий для всех семей), не герб семьи
     if not bot.db.get("bot_avatar_set"):
         try:
-            await bot.user.edit(avatar=(config.ASSETS / "brand" / "avatar_gold.png").read_bytes())
+            await bot.user.edit(avatar=(config.ASSETS / "brand" / "avatar.png").read_bytes())
             bot.db.set("bot_avatar_set", 1)
             await progress("✅ Аватар бота")
         except (discord.HTTPException, OSError):
