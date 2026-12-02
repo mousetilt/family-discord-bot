@@ -42,6 +42,8 @@ DEFAULT_URL = "https://shveicar.apps.bot-hosting.cloud"  # псевдоним н
 TABS = (("overview", "🏠", "Обзор"), ("check", "🩺", "Проверка"), ("modules", "🧩", "Модули"),
         ("numbers", "🔢", "Числа"), ("texts", "📜", "Тексты"), ("roles", "🎭", "Роли"), ("channels", "💬", "Каналы"),
         ("roster", "👥", "Состав"), ("profile", "🪪", "Профиль семьи"), ("ai", "🤖", "ИИ"))
+MANAGE = 0x8 | 0x20  # administrator | manage_guild — где человек может добавить бота
+INVITE_PERMS = 8     # бот собирает сервер (роли, каналы, права) — просим администратора, человек может снять галочки
 MAGIC_MIN = 10  # ссылка входа из /семья сайт живёт столько минут и срабатывает один раз
 
 
@@ -85,6 +87,19 @@ def magic_link(base, member):
     tok = sign({"k": "m", "u": member.id, "n": str(getattr(member, "display_name", ""))[:40],
                 "a": str(av) if av else None, "j": pysecrets.token_hex(8), "e": int(time.time()) + MAGIC_MIN * 60})
     return f"{base}/magic?t={tok}"
+
+
+def manageable(guilds):
+    """Серверы из /users/@me/guilds, где человек владелец или администратор/управляет сервером."""
+    out = []
+    for d in guilds or []:
+        try:
+            perms = int(d.get("permissions") or 0)
+        except (TypeError, ValueError):
+            perms = 0
+        if d.get("owner") or perms & MANAGE:
+            out.append({"id": str(d["id"]), "name": str(d.get("name") or "")[:100], "icon": d.get("icon")})
+    return out
 
 
 def csrf_of(sess):
@@ -172,15 +187,26 @@ img{max-width:100%}
 }
 @media(max-width:380px){.stats{grid-template-columns:1fr}.btn.discord{width:100%;justify-content:center}}
 @media(hover:none){.srv:hover{transform:none}}
+@media(max-width:560px){.top .add{display:none}}
+.srv .go{margin-left:auto;flex:none}.srv.dim{opacity:.85}
+.section{margin:26px 0 10px}
 """
 
 
-def page(title, body, user=None, bot_name="Швейцар"):
-    me = ""
+def invite_url(app_id, gid=None):
+    q = {"client_id": app_id, "permissions": INVITE_PERMS, "scope": "bot applications.commands"}
+    if gid:
+        q.update(guild_id=gid, disable_guild_select="true")
+    return "https://discord.com/oauth2/authorize?" + urllib.parse.urlencode(q)
+
+
+def page(title, body, user=None, bot_name="Швейцар", invite=None):
+    me = f'<a class="btn ghost add" href="{esc(invite)}" target="_blank" rel="noopener">➕ Добавить на сервер</a>' \
+        if invite else ""
     if user:
         av = f'<img src="{esc(user.get("a"))}" alt="">' if user.get("a") else '<div class="av"></div>'
-        me = (f'<div class="me">{av}<span>{esc(user.get("n"))}</span>'
-              f'<a class="btn ghost" href="/logout">Выйти</a></div>')
+        me += (f'<div class="me">{av}<span>{esc(user.get("n"))}</span>'
+               f'<a class="btn ghost" href="/logout">Выйти</a></div>')
     return f"""<!doctype html><html lang="ru"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#0d1017"><meta name="color-scheme" content="dark">
@@ -243,6 +269,7 @@ class Web(commands.Cog):
         self.runner = None
         self.started = None  # порт, если сервер поднят
         self.fail = None
+        self.uguilds = {}  # uid → {"t": время, "list": [серверы, где человек админ]} — из входа через Discord
         self.used = {}  # одноразовые ссылки входа, уже использованные: nonce → срок
 
     # ---------- запуск ----------
@@ -301,6 +328,9 @@ class Web(commands.Cog):
 
     def redirect_uri(self):
         return self.base_url() + "/callback"
+
+    def invite(self, gid=None):
+        return invite_url(self.bot.application_id, gid) if self.bot.application_id else None
 
     def bot_name(self):
         u = getattr(self.bot, "user", None)
@@ -379,24 +409,55 @@ class Web(commands.Cog):
             fam = self.bot.family(g)
             cards.append(f'<a class="card srv" href="/g/{g.id}">{guild_icon(g)}<div><b>{esc(g.name)}</b>'
                          f'<div class="muted small">Семья {esc(fam["gen"])} · {g.member_count or 0} участников</div>'
-                         f'</div></a>')
-        body = ['<h1>Твои семьи</h1><p class="muted">Где ты владелец сервера, Глава или заместитель.</p>']
+                         f'</div><span class="btn go">Управлять</span></a>')
+        body = [f'<h1>Привет, {esc(sess.get("n") or "друг")} 👋</h1><p class="muted">Выбери сервер.</p>']
         if cards:
-            body.append('<div class="grid">' + "".join(cards) + "</div>")
-        else:
-            body.append('<div class="card"><h2>Пока пусто</h2><p class="muted">Здесь появятся серверы, где бот '
-                        'подключён к семье, а ты — владелец, Глава или заместитель. Подключить семью: '
-                        '<code>/семья подключить</code> в Discord.</p></div>')
+            body.append('<h2 class="section">Твои семьи</h2><div class="grid">' + "".join(cards) + "</div>")
+        connect, add = [], []
+        known = self.uguilds.get(uid)
+        for d in (known or {}).get("list", []):
+            g = self.bot.get_guild(int(d["id"]))
+            if g and g in gs:
+                continue
+            icon = (f'<img src="https://cdn.discordapp.com/icons/{esc(d["id"])}/{esc(d["icon"])}.png?size=128" alt="">'
+                    if d.get("icon") else '<div class="gi">🏛</div>')
+            name = f'<div><b>{esc(d["name"])}</b>'
+            if g:  # бот уже там, но семья не подключена
+                connect.append(f'<div class="card srv dim">{icon}{name}<div class="muted small">Бот уже здесь. '
+                               'Владелец сервера пишет в Discord <code>/семья подключить</code>.</div></div></div>')
+            else:
+                add.append(f'<a class="card srv" href="{esc(self.invite(d["id"]))}" target="_blank" rel="noopener">'
+                           f'{icon}{name}<div class="muted small">Ты здесь администратор</div></div>'
+                           '<span class="btn ghost go">➕ Добавить</span></a>')
+        if connect:
+            body.append('<h2 class="section">Бот есть, семья не подключена</h2><div class="grid">' + "".join(connect)
+                        + "</div>")
+        if add:
+            body.append('<h2 class="section">Добавить бота на сервер</h2><p class="muted small">Серверы, где ты '
+                        'владелец или администратор. После добавления обнови страницу.</p><div class="grid">'
+                        + "".join(add) + "</div>")
+        if known is None and self.client_secret():
+            body.append('<div class="card" style="margin-top:18px"><h2>Твои серверы</h2><p class="muted">Чтобы '
+                        'показать, куда можно добавить бота, войди через Discord ещё раз.</p>'
+                        '<a class="btn discord" href="/login">Войти через Discord</a></div>')
+        if not cards and not connect and not add and known is not None:
+            body.append('<div class="card"><h2>Пока пусто</h2><p class="muted">Ты не администратор ни на одном '
+                        'сервере. Добавить бота может владелец или администратор сервера.</p></div>')
         if uid in self.owner_ids():
             body.append('<div class="card" style="margin-top:18px"><h2>🛠 Владелец бота</h2><p class="muted">Все '
                         'семьи, ошибки, версия.</p><a class="btn" href="/admin">Открыть раздел «Бот»</a></div>')
-        return self.html(page("Мои семьи", "".join(body), sess, self.bot_name()))
+        return self.html(page("Мои семьи", "".join(body), sess, self.bot_name(), self.invite()))
 
     def landing(self):
         ok = bool(self.client_secret())
-        btn = '<a class="btn discord" href="/login">Войти через Discord</a>' if ok else ""
-        btn += ('<p class="muted" style="margin-top:16px">' + ("Или н" if ok else "Н") + 'апиши в Discord на сервере '
-                'семьи <code>/семья сайт</code> — бот пришлёт личную ссылку для входа.</p>')
+        add = self.invite()
+        btn = '<a class="btn discord" href="/login">Войти через Discord</a>'
+        if add:
+            btn += (f' <a class="btn ghost" style="padding:14px 22px" href="{esc(add)}" target="_blank" '
+                    'rel="noopener">➕ Добавить на сервер</a>')
+        if not ok:
+            btn += ('<p class="muted" style="margin-top:16px">Пока вход через Discord настраивается — напиши на '
+                    'сервере семьи <code>/семья сайт</code>, бот пришлёт личную ссылку.</p>')
         feats = [("🧩", "Модули", "Включай и выключай любые функции бота для своей семьи"),
                  ("🔢", "Числа и сроки", "Выговоры, испытательный срок, экзамен, лимиты ИИ"),
                  ("📜", "Тексты", "Правила, «о семье», чек-лист наставника, вопросы анкеты"),
@@ -407,15 +468,19 @@ class Web(commands.Cog):
                 '<p class="muted" style="font-size:18px">Панель управления ботом для RP-семей. Всё, что есть в '
                 f'<code>/настройки</code>, — на одной странице.</p><div style="margin-top:28px">{btn}</div>'
                 f'<div class="feat">{f}</div></div>')
-        return page("Вход", body, None, self.bot_name())
+        return page("Вход", body, None, self.bot_name(), self.invite())
 
     async def h_login(self, request):
         cs = self.client_secret()
         if not cs or not self.bot.application_id:
-            return self.html(self.landing())
+            return self.html(page("Вход", '<div class="card"><h2>Вход через Discord скоро заработает</h2><p class="muted">'
+                                  'Владелец бота ещё настраивает его. А пока: на сервере семьи напиши '
+                                  '<code>/семья сайт</code> — бот пришлёт личную ссылку для входа.</p>'
+                                  '<a class="btn" href="/">На главную</a></div>', bot_name=self.bot_name(),
+                                  invite=self.invite()))
         state = pysecrets.token_urlsafe(24)
         q = urllib.parse.urlencode({"client_id": self.bot.application_id, "response_type": "code",
-                                    "scope": "identify", "redirect_uri": self.redirect_uri(), "state": state,
+                                    "scope": "identify guilds", "redirect_uri": self.redirect_uri(), "state": state,
                                     "prompt": "none"})
         resp = web.HTTPFound(f"https://discord.com/oauth2/authorize?{q}")
         resp.set_cookie(STATE_COOKIE, state, max_age=600, httponly=True, secure=self.secure(), samesite="Lax")
@@ -453,12 +518,24 @@ class Web(commands.Cog):
                 if r.status != 200:
                     raise RuntimeError(f"token {r.status}")
                 tok = (await r.json())["access_token"]
-            async with s.get(f"{API}/users/@me", headers={"Authorization": f"Bearer {tok}"}) as r:
+            hdr = {"Authorization": f"Bearer {tok}"}
+            async with s.get(f"{API}/users/@me", headers=hdr) as r:
                 if r.status != 200:
                     raise RuntimeError(f"me {r.status}")
-                return await r.json()
+                user = await r.json()
+            try:
+                async with s.get(f"{API}/users/@me/guilds", headers=hdr) as r:
+                    guilds = await r.json() if r.status == 200 else None
+            except Exception:  # noqa: BLE001 — без списка серверов вход всё равно работает
+                guilds = None
+        if isinstance(guilds, list):
+            self.uguilds[int(user["id"])] = {"t": time.time(), "list": manageable(guilds)}
+        return user
 
     async def h_logout(self, request):
+        sess = self.session(request)
+        if sess:
+            self.uguilds.pop(sess["u"], None)
         resp = web.HTTPFound("/")
         resp.del_cookie(COOKIE)
         raise resp
@@ -496,7 +573,7 @@ class Web(commands.Cog):
         body = (f'<div class="gh">{guild_icon(g)}<div><h1>{esc(g.name)}</h1><div class="muted">Семья '
                 f'{esc(self.bot.family(g)["gen"])}</div></div></div><div class="layout"><nav class="side">{side}</nav>'
                 f'<main>{flash}{content}</main></div>')
-        return self.html(page(g.name, body, sess, self.bot_name()))
+        return self.html(page(g.name, body, sess, self.bot_name(), self.invite()))
 
     def form(self, g, sess, what, inner, note=""):
         return (f'<form method="post" action="/g/{g.id}/{what}"><input type="hidden" name="csrf" '
@@ -817,7 +894,7 @@ class Web(commands.Cog):
                 f'</tr>{"".join(rows)}</table></div><div class="card"><h2>Последние ошибки</h2><table><tr>'
                 f'<th>Ошибка</th><th>Раз</th><th>Когда (МСК)</th></tr>{er}</table></div>'
                 '<a class="btn ghost" href="/">↩️ Назад</a>')
-        return self.html(page("Бот", body, sess, self.bot_name()))
+        return self.html(page("Бот", body, sess, self.bot_name(), self.invite()))
 
     # ---------- /бот сайт ----------
     @app_commands.command(name="сайт", description="Сайт-панель бота: адрес, вход через Discord, настройка (владелец)")

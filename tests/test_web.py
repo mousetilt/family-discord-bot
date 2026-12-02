@@ -200,6 +200,28 @@ class Pages(unittest.TestCase):
             self.assertIn("Панель управления", await r.text())
         self.run_app(fn)
 
+    def test_servers_to_add(self):
+        async def fn(c, bot, cog):
+            cog.uguilds[STRANGER] = {"t": time.time(), "list": w.manageable([
+                {"id": "5", "name": "Семья", "icon": None, "owner": False, "permissions": "8"},
+                {"id": "77", "name": "Мой <сервер>", "icon": "abc", "owner": True, "permissions": "0"},
+                {"id": "88", "name": "Чужой", "icon": None, "owner": False, "permissions": "1024"}])}
+            sess = {"k": "s", "u": STRANGER, "n": "x", "e": int(time.time()) + 600}
+            c.session.cookie_jar.update_cookies({w.COOKIE: w.sign(sess)})
+            t = await (await c.get("/")).text()
+            self.assertIn("Мой &lt;сервер&gt;", t)
+            self.assertIn("guild_id=77", t)  # кнопка «Добавить» сразу на этот сервер
+            self.assertNotIn("Чужой", t)  # не админ — не предлагаем
+            self.assertIn("/семья подключить", t)  # бот на «Семья», но STRANGER — не руководство семьи
+            self.assertNotIn('href="/g/5"', t)
+        self.run_app(fn)
+
+    def test_invite_url(self):
+        u = w.invite_url(777, 5)
+        self.assertIn("client_id=777", u)
+        self.assertIn("scope=bot+applications.commands", u)
+        self.assertIn("disable_guild_select=true", u)
+
     def test_stranger(self):
         async def fn(c, bot, cog):
             sess = {"k": "s", "u": STRANGER, "n": "x", "e": int(time.time()) + 600}
