@@ -7,7 +7,7 @@ import logging
 import discord
 from discord.ext import commands, tasks
 
-from core import billing
+from core import billing, payments
 from core.botcore import guarded, safe_dm
 
 log = logging.getLogger("billing")
@@ -17,10 +17,13 @@ class Billing(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         billing.ensure(bot.db)
+        payments.ensure(bot.db)
         self.loop.start()
+        self.pay_loop.start()
 
     def cog_unload(self):
         self.loop.cancel()
+        self.pay_loop.cancel()
 
     def site(self, gid):
         web = self.bot.get_cog("Web")
@@ -72,6 +75,42 @@ class Billing(commands.Cog):
     @loop.before_loop
     async def _before(self):
         await self.bot.wait_until_ready()
+
+    # ---------- онлайн-оплата: проверяем открытые заказы у сервиса сами ----------
+    @tasks.loop(minutes=1)
+    @guarded
+    async def pay_loop(self):
+        for o in payments.open_orders(self.bot.db):
+            try:
+                until = await payments.check_order(self.bot.db, o)
+            except Exception as e:  # noqa: BLE001 — сеть: проверим в следующую минуту
+                log.info("Проверка заказа %s: %s", o["id"], e)
+                continue
+            if until is not None:
+                await self.paid(payments.order(self.bot.db, o["id"]), until)
+
+    @pay_loop.before_loop
+    async def _before_pay(self):
+        await self.bot.wait_until_ready()
+
+    async def paid(self, o, until):
+        """Оплата зачислена: семье — спасибо, владельцу бота — в ЛС."""
+        g = self.bot.get_guild(o["guild_id"])
+        what = f"{billing.tier_name(o['tier'])} до {billing.fmt_until(until)}"
+        log.info("Оплата заказа %s: %s %s", o["id"], o["guild_id"], what)
+        if g:
+            ch = self.bot.ch(g, "botcmd")
+            if ch:
+                try:
+                    await ch.send(f"💎 Оплата получена — {what}. Спасибо, что вы с нами! 🎩")
+                except discord.HTTPException:
+                    pass
+        web = self.bot.get_cog("Web")
+        for uid in (web.owner_ids() if web else ()):
+            u = self.bot.get_user(uid)
+            if u:
+                await safe_dm(u, f"💰 Оплата: «{g.name if g else o['guild_id']}» — "
+                                 f"{billing.fmt_money(o['amount'], o['currency'])} через {o['provider']}, {what}")
 
 
 async def setup(bot):

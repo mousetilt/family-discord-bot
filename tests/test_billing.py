@@ -209,5 +209,98 @@ class Site(unittest.TestCase):
         self.run_app(fn)
 
 
+class FakePay:
+    """Провайдер-заглушка: счёт «оплачивается» флагом, без сети."""
+    name, title, icon = "fake", "Тест", "🧪"
+    currencies = ("RUB", "EUR")
+    fields = (("token", "токен"),)
+    state = {"status": "open", "amount": None, "currency": None}
+    created = []
+
+    def __init__(self, c):
+        self.c = c
+
+    async def probe(self):
+        return None if self.c.get("token") == "good" else "плохой токен"
+
+    async def create(self, o, ctx):
+        FakePay.created.append((o["amount"], ctx["return_url"]))
+        return f"inv{o['id']}", "https://pay.example/inv"
+
+    async def check(self, ext_id):
+        return dict(FakePay.state)
+
+
+class Pay(unittest.TestCase):
+    def setUp(self):
+        from core import payments as P
+        self.P = P
+        P.PROVIDERS["fake"] = FakePay
+        FakePay.state = {"status": "open", "amount": None, "currency": None}
+        FakePay.created = []
+
+    def tearDown(self):
+        self.P.PROVIDERS.pop("fake", None)
+
+    def test_settle(self):
+        P = self.P
+        db = mkdb()
+        P.ensure(db)
+        q = B.quote(db, 1, "plus", 1, "RUB")
+        o = P.create_order(db, 1, 5, q, "fake")
+        db.q("UPDATE pay_orders SET ext_id='x', status='open' WHERE id=?", o["id"])
+        o = P.order(db, o["id"])
+        self.assertIsNone(P.settle(db, o, {"status": "open"}))
+        self.assertIsNone(P.settle(db, o, {"status": "paid", "amount": 100, "currency": "RUB"}))  # мало
+        self.assertEqual(P.order(db, o["id"])["status"], "mismatch")
+        self.assertEqual(B.tier_of(db, 1), "free")
+        db.q("UPDATE pay_orders SET status='open' WHERE id=?", o["id"])
+        self.assertIsNone(P.settle(db, P.order(db, o["id"]), {"status": "paid", "amount": 249, "currency": "EUR"}))
+        db.q("UPDATE pay_orders SET status='open' WHERE id=?", o["id"])
+        self.assertIsNotNone(P.settle(db, P.order(db, o["id"]), {"status": "paid", "amount": 249, "currency": "rub"}))
+        self.assertEqual(B.tier_of(db, 1), "plus")
+        self.assertEqual(B.revenue(db), {"RUB": (249, 1)})
+
+    def test_site_flow(self):
+        P = self.P
+
+        async def fn(c, bot, cog, g, sess):
+            P.ensure(bot.db)
+            csrf = w.csrf_of(sess)
+            cog.owner_ids = lambda: {LEAD}
+            r = await c.post("/admin/billing/provider", data={"csrf": csrf, "name": "fake", "f:token": "bad", "a": "on"},
+                             allow_redirects=False)
+            self.assertIn("err=", r.headers["Location"])
+            self.assertFalse(P.enabled(bot.db, "fake"))
+            await c.post("/admin/billing/provider", data={"csrf": csrf, "name": "fake", "f:token": "good", "a": "on"})
+            self.assertTrue(P.enabled(bot.db, "fake"))
+            self.assertIn("good", str(P.conf(bot.db, "fake")))
+            self.assertNotIn("good", bot.db.get("bill:fake"))  # хранится зашифрованным
+            t = await (await c.get("/g/5?tab=plan&calc=1&tier=pro&months=1")).text()
+            self.assertIn("Оплатить 549 ₽", t)
+            B.create_promo(bot.db, "HALF", "percent", 50)
+            r = await c.post("/g/5/pay", data={"csrf": csrf, "tier": "pro", "months": "1", "cur": "RUB",
+                                               "promo": "half", "provider": "fake"}, allow_redirects=False)
+            self.assertEqual(r.headers["Location"], "https://pay.example/inv")
+            self.assertEqual(FakePay.created[0][0], 275)  # счёт — на сумму со скидкой
+            o = bot.db.one("SELECT * FROM pay_orders")
+            self.assertEqual((o["status"], o["ext_id"]), ("open", f"inv{o['id']}"))
+            r = await c.get(f"/g/5/paid?o={o['id']}", allow_redirects=False)
+            self.assertIn("saved=", r.headers["Location"])
+            self.assertEqual(B.tier_of(bot.db, 5), "free")  # ещё не оплачено
+            FakePay.state = {"status": "paid", "amount": 275, "currency": "RUB"}
+            r = await c.get(f"/g/5/paid?o={o['id']}", allow_redirects=False)
+            self.assertIn("%D0%9E%D0%BF%D0%BB%D0%B0%D1%82%D0%B0", r.headers["Location"])  # «Оплата прошла»
+            self.assertEqual(B.tier_of(bot.db, 5), "pro")
+            self.assertEqual(B.uses(bot.db, "HALF"), 1)
+            # промокод на 100 % — без оплаты
+            B.create_promo(bot.db, "FREE", "percent", 100)
+            await c.post("/g/5/pay", data={"csrf": csrf, "tier": "pro", "months": "1", "cur": "RUB", "promo": "free",
+                                           "provider": "fake"})
+            self.assertEqual(len(FakePay.created), 1)
+            self.assertEqual(B.uses(bot.db, "FREE"), 1)
+        Site().run_app(fn)
+
+
 if __name__ == "__main__":
     unittest.main()

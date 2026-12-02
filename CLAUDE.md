@@ -457,7 +457,15 @@ flags — состояние при входе; снимки `snap`+`here` ра�
 - `cogs/billing.py` — цикл раз в час: напоминание за 3 дня (`bill:warned`), конец → `revoke` + сообщение.
 - Сайт: `core/webbilling.py` (`BillingPages`): вкладка `plan`, `/g/<id>/redeem`, `/admin/billing` (+ `/admin/billing/<act>`:
   grant · revoke · promo (пачка = одноразовые) · promo_toggle · payment (вручную) · prices).
-- Онлайн-оплата — `webbilling.PROVIDERS` пуст: провайдер (Россия + Европа) ещё не выбран; вебхук → `apply_payment`.
+- Онлайн-оплата — `core/payments.py`: заказ `pay_orders` фиксирует расчёт `quote` ДО оплаты, провайдер выставляет
+  счёт на эту сумму. Входящим уведомлениям НЕ верим: `Billing.pay_loop` (1 мин) и возврат `/g/<id>/paid?o=` сами
+  спрашивают статус у провайдера по ключу → `settle` (сумма/валюта не совпали → `mismatch`, без начисления) →
+  `apply_payment`. Провайдеры: `cryptopay` (@CryptoBot, ₽/€, крипта — для России и всех; поля API по памяти, проверка
+  ключа `getMe`, есть testnet) и `polar` (Polar.sh — продавец от своего имени, налоги ЕС на нём; € картой; покупатели
+  из России не могут; товар «Pay what you want» → `custom amount`, есть sandbox). Ключи — `/admin/billing` →
+  «Способы оплаты» (`bill:<провайдер>` зашифрован, `bill:<провайдер>:on`, в копии базы не уходит), включение только
+  после `probe`. Новый провайдер — класс в `payments.PROVIDERS`. Lemon Squeezy НЕ подходит: закрыт для новых продавцов.
+  Промокод на 100 % — подписка без оплаты (провайдер `promo`).
 - `promos` вырезается из копий базы чужим семьям (`daily.strip_foreign`).
 
 ## Конвенции

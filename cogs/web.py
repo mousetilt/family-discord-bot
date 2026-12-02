@@ -422,6 +422,8 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
             stats.ensure(bot.db)  # одноразовые ссылки входа, уже использованные: nonce → срок
             from core import billing
             billing.ensure(bot.db)
+            from core import payments
+            payments.ensure(bot.db)
 
     # ---------- запуск ----------
     async def cog_load(self):
@@ -473,6 +475,8 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         r.add_get("/admin/billing", self.h_billing)
         r.add_post("/admin/billing/{act}", self.h_billing_post)
         r.add_post("/g/{gid}/redeem", self.h_redeem)
+        r.add_post("/g/{gid}/pay", self.h_pay)
+        r.add_get("/g/{gid}/paid", self.h_paid)
         r.add_get("/g/{gid}", self.h_guild)
         r.add_get("/g/{gid}/img/{key}", self.h_img)
         r.add_post("/g/{gid}/img/{key}", self.h_img_post)

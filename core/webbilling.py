@@ -2,15 +2,17 @@
 """Сайт: подписки. Вкладка семьи «💎 Тариф» (`t_plan`: что даёт каждый тариф, цены в ₽/€, проверка промокода,
 активация подарочного кода, история) и раздел владельца бота `/admin/billing` (выдать/продлить/забрать подписку,
 промокоды любых видов и пачками, оплата вручную, цены, выручка). Логика — core/billing.py.
-Онлайн-оплата подключается отдельным провайдером (`PROVIDERS`); пока его нет — кнопка ведёт в поддержку."""
+Онлайн-оплата — core/payments.py (провайдеры включает владелец на /admin/billing); нет ни одного — в поддержку."""
 import calendar
 import hmac
+import logging
 import time
 import urllib.parse
 
 from aiohttp import web
 
 from core import billing as B
+from core import payments as P
 from core.webpub import esc
 
 CSS = """.plans{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:14px}
@@ -22,7 +24,6 @@ font-size:13px;color:var(--muted)}.bill-f input,.bill-f select{min-width:120px}.
 .chk{flex-direction:row!important;align-items:center;gap:6px!important}.code{font-family:monospace;font-weight:700}"""
 DAY_PRESETS = ((7, "7 дней"), (14, "14 дней"), (30, "30 дней"), (60, "60 дней"), (90, "3 месяца"), (180, "полгода"),
                (365, "год"), (0, "навсегда"))
-PROVIDERS = {}  # провайдер онлайн-оплаты: имя → объект с .link(...)/.webhook(...) — подключим, когда выберем сервис
 
 
 def day_ts(s, end=False):
@@ -103,8 +104,23 @@ class BillingPages:
         topts = "".join(f'<option value="{t}"{" selected" if t == t_sel else ""}>{esc(B.tier_name(t))}</option>'
                         for t in B.PAID)
         mopts = "".join(f'<option value="{m}"{" selected" if m == m_sel else ""}>{m} мес</option>' for m in B.PERIODS)
-        pay = ('<p class="muted small">Онлайн-оплата картой (Россия и Европа) скоро появится. Сейчас — напиши в '
-               '<a href="/support">поддержку</a>, оформим вручную.</p>') if not PROVIDERS else ""
+        provs = P.available(db, cur)
+        if home:
+            pay = ""
+        elif provs:
+            pay = (f'<form method="post" action="/g/{g.id}/pay" class="bill-f" style="margin-top:12px">'
+                   f'<input type="hidden" name="csrf" value="{csrf_of(sess)}"><input type="hidden" name="tier" '
+                   f'value="{t_sel}"><input type="hidden" name="months" value="{m_sel}"><input type="hidden" '
+                   f'name="cur" value="{cur}"><input type="hidden" name="promo" value="{esc(code)}">'
+                   + "".join(f'<button class="btn" name="provider" value="{p.name}">{p.icon} Оплатить '
+                             f'{esc(B.fmt_money(qt["total"], cur))} — {esc(p.title)}</button>' for p in provs)
+                   + '</form><p class="muted small">Оплатишь ровно то, что посчитано выше (поменял тариф или '
+                     'промокод — нажми «Посчитать»). Тариф включится сам через минуту после оплаты.</p>')
+        else:
+            other = [c for c in B.CURRENCIES if c != cur and P.available(db, c)]
+            pay = ('<p class="muted small">' + (f'В {cur} онлайн-оплаты пока нет — переключи валюту на '
+                                                 f'{", ".join(other)} выше. ' if other else '')
+                   + 'Или напиши в <a href="/support">поддержку</a> — оформим вручную.</p>')
         calc = (f'<form method="get" action="/g/{g.id}" class="bill-f"><input type="hidden" name="tab" value="plan">'
                 f'<input type="hidden" name="cur" value="{cur}"><input type="hidden" name="calc" value="1">'
                 f'<label>Тариф<select name="tier">{topts}</select></label><label>Срок<select name="months">{mopts}'
@@ -154,6 +170,80 @@ class BillingPages:
             u = self.bot.get_user(uid)
             if u:
                 await safe_dm(u, text[:1900])
+
+    # ---------- онлайн-оплата ----------
+    async def h_pay(self, request):
+        from cogs.web import csrf_of
+        sess = self.need(request)
+        g = self.guild_for(request, sess)
+        data = await request.post()
+        db = self.bot.db
+        tier, cur, code = data.get("tier"), data.get("cur"), B.norm_code(data.get("promo")) or None
+        months = int(num(data.get("months"), 1))
+        back = (f"/g/{g.id}?tab=plan&cur={urllib.parse.quote(str(cur))}&tier={urllib.parse.quote(str(tier))}"
+                f"&months={months}&calc=1" + (f"&promo={code}" if code else ""))
+
+        def fail(msg):
+            return web.HTTPFound(back + "&err=" + urllib.parse.quote(msg))
+        if not hmac.compare_digest(str(data.get("csrf", "")).encode(), csrf_of(sess).encode()):
+            raise fail("Форма устарела — обнови страницу")
+        if self.bot.is_home(g) and self.bot.home_id:
+            raise fail("У главного сервера и так Про")
+        if tier not in B.PAID or months not in B.PERIODS or cur not in B.CURRENCIES:
+            raise fail("Выбери тариф, срок и валюту")
+        qt = B.quote(db, g.id, tier, months, cur, code)
+        if qt["error"]:
+            raise fail(qt["error"])
+        if qt["total"] <= 0:  # промокод на 100 % — платить нечего
+            until = B.apply_payment(db, "promo", f"free{int(time.time() * 1000)}", g.id, tier, months, 0, cur,
+                                    sess["u"], qt["promo"], qt["days"])
+            raise web.HTTPFound(f"/g/{g.id}?tab=plan&saved=" + urllib.parse.quote(
+                f"{B.tier_name(tier)} до {B.fmt_until(until)} — по промокоду"))
+        prov = P.provider(db, data.get("provider"))
+        if not prov or cur not in prov.currencies:
+            raise fail("Этот способ оплаты сейчас выключен")
+        o = P.create_order(db, g.id, sess["u"], qt, prov.name)
+        ctx = {"description": f"{self.bot_name()}: {B.tier_name(tier)} на {months} мес. — {g.name}",
+               "return_url": f"{self.base_url()}/g/{g.id}/paid?o={o['id']}"}
+        try:
+            ext, url = await prov.create(o, ctx)
+        except Exception as e:  # noqa: BLE001 — сеть/ключ: заказ отменяем, человеку — понятная ошибка
+            db.q("UPDATE pay_orders SET status='failed' WHERE id=?", o["id"])
+            logging.getLogger("billing").warning("Оплата %s: %s", prov.name, e)
+            raise fail("Сервис оплаты не ответил — попробуй через минуту или другой способ")
+        db.q("UPDATE pay_orders SET ext_id=?, url=?, status='open' WHERE id=?", ext, url, o["id"])
+        raise web.HTTPFound(url)
+
+    async def h_paid(self, request):
+        sess = self.need(request)
+        g = self.guild_for(request, sess)
+        db = self.bot.db
+        try:
+            o = P.order(db, int(request.query.get("o", "0")))
+        except ValueError:
+            o = None
+        to = f"/g/{g.id}?tab=plan"
+        if not o or o["guild_id"] != g.id:
+            raise web.HTTPFound(to)
+        if o["status"] == "open":
+            try:
+                until = await P.check_order(db, o)
+            except Exception:  # noqa: BLE001 — сервис не ответил: проверит фоновый цикл
+                until = None
+            if until is not None:
+                cog = self.bot.get_cog("Billing")
+                if cog:
+                    self.bot.spawn(cog.paid(P.order(db, o["id"]), until), name="bill-paid")
+            o = P.order(db, o["id"])
+        if o["status"] == "paid":
+            r = B.row(db, g.id)
+            msg = f"Оплата прошла! {B.tier_name(o['tier'])} до {B.fmt_until(r['until'] if r else 0)} 🎩"
+            raise web.HTTPFound(to + "&saved=" + urllib.parse.quote(msg))
+        if o["status"] == "mismatch":
+            raise web.HTTPFound(to + "&err=" + urllib.parse.quote(
+                "Сумма оплаты не совпала с заказом — напиши в поддержку, разберёмся"))
+        raise web.HTTPFound(to + "&saved=" + urllib.parse.quote(
+            "Ждём подтверждения оплаты — тариф включится сам в течение пары минут"))
 
     # ---------- /admin/billing ----------
     def guild_label(self, gid):
@@ -219,8 +309,9 @@ class BillingPages:
                      f'<th>До</th><th>Откуда</th><th></th></tr>{"".join(rows) or "<tr><td colspan=5 class=muted>Пока ни одной</td></tr>"}'
                      f'</table></div></div>')
         return self.html(page("Подписки", f'<style>{CSS}</style><h1>💎 Подписки</h1>{flash}<div class="stats">{st}'
-                              f'</div>{grant}{subs_html}{self.promo_block(csrf)}{self.manual_block(csrf, topts)}'
-                              f'{self.prices_block(csrf)}{self.payments_block()}'
+                              f'</div>{self.providers_block(csrf)}{grant}{subs_html}{self.promo_block(csrf)}'
+                              f'{self.manual_block(csrf, topts)}{self.prices_block(csrf)}{self.payments_block()}'
+                              f'{self.orders_block()}'
                               f'<a class="btn ghost" href="/admin">↩️ К разделу «Бот»</a>', sess, self.bot_name(),
                               self.invite()))
 
@@ -281,6 +372,75 @@ class BillingPages:
                  f'</tr>{"".join(rows)}</table></div>' if rows else '<p class="muted">Промокодов пока нет.</p>')
         return f'<div class="card"><h2>🏷 Промокоды</h2>{form}{table}</div>'
 
+    def providers_block(self, csrf):
+        db = self.bot.db
+        cards = []
+        for name, cls in P.PROVIDERS.items():
+            c = P.conf(db, name)
+            on = P.enabled(db, name)
+            st = ("🟢 включено" if on else "⚪ выключено") + (" · тест" if c.get("test") else "")
+            err = db.get(f"bill:{name}:err")
+            inputs = "".join(
+                f'<label>{esc(lbl)}<input type="password" name="f:{k}" autocomplete="off" placeholder="'
+                f'{"есть — пусто, чтобы не менять" if c.get(k) else "вставь сюда"}"></label>' for k, lbl in cls.fields)
+            cards.append(
+                f'<div class="item"><div class="mod-h"><b>{cls.icon} {esc(cls.title)}</b><span class="pill'
+                f'{" ok" if on else ""}">{esc(st)}</span></div><div class="muted small">Валюты: '
+                f'{", ".join(cls.currencies)}{(" · ❌ " + esc(err)) if err else ""}</div><form method="post" '
+                f'action="/admin/billing/provider" class="bill-f">{csrf}<input type="hidden" name="name" '
+                f'value="{name}">{inputs}<label class="chk"><input type="checkbox" name="test" value="1"'
+                f'{" checked" if c.get("test") else ""}> тестовый режим</label><button class="btn" name="a" '
+                f'value="on">💾 Проверить и включить</button><button class="btn ghost" name="a" value="off">'
+                f'Выключить</button><button class="btn ghost" name="a" value="del">🗑 Удалить ключи</button>'
+                f'</form></div>')
+        return ('<div class="card"><h2>💳 Способы оплаты</h2><p class="muted small">Ключи хранятся зашифрованными и в '
+                'копии базы не попадают. Оплату бот проверяет сам у сервиса по своему ключу — подделать её нельзя. '
+                'Тестовый режим — тестовая сеть сервиса, настоящие деньги не списываются.</p>'
+                f'{"".join(cards)}</div>')
+
+    def orders_block(self):
+        names = {"new": "создан", "open": "ждёт оплаты", "paid": "✅ оплачен", "expired": "истёк", "failed": "ошибка",
+                 "mismatch": "⚠️ не та сумма"}
+        rows = "".join(
+            f"<tr><td>{o['id']}</td><td>{time.strftime('%d.%m %H:%M', time.gmtime(o['created'] + 3 * 3600))}</td>"
+            f"<td>{esc(self.guild_label(o['guild_id']))}</td><td>{esc(B.tier_name(o['tier']))}, {o['months']} мес</td>"
+            f"<td>{esc(B.fmt_money(o['amount'], o['currency']))}</td><td>{esc(o['provider'])}</td>"
+            f"<td>{esc(names.get(o['status'], o['status']))}</td></tr>"
+            for o in self.bot.db.all("SELECT * FROM pay_orders ORDER BY id DESC LIMIT 20"))
+        return (f'<div class="card"><h2>🛒 Заказы</h2><div class="tbl"><table><tr><th>№</th><th>Когда</th><th>Семья</th>'
+                f'<th>Что</th><th>Сумма</th><th>Через</th><th>Статус</th></tr>{rows}</table></div></div>' if rows else "")
+
+    async def bill_provider(self, data, sess):
+        db = self.bot.db
+        name = data.get("name")
+        cls = P.PROVIDERS.get(name)
+        if not cls:
+            raise ValueError("Неизвестный способ оплаты")
+        a = data.get("a")
+        if a == "del":
+            P.set_conf(db, name, None)
+            db.set(f"bill:{name}:on", "0")
+            return f"{cls.title}: ключи удалены"
+        if a == "off":
+            db.set(f"bill:{name}:on", "0")
+            return f"{cls.title}: выключено"
+        c = dict(P.conf(db, name))
+        for k, _ in cls.fields:
+            v = str(data.get(f"f:{k}") or "").strip()
+            if v:
+                c[k] = v[:300]
+        c["test"] = bool(data.get("test"))
+        if any(not c.get(k) for k, _ in cls.fields):
+            raise ValueError("Заполни все поля")
+        err = await cls(c).probe()
+        if err:
+            db.set(f"bill:{name}:err", err[:200])
+            raise ValueError(f"{cls.title}: не подошло — {err}")
+        P.set_conf(db, name, c)
+        db.set(f"bill:{name}:on", "1")
+        db.q("DELETE FROM settings WHERE key=?", f"bill:{name}:err")
+        return f"{cls.title}: проверено и включено" + (" (тестовый режим)" if c["test"] else "")
+
     def manual_block(self, csrf, topts):
         mopts = "".join(f'<option value="{m}">{m} мес</option>' for m in B.PERIODS)
         copts = "".join(f'<option value="{c}">{c}</option>' for c in B.CURRENCIES)
@@ -323,7 +483,8 @@ class BillingPages:
             raise web.HTTPFound("/admin/billing?err=" + urllib.parse.quote("Форма устарела — обнови страницу"))
         act = request.match_info.get("act")
         fn = {"grant": self.bill_grant, "revoke": self.bill_revoke, "promo": self.bill_promo,
-              "promo_toggle": self.bill_promo_toggle, "payment": self.bill_payment, "prices": self.bill_prices}.get(act)
+              "promo_toggle": self.bill_promo_toggle, "payment": self.bill_payment, "prices": self.bill_prices,
+              "provider": self.bill_provider}.get(act)
         try:
             msg = await fn(data, sess) if fn else "Неизвестное действие"
         except ValueError as e:
