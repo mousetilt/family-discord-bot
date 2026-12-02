@@ -1,8 +1,12 @@
 # -*- coding: utf-8 -*-
 """Картинки семьи, загруженные с сайта (под «Правилами», «О семье» и т.п.). Лежат на хосте в uploads/<сервер>/
 (папка в .gitignore — обновление бота её не трогает). В guild_settings: img:<ключ> = расширение файла или «none»
-(без картинки); img:<ключ>:mode = image (большая) | thumb (значок справа)."""
+(без картинки); img:<ключ>:mode = image (большая) | thumb (значок справа).
+Стандартные картинки (герб/баннер Ульяновых) — ТОЛЬКО у домашней семьи; у остальных по умолчанию картинки нет,
+своя — по желанию с сайта. Размер проверяем (`dims`/`advice`): слишком маленькую/огромную не берём, неудачные
+пропорции — принимаем с подсказкой."""
 
+import io
 import re
 import secrets
 
@@ -13,7 +17,60 @@ MAX_BYTES = 8 * 1024 * 1024
 KINDS = {  # ключ → (что это, стандартный файл, как показывать по умолчанию)
     "rules": ("Картинка под правилами", "banner.png", "image"),
     "welcome": ("Картинка «О семье»", "emblem.png", "thumb"),
+    "apply": ("Картинка в заявке", "banner.png", "image"),
+    "chronicle": ("Значок летописи", "emblem.png", "thumb"),
 }
+# как показываем → (рекомендуемая ширина, высота, пропорции, минимум ширина×высота)
+SIZES = {"image": (1200, 600, "2:1", (400, 150)), "thumb": (512, 512, "1:1", (128, 128))}
+MAX_SIDE = 4096
+
+
+def recommended(mode):
+    w, h, ratio, _ = SIZES.get(mode, SIZES["image"])
+    return f"{w}×{h} ({ratio})"
+
+
+def dims(data: bytes):
+    """(ширина, высота) или None (Pillow не открыл)."""
+    try:
+        from PIL import Image
+        with Image.open(io.BytesIO(data)) as im:
+            return im.size
+    except Exception:  # noqa: BLE001 — битый файл / нет Pillow
+        return None
+
+
+def size_error(data: bytes, mode):
+    """Текст ошибки, если картинка слишком маленькая или огромная; иначе None."""
+    wh = dims(data)
+    if not wh:
+        return "не получилось открыть картинку — файл повреждён?"
+    w, h = wh
+    mw, mh = SIZES.get(mode, SIZES["image"])[3]
+    if w < mw or h < mh:
+        return f"картинка {w}×{h} слишком маленькая — нужно хотя бы {mw}×{mh}, лучше {recommended(mode)}"
+    if w > MAX_SIDE or h > MAX_SIDE:
+        return f"картинка {w}×{h} слишком большая — не больше {MAX_SIDE} точек по стороне, лучше {recommended(mode)}"
+    return None
+
+
+def advice(data: bytes, mode):
+    """Подсказка, если пропорции далеки от рекомендуемых (картинку всё равно принимаем); иначе None."""
+    wh = dims(data)
+    if not wh:
+        return None
+    w, h = wh
+    rw, rh = SIZES.get(mode, SIZES["image"])[:2]
+    k = (w / h) / (rw / rh)
+    if 0.75 <= k <= 1.33:
+        return None
+    how = "вытянутая в ширину" if k > 1 else "высокая"
+    return f"картинка {w}×{h} {how} — Discord покажет её не так красиво, лучше {recommended(mode)}"
+
+
+def has_default(db, gid):
+    """Стандартная картинка (герб/баннер Ульяновых) — только у домашней семьи."""
+    return str(db.get("home_guild") or "") == str(int(gid))
 
 
 def sniff(data: bytes):
@@ -37,13 +94,12 @@ def save(db, gid, key, data: bytes):
     """→ None или текст ошибки."""
     if key not in KINDS:
         return "неизвестная картинка"
-    if not data:
-        return "файл пустой"
-    if len(data) > MAX_BYTES:
-        return "файл больше 8 МБ"
-    ext = sniff(data)
-    if not ext:
-        return "это не картинка (нужен PNG, JPG, GIF или WEBP)"
+    ext, err = check(data)
+    if err:
+        return err
+    err = size_error(data, mode(db, gid, key))
+    if err:
+        return err
     d = folder(gid)
     d.mkdir(parents=True, exist_ok=True)
     for old in d.glob(f"{key}.*"):
@@ -93,6 +149,8 @@ def resolve(db, gid, key):
         return None
     if own:
         return own, f"{key}{own.suffix}", mode(db, gid, key)
+    if not has_default(db, gid):
+        return None  # чужой семье — без картинки, пока не загрузит свою
     default = KINDS[key][1]
     return config.ASSETS / default, default, mode(db, gid, key)
 

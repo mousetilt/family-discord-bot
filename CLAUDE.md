@@ -243,7 +243,8 @@ LEAD + senior + hr_head: ярлыки по фактам (`tags_of`: мотор, 
 Публичные страницы — `core/webpub.py` (`PublicPages`, подмешан в `Web`): /commands /faq (`FAQ`) /changelog /status
 /support (таблица `web_tickets`, ЛС владельцу, ответ — /admin → `send_answer` в ЛС) /privacy /terms. Сборка роутов —
 `Web.make_app()` (тесты берут её же). Картинки панелей — `core/uploads.py` (папка `uploads/` на хосте, в .gitignore;
-`img:<ключ>` / `img:<ключ>:mode`), `ServerSetup.text_panel/repost_text`. Свои имена бота — `bot:names`
+`img:<ключ>` / `img:<ключ>:mode`) — ключи rules · welcome · apply (заявка) · chronicle; стандартные (герб/баннер Ульяновых) — только
+домашней (`has_default`), размер проверяет `size_error`/`advice` (рекомендуемый — `SIZES`), `ServerSetup.text_panel/repost_text`. Свои имена бота — `bot:names`
 (`addressing.names_of/is_extra`, `called(text, names)`, `Assistant.names`; голос пока только «Швейцар»). Ник бота —
 вкладка «Профиль». Модули: `MOD_NUMBERS` — числа в карточке модуля. Советы — `Web.tips`, `/g/<id>/suggest`.
 Вкладки «Сообщения» (`t_post`, `/g/<id>/send` — эмбед в канал или в таблицу `scheduled` автоматизации,

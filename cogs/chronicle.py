@@ -7,7 +7,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from core import config
+from core import config, uploads
 from core.botcore import guarded, MONTHS_NOM, now, now_iso, parse_dt, ru_date, staff_only
 
 log = logging.getLogger("family-bot.chronicle")
@@ -130,8 +130,13 @@ class Chronicle(commands.Cog):
         c = channel or bot.ch(guild, "chronicle")
         if c:
             e = bot.embed(title, text[:4000], config.GOLD, guild)
-            e.set_thumbnail(url="attachment://emblem.png")
-            await c.send(embed=e, file=discord.File(config.ASSETS / "emblem.png", filename="emblem.png"))
+            pic = uploads.resolve(bot.db, guild.id, "chronicle")  # герб — только у домашней, остальным — своя
+            if pic:
+                path, name, mode = pic
+                (e.set_image if mode == "image" else e.set_thumbnail)(url=f"attachment://{name}")
+                await c.send(embed=e, file=discord.File(path, filename=name))
+            else:
+                await c.send(embed=e)
 
     # ---------- команды ----------
     @group.command(name="запись", description="Записать событие в летопись (победа, мероприятие, достижение)")

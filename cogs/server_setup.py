@@ -672,7 +672,7 @@ class ServerSetup(commands.Cog):
         """Сменили картинку на сайте — панель пересоздаём (картинку в готовом сообщении Discord не заменить)."""
         async def make():
             return self.text_panel(guild, key)
-        return await self.bot.panel_once(guild, key, key, True, make, version=3)
+        return await self.bot.panel_once(guild, key, key, True, make, version=4)
 
     async def post_panels(self, guild, repost):
         bot = self.bot
@@ -695,8 +695,8 @@ class ServerSetup(commands.Cog):
                           config.COLOR, guild)
             return {"embed": e, "view": v}
 
-        await bot.panel_once(guild, "rules", "rules", repost, rules, version=3)
-        await bot.panel_once(guild, "welcome", "welcome", repost, welcome, version=3)
+        await bot.panel_once(guild, "rules", "rules", repost, rules, version=4)  # 4: без чужого герба
+        await bot.panel_once(guild, "welcome", "welcome", repost, welcome, version=4)
         await bot.panel_once(guild, "selfroles", "selfroles", repost, selfroles, version=4)
 
     @app_commands.command(name="настройка", description="Мастер настройки: семья, роли, каналы, модули, ИИ, сборка сервера")

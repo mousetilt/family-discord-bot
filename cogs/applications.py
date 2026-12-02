@@ -12,7 +12,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from core import config, images
+from core import config, images, uploads
 from core.botcore import guarded, now, now_iso, parse_dt, safe_dm, staff_only
 
 log = logging.getLogger("family-bot.apps")
@@ -473,10 +473,15 @@ class Applications(commands.Cog):
                           "Потренироваться можно командой `/экзамен тренировка`.\n"
                           "Ответ придёт в ЛС, так что **не закрывай личку от участников сервера**.",
                           config.COLOR, guild)
-            e.set_image(url="attachment://banner.png")
-            return {"embed": e, "view": ApplyPanel(),
-                    "file": discord.File(config.ASSETS / "banner.png", filename="banner.png")}
-        await bot.panel_once(guild, "apply", "apply", repost, make, version=4)  # 4: кнопка «Где моя заявка?»
+            out = {"embed": e, "view": ApplyPanel()}
+            pic = uploads.resolve(bot.db, guild.id, "apply")  # своя с сайта; стандартная — только у домашней
+            if pic:
+                path, name, mode = pic
+                (e.set_image if mode == "image" else e.set_thumbnail)(url=f"attachment://{name}")
+                out["file"] = discord.File(path, filename=name)
+            return out
+        # 4: кнопка «Где моя заявка?», 5: картинка — своя с сайта (чужим семьям баннер Ульяновых не ставим)
+        await bot.panel_once(guild, "apply", "apply", repost, make, version=5)
 
     # ---------- шаги заявки ----------
     async def start_apply(self, inter: discord.Interaction):

@@ -1735,11 +1735,16 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
     def images_block(self, g, sess):
         from core import uploads
         cards = []
+        home = uploads.has_default(self.bot.db, g.id)
         for key, (title, default, _) in uploads.KINDS.items():
             own = uploads.path(self.bot.db, g.id, key)
-            state = "без картинки" if own == "none" else "своя" if own else "стандартная"
+            state = ("без картинки" if own == "none" or (not own and not home) else "своя" if own
+                     else "стандартная")
             mode = uploads.mode(self.bot.db, g.id, key)
-            prev = ("" if own == "none" else f'<img class="prev" src="/g/{g.id}/img/{key}?v={int(time.time())}" alt="">')
+            prev = ("" if state == "без картинки" else
+                    f'<img class="prev" src="/g/{g.id}/img/{key}?v={int(time.time())}" alt="">')
+            std = ('<button class="btn ghost" name="do" value="default" type="submit">↩️ Стандартная</button>'
+                   if home else "")
             mopts = "".join(f'<option value="{m}"{" selected" if m == mode else ""}>{n}</option>'
                             for m, n in (("image", "Большая картинка под текстом"), ("thumb", "Значок справа")))
             cards.append(
@@ -1747,13 +1752,18 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
                 f'{prev}<form method="post" action="/g/{g.id}/img/{key}" enctype="multipart/form-data">'
                 f'<input type="hidden" name="csrf" value="{csrf_of(sess)}"><label class="f small">Новая картинка '
                 f'(PNG, JPG, GIF, WEBP, до 8 МБ)</label><input type="file" name="file" accept="image/*">'
+                f'<div class="muted small">Рекомендуемый размер: <b>{uploads.recommended("image")}</b> — для большой, '
+                f'<b>{uploads.recommended("thumb")}</b> — для значка</div>'
                 f'<label class="f small">Как показывать</label><select name="mode">{mopts}</select>'
                 f'<div class="btns"><button class="btn" name="do" value="upload" type="submit">⬆️ Сохранить</button>'
-                f'<button class="btn ghost" name="do" value="default" type="submit">↩️ Стандартная</button>'
-                f'<button class="btn ghost" name="do" value="none" type="submit">🚫 Без картинки</button></div></form>'
-                f'</div>')
-        return ('<h2 class="section">Картинки</h2><p class="muted small">Бот сразу перевыложит сообщение в канале с '
-                'новой картинкой.</p>' + "".join(cards))
+                f'{std}<button class="btn ghost" name="do" value="none" type="submit">🚫 Без картинки</button></div>'
+                f'</form></div>')
+        mw, mh = uploads.SIZES["image"][3]
+        tw, th = uploads.SIZES["thumb"][3]
+        return ('<h2 class="section">Картинки</h2><p class="muted small">По умолчанию картинок нет — добавь свою, если '
+                'хочешь. Бот сразу перевыложит сообщение в канале с новой картинкой. Проверяю размер: большая — не '
+                f'меньше {mw}×{mh}, значок — не меньше {tw}×{th}, по стороне не больше {uploads.MAX_SIDE}; если '
+                'пропорции далеки от рекомендуемых — подскажу.</p>' + "".join(cards))
 
     async def h_img(self, request):
         from core import uploads
@@ -1791,7 +1801,8 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         elif do == "none":
             uploads.reset(self.bot.db, g.id, key, none=True)
             changes.append(f"{title}: без картинки")
-        else:
+        note = None
+        if do == "upload":
             f = data.get("file")
             raw = f.file.read(uploads.MAX_BYTES + 1) if getattr(f, "file", None) else b""
             if raw:
@@ -1799,12 +1810,25 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
                 if err:
                     raise web.HTTPFound(back + "&err=" + urllib.parse.quote(f"{title}: {err}"))
                 changes.append(f"{title}: новая")
+                note = uploads.advice(raw, uploads.mode(self.bot.db, g.id, key))
         if changes:
+            self.bot.spawn(self.repost_image(g, key), name="web-img")
+            self.bot.spawn(self.announce(g, sess, changes), name="web-announce")
+        msg = ", ".join(changes) or "Ничего не поменялось"
+        if note:
+            msg += f". ⚠️ Сохранил, но {note}"
+        raise web.HTTPFound(back + "&saved=" + urllib.parse.quote(msg))
+
+    async def repost_image(self, g, key):
+        """Новая картинка → перевыложить сообщение, где она стоит (летопись берёт её сама при следующей главе)."""
+        if key == "apply":
+            apps = self.bot.get_cog("Applications")
+            if apps:
+                await apps.post_panels(g, True)
+        elif key in ("rules", "welcome"):
             ss = self.bot.get_cog("ServerSetup")
             if ss:
-                self.bot.spawn(ss.repost_text(g, key), name="web-img")
-            self.bot.spawn(self.announce(g, sess, changes), name="web-announce")
-        raise web.HTTPFound(back + "&saved=" + urllib.parse.quote(", ".join(changes) or "Ничего не поменялось"))
+                await ss.repost_text(g, key)
 
     def t_profile(self, g, sess):
         p = self.bot.family(g)

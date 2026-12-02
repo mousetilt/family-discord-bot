@@ -3,6 +3,7 @@ import asyncio
 import os
 import time
 import unittest
+import urllib.parse
 from unittest.mock import AsyncMock, MagicMock
 
 from aiohttp.test_utils import TestClient, TestServer
@@ -430,8 +431,33 @@ class Pages(unittest.TestCase):
                 ss = MagicMock()
                 ss.repost_text = AsyncMock()
                 bot.get_cog.return_value = ss
+                self.assertEqual((await c.get("/g/5/img/rules")).status, 404)  # чужой семье — без стандартной
+                bot.db.set("home_guild", 5)
+                from aiohttp import FormData
                 r = await c.get("/g/5/img/rules")
-                self.assertEqual(r.status, 200)  # стандартная
+                self.assertEqual(r.status, 200)  # домашней — стандартная
+
+                def pic(w, h):
+                    import io as _io
+                    from PIL import Image
+                    buf = _io.BytesIO()
+                    Image.new("RGB", (w, h), (200, 150, 80)).save(buf, "PNG")
+                    return buf.getvalue()
+                fd = FormData()
+                fd.add_field("csrf", w.csrf_of(sess))
+                fd.add_field("do", "upload")
+                fd.add_field("mode", "thumb")
+                fd.add_field("file", pic(60, 60), filename="x.png", content_type="image/png")
+                r = await c.post("/g/5/img/rules", data=fd, allow_redirects=False)
+                self.assertIn("err=", r.headers["Location"])  # слишком маленькая
+                fd = FormData()
+                fd.add_field("csrf", w.csrf_of(sess))
+                fd.add_field("do", "upload")
+                fd.add_field("mode", "thumb")
+                fd.add_field("file", pic(1200, 300), filename="x.png", content_type="image/png")
+                r = await c.post("/g/5/img/rules", data=fd, allow_redirects=False)
+                self.assertIn("saved=", r.headers["Location"])
+                self.assertIn("512", urllib.parse.unquote(r.headers["Location"]))  # подсказка про пропорции
                 from aiohttp import FormData
                 fd = FormData()
                 fd.add_field("csrf", w.csrf_of(sess))
@@ -440,7 +466,7 @@ class Pages(unittest.TestCase):
                 fd.add_field("file", b"not an image", filename="x.png")
                 r = await c.post("/g/5/img/rules", data=fd, allow_redirects=False)
                 self.assertIn("err=", r.headers["Location"])
-                png = bytes([0x89]) + b"PNG" + bytes([13, 10, 26, 10]) + b"0" * 100
+                png = pic(512, 512)
                 fd = FormData()
                 fd.add_field("csrf", w.csrf_of(sess))
                 fd.add_field("do", "upload")
@@ -454,7 +480,10 @@ class Pages(unittest.TestCase):
                 r = await c.post("/g/5/img/rules", data={"csrf": w.csrf_of(sess), "do": "none"}, allow_redirects=False)
                 self.assertEqual(uploads.path(bot.db, 5, "rules"), "none")
                 self.assertEqual((await c.get("/g/5/img/rules")).status, 404)
-                self.assertIn("Картинки", await (await c.get("/g/5?tab=texts")).text())
+                page = await (await c.get("/g/5?tab=texts")).text()
+                self.assertIn("Картинки", page)
+                self.assertIn("1200×600", page)
+                self.assertIn("Картинка в заявке", page)
             finally:
                 uploads.DIR = old
                 tmp.cleanup()
