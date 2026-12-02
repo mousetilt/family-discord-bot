@@ -57,6 +57,14 @@ class Stats(unittest.TestCase):
         self.assertEqual(stats.period("all", now=self.now)[0], 0)
         self.assertEqual(stats.hours(5400), "1 ч 30 мин")
 
+    def test_heatmap(self):
+        import datetime as dt
+        t = int(dt.datetime(2026, 11, 30, 21, 30, tzinfo=stats.MSK).timestamp())  # понедельник 21:30 МСК
+        stats.add_voice(self.db, 7, 1, 1, t, t + H)  # 21:30–22:30
+        grid = stats.heatmap(self.db, 7, t - 86400, t + 86400)
+        self.assertEqual((grid[0][21], grid[0][22]), (1800, 1800))
+        self.assertEqual(sum(map(sum, grid)), H)
+
     def test_prune(self):
         stats.add_voice(self.db, 5, 9, 1, 1000, 5000)
         stats.prune(self.db)

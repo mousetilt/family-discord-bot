@@ -242,6 +242,27 @@ img.prev{display:block;max-width:100%;max-height:260px;border-radius:10px;margin
 input[type=file]{width:100%;padding:10px;border:1px dashed var(--line);border-radius:10px;background:var(--bg);color:var(--muted)}
 .btns{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
 .btn.sm{padding:6px 12px;font-size:13px}
+.av{border-radius:50%;object-fit:cover;flex:none}
+.livedot{width:9px;height:9px;border-radius:50%;background:#3ecf8e;display:inline-block;margin-right:4px;
+ box-shadow:0 0 0 0 rgba(62,207,142,.7);animation:ping 1.6s infinite}
+@keyframes ping{70%{box-shadow:0 0 0 9px rgba(62,207,142,0)}100%{box-shadow:0 0 0 0 rgba(62,207,142,0)}}
+.lvrow{display:flex;align-items:center;gap:12px;padding:8px 0;border-top:1px dashed var(--line);flex-wrap:wrap}
+.lvrow:first-of-type{border-top:0}.lvch{min-width:160px;font-weight:600}.lvav{display:flex;gap:4px;flex-wrap:wrap}
+.lv{animation:fadeUp .4s both;transition:transform .2s}.lv:hover{transform:translateY(-3px) scale(1.1)}
+.podium{display:flex;justify-content:center;align-items:flex-end;gap:14px;padding-top:10px}
+.pod{display:flex;flex-direction:column;align-items:center;gap:4px;width:150px;text-align:center}
+.pod .pav{position:relative}.pod .medal{position:absolute;right:-8px;bottom:-4px;font-size:22px}
+.pod .pn{font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100%}
+.pod .block{width:100%;border-radius:10px 10px 0 0;display:grid;place-items:center;font-size:26px;font-weight:800;
+ color:#1a1405;margin-top:6px;animation:rise .9s cubic-bezier(.2,.7,.2,1) both;transform-origin:bottom}
+.p1 .block{height:110px;background:linear-gradient(180deg,#f1d18a,#d9b25f)}
+.p2 .block{height:80px;background:linear-gradient(180deg,#e3e7ef,#a9b1c1);animation-delay:.15s}
+.p3 .block{height:60px;background:linear-gradient(180deg,#e3a877,#b8733f);animation-delay:.3s}
+.heat{display:grid;grid-template-columns:28px repeat(24,1fr);gap:3px;margin-top:8px}
+.hc{aspect-ratio:1;border-radius:4px;background:rgba(217,178,95,calc(.06 + var(--a) * .94));transition:transform .15s}
+.hc:hover{transform:scale(1.35);outline:1px solid var(--gold2)}
+.hl{font-size:11px;color:var(--muted);display:flex;align-items:center}.hh{font-size:10px;color:var(--muted);text-align:center}
+@media(max-width:560px){.heat{gap:1px}.hc{border-radius:2px}.pod{width:100px}}
 textarea.plain{font-family:inherit;font-size:15px}
 .grid2{display:grid;grid-template-columns:1fr 1fr;gap:20px}@media(max-width:860px){.grid2{grid-template-columns:1fr}}
 .dpv{display:flex;background:#2b2d31;border-radius:6px;overflow:hidden;margin-top:4px;color:#dbdee1}
@@ -731,7 +752,8 @@ class Web(commands.Cog, PublicPages, VoicePages):
         offs = [MODULES[m][0] for m in MODULES if not module_on(db, g.id, m)]
         tail = (f'<div class="card"><h2>Выключено</h2><div class="muted">{esc(", ".join(offs))}</div></div>'
                 if offs else "")
-        return (self.hello_card(g, sess) + f'<div class="stats">{st}</div>{self.tips(g, sess)}{self.audit_block(g)}{tail}<div class="card"><h2>Как это работает</h2><p class="muted">'
+        return (self.hello_card(g, sess) + f'<div class="stats">{st}</div>' + self.live_voice(g) +
+                f'{self.tips(g, sess)}{self.audit_block(g)}{tail}<div class="card"><h2>Как это работает</h2><p class="muted">'
                 'Сайт меняет те же настройки, что <code>/настройки</code> в Discord, — изменения применяются сразу, '
                 'бота перезапускать не нужно. О каждом сохранении бот пишет в канал бот-команд семьи.</p></div>')
 
@@ -747,6 +769,22 @@ class Web(commands.Cog, PublicPages, VoicePages):
                       f'<td class="kind">{esc(r["user_name"] or r["user_id"])}</td><td>{esc(r["text"])}</td></tr>'
                       for r in rows)
         return (f'<div class="card"><h2>🕘 Изменения на сайте</h2><div class="tbl"><table>{trs}</table></div></div>')
+
+    def live_voice(self, g):
+        rows = []
+        for vc in sorted(getattr(g, "voice_channels", []) or [], key=lambda c: c.position):
+            people = [m for m in getattr(vc, "members", []) or [] if getattr(m, "bot", False) is not True]
+            if not people:
+                continue
+            avs = "".join(f'<span class="lv" title="{esc(m.display_name)}">{self.avatar(g, m.id, 30)}</span>'
+                          for m in people[:12])
+            rows.append(f'<div class="lvrow"><div class="lvch">🔊 {esc(vc.name)}</div><div class="lvav">{avs}'
+                        f'{"<span class=muted>+" + str(len(people) - 12) + "</span>" if len(people) > 12 else ""}</div></div>')
+        n = sum(len([m for m in getattr(vc, "members", []) or [] if getattr(m, "bot", False) is not True])
+                for vc in getattr(g, "voice_channels", []) or [])
+        body = "".join(rows) or '<p class="muted">Сейчас в войсе никого. Тишина… подозрительная.</p>'
+        return (f'<div class="card"><div class="mod-h"><h2><span class="livedot"></span> Сейчас в войсе: {n}</h2>'
+                f'<a class="btn ghost sm" href="/g/{g.id}?tab=voice">🎙 Запись войса</a></div>{body}</div>')
 
     def hello_card(self, g, sess):
         """Шапка: «Добрый вечер, Даша 👋», подкол Швейцара по её цифрам и сводка недели."""
@@ -1053,10 +1091,53 @@ class Web(commands.Cog, PublicPages, VoicePages):
         csv_q = urllib.parse.urlencode({k: q.get(k, "") for k in ("p", "from", "to", "who", "q", "sort")})
         note = ('<p class="muted small">Подробная статистика (сессии, «с кем», по дням) пишется с версии 2026.12.02 — '
                 'за прошлое есть только общие счётчики («Всё время»).</p>')
-        return (self.filter_form(g, "stats", extra) + f'<div class="stats">{st}</div>'
+        return (self.filter_form(g, "stats", extra) + f'<div class="stats">{st}</div>' + self.podium(g, rows) +
+                self.heat_block(g) +
                 f'<div class="card"><div class="mod-h"><h2>Люди</h2><a class="btn ghost" href="/g/{g.id}/stats.csv?'
                 f'{csv_q}">⬇️ CSV</a></div>{note}<div class="tbl"><table class="nw"><tr><th>Ник</th><th>Ранг</th><th>Войс</th>'
                 f'<th>Сообщ.</th><th>Дней</th><th>Последний войс</th></tr>{body}</table></div></div>')
+
+    def avatar(self, g, uid, size=40):
+        m = g.get_member(int(uid)) if uid else None
+        av = getattr(getattr(m, "display_avatar", None), "url", None) if m else None
+        name = m.display_name if m else "?"
+        if isinstance(av, str) and av.startswith("http"):
+            return f'<img class="av" style="width:{size}px;height:{size}px" src="{esc(av)}" alt="">'
+        h = sum(map(ord, str(uid))) % 360
+        return (f'<div class="av" style="width:{size}px;height:{size}px;background:hsl({h},55%,45%);display:grid;'
+                f'place-items:center;font-weight:700;color:#fff">{esc(name[:1].upper())}</div>')
+
+    def podium(self, g, rows):
+        from core import stats
+        top = [r for r in rows if r[2]["voice"] > 0]
+        top.sort(key=lambda r: -r[2]["voice"])
+        top = top[:3]
+        if len(top) < 2:
+            return ""
+        order = [1, 0, 2][:len(top)]
+        medals = ["🥇", "🥈", "🥉"]
+        cols = "".join(
+            f'<div class="pod p{i + 1}"><div class="pav">{self.avatar(g, top[i][0], 56)}<span class="medal">{medals[i]}'
+            f'</span></div><div class="pn">{esc(top[i][1])}</div><div class="muted small">{stats.hours(top[i][2]["voice"])}'
+            f'</div><div class="block">{i + 1}</div></div>' for i in order)
+        return f'<div class="card"><h2>🏆 Короли войса</h2><div class="podium">{cols}</div></div>'
+
+    def heat_block(self, g):
+        from core import stats
+        kind, frm, to, label = self.period()
+        frm = max(frm, to - 60 * 86400)
+        grid = stats.heatmap(self.bot.db, g.id, frm, to, extra=stats.live_sessions(self.bot, g, frm, to))
+        mx = max(max(r) for r in grid) or 1
+        days = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
+        cells = "".join(f'<div class="hl">{d}</div>' + "".join(
+            f'<div class="hc" style="--a:{grid[i][h] / mx:.3f}" title="{d} {h:02d}:00 — {stats.hours(grid[i][h])} '
+            f'человеко-времени"></div>' for h in range(24)) for i, d in enumerate(days))
+        hours = '<div></div>' + "".join(f'<div class="hh">{h if h % 3 == 0 else ""}</div>' for h in range(24))
+        best = max(((grid[i][h], i, h) for i in range(7) for h in range(24)), default=(0, 0, 0))
+        tip = (f'Пик — {days[best[1]].lower()} около {best[2]:02d}:00. Лучшее время для сбора 😉' if best[0] else
+               'Пока мало данных — карта заполнится сама.')
+        return (f'<div class="card"><h2>🔥 Когда семья в войсе</h2><p class="muted small">{esc(label)}, по Москве. '
+                f'{esc(tip)}</p><div class="heat">{hours}{cells}</div></div>')
 
     def person(self, g, sess, uid, me=False):
         from core import stats

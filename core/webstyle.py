@@ -72,6 +72,7 @@ document.addEventListener('pointermove',function(e){var c=e.target.closest&&e.ta
 // цифры «набегают»
 if(!reduce){document.querySelectorAll('.stat,.nums b,.chip b').forEach(function(el){var txt=el.textContent.trim();
  var m=txt.match(/^(\d+)(.*)$/);if(!m||el.children.length)return;var target=parseInt(m[1],10),tail=m[2];
+ if(/^[.:,\d]/.test(tail))return;
  if(!target||target>1e9)return;var t0=null,dur=900+Math.min(700,target);el.textContent='0'+tail;
  function f(ts){if(!t0)t0=ts;var p=Math.min(1,(ts-t0)/dur),v=Math.round(target*(1-Math.pow(1-p,3)));
   el.textContent=v.toLocaleString('ru-RU')+tail;if(p<1)requestAnimationFrame(f)}requestAnimationFrame(f)})}

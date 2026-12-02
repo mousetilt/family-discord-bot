@@ -184,3 +184,16 @@ def hours(sec):
     if sec < 3600:
         return f"{sec // 60} мин"
     return f"{sec // 3600} ч {sec % 3600 // 60:02d} мин"
+
+
+def heatmap(db, gid, frm, to, extra=()):
+    """Когда семья в войсе: [день недели 0=пн][час 0..23] → человеко-секунды (МСК)."""
+    grid = [[0] * 24 for _ in range(7)]
+    for s in sessions(db, gid, frm, to, extra=extra):
+        a, b = max(s["start"], frm), min(s["end"], to)
+        while a < b:
+            d = dt.datetime.fromtimestamp(a, MSK)
+            nxt = int((d.replace(minute=0, second=0, microsecond=0) + dt.timedelta(hours=1)).timestamp())
+            grid[d.weekday()][d.hour] += min(b, nxt) - a
+            a = min(b, nxt)
+    return grid
