@@ -320,6 +320,11 @@ GANTT_CSS = """
 .gseg.m{background-image:repeating-linear-gradient(45deg,rgba(0,0,0,.35) 0 4px,transparent 4px 8px)!important}
 .gcur{position:absolute;top:0;bottom:0;width:2px;background:var(--gold);box-shadow:0 0 8px var(--gold);pointer-events:none;
  left:150px;transition:left .1s linear}
+.gsum{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;margin-top:12px}
+.gsum div{background:var(--bg);border:1px solid var(--line);border-radius:12px;padding:10px 12px;display:flex;
+ flex-direction:column;animation:fadeUp .5s both}
+.gsum span{font-size:12px;color:var(--muted)}.gsum b{font-size:17px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.gsum i{font-style:normal;font-size:12px;color:var(--gold2)}
 .glegend{display:flex;flex-wrap:wrap;gap:10px;margin-top:12px;font-size:12px;color:var(--muted)}
 .glegend span{display:flex;align-items:center;gap:6px}.glegend i{width:12px;height:12px;border-radius:3px;display:inline-block}
 @media(max-width:560px){.grow{grid-template-columns:90px 1fr}}
@@ -349,6 +354,19 @@ var used={},h='';users.forEach(function(u){var n=(D.users[u]||{}).n||('id '+u);
   ((chName[s.ch]||'канал')+' · '+hms(s.a)+'–'+hms(s.b)+(s.m?' · микрофон выкл':'')).replace(/"/g,'&quot;')+'" data-a="'+s.a+'"></div>'});
  h+='</div></div>'});
 box.innerHTML=h+'<div class="gcur" id="gcur"></div>';
+// сводка отрезка: пик, дольше всех, самый людный канал
+(function(){var pts=[];users.forEach(function(u){segs[u].forEach(function(s){pts.push([s.a,1]);pts.push([s.b,-1])})});
+ pts.sort(function(a,b){return a[0]-b[0]||a[1]-b[1]});var c=0,best=0,bt=S;pts.forEach(function(p){c+=p[1];if(c>best){best=c;bt=p[0]}});
+ var top=users[0],tsec=segs[top].reduce(function(s,x){return s+x.b-x.a},0),byCh={};
+ users.forEach(function(u){segs[u].forEach(function(s){byCh[s.ch]=(byCh[s.ch]||0)+s.b-s.a})});
+ var chTop=Object.keys(byCh).sort(function(a,b){return byCh[b]-byCh[a]})[0];
+ function hm(sec){sec=Math.round(sec);return sec>=3600?Math.floor(sec/3600)+' ч '+Math.floor(sec%3600/60)+' мин':Math.floor(sec/60)+' мин'}
+ var nm=((D.users[top]||{}).n||'').replace(/</g,'&lt;');
+ var sum=document.createElement('div');sum.className='gsum';
+ sum.innerHTML='<div><span>👥 Пик</span><b>'+best+' чел.</b><i>в '+hms(bt)+'</i></div><div><span>⏱ Дольше всех</span><b>'+nm+'</b><i>'+hm(tsec)+'</i></div>'+
+  '<div><span>🔊 Самый людный канал</span><b>'+((chName[chTop]||'канал').replace(/</g,'&lt;'))+'</b><i>'+hm(byCh[chTop])+' на всех</i></div>'+
+  '<div><span>🙋 Заходили</span><b>'+users.length+' чел.</b><i>за отрезок</i></div>';
+ box.parentNode.insertBefore(sum,box)})();
 document.getElementById('vlegend').innerHTML=Object.keys(used).map(function(c){return '<span><i style="background:'+col(c)+'"></i>'+(chName[c]||'канал').replace(/</g,'&lt;')+'</span>'}).join('');
 box.addEventListener('click',function(e){var tr=e.target.closest('.gtrack');if(!tr||!window.vgo)return;var r=tr.getBoundingClientRect();
  window.vgo(S+(e.clientX-r.left)/r.width*(E-S));document.getElementById('vtime').scrollIntoView({behavior:'smooth',block:'center'})});
