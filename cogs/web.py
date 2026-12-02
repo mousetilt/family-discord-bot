@@ -492,6 +492,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         r.add_post("/team/{gid}/ai", self.h_team_ai)
         r.add_post("/setup/{gid}/connect", self.h_setup_connect)
         r.add_post("/admin/fam/{gid}", self.h_admin_fam)
+        r.add_post("/admin/famauto", self.h_admin_famauto)
         r.add_post("/g/{gid}/aiscan", self.h_aiscan)
         r.add_post("/g/{gid}/build", self.h_build)
         r.add_get("/g/{gid}/build.json", self.h_build_json)
@@ -2220,8 +2221,13 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
                 except Exception:  # noqa: BLE001
                     line = ""
             pub = self.bot.db.gget(g.id, "site:public") == "1"
+            off = (f'<form method="post" action="/admin/fam/{g.id}" style="display:inline" onsubmit="return confirm('
+                   f'\'Отключить семью? Данные сохранятся, обратно — только по заявке.\')"><input type="hidden" '
+                   f'name="csrf" value="{csrf_of(sess)}"><button class="btn ghost sm" name="a" value="off">'
+                   f'🚫 Отключить</button></form>' if fam and not self.bot.is_home(g) else "")
             links = ((f'<a class="btn ghost sm" href="/g/{g.id}">🎛 Панель</a>' if self.can_manage(g, sess["u"]) else "")
-                     + (f'<a class="btn ghost sm" href="/f/{g.id}" target="_blank">🌍 Страница</a>' if pub else ""))
+                     + (f'<a class="btn ghost sm" href="/f/{g.id}" target="_blank">🌍 Страница</a>' if pub else "")
+                     + off)
             cards.append(f'<div class="card srvc"><div class="mod-h"><div class="srv">{guild_icon(g)}<div><b>{esc(g.name)}'
                          f'</b><div class="muted small">{kind} · {g.member_count or 0} участников · ИИ: '
                          f'{esc(ai.name if ai and ai.on else "—")}</div></div></div></div>{line}'
@@ -2236,7 +2242,8 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
                 f'<h2 class="section">Серверы</h2><div class="grid">{"".join(cards)}</div>'
                 f'<div class="card" style="margin-top:16px"><h2>Последние ошибки</h2><table><tr>'
                 f'<th>Ошибка</th><th>Раз</th><th>Когда (МСК)</th></tr>{er}</table></div>'
-                + self.pending_block(sess) + self.tickets_block(sess) + '<a class="btn ghost" href="/">↩️ Назад</a>')
+                + self.pending_block(sess) + self.famauto_block(sess) + self.tickets_block(sess)
+                + '<a class="btn ghost" href="/">↩️ Назад</a>')
         return self.html(page("Бот", body, sess, self.bot_name(), self.invite()))
 
     # ---------- /помощник кабинет ----------

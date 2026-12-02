@@ -170,6 +170,21 @@ class Approve(unittest.TestCase):
         bot.is_family.return_value = False
         fam.send_request = AsyncMock(return_value=True)
         fam.enable_family = AsyncMock()
+        # по умолчанию — сразу, без заявки и без сообщений владельцу бота
+        self.assertEqual(asyncio.run(fam.site_connect(other, MagicMock())), "ok")
+        fam.send_request.assert_not_awaited()
+        self.assertEqual(bot.db.gget(77, "family:approved"), "1")
+        # владелец бота отключил семью → повторно только по заявке
+        bot.is_home.return_value = False
+        bot._synced_ids = set()
+        fam.sync_foreign = AsyncMock()
+        asyncio.run(fam.revoke(other, "тест"))
+        self.assertIsNone(bot.db.gget(77, "family:approved"))
+        self.assertEqual(asyncio.run(fam.site_connect(other, MagicMock())), "sent")
+        bot.db.gdel(77, "family:denied")
+        bot.db.gdel(77, "family:requested")
+        # ручной режим у владельца бота — тоже заявка
+        bot.db.set("fam:manual", "1")
         self.assertEqual(asyncio.run(fam.site_connect(other, MagicMock())), "sent")
         bot.db.gset(77, "family:requested", int(time.time()))
         self.assertEqual(asyncio.run(fam.site_connect(other, MagicMock())), "pending")
@@ -178,7 +193,8 @@ class Approve(unittest.TestCase):
         other.system_channel = None
         asyncio.run(fam.resolve(other, True, "тест"))
         self.assertEqual(bot.db.gget(77, "family:approved"), "1")
-        fam.enable_family.assert_awaited_once()
+        self.assertEqual(fam.enable_family.await_count, 2)  # авто + после одобрения
+        self.assertIsNone(bot.db.gget(77, "family:denied"))
         json.dumps({})
 
 

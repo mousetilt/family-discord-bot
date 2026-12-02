@@ -413,8 +413,8 @@ class Families(commands.Cog):
         if inter.user.id != g.owner_id:
             return await inter.response.send_message("⛔ Подключить семью может только владелец сервера.", ephemeral=True)
         home = bot.get_guild(bot.home_id) if bot.home_id else None
-        if home and home.id != g.id and not bot.db.gget(g, "family:approved"):
-            # бот один на всех и живёт на хостинге владельца — новую семью сначала одобряет он
+        if home and home.id != g.id and not self.auto_approve(g):
+            # ручной режим (или семью отключал владелец бота) — сначала одобряет он
             return await self.request_approval(inter, home)
         await inter.response.defer(ephemeral=True, thinking=True)
         await self.enable_family(g, inter.user)
@@ -427,6 +427,18 @@ class Families(commands.Cog):
             "Перетащи роль бота повыше в списке ролей сервера." + hint, ephemeral=True)
 
     # ---------- одобрение новой семьи владельцем бота ----------
+    def auto_approve(self, g):
+        """Подключать сразу, без заявки? По умолчанию — да (`fam:manual`=1 у владельца бота — только по заявке);
+        семью, которую владелец бота отклонил или отключил (`family:denied`), — только по заявке. Одобряем молча."""
+        db = self.bot.db
+        if db.gget(g, "family:approved"):
+            return True
+        if db.get("fam:manual") == "1" or db.gget(g, "family:denied"):
+            return False
+        db.gset(g, "family:approved", 1)
+        log.info("Семья «%s» (%s) подключена автоматически", g.name, g.id)
+        return True
+
     async def request_approval(self, inter, home):
         g, bot = inter.guild, self.bot
         last = bot.db.gget(g, "family:requested")
@@ -478,7 +490,7 @@ class Families(commands.Cog):
         if bot.is_family(g):
             return "ok"
         home = bot.get_guild(bot.home_id) if bot.home_id else None
-        if home and home.id != g.id and not bot.db.gget(g, "family:approved"):
+        if home and home.id != g.id and not self.auto_approve(g):
             last = bot.db.gget(g, "family:requested")
             if last and str(last).isdigit() and time.time() - int(last) < 86400:
                 return "pending"
@@ -494,11 +506,13 @@ class Families(commands.Cog):
         owner = g.owner or await self._fetch(g.owner_id)
         if ok:
             bot.db.gset(g, "family:approved", 1)
+            bot.db.gdel(g, "family:denied")
             await self.enable_family(g, owner)
             text = (f"🎉 Владелец бота разрешил подключить семью на сервере **{g.name}**! Дальше — сайт бота: "
                     "«Настроить сервер» проведёт по шагам (или `/настройка` в Discord).")
         else:
             bot.db.gdel(g, "family:requested")
+            bot.db.gset(g, "family:denied", 1)  # повторно — снова через заявку
             text = f"😔 Владелец бота не разрешил подключить семью на сервере **{g.name}**."
         log.warning("Заявка семьи «%s»: %s (%s)", g.name, "одобрена" if ok else "отклонена", by)
         if owner:
@@ -512,6 +526,23 @@ class Families(commands.Cog):
                 await ch.send(text)
             except discord.HTTPException:
                 pass
+
+    async def revoke(self, g, by):
+        """Владелец бота отключает семью (сайт, раздел «Бот»): данные сохраняются, повторное подключение — по заявке."""
+        bot = self.bot
+        if bot.is_home(g):
+            return False
+        bot.db.gdel(g, "family:approved")
+        bot.db.gdel(g, "family:requested")
+        bot.db.gset(g, "family:denied", 1)
+        bot.set_family(g, False)
+        bot._synced_ids.discard(g.id)
+        try:
+            await self.sync_foreign(g)
+        except discord.HTTPException:
+            pass
+        log.warning("Семья «%s» (%s) отключена владельцем бота (%s)", g.name, g.id, by)
+        return True
 
     def pending(self):
         """Серверы с заявкой на подключение (для сайта)."""

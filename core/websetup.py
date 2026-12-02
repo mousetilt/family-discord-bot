@@ -142,9 +142,35 @@ class SetupPages:
         except (KeyError, ValueError):
             g = None
         fam = self.bot.get_cog("Families")
-        if g and fam and not self.bot.is_family(g):
-            await fam.resolve(g, data.get("a") == "ok", f"сайт ({sess.get('n')})")
+        a = data.get("a")
+        if g and fam and a == "off" and self.bot.is_family(g):
+            await fam.revoke(g, f"сайт ({sess.get('n')})")
+        elif g and fam and a in ("ok", "no") and not self.bot.is_family(g):
+            await fam.resolve(g, a == "ok", f"сайт ({sess.get('n')})")
         raise web.HTTPFound("/admin")
+
+    async def h_admin_famauto(self, request):
+        """Подключение новых семей: сразу (по умолчанию) или по заявке."""
+        from cogs.web import csrf_of
+        sess = self.need(request)
+        if sess["u"] not in self.owner_ids():
+            raise web.HTTPFound("/")
+        data = await request.post()
+        if hmac.compare_digest(str(data.get("csrf", "")).encode(), csrf_of(sess).encode()):
+            self.bot.db.set("fam:manual", "1" if data.get("manual") == "1" else "0")
+        raise web.HTTPFound("/admin")
+
+    def famauto_block(self, sess):
+        from cogs.web import csrf_of
+        manual = self.bot.db.get("fam:manual") == "1"
+        now = ("Сейчас — <b>по заявке</b>: каждую новую семью одобряешь ты." if manual else
+               "Сейчас — <b>автоматически</b>: владелец сервера подключает семью сам, без твоего одобрения и без "
+               "сообщений тебе. Ненужную семью — кнопка «🚫 Отключить» в её карточке выше; обратно она подключится "
+               "только по заявке.")
+        return (f'<form class="card" method="post" action="/admin/famauto" style="margin-top:16px"><input type="hidden" '
+                f'name="csrf" value="{csrf_of(sess)}"><h2>🏠 Подключение новых семей</h2><p class="muted small">{now}'
+                f'</p><button class="btn ghost sm" name="manual" value="{"0" if manual else "1"}">'
+                f'{"⚡ Подключать автоматически" if manual else "✋ Только по заявке"}</button></form>')
 
     # ---------- мастер ----------
     def stepper(self, g, step):

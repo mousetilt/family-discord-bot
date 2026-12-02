@@ -435,21 +435,24 @@ class Maintenance(commands.Cog):
                            + "\n\nНажми кнопку — бот подтянет код и перезапустится (~20 сек). Или команда `/бот обновить`.",
                            config.GOLD, home)
         e.set_footer(text=f"Версия {top}")
+        # только ЛС владельцу (не в бот-команды) и ОДНО сообщение: пока не обновился — правим прошлое уведомление
         sent = False
-        c = self.bot.ch(home, "botcmd")
-        if c:
+        v = discord.ui.View(timeout=None)
+        v.add_item(UpdateButton("go"))
+        old = str(self.bot.db.get("update:msg") or "")
+        if old.count(":") == 1 and home.owner:
             try:
-                v = discord.ui.View(timeout=None)
-                v.add_item(UpdateButton("go"))
-                await c.send(embed=e, view=v)
-                sent = True
-            except discord.HTTPException:
-                pass
-        if home.owner:
+                ch_id, msg_id = (int(x) for x in old.split(":"))
+                dm = home.owner.dm_channel or await home.owner.create_dm()
+                if dm.id == ch_id:
+                    await dm.get_partial_message(msg_id).edit(embed=e, view=v)
+                    sent = True
+            except (ValueError, discord.HTTPException):
+                sent = False
+        if not sent and home.owner:
             try:
-                v = discord.ui.View(timeout=None)
-                v.add_item(UpdateButton("go"))
-                await home.owner.send(embed=e, view=v)
+                m = await home.owner.send(embed=e, view=v)
+                self.bot.db.set("update:msg", f"{m.channel.id}:{m.id}")
                 sent = True
             except discord.HTTPException:
                 pass
@@ -464,7 +467,8 @@ class Maintenance(commands.Cog):
 
     @commands.Cog.listener()
     async def on_ready(self):
-        """Запустились на новой версии — рассказать каждой семье, что нового."""
+        """Запустились на новой версии. Семьям в Discord больше НЕ пишем (решение владельца 2026.12.02: не засорять
+        ЛС и каналы) — «что нового» только на сайте (/changelog). Включить обратно — `settings` `update:announce`=1."""
         if self._announced:
             return
         self._announced = True
@@ -472,12 +476,16 @@ class Maintenance(commands.Cog):
         if not entries:
             return
         top = entries[0]["v"]
+        self.bot.spawn(self.close_update_notice(top), name="update-notice")
+        loud = self.bot.db.get("update:announce") == "1"
         for g in list(self.bot.home_guilds):
             db = self.bot.db
             seen = db.gget(g, "changelog:seen")
             if seen == top:
                 continue
             db.gset(g, "changelog:seen", top)
+            if not loud:
+                continue
             c = self.bot.ch(g, "botcmd")
             if not c or not db.gget(g, "role:leader"):
                 continue  # сервер ещё не собран — новостей не шлём
@@ -493,6 +501,19 @@ class Maintenance(commands.Cog):
                 await c.send(embed=e, view=v)
             except discord.HTTPException:
                 pass
+
+    async def close_update_notice(self, top):
+        """Обновились — уведомление в ЛС владельца больше не актуально: убираем кнопку, следующее будет новым."""
+        old = str(self.bot.db.get("update:msg") or "")
+        if old.count(":") != 1:
+            return
+        self.bot.db.set("update:msg", "")
+        try:
+            ch_id, msg_id = (int(x) for x in old.split(":"))
+            ch = self.bot.get_channel(ch_id) or await self.bot.fetch_channel(ch_id)
+            await ch.get_partial_message(msg_id).edit(content=f"✅ Обновлено до версии {top}.", embed=None, view=None)
+        except (ValueError, AttributeError, discord.HTTPException):
+            pass
 
     async def publish(self, inter: discord.Interaction, ver):
         """Пост «что нового» для рядовых в канал объявлений (Глава/зам/совет)."""
