@@ -37,6 +37,7 @@ from core.webvoice import VoicePages
 from core import webstyle
 from core import webfamily
 from core.webfamily import FamilyPages
+from core.weblayout import LayoutPages
 from core.family import (FIELDS, MODULES, NUMBER_GROUPS, NUMBERS, TEXTS, action_on, module_on, set_action,
                          set_module)
 
@@ -403,7 +404,7 @@ class SecretView(discord.ui.View):
         await inter.response.send_modal(SecretModal(self.cog))
 
 
-class Web(commands.Cog, PublicPages, VoicePages, FamilyPages):
+class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages):
     def __init__(self, bot):
         self.bot = bot
         self.runner = None
@@ -468,6 +469,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages):
         r.add_get("/g/{gid}/img/{key}", self.h_img)
         r.add_post("/g/{gid}/img/{key}", self.h_img_post)
         r.add_post("/g/{gid}/suggest", self.h_suggest)
+        r.add_post("/g/{gid}/rolenew", self.h_role_new)
         r.add_post("/g/{gid}/send", self.h_send)
         r.add_post("/g/{gid}/unschedule/{sid}", self.h_unschedule)
         r.add_post("/g/{gid}/{what}", self.h_save)
@@ -969,7 +971,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages):
         except TypeError:
             return False
 
-    def t_roles(self, g, sess):
+    def roles_advanced(self, g, sess):
         from core.webmeta import ROLE_GROUPS, ROLE_INFO
         roles = [r for r in sorted(g.roles, key=lambda r: -r.position) if not r.managed and not r.is_default()]
         groups = {name: [] for name in ROLE_GROUPS}
@@ -1013,7 +1015,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages):
                  'переименовывает и права не меняет — только то, что ты поменяешь здесь сам.</p></div>')
         return intro + self.form(g, sess, "roles", cards, "Права бота сразу считаются по новым ролям") + overview
 
-    def t_channels(self, g, sess):
+    def channels_advanced(self, g, sess):
         from core import config
         from core.webmeta import CHANNEL_PURPOSE
         texts = sorted((c for c in getattr(g, "text_channels", []) or []), key=lambda c: c.position)
@@ -1835,14 +1837,15 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages):
             raise web.HTTPFound(f"/g/{g.id}?err=" + urllib.parse.quote("Форма устарела — обнови страницу"))
         fn = {"modules": self.save_modules, "numbers": self.save_numbers, "texts": self.save_texts,
               "profile": self.save_profile, "roles": self.save_roles, "channels": self.save_channels,
-              "ai": self.save_ai, "more": self.save_more}.get(what)
+              "ai": self.save_ai, "more": self.save_more, "rolemap": self.save_rolemap,
+              "chanmap": self.save_chanmap}.get(what)
         if not fn:
             raise web.HTTPFound(f"/g/{g.id}")
         res = fn(g, data)
         if inspect.isawaitable(res):
             res = await res
         changes, err = res
-        tab = what
+        tab = {"rolemap": "roles", "chanmap": "channels"}.get(what, what)
         if err:
             raise web.HTTPFound(f"/g/{g.id}?tab={tab}&err=" + urllib.parse.quote(err))
         if changes:

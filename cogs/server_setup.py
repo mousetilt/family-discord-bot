@@ -7,7 +7,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from core import config, images
+from core import config, images, layout
 from core.botcore import safe_dm
 
 log = logging.getLogger("family-bot.setup")
@@ -55,7 +55,9 @@ def build_overwrites(guild, R, view, send, kind="text", connect=None, speak=None
             po.update(connect=can_conn, speak=can_speak, stream=can_speak, use_voice_activation=True)
             if not text:
                 po.send_messages = can_conn
-        ow[R[k]] = po
+        for role in (R.get(k) if isinstance(R.get(k), list) else [R.get(k)]):
+            if role is not None:  # роли нет (семье не нужна) — просто без неё
+                ow[role] = po
     ow[guild.me] = PO(view_channel=True, send_messages=True, connect=True, speak=True, manage_channels=True,
                       move_members=True, manage_messages=True, embed_links=True, attach_files=True,
                       manage_permissions=True, manage_threads=True, create_private_threads=True,
@@ -107,11 +109,11 @@ async def ensure_new_channels(bot, guild):
     db = bot.db
     if not db.gget(guild, "role:leader"):
         return []  # сервер ещё не собирали — всё создаст /настройка
-    R = {k: bot.role(guild, k) for k, *_ in config.ROLES}
+    R = family_roles(bot, guild)
     made = []
     for cat in config.STRUCTURE:
         for ctype, key, name, extra in cat["channels"]:
-            if key not in AUTO_CHANNELS or bot.ch(guild, key) or db.gget(guild, f"auto:{key}"):
+            if key not in AUTO_CHANNELS or bot.ch(guild, key) or db.gget(guild, f"auto:{key}")                     or layout.chan_off(db, guild, key):
                 continue
             mod = AUTO_CHANNELS[key]
             if mod and not bot.feature(guild, mod):
@@ -166,13 +168,39 @@ async def hide_voices_from_friends(bot, guild):
     return fixed
 
 
+def family_roles(bot, guild, R=None):
+    """Ключ бота → [роли сервера]: основная + свои роли семьи того же значения (сайт → Роли)."""
+    out = {}
+    for k, *_ in config.ROLES:
+        roles = []
+        main = (R or {}).get(k) if R is not None else bot.role(guild, k)
+        if main is not None:
+            roles.append(main)
+        for rid in layout.key_ids(bot.db, guild, k):
+            r = guild.get_role(rid)
+            if r is not None and r not in roles and not r.is_default():
+                roles.append(r)
+        out[k] = roles
+    return out
+
+
+def _needs(bot, guild, key):
+    """Канал придётся создавать: его нет, и он не помечен «не нужен»."""
+    if key in OPTIONAL_CHANNELS and not bot.feature(guild, OPTIONAL_CHANNELS[key]):
+        return False
+    return not bot.ch(guild, key) and not layout.chan_off(bot.db, guild, key)
+
+
 async def build_server(bot, guild, progress):
     db = bot.db
-    R = {}
+    R, skipped = {}, []
     for key, name, color, perms, hoist in config.ROLES:
         # сначала по сохранённому ID: если роль переименовали вручную, дубль не создаём
         rid = db.gget(guild, f"role:{key}")
         role = (guild.get_role(int(rid)) if rid else None) or discord.utils.get(guild.roles, name=name)
+        if not role and (layout.role_off(db, guild, key) or layout.bind_only(db, guild)):
+            skipped.append(name)  # семье такая роль не нужна (сайт → Роли) — не создаём
+            continue
         if not role:
             role = await guild.create_role(
                 name=name, colour=discord.Colour(color), permissions=discord.Permissions(**perms), hoist=hoist,
@@ -187,12 +215,13 @@ async def build_server(bot, guild, progress):
                 pass
         R[key] = role
         db.gset(guild, f"role:{key}", role.id)
-    await progress(f"✅ Роли ({len(R)})")
+    await progress(f"✅ Роли ({len(R)})" + (f" · не создаю ненужные: {len(skipped)}" if skipped else ""))
+    RR = family_roles(bot, guild, R)  # + свои роли семьи того же уровня — им те же права в каналах
 
     # Бережно к готовому серверу: порядок ролей, @everyone, AFK и системные уведомления меняем только на домашнем.
     # На подключённом сервере своя иерархия — её не переворачиваем; привязанные роли (/семья роли) не двигаем нигде.
     home = bot.is_home(guild)
-    ours = [R[k].id for k, *_ in config.ROLES if not db.gget(guild, f"rolemap:{k}")]
+    ours = [R[k].id for k, *_ in config.ROLES if k in R and not db.gget(guild, f"rolemap:{k}")]
     if home:
         await progress(await order_roles(guild, ours))
         try:
@@ -202,27 +231,35 @@ async def build_server(bot, guild, progress):
         except discord.HTTPException:
             pass
     else:
-        low = [R[k].name for k, *_ in config.ROLES if R[k] >= guild.me.top_role]
+        low = [R[k].name for k, *_ in config.ROLES if k in R and R[k] >= guild.me.top_role]
         await progress("⚠️ Роль бота ниже ролей: " + ", ".join(low[:3]) + " — перетащи её выше, иначе бот не сможет их "
                        "выдавать" if low else "✅ Порядок ролей сервера не трогаю — роль бота выше ролей семьи")
 
     for cat in config.STRUCTURE:
-        ow = build_overwrites(guild, R, cat["view"], cat["send"], kind="both")
+        ow = build_overwrites(guild, RR, cat["view"], cat["send"], kind="both")
         category = find_category(bot, guild, cat)
-        if not category:
-            category = await guild.create_category(cat["name"], overwrites=ow)
-        else:
+        if category:
             await category.edit(overwrites=ow)
+        elif cat.get("key") or any(_needs(bot, guild, key) for _, key, _, _ in cat["channels"]):
+            category = await guild.create_category(cat["name"], overwrites=ow)
+        else:  # все каналы категории — свои (в других категориях) или не нужны: пустую категорию не плодим
+            await progress(f"▫️ {cat['name']} — не нужна")
+            continue
         db.gset(guild, f"cat:{cat['name']}", category.id)
         if cat.get("key"):
             db.gset(guild, f"ch:{cat['key']}", category.id)
+        skipped_ch = 0
         for ctype, key, name, extra in cat["channels"]:
             if key in OPTIONAL_CHANNELS and not bot.ch(guild, key) and not bot.feature(guild, OPTIONAL_CHANNELS[key]):
                 continue
-            c_ow = build_overwrites(guild, R, extra.get("view", cat["view"]), extra.get("send", cat["send"]),
+            if layout.chan_off(db, guild, key) and not bot.ch(guild, key):
+                skipped_ch += 1  # семье этот канал не нужен (сайт → Каналы)
+                continue
+            c_ow = build_overwrites(guild, RR, extra.get("view", cat["view"]), extra.get("send", cat["send"]),
                                    kind=ctype, connect=extra.get("connect"), speak=extra.get("speak"))
-            if key in config.FRIEND_HIDDEN_VOICES and R.get("friend"):
-                c_ow[R["friend"]] = PO(**FRIEND_DENY)
+            if key in config.FRIEND_HIDDEN_VOICES:
+                for fr in RR.get("friend") or []:
+                    c_ow[fr] = PO(**FRIEND_DENY)
             # сначала по сохранённому ID (канал могли переименовать или перенести), потом по названию
             ch = bot.ch(guild, key)
             want = discord.TextChannel if ctype == "text" else discord.VoiceChannel
@@ -250,7 +287,7 @@ async def build_server(bot, guild, progress):
                 elif not mapped:
                     await ch.edit(overwrites=c_ow)
             db.gset(guild, f"ch:{key}", ch.id)
-        await progress(f"✅ {cat['name']}")
+        await progress(f"✅ {cat['name']}" + (f" · не нужны: {skipped_ch}" if skipped_ch else ""))
     await hide_voices_from_friends(bot, guild)  # привязанные каналы семьи сборка не трогает — им запрет отдельно
     await progress("✅ Права доступа выставлены по ролям")
 

@@ -216,7 +216,17 @@ control.py, + сообщение в бот-команды (`announce`). Нову
 и `msg_day` (сообщения по дням и каналам, `Activity.on_message`), хранится 400 дней; `totals/together/by_channel/daily`,
 `period(kind, from, to)` (МСК). Вкладки `stats` (+ `?u=` — человек, `/g/<id>/stats.csv`) и `journal` (`member_log`).
 Доп. роли — `rolex:<ключ>` (через запятую): `FamilyBot.role_ids` и `rank_index` учитывают их везде (права бота).
-Назначения каналов и ролей словами — `core/webmeta.py`. Ключи ИИ с сайта — `Web.save_ai` (через `AI.probe`).
+Назначения каналов и ролей словами — `core/webmeta.py`.
+**Своя иерархия и свои каналы** (`core/layout.py` + `core/weblayout.py`, вкладки «Роли»/«Каналы»): от ролей СЕРВЕРА —
+уровень (`LEVELS`: Глава…Младший состав…Гость; «Младший» = member + `rolelvl:<id>`) и доступы (`ACCESS`: кадры, казна…)
+→ пишутся в `role:`/`rolex:` (`apply_roles`); ключ без ролей → `roleoff:<ключ>` (сборка не создаёт, `bot.role` → None),
+`build:roles=bind` — не создавать ни одной. «➕ Создать роль» (`h_role_new`, место по уровню — `place_for`). Каналы — от
+каналов сервера: «для бота это…» (`apply_channels`), ненужные назначения — `choff:<ключ>` (не создают ни сборка, ни
+`ensure_new_channels`; пустую категорию сборка не создаёт). Сборка даёт права в каналах и доп. ролям (`family_roles`).
+Подсказки по названиям — `role_hint`/`chan_hint` (кнопка «💡 Расставить подсказки», только заполняет форму).
+**История для сайта** (`core/backfill.py`, один раз на семью из `Activity.snapshots`): войс — из `member_log` журнала
+(до начала записи, `backfill:voice`, + снимки раз в 30 мин), сообщения — из истории каналов до `stats:since`
+(`backfill:msg:<канал>`, 180 дней). Ключи ИИ с сайта — `Web.save_ai` (через `AI.probe`).
 Публичные страницы — `core/webpub.py` (`PublicPages`, подмешан в `Web`): /commands /faq (`FAQ`) /changelog /status
 /support (таблица `web_tickets`, ЛС владельцу, ответ — /admin → `send_answer` в ЛС) /privacy /terms. Сборка роутов —
 `Web.make_app()` (тесты берут её же). Картинки панелей — `core/uploads.py` (папка `uploads/` на хосте, в .gitignore;

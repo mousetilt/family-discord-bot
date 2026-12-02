@@ -390,6 +390,8 @@ class ForumWatch(commands.Cog):
         ch = self.bot.ch(g, "forumwatch")
         if ch:
             return ch
+        if self.bot.db.gget(g, "choff:forumwatch"):  # семья сказала «канал не нужен» (сайт → Каналы)
+            return self.bot.ch(g, "council_chat") or self.bot.ch(g, "botcmd")
         self.bot.db.gdel(g, "auto:forumwatch")
         try:
             from cogs.server_setup import ensure_new_channels

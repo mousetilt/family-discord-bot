@@ -443,6 +443,8 @@ class FamilyBot(commands.Bot):
 
     # ---------- роли и каналы ----------
     def role(self, guild, key):
+        if self.db.gget(guild, f"roleoff:{key}"):
+            return None  # у семьи такой роли нет (сайт → Роли): не ищем и по названию
         rid = self.db.gget(guild, f"role:{key}")
         r = guild.get_role(int(rid)) if rid else None
         return r or discord.utils.get(guild.roles, name=config.ROLE_NAMES.get(key, ""))
