@@ -19,6 +19,15 @@ from discord.ext import commands
 
 from core import addressing, agent, config, vision
 from core.forum import forum_intent
+
+# «дай ссылку на сайт», «скинь мой кабинет» — без ИИ: личная ссылка в ЛС (форум — не сюда)
+SITE_RX = re.compile(r"(?:\b(?:дай|дайте|скинь|кинь|пришли|открой|покажи|где|ссылк\w*)\b.{0,30}"
+                     r"\b(?:сайт\w*|кабинет\w*|панел\w* на сайте)|\bмой кабинет)", re.I)
+
+
+def site_intent(text):
+    t = str(text or "")
+    return bool(SITE_RX.search(t)) and "форум" not in t.lower()
 from core.names import forms, similarity
 from core.botcore import fmt_hours, now, now_iso, parse_dt, safe_dm
 
@@ -840,6 +849,30 @@ class Assistant(commands.Cog):
         async with message.channel.typing():
             await self.handle(message, request, send)
 
+    async def site_link(self, ctx, send):
+        """Личная ссылка на сайт: кабинет (и панель — руководству) — в ЛС, не в общий чат."""
+        web = self.bot.get_cog("Web")
+        g = getattr(ctx.author, "guild", None)
+        if not web or not getattr(web, "started", None) or not g:
+            await send(content="Сайт сейчас недоступен — загляни чуть позже.")
+            return "Сайт недоступен"
+        from cogs.web import magic_link
+        v = discord.ui.View()
+        v.add_item(discord.ui.Button(label="Мой кабинет", emoji="👤",
+                                     url=magic_link(web.base_url(), ctx.author, f"/me/{g.id}")))
+        if web.can_manage(g, ctx.author.id):
+            v.add_item(discord.ui.Button(label="Панель семьи", emoji="🎛",
+                                         url=magic_link(web.base_url(), ctx.author, f"/g/{g.id}")))
+        try:
+            await ctx.author.send("🎩 Держи личный вход на сайт — ссылка на 10 минут и один раз, никому не "
+                                  f"пересылай.\n{web.base_url()}", view=v)
+        except (discord.HTTPException, AttributeError):
+            await send(content="Не могу написать тебе в ЛС — открой личку от участников сервера или набери "
+                               "`/помощник кабинет`.")
+            return "Не смог написать в ЛС"
+        await send(content="Скинул тебе в ЛС личный вход на сайт 🎩")
+        return "Ссылку на сайт отправил в личные сообщения"
+
     async def handle(self, ctx, request, send):
         """ctx — сообщение или похожий объект (guild, author, channel, content, mentions). Возвращает короткий
         итог для озвучки."""
@@ -856,6 +889,8 @@ class Assistant(commands.Cog):
         if fi is None and not ai.vision and vision.has_images(ctx) and vision.ABOUT_PICTURE.search(request or ""):
             await send(content="Картинки мой ИИ сейчас не видит — перескажи суть текстом.")
             return "Картинки не вижу, перескажи текстом"
+        if fi is None and site_intent(request):
+            return await self.site_link(ctx, send)
         if fi is not None:
             data = {"reply": "", "actions": [{"type": "forum_check", **fi}]}
         else:
