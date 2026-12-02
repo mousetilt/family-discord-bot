@@ -442,6 +442,10 @@ flags — состояние при входе; снимки `snap`+`here` ра�
   `Applications.on_interaction` по custom_id (`modal_values`, `situational_answers`), `on_submit` окон пустой — переживает
   долгое заполнение и перезапуск. Кнопка шага 3 — постоянная `Step3Button` (`appstep3:<id>`). `step3_pending`: тест сдан
   (или выключен), вопросы о себе не отправлены → «Подать заявку» продолжает с шага 3; `submit` — только своя заявка.
+- **Характер Швейцара у семьи** (`core/character.py` + `core/webpersona.py`, вкладка сайта `persona`): ключ
+  `persona:character`; в `assistant.CORE` вместо характера — `character.MARK`, подставляет `character.apply` (свой или
+  `DEFAULT`) + неотменяемый `SAFETY`; голос — `persona.VOICE_CUSTOM` + `character.voice`. Образы — `PRESETS`,
+  генерация/проверка — `h_persona_ai` (черновик `persona:draft`, не сохраняется сам). Тесты — `tests/test_character.py`.
 - **Свои эмодзи** (`core/appemoji.py`, `assets/emoji/`): эмодзи ПРИЛОЖЕНИЯ, бот загружает сам в `setup_hook` (`sync`).
   В кнопках/меню — `appemoji.get("📋")`, в тексте — `appemoji.text(...)`; нет загруженного — обычный символ.
   Сейчас — разделы и действия панели (`hub.py`). Рисовалка — `tools/brand_emoji.py`, бренд — `docs/БРЕНД.md`.

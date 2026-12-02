@@ -18,7 +18,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from core import config
+from core import character, config
 from core.botcore import guarded, now
 from core.family import in_hours, safe_num
 
@@ -39,6 +39,10 @@ VOICE_SYSTEM = f"""Ты «Швейцар» — наглый, языкастый,
 «{config.FAMILY}» в Discord. Сейчас ты говоришь ГОЛОСОМ в голосовом канале. Ответь ОДНОЙ короткой живой репликой
 (до 22 слов), на «ты», можно с подколом и матом, без эмодзи, без разметки, без кавычек. Не начинай со слова «Привет»
 каждый раз — здоровайся по-разному. Без шуток про национальность, болезни и родных."""
+VOICE_CUSTOM = f"""Ты «Швейцар» — помощник RP-семьи «{config.FAMILY}» в Discord. Сейчас ты говоришь ГОЛОСОМ в голосовом
+канале. Ответь ОДНОЙ короткой живой репликой (до 22 слов), без эмодзи, без разметки, без кавычек. Не начинай со слова
+«Привет» каждый раз — здоровайся по-разному. Твой характер (его задала семья):
+"""
 
 
 def msk():
@@ -161,7 +165,9 @@ class Persona(commands.Cog):
         if not ai.on:
             return fallback
         try:
-            text = await asyncio.wait_for(ai.ask(self.bot.brand(member.guild, VOICE_SYSTEM),
+            own = character.voice(self.bot.db, member.guild.id)  # свой характер семьи (сайт → «Характер»)
+            system = VOICE_CUSTOM + own if own else VOICE_SYSTEM
+            text = await asyncio.wait_for(ai.ask(self.bot.brand(member.guild, system),
                                                           f"{self.card(member)}\n\n{task}", max_tokens=90),
                                           timeout=8)
         except Exception:

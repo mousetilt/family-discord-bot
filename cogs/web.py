@@ -41,6 +41,7 @@ from core.weblayout import LayoutPages
 from core.websetup import SetupPages
 from core.webpeople import PeoplePages
 from core.webbilling import BillingPages
+from core.webpersona import PersonaPages
 from core.family import (FIELDS, MODULES, NUMBER_GROUPS, NUMBERS, TEXTS, action_on, module_on, set_action,
                          set_module)
 
@@ -66,7 +67,7 @@ MOD_NUMBERS = {  # числа, которые показываем прямо в
 TABS = (("overview", "🏠", "Обзор"), ("setup", "🚀", "Мастер"), ("check", "🩺", "Проверка"), ("modules", "🧩", "Модули"),
         ("numbers", "🔢", "Числа"), ("texts", "📜", "Тексты"), ("roles", "🎭", "Роли"), ("channels", "💬", "Каналы"),
         ("roster", "👥", "Состав"), ("stats", "📊", "Статистика"), ("voice", "🎙", "Войс"), ("journal", "🗒", "Журнал"),
-        ("post", "📢", "Сообщения"), ("more", "🧰", "Ещё"), ("profile", "🪪", "Профиль семьи"), ("ai", "🤖", "ИИ"), ("plan", "💎", "Тариф"))
+        ("post", "📢", "Сообщения"), ("more", "🧰", "Ещё"), ("profile", "🪪", "Профиль семьи"), ("persona", "🗣", "Характер"), ("ai", "🤖", "ИИ"), ("plan", "💎", "Тариф"))
 MANAGE = 0x8 | 0x20  # administrator | manage_guild — где человек может добавить бота
 INVITE_PERMS = 8     # бот собирает сервер (роли, каналы, права) — просим администратора, человек может снять галочки
 MAGIC_MIN = 10  # ссылка входа из /семья сайт живёт столько минут и срабатывает один раз
@@ -407,7 +408,8 @@ class SecretView(discord.ui.View):
         await inter.response.send_modal(SecretModal(self.cog))
 
 
-class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, SetupPages, PeoplePages, BillingPages):
+class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, SetupPages, PeoplePages, BillingPages,
+          PersonaPages):
     def __init__(self, bot):
         self.bot = bot
         self.runner = None
@@ -492,6 +494,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         r.add_get("/g/{gid}/build.json", self.h_build_json)
         r.add_post("/g/{gid}/rolenew", self.h_role_new)
         r.add_post("/g/{gid}/send", self.h_send)
+        r.add_post("/g/{gid}/persona_ai", self.h_persona_ai)
         r.add_post("/g/{gid}/unschedule/{sid}", self.h_unschedule)
         r.add_post("/g/{gid}/{what}", self.h_save)
         return app
@@ -1910,7 +1913,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         fn = {"modules": self.save_modules, "numbers": self.save_numbers, "texts": self.save_texts,
               "profile": self.save_profile, "roles": self.save_roles, "channels": self.save_channels,
               "ai": self.save_ai, "more": self.save_more, "rolemap": self.save_rolemap,
-              "chanmap": self.save_chanmap}.get(what)
+              "chanmap": self.save_chanmap, "persona": self.save_persona}.get(what)
         if not fn:
             raise web.HTTPFound(f"/g/{g.id}")
         res = fn(g, data)
