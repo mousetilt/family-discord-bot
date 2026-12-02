@@ -58,7 +58,7 @@ MOD_NUMBERS = {  # числа, которые показываем прямо в
 TABS = (("overview", "🏠", "Обзор"), ("check", "🩺", "Проверка"), ("modules", "🧩", "Модули"),
         ("numbers", "🔢", "Числа"), ("texts", "📜", "Тексты"), ("roles", "🎭", "Роли"), ("channels", "💬", "Каналы"),
         ("roster", "👥", "Состав"), ("stats", "📊", "Статистика"), ("journal", "🗒", "Журнал"),
-        ("post", "📢", "Сообщения"), ("profile", "🪪", "Профиль семьи"), ("ai", "🤖", "ИИ"))
+        ("post", "📢", "Сообщения"), ("more", "🧰", "Ещё"), ("profile", "🪪", "Профиль семьи"), ("ai", "🤖", "ИИ"))
 MANAGE = 0x8 | 0x20  # administrator | manage_guild — где человек может добавить бота
 INVITE_PERMS = 8     # бот собирает сервер (роли, каналы, права) — просим администратора, человек может снять галочки
 MAGIC_MIN = 10  # ссылка входа из /семья сайт живёт столько минут и срабатывает один раз
@@ -149,7 +149,8 @@ box-shadow:inset 3px 0 0 var(--gold)}
 font-size:24px;object-fit:cover}
 h1{font-size:26px;margin:0}h2{font-size:19px;margin:0 0 4px}.muted{color:var(--muted)}.small{font-size:13px}
 .card{background:var(--panel);border:1px solid var(--line);border-radius:var(--r);padding:18px 20px;margin-bottom:16px}
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:16px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:16px}
+.srv>div{min-width:0;flex:1}
 .srv{display:flex;gap:14px;align-items:center;color:var(--text);transition:.15s}
 .srv:hover{border-color:var(--gold);text-decoration:none;transform:translateY(-2px)}
 .stat{font-size:28px;font-weight:700}.stats{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:14px}
@@ -180,7 +181,17 @@ border:1px solid rgba(62,207,142,.4)}.flash.err{background:rgba(240,97,109,.12);
 .hero{text-align:center;padding:70px 20px}.hero h1{font-size:40px;margin-bottom:10px}
 .hero .logo{width:84px;height:84px;font-size:44px;margin:0 auto 22px;border-radius:24px;
 background:linear-gradient(135deg,var(--gold),#8a6a2a);display:grid;place-items:center}
-.feat{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:14px;margin-top:46px;text-align:left}
+.feat{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:14px;text-align:left}
+.hero{position:relative}.glow{position:absolute;inset:-40px 10% auto;height:280px;z-index:-1;filter:blur(70px);
+opacity:.35;background:radial-gradient(closest-side,var(--gold),transparent)}
+.lead{font-size:19px;color:var(--muted);max-width:720px;margin:0 auto}.cta{margin-top:28px}
+.nums{display:flex;justify-content:center;gap:34px;flex-wrap:wrap;margin-top:38px}
+.nums div{display:flex;flex-direction:column}.nums b{font-size:30px}.nums span{color:var(--muted);font-size:13px}
+.center{text-align:center}.feat-c .fi{font-size:28px;margin-bottom:4px}.feat-c{transition:.15s}
+.feat-c:hover{border-color:var(--gold)}
+.steps{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px}
+.step{display:flex;gap:14px;align-items:flex-start}.sn{flex:none;width:36px;height:36px;border-radius:50%;
+background:var(--gold);color:#1a1405;display:grid;place-items:center;font-weight:700}
 table{width:100%;border-collapse:collapse}td,th{padding:9px 8px;border-bottom:1px solid var(--line);text-align:left;
 vertical-align:top}th{color:var(--muted);font-weight:600;font-size:13px}
 .foot{color:var(--muted);font-size:12px;text-align:center;margin-top:40px}
@@ -228,6 +239,7 @@ img.prev{display:block;max-width:100%;max-height:260px;border-radius:10px;margin
 input[type=file]{width:100%;padding:10px;border:1px dashed var(--line);border-radius:10px;background:var(--bg);color:var(--muted)}
 .btns{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
 .btn.sm{padding:6px 12px;font-size:13px}
+textarea.plain{font-family:inherit;font-size:15px}
 .grid2{display:grid;grid-template-columns:1fr 1fr;gap:20px}@media(max-width:860px){.grid2{grid-template-columns:1fr}}
 .dpv{display:flex;background:#2b2d31;border-radius:6px;overflow:hidden;margin-top:4px;color:#dbdee1}
 .dbar{width:4px;flex:none}.dbody{padding:12px 16px;min-width:0}.dt{font-weight:700;color:#fff;margin-bottom:6px}
@@ -550,16 +562,40 @@ class Web(commands.Cog, PublicPages):
         if not ok:
             btn += ('<p class="muted" style="margin-top:16px">Пока вход через Discord настраивается — напиши на '
                     'сервере семьи <code>/семья сайт</code>, бот пришлёт личную ссылку.</p>')
-        feats = [("🧩", "Модули", "Включай и выключай любые функции бота для своей семьи"),
-                 ("🔢", "Числа и сроки", "Выговоры, испытательный срок, экзамен, лимиты ИИ"),
-                 ("📜", "Тексты", "Правила, «о семье», чек-лист наставника, вопросы анкеты"),
-                 ("🔒", "Безопасно", "Вход через Discord: сайт не видит пароль, только твой ID и имя")]
-        f = "".join(f'<div class="card"><div style="font-size:26px">{i}</div><h2>{esc(t)}</h2>'
+        feats = [("🎩", "ИИ-помощник", "«Швейцар, …» — понимает обычную речь в чате и в войсе: музыка, напоминания, "
+                                       "выговоры, сборы, ЛС людям"),
+                 ("⚖️", "ИИ-юрист", "Отвечает по законам и правилам вашего проекта, пишет жалобы и иски, следит за "
+                                    "форумом"),
+                 ("📊", "Статистика", "Кто сколько в войсе и с кем, сообщения, активные дни — за любой период, с "
+                                      "выгрузкой в Excel"),
+                 ("🗂", "Кадры", "Заявки, экзамен, наставники, испытательный срок, выговоры и журнал"),
+                 ("💰", "Казна", "Взносы, зарплаты по рангам, штрафы, выплаты рекрутёрам"),
+                 ("🛡", "Модерация", "Анти-спам, анти-рейд, скам-ссылки, ИИ замечает ссоры"),
+                 ("🎙", "Войс", "Личные комнаты, протокол собраний, голосовой Швейцар, музыка"),
+                 ("🧩", "Всё настраивается", "Модули, роли, каналы, тексты, картинки, имена — под вашу семью и игру")]
+        f = "".join(f'<div class="card feat-c"><div class="fi">{i}</div><h2>{esc(t)}</h2>'
                     f'<div class="muted">{esc(d)}</div></div>' for i, t, d in feats)
-        body = (f'<div class="hero"><div class="logo">🎩</div><h1>{esc(self.bot_name())}</h1>'
-                '<p class="muted" style="font-size:18px">Панель управления ботом для RP-семей. Всё, что есть в '
-                f'<code>/настройки</code>, — на одной странице.</p><div style="margin-top:28px">{btn}</div>'
-                f'<div class="feat">{f}</div></div>')
+        try:
+            servers = sum(1 for _ in self.bot.home_guilds)
+            people = sum(int(getattr(g, "member_count", 0) or 0) for g in self.bot.home_guilds)
+        except Exception:  # noqa: BLE001
+            servers, people = 0, 0
+        nums = "".join(f'<div><b>{v}</b><span>{esc(k)}</span></div>' for k, v in (
+            ("семей", servers), ("людей", people), ("команд", len(self.command_list()) or "100+"), ("₽", "0")))
+        steps = "".join(f'<div class="card step"><div class="sn">{n}</div><div><b>{esc(t)}</b><div class="muted small">'
+                        f'{d}</div></div></div>' for n, t, d in (
+                            (1, "Добавь бота", "Кнопка «Добавить на сервер» — на сервер, где ты админ"),
+                            (2, "Подключи семью", "В Discord: <code>/семья подключить</code> — бот ничего не меняет сам"),
+                            (3, "Настрой здесь", "Войди через Discord — роли, каналы, модули, ИИ в пару кликов")))
+        body = (f'<div class="hero"><div class="glow"></div><div class="logo">🎩</div><h1>{esc(self.bot_name())}</h1>'
+                '<p class="lead">Бесплатный бот-помощник для RP-семей в Discord: ИИ, юрист, кадры, казна, статистика '
+                f'— и сайт, где всё это настраивается.</p><div class="cta">{btn}</div><div class="nums">{nums}</div>'
+                f'</div><h2 class="section center">Что умеет</h2><div class="feat">{f}</div>'
+                f'<h2 class="section center">Как начать</h2><div class="steps">{steps}</div>'
+                '<div class="card center" style="margin-top:24px"><h2>Остались вопросы?</h2><p class="muted">Ответы на '
+                'частые — в разделе вопросов, остальное — в поддержку.</p><div class="btns" style="justify-content:'
+                'center"><a class="btn ghost" href="/faq">❓ Вопросы</a><a class="btn ghost" href="/commands">📖 '
+                'Команды</a><a class="btn" href="/support">✉️ Поддержка</a></div></div>')
         return page("Вход", body, None, self.bot_name(), self.invite())
 
     async def h_login(self, request):
@@ -1164,7 +1200,7 @@ class Web(commands.Cog, PublicPages):
                 f'<label class="f">Канал</label><select name="channel">{copts}</select>'
                 f'<label class="f">Заголовок</label><input type="text" name="title" maxlength="250" id="pt" '
                 f'placeholder="📢 Сбор в 20:00" oninput="pv()">'
-                f'<label class="f">Текст (можно **жирный**, *курсив*, эмодзи)</label><textarea name="text" '
+                f'<label class="f">Текст (можно **жирный**, *курсив*, эмодзи)</label><textarea name="text" class="plain" '
                 f'maxlength="4000" id="px" oninput="pv()" placeholder="Всем быть в войсе «Общий сбор»…"></textarea>'
                 f'<div class="row2"><div><label class="f">Картинка (ссылка https://…)</label><input type="text" '
                 f'name="image" maxlength="500" id="pi" oninput="pv()" placeholder="необязательно"></div>'
@@ -1258,6 +1294,108 @@ class Web(commands.Cog, PublicPages):
                 self.bot.db.q("UPDATE scheduled SET status='cancel' WHERE id=? AND guild_id=? AND status='wait'",
                               int(sid), g.id)
         raise web.HTTPFound(f"/g/{g.id}?tab=post&saved=" + urllib.parse.quote("Отменено"))
+
+    # ---------- «Ещё»: работы, ник, взносы, зарплаты, рекрутёры ----------
+    def t_more(self, g, sess):
+        from core import config
+        from core.parse import fmt_amount
+        db = self.bot.db
+        try:
+            from cogs.jobs import jobs_of
+            jobs = "\n".join(jobs_of(self.bot, g))
+        except Exception:  # noqa: BLE001
+            jobs = ""
+        tpl = db.gget(g.id, "nick:template") or "Имя Фамилия [ID]"
+        amount = int(db.gget(g.id, "dues:amount") or 0)
+        period = db.gget(g.id, "dues:period") or "week"
+        sal = "".join(
+            f'<div class="act"><div>{esc(config.ROLE_NAMES.get(k, k))}</div><input class="num" type="text" '
+            f'name="sal:{k}" value="{esc(fmt_amount(int(db.gget(g.id, f"salary:{k}") or 0)) if int(db.gget(g.id, f"salary:{k}") or 0) else "")}" '
+            f'placeholder="0"></div>' for k in config.ROSTER_ORDER)
+        rec = "".join(
+            f'<div class="act"><div>{esc(label)}</div><input class="num" type="text" name="rec:{k}" '
+            f'value="{esc(fmt_amount(int(db.gget(g.id, f"recruit:rate:{k}") or 0)) if int(db.gget(g.id, f"recruit:rate:{k}") or 0) else "")}" '
+            f'placeholder="0"></div>' for k, label in (("interview", "За проведённое собеседование"),
+                                                        ("accepted", "За принятого в семью")))
+        inner = (
+            f'<div class="card"><h2>💼 Места работы в игре</h2><p class="muted small">Для канала «кто где работает» — '
+            f'по одному в строке, можно с эмодзи (до 20).</p><textarea name="jobs" style="min-height:160px">'
+            f'{esc(jobs)}</textarea></div>'
+            f'<div class="card"><h2>🏷 Шаблон ника</h2><p class="muted small">Слова <b>Имя</b>, <b>Фамилия</b>, <b>ID</b> '
+            f'+ любые знаки: «Имя Фамилия [ID]», «Имя_Фамилия | ID». Проверка ника — модуль «Кадры».</p>'
+            f'<input type="text" name="nick" maxlength="40" value="{esc(tpl)}"></div>'
+            f'<div class="card"><h2>💰 Членский взнос</h2><div class="row2"><div><label class="f small">Сумма '
+            f'(«50к», «1.5кк», 0 — нет взноса)</label><input type="text" name="dues" value="'
+            f'{esc(fmt_amount(amount)) if amount else ""}" placeholder="0"></div><div style="flex:none;width:140px">'
+            f'<label class="f small">За</label><select name="dues_period"><option value="week"'
+            f'{" selected" if period == "week" else ""}>неделю</option><option value="month"'
+            f'{" selected" if period == "month" else ""}>месяц</option></select></div></div></div>'
+            f'<div class="card"><h2>💸 Зарплаты по рангам</h2><p class="muted small">Каждому — наибольшая ставка из его '
+            f'ролей; выплачивает казначей (<code>/казна</code>). Пусто — без зарплаты.</p>{sal}</div>'
+            f'<div class="card"><h2>📨 Ставки рекрутёрам</h2>{rec}</div>')
+        return self.form(g, sess, "more", inner, "Суммы: 50к, 1.5кк, 1 200 000")
+
+    def save_more(self, g, data):
+        from core import config
+        from core.parse import fmt_amount, parse_amount
+        db, out = self.bot.db, []
+        if "jobs" in data:
+            from cogs.jobs import jobs_of, parse_jobs
+            new = parse_jobs(str(data.get("jobs") or ""))
+            if len(new) < 2:
+                return out, "Нужно хотя бы 2 места работы"
+            if new != jobs_of(self.bot, g):
+                db.gset(g.id, "jobs:list", ", ".join(new))
+                out.append(f"Места работы: {len(new)}")
+                jb = self.bot.get_cog("Jobs")
+                if jb and hasattr(jb, "post_panels"):
+                    self.bot.spawn(jb.post_panels(g, True), name="web-jobs")  # кнопки поменялись — панель заново
+        if "nick" in data:
+            from cogs.nickcheck import compile_template
+            t = " ".join(str(data.get("nick") or "").split())[:40]
+            if t and t != (db.gget(g.id, "nick:template") or "Имя Фамилия [ID]"):
+                if not compile_template(t):
+                    return out, "В шаблоне ника нужны слова Имя, Фамилия и/или ID"
+                db.gset(g.id, "nick:template", t)
+                out.append(f"Шаблон ника: {t}")
+
+        def amount(field):
+            raw = str(data.get(field) or "").strip()
+            if not raw:
+                return 0
+            n = parse_amount(raw)
+            if n is None or n < 0:
+                raise ValueError(raw)
+            return int(n)
+        try:
+            if "dues" in data:
+                a, per = amount("dues"), str(data.get("dues_period") or "week")
+                per = per if per in ("week", "month") else "week"
+                if a != int(db.gget(g.id, "dues:amount") or 0) or (a and per != (db.gget(g.id, "dues:period") or "week")):
+                    db.gset(g.id, "dues:amount", a)
+                    db.gset(g.id, "dues:period", per)
+                    db.gset(g.id, "dues:since", int(time.time()))
+                    out.append(f"Взнос: {fmt_amount(a)} в {'неделю' if per == 'week' else 'месяц'}" if a else "Взнос: нет")
+            for k in config.ROSTER_ORDER:
+                if f"sal:{k}" not in data:
+                    continue
+                a = amount(f"sal:{k}")
+                if a != int(db.gget(g.id, f"salary:{k}") or 0):
+                    if a:
+                        db.gset(g.id, f"salary:{k}", a)
+                    else:
+                        db.gdel(g.id, f"salary:{k}")
+                    out.append(f"Зарплата «{config.ROLE_NAMES.get(k, k)}»: {fmt_amount(a) if a else 'нет'}")
+            for k in ("interview", "accepted"):
+                if f"rec:{k}" not in data:
+                    continue
+                a = amount(f"rec:{k}")
+                if a != int(db.gget(g.id, f"recruit:rate:{k}") or 0):
+                    db.gset(g.id, f"recruit:rate:{k}", a)
+                    out.append(f"Рекрутёрам {'за собеседование' if k == 'interview' else 'за принятого'}: {fmt_amount(a)}")
+        except ValueError as e:
+            return out, f"Не понял сумму «{str(e)[:20]}» — пример: 50к, 1.5кк, 200000"
+        return out, None
 
     def t_modules(self, g, sess):
         db = self.bot.db
@@ -1444,7 +1582,7 @@ class Web(commands.Cog, PublicPages):
             raise web.HTTPFound(f"/g/{g.id}?err=" + urllib.parse.quote("Форма устарела — обнови страницу"))
         fn = {"modules": self.save_modules, "numbers": self.save_numbers, "texts": self.save_texts,
               "profile": self.save_profile, "roles": self.save_roles, "channels": self.save_channels,
-              "ai": self.save_ai}.get(what)
+              "ai": self.save_ai, "more": self.save_more}.get(what)
         if not fn:
             raise web.HTTPFound(f"/g/{g.id}")
         res = fn(g, data)

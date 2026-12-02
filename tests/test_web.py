@@ -198,6 +198,23 @@ class Logic(unittest.TestCase):
         self.assertIn("ИИ выключен", tips)
         self.assertIn("Правила семьи", tips)
 
+    def test_more(self):
+        self.bot.get_cog.return_value = None
+        out, err = self.cog.save_more(self.g, {"jobs": "🚓 МВД\nБольница\nМВД", "nick": "Имя_Фамилия | ID",
+                                               "dues": "50к", "dues_period": "month", "sal:leader": "1.5кк",
+                                               "sal:member": "", "rec:accepted": "30к"})
+        self.assertIsNone(err, out)
+        db = self.bot.db
+        self.assertEqual(db.gget(5, "jobs:list"), "🚓 МВД, Больница")
+        self.assertEqual(db.gget(5, "nick:template"), "Имя_Фамилия | ID")
+        self.assertEqual((db.gget(5, "dues:amount"), db.gget(5, "dues:period")), ("50000", "month"))
+        self.assertEqual(db.gget(5, "salary:leader"), "1500000")
+        self.assertEqual(db.gget(5, "recruit:rate:accepted"), "30000")
+        self.assertIn("не понял", self.cog.save_more(self.g, {"dues": "много"})[1].lower())
+        self.assertIn("Имя", self.cog.save_more(self.g, {"nick": "просто текст"})[1])
+        self.assertIn("2 места", self.cog.save_more(self.g, {"jobs": "одно"})[1])
+        self.assertIn("1,5", self.cog.t_more(self.g, {"k": "s", "u": LEAD, "e": 9e9}).replace("1.5", "1,5"))
+
     def test_numbers_clamp(self):
         out, err = self.cog.save_numbers(self.g, {"n:warn_limit": "999", "n:exam_time": "abc"})
         self.assertIn("не число", err)
@@ -258,7 +275,7 @@ class Pages(unittest.TestCase):
     def test_flow(self):
         async def fn(c, bot, cog):
             r = await c.get("/")
-            self.assertIn("Панель управления", await r.text())
+            self.assertIn("Войти через Discord", await r.text())
             sess = {"k": "s", "u": LEAD, "n": "Глава", "a": None, "e": int(time.time()) + 600}
             c.session.cookie_jar.update_cookies({w.COOKIE: w.sign(sess)})
             r = await c.get("/")
@@ -304,7 +321,7 @@ class Pages(unittest.TestCase):
             c.session.cookie_jar.clear()
             c.session.cookie_jar.update_cookies({w.COOKIE: tok})
             r = await c.get("/")
-            self.assertIn("Панель управления", await r.text())
+            self.assertIn("Войти через Discord", await r.text())
         self.run_app(fn)
 
     def test_stats_and_journal(self):
