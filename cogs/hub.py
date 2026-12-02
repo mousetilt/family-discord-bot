@@ -15,7 +15,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from core import config
+from core import appemoji, config
 from core.family import MODULES, module_on, action_on
 
 log = logging.getLogger("family-bot.hub")
@@ -141,11 +141,11 @@ class HelpSelect(discord.ui.Select):
     def __init__(self, bot, member, current=None):
         self.bot = bot
         staff = is_staff(bot, member)
-        opts = [discord.SelectOption(label="Главное", value="home", emoji="🏠", default=current is None)]
+        opts = [discord.SelectOption(label="Главное", value="home", emoji=appemoji.get("🏠"), default=current is None)]
         for key, (emoji, title, lead, _) in HELP.items():
             if lead and not staff:
                 continue
-            opts.append(discord.SelectOption(label=title, value=key, emoji=emoji, default=current == key))
+            opts.append(discord.SelectOption(label=title, value=key, emoji=appemoji.get(emoji), default=current == key))
         super().__init__(placeholder="Раздел помощи…", options=opts[:25])
 
     async def callback(self, inter: discord.Interaction):
@@ -441,7 +441,7 @@ class CanDoButton(discord.ui.DynamicItem[discord.ui.Button], template=r"hub:cand
     """«Что я могу?» под любым отказом «не по чину»: список того, что человеку доступно."""
 
     def __init__(self):
-        super().__init__(discord.ui.Button(label="Что я могу?", emoji="❓", style=discord.ButtonStyle.secondary,
+        super().__init__(discord.ui.Button(label="Что я могу?", emoji=appemoji.get("❓"), style=discord.ButtonStyle.secondary,
                                            custom_id="hub:cando"))
 
     @classmethod
@@ -698,7 +698,7 @@ def panel_view(sections, member=None, bot=None, extra_help=False):
 class SectionButton(discord.ui.DynamicItem[discord.ui.Button], template=r"hub:s:(?P<k>\w+)"):
     def __init__(self, k, row=None):
         emoji, title, *_ = SECTIONS.get(k, ("❔", k, None, []))
-        super().__init__(discord.ui.Button(label=title, emoji=emoji, style=discord.ButtonStyle.primary,
+        super().__init__(discord.ui.Button(label=title, emoji=appemoji.get(emoji), style=discord.ButtonStyle.primary,
                                            custom_id=f"hub:s:{k}", row=row))
         self.k = k
 
@@ -716,14 +716,14 @@ class SectionButton(discord.ui.DynamicItem[discord.ui.Button], template=r"hub:s:
         if not can_see(bot, inter.user, need):
             return await deny(inter, "⛔ Этот раздел — для руководства." if self.k in LEAD_SECTIONS
                               else "Этот раздел — для семьи.")
-        await inter.response.send_message(f"**{emoji} {title}** — выбери действие:", view=section_view(bot, self.k),
+        await inter.response.send_message(f"**{appemoji.text(emoji)} {title}** — выбери действие:", view=section_view(bot, self.k),
                                           ephemeral=True)
 
 
 class ActionButton(discord.ui.DynamicItem[discord.ui.Button], template=r"hub:a:(?P<k>\w+)"):
     def __init__(self, k, row=None):
         emoji, label, *_ = ACTIONS.get(k, ("❔", k, None, {}))
-        super().__init__(discord.ui.Button(label=label[:80], emoji=emoji, style=discord.ButtonStyle.secondary,
+        super().__init__(discord.ui.Button(label=label[:80], emoji=appemoji.get(emoji), style=discord.ButtonStyle.secondary,
                                            custom_id=f"hub:a:{k}", row=row))
         self.k = k
 
@@ -880,14 +880,14 @@ class Hub(commands.Cog):
                 except discord.HTTPException:
                     pass
             bot.db.gdel(guild, "panel:hub_member")
-        await bot.panel_once(guild, "hub_member", "panel", repost, member, version=7)  # v2: канал только для семьи, v3: сдать экзамен, v7: без уровней/магазина/др
-        await bot.panel_once(guild, "hub_lead", "botcmd", repost, lead, version=5)  # v3: ручной приём, срок
+        await bot.panel_once(guild, "hub_member", "panel", repost, member, version=8)  # v8: свои эмодзи, v2: канал только для семьи, v3: сдать экзамен, v7: без уровней/магазина/др
+        await bot.panel_once(guild, "hub_lead", "botcmd", repost, lead, version=6)  # v6: свои эмодзи, v3: ручной приём, срок
         for key, (_, _, mod) in CHANNEL_PANELS.items():
             if mod and not bot.feature(guild, mod):
                 continue
             old = bot.db.gget(guild, f"panel:ch_{key}")
             msg = await bot.panel_once(guild, f"ch_{key}", key, repost,
-                                       lambda k=key: _wrap(channel_panel(bot, guild, k)), version=1)
+                                       lambda k=key: _wrap(channel_panel(bot, guild, k)), version=2)  # v2: свои эмодзи
             if msg and str(msg.id) != str(old or ""):
                 try:
                     await msg.pin(reason="Панель модуля")

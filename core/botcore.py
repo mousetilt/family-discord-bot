@@ -391,6 +391,12 @@ class FamilyBot(commands.Bot):
         self.regroup()
 
     async def setup_hook(self):
+        # свои эмодзи (assets/emoji) — до загрузки модулей, чтобы панели сразу вышли с ними; долго — догрузятся в фоне
+        from . import appemoji
+        try:
+            await asyncio.wait({self.spawn(appemoji.sync(self), name="app-emoji")}, timeout=60)
+        except Exception:  # noqa: BLE001
+            log.exception("Эмодзи приложения")
         for ext in config.EXTENSIONS:
             try:
                 await self.load_extension(ext)

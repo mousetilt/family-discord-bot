@@ -31,3 +31,5 @@ backups/
 
 # картинки семей, загруженные с сайта-панели
 uploads/
+emoji_list.tmp.json
+emoji_preview.png
