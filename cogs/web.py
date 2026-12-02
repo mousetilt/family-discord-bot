@@ -43,6 +43,9 @@ SESSION_DAYS = 7
 COOKIE = "shv_s"
 STATE_COOKIE = "shv_st"
 DEFAULT_URL = "https://shveicar.apps.bot-hosting.cloud"  # псевдоним на bot-hosting.net (вкладка «Домены»)
+AUDIT_SCHEMA = """CREATE TABLE IF NOT EXISTS web_audit(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, user_id INTEGER, user_name TEXT, text TEXT,
+    ts INTEGER NOT NULL);"""
 MOD_NUMBERS = {  # числа, которые показываем прямо в карточке модуля (вкладка «Модули»)
     "assistant": ("follow_sec", "claude_daily"),
     "persona": ("visit_from", "visit_to", "alone_min", "greet_hours"),
@@ -54,7 +57,8 @@ MOD_NUMBERS = {  # числа, которые показываем прямо в
 }
 TABS = (("overview", "🏠", "Обзор"), ("check", "🩺", "Проверка"), ("modules", "🧩", "Модули"),
         ("numbers", "🔢", "Числа"), ("texts", "📜", "Тексты"), ("roles", "🎭", "Роли"), ("channels", "💬", "Каналы"),
-        ("roster", "👥", "Состав"), ("stats", "📊", "Статистика"), ("journal", "🗒", "Журнал"), ("profile", "🪪", "Профиль семьи"), ("ai", "🤖", "ИИ"))
+        ("roster", "👥", "Состав"), ("stats", "📊", "Статистика"), ("journal", "🗒", "Журнал"),
+        ("post", "📢", "Сообщения"), ("profile", "🪪", "Профиль семьи"), ("ai", "🤖", "ИИ"))
 MANAGE = 0x8 | 0x20  # administrator | manage_guild — где человек может добавить бота
 INVITE_PERMS = 8     # бот собирает сервер (роли, каналы, права) — просим администратора, человек может снять галочки
 MAGIC_MIN = 10  # ссылка входа из /семья сайт живёт столько минут и срабатывает один раз
@@ -224,6 +228,12 @@ img.prev{display:block;max-width:100%;max-height:260px;border-radius:10px;margin
 input[type=file]{width:100%;padding:10px;border:1px dashed var(--line);border-radius:10px;background:var(--bg);color:var(--muted)}
 .btns{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
 .btn.sm{padding:6px 12px;font-size:13px}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:20px}@media(max-width:860px){.grid2{grid-template-columns:1fr}}
+.dpv{display:flex;background:#2b2d31;border-radius:6px;overflow:hidden;margin-top:4px;color:#dbdee1}
+.dbar{width:4px;flex:none}.dbody{padding:12px 16px;min-width:0}.dt{font-weight:700;color:#fff;margin-bottom:6px}
+.dd{white-space:pre-wrap;font-size:14px;overflow-wrap:anywhere}.dbody img{max-width:100%;border-radius:4px;margin-top:10px;display:none}
+input[type=datetime-local]{width:100%;padding:9px 12px;border-radius:10px;border:1px solid var(--line);background:var(--bg);
+color:var(--text);font:inherit;color-scheme:dark}
 .stat.s{font-size:19px;line-height:1.3;margin-top:6px}
 input[type=date]{width:100%;padding:9px 12px;border-radius:10px;border:1px solid var(--line);background:var(--bg);
 color:var(--text);font:inherit;color-scheme:dark}
@@ -361,6 +371,7 @@ class Web(commands.Cog, PublicPages):
         r.add_get("/magic", self.h_magic)
         r.add_get("/g/{gid}/export", self.h_export)
         r.add_get("/g/{gid}/stats.csv", self.h_stats_csv)
+        r.add_get("/me/{gid}", self.h_me)
         for path, h in (("/commands", self.h_commands), ("/faq", self.h_faq), ("/changelog", self.h_changelog),
                         ("/status", self.h_status), ("/support", self.h_support), ("/privacy", self.h_privacy),
                         ("/terms", self.h_terms)):
@@ -373,6 +384,8 @@ class Web(commands.Cog, PublicPages):
         r.add_get("/g/{gid}/img/{key}", self.h_img)
         r.add_post("/g/{gid}/img/{key}", self.h_img_post)
         r.add_post("/g/{gid}/suggest", self.h_suggest)
+        r.add_post("/g/{gid}/send", self.h_send)
+        r.add_post("/g/{gid}/unschedule/{sid}", self.h_unschedule)
         r.add_post("/g/{gid}/{what}", self.h_save)
         return app
 
@@ -503,6 +516,11 @@ class Web(commands.Cog, PublicPages):
                 add.append(f'<a class="card srv" href="{esc(self.invite(d["id"]))}" target="_blank" rel="noopener">'
                            f'{icon}{name}<div class="muted small">Ты здесь администратор</div></div>'
                            '<span class="btn ghost go">➕ Добавить</span></a>')
+        member_of = [g for g in self.bot.home_guilds if g.get_member(uid)]
+        if member_of:
+            body.append('<h2 class="section">Мой профиль</h2><div class="grid">' + "".join(
+                f'<a class="card srv" href="/me/{g.id}">{guild_icon(g)}<div><b>{esc(g.name)}</b><div class="muted small">'
+                'Моя статистика, с кем сидел, выговоры</div></div></a>' for g in member_of) + "</div>")
         if connect:
             body.append('<h2 class="section">Бот есть, семья не подключена</h2><div class="grid">' + "".join(connect)
                         + "</div>")
@@ -669,9 +687,22 @@ class Web(commands.Cog, PublicPages):
         offs = [MODULES[m][0] for m in MODULES if not module_on(db, g.id, m)]
         tail = (f'<div class="card"><h2>Выключено</h2><div class="muted">{esc(", ".join(offs))}</div></div>'
                 if offs else "")
-        return (f'<div class="stats">{st}</div>{self.tips(g, sess)}{tail}<div class="card"><h2>Как это работает</h2><p class="muted">'
+        return (f'<div class="stats">{st}</div>{self.tips(g, sess)}{self.audit_block(g)}{tail}<div class="card"><h2>Как это работает</h2><p class="muted">'
                 'Сайт меняет те же настройки, что <code>/настройки</code> в Discord, — изменения применяются сразу, '
                 'бота перезапускать не нужно. О каждом сохранении бот пишет в канал бот-команд семьи.</p></div>')
+
+    def audit_block(self, g):
+        try:
+            self.bot.db.c.executescript(AUDIT_SCHEMA)
+            rows = self.bot.db.all("SELECT * FROM web_audit WHERE guild_id=? ORDER BY id DESC LIMIT 12", g.id)
+        except Exception:  # noqa: BLE001
+            return ""
+        if not rows:
+            return ""
+        trs = "".join(f'<tr><td class="kind">{time.strftime("%d.%m %H:%M", time.gmtime(r["ts"] + 10800))}</td>'
+                      f'<td class="kind">{esc(r["user_name"] or r["user_id"])}</td><td>{esc(r["text"])}</td></tr>'
+                      for r in rows)
+        return (f'<div class="card"><h2>🕘 Изменения на сайте</h2><div class="tbl"><table>{trs}</table></div></div>')
 
     def tips(self, g, sess):
         """Советы бота: что стоит донастроить (и кнопка, если бот может сделать сам)."""
@@ -885,13 +916,13 @@ class Web(commands.Cog, PublicPages):
         order = list(config.ROSTER_ORDER)
         return "Владелец" if i < 0 else config.ROLE_NAMES.get(order[i], "—") if i < len(order) else "не в семье"
 
-    def filter_form(self, g, tab, extra=""):
+    def filter_form(self, g, tab, extra="", action=None):
         q = self.q
         kind = q.get("p", "week")
         opts = "".join(f'<option value="{k}"{" selected" if k == kind else ""}>{n}</option>' for k, n in (
             ("day", "Сегодня"), ("week", "7 дней"), ("month", "30 дней"), ("all", "Всё время"),
             ("custom", "Свой период")))
-        return (f'<form class="card filters" method="get" action="/g/{g.id}"><input type="hidden" name="tab" '
+        return (f'<form class="card filters" method="get" action="{action or f"/g/{g.id}"}"><input type="hidden" name="tab" '
                 f'value="{tab}"><div><label class="f small">Период</label><select name="p">{opts}</select></div>'
                 f'<div><label class="f small">С (для своего)</label><input type="date" name="from" '
                 f'value="{esc(q.get("from", ""))}"></div><div><label class="f small">По</label><input type="date" '
@@ -968,14 +999,15 @@ class Web(commands.Cog, PublicPages):
                 f'{csv_q}">⬇️ CSV</a></div>{note}<div class="tbl"><table class="nw"><tr><th>Ник</th><th>Ранг</th><th>Войс</th>'
                 f'<th>Сообщ.</th><th>Дней</th><th>Последний войс</th></tr>{body}</table></div></div>')
 
-    def person(self, g, sess, uid):
+    def person(self, g, sess, uid, me=False):
         from core import stats
         kind, frm, to, label = self.period()
         db = self.bot.db
         live = stats.live_sessions(self.bot, g, frm, to)
         tot = stats.totals(db, g.id, frm, to, extra=live).get(uid, {"voice": 0, "msgs": 0, "days": 0, "last": 0})
         name = self.name_of(g, uid)
-        back = f'<a class="btn ghost" href="/g/{g.id}?tab=stats&p={esc(self.q.get("p", "week"))}">↩️ Ко всем</a>'
+        back = "" if me else \
+            f'<a class="btn ghost" href="/g/{g.id}?tab=stats&p={esc(self.q.get("p", "week"))}">↩️ Ко всем</a>'
         extra = f'<input type="hidden" name="u" value="{uid}">'
         cards = [("Войс", stats.hours(tot["voice"])), ("Сообщений", tot["msgs"]), ("Активных дней", tot["days"]),
                  ("Ранг", self.rank_of(g, uid))]
@@ -990,8 +1022,10 @@ class Web(commands.Cog, PublicPages):
                  if days else "")
         tog = stats.together(db, g.id, uid, frm, to, extra=live)[:20]
         tmax = tog[0][1] if tog else 1
-        trs = "".join(f'<tr><td><a href="/g/{g.id}?tab=stats&u={o}&p={esc(self.q.get("p", "week"))}">'
-                      f'{esc(self.name_of(g, o))}</a></td><td>{stats.hours(sec)}<div class="meter"><i style="width:'
+        trs = "".join((f'<tr><td>{esc(self.name_of(g, o))}</td>' if me else
+                       f'<tr><td><a href="/g/{g.id}?tab=stats&u={o}&p={esc(self.q.get("p", "week"))}">'
+                       f'{esc(self.name_of(g, o))}</a></td>') +
+                      f'<td>{stats.hours(sec)}<div class="meter"><i style="width:'
                       f'{int(100 * sec / tmax)}%"></i></div></td></tr>' for o, sec in tog) or \
             '<tr><td colspan="2" class="muted">Ни с кем не пересекался в войсе</td></tr>'
         chans = sorted(stats.by_channel(db, g.id, uid, frm, to, extra=live).items(),
@@ -1008,13 +1042,47 @@ class Web(commands.Cog, PublicPages):
         wrs = "".join(f'<tr><td>{esc((w["created_at"] or "")[:10])}</td><td>{esc(w["reason"] or "")}</td><td>'
                       f'{"активен" if w["active"] else "снят"}</td></tr>' for w in warns) or \
             '<tr><td colspan="3" class="muted">Выговоров нет</td></tr>'
-        return (f'<div class="mod-h" style="margin-bottom:12px"><h2>👤 {esc(name)}</h2>{back}</div>'
-                + self.filter_form(g, "stats", extra) + f'<div class="stats">{st}</div>{chart}'
+        fines = ""
+        try:
+            fr = db.all("SELECT * FROM fines WHERE guild_id=? AND user_id=? ORDER BY id DESC LIMIT 20", g.id, uid)
+        except Exception:  # noqa: BLE001
+            fr = []
+        if fr:
+            from core.parse import fmt_amount
+            frs = "".join(f'<tr><td>{time.strftime("%d.%m.%Y", time.gmtime(r["ts"] + 10800))}</td><td>'
+                          f'{esc(fmt_amount(r["amount"]))}</td><td>{esc(r["reason"] or "")}</td><td>'
+                          f'{"оплачен" if r["paid"] == 1 else "отменён" if r["paid"] == -1 else "<b>должен</b>"}</td></tr>'
+                          for r in fr)
+            fines = f'<div class="card"><h2>Штрафы</h2><div class="tbl"><table>{frs}</table></div></div>'
+        job = ""
+        try:
+            j = db.one("SELECT job, post FROM member_jobs WHERE guild_id=? AND user_id=?", g.id, uid)
+            if j and j["job"]:
+                job = f'<p class="muted">💼 Работа в игре: <b>{esc(j["job"])}</b>{(" — " + esc(j["post"])) if j["post"] else ""}</p>'
+        except Exception:  # noqa: BLE001
+            pass
+        action = f"/me/{g.id}" if me else None
+        return (f'<div class="mod-h" style="margin-bottom:12px"><h2>👤 {esc(name)}</h2>{back}</div>{job}'
+                + self.filter_form(g, "stats", "" if me else extra, action) + f'<div class="stats">{st}</div>{chart}'
                 f'<div class="grid"><div class="card"><h2>С кем был в войсе</h2><div class="tbl"><table>{trs}</table>'
                 f'</div></div><div class="card"><h2>Где</h2><div class="tbl"><table><tr><th>Канал</th><th>Войс</th>'
                 f'<th>Сообщ.</th></tr>{crs}</table></div></div></div>'
                 f'<div class="card"><h2>Что делал ({esc(label)})</h2><div class="tbl"><table>{lrs}</table></div></div>'
-                f'<div class="card"><h2>Выговоры</h2><div class="tbl"><table>{wrs}</table></div></div>')
+                f'<div class="card"><h2>Выговоры</h2><div class="tbl"><table>{wrs}</table></div></div>{fines}')
+
+    async def h_me(self, request):
+        """Мой профиль — любой участник семьи: своя статистика, с кем сидел, выговоры, штрафы."""
+        sess = self.need(request)
+        try:
+            g = self.bot.get_guild(int(request.match_info["gid"]))
+        except (KeyError, ValueError):
+            g = None
+        if not g or g not in self.bot.home_guilds or not g.get_member(sess["u"]):
+            raise web.HTTPFound("/")
+        self.q = request.query
+        body = (f'<div class="gh">{guild_icon(g)}<div><h1>{esc(g.name)}</h1><div class="muted">Мой профиль</div>'
+                f'</div></div>' + self.person(g, sess, sess["u"], me=True))
+        return self.html(page("Мой профиль", body, sess, self.bot_name(), self.invite()))
 
     def log_text(self, g, text):
         t = esc(text)
@@ -1080,6 +1148,116 @@ class Web(commands.Cog, PublicPages):
             wr.writerow([uid, name, self.rank_of(g, uid), round(d["voice"] / 3600, 2), d["msgs"], d["days"], label])
         return web.Response(body=("\ufeff" + buf.getvalue()).encode("utf-8"), content_type="text/csv", headers={
             "Content-Disposition": "attachment; filename=stats.csv"})
+
+    # ---------- сообщения: конструктор и отложенные ----------
+    def t_post(self, g, sess):
+        chans = [c for c in sorted(getattr(g, "text_channels", []) or [], key=lambda c: c.position)]
+        news = self.bot.ch(g, "news")
+        copts = "".join(f'<option value="{c.id}"{" selected" if news and c.id == news.id else ""}>#{esc(c.name)}</option>'
+                        for c in chans)
+        roles = [r for r in sorted(g.roles, key=lambda r: -r.position) if not r.managed and not r.is_default()]
+        popts = ('<option value="">Без пинга</option><option value="here">@here — кто в сети</option>'
+                 '<option value="everyone">@everyone — все</option>' +
+                 "".join(f'<option value="{r.id}">@{esc(r.name)}</option>' for r in roles))
+        form = (f'<form class="card" method="post" action="/g/{g.id}/send"><input type="hidden" name="csrf" '
+                f'value="{csrf_of(sess)}"><h2>✍️ Новое сообщение</h2><div class="grid2"><div>'
+                f'<label class="f">Канал</label><select name="channel">{copts}</select>'
+                f'<label class="f">Заголовок</label><input type="text" name="title" maxlength="250" id="pt" '
+                f'placeholder="📢 Сбор в 20:00" oninput="pv()">'
+                f'<label class="f">Текст (можно **жирный**, *курсив*, эмодзи)</label><textarea name="text" '
+                f'maxlength="4000" id="px" oninput="pv()" placeholder="Всем быть в войсе «Общий сбор»…"></textarea>'
+                f'<div class="row2"><div><label class="f">Картинка (ссылка https://…)</label><input type="text" '
+                f'name="image" maxlength="500" id="pi" oninput="pv()" placeholder="необязательно"></div>'
+                f'<div class="colw"><label class="f">Цвет</label><input type="color" name="color" value="#d9b25f" '
+                f'id="pc" oninput="pv()"></div></div><label class="f">Пинг</label><select name="ping">{popts}</select>'
+                f'<label class="f">Когда</label><select name="when_kind" onchange="document.getElementById(\'pw\')'
+                f'.style.display=this.value==\'later\'?\'block\':\'none\'"><option value="now">Сейчас</option>'
+                f'<option value="later">Запланировать (в канал объявлений)</option></select><div id="pw" '
+                f'style="display:none"><label class="f small">Дата и время (МСК)</label><input type="datetime-local" '
+                f'name="at"></div><div class="btns"><button class="btn" type="submit">📨 Отправить</button></div>'
+                f'</div><div><label class="f">Как будет выглядеть</label><div class="dpv" id="pvbox"><div class="dbar" '
+                f'id="pvbar"></div><div class="dbody"><div class="dt" id="pvt">Заголовок</div><div class="dd" id="pvd">'
+                f'Текст сообщения</div><img id="pvi" alt=""></div></div></div></div></form>'
+                '<script>function md(s){var e=document.createElement("div");e.innerText=s;s=e.innerHTML;'
+                's=s.replace(/\\*\\*(.+?)\\*\\*/g,"<b>$1</b>").replace(/\\*(.+?)\\*/g,"<i>$1</i>");return s}'
+                'function pv(){var t=document.getElementById("pt").value,x=document.getElementById("px").value,'
+                'i=document.getElementById("pi").value,c=document.getElementById("pc").value;'
+                'document.getElementById("pvt").innerHTML=md(t)||"Заголовок";document.getElementById("pvd").innerHTML='
+                'md(x)||"Текст сообщения";document.getElementById("pvbar").style.background=c;var im=document.'
+                'getElementById("pvi");if(/^https:\\/\\//.test(i)){im.src=i;im.style.display="block"}else{'
+                'im.style.display="none"}}pv()</script>')
+        try:
+            rows = self.bot.db.all("SELECT * FROM scheduled WHERE guild_id=? AND status='wait' ORDER BY run_at", g.id)
+        except Exception:  # noqa: BLE001 — модуль автоматизации не загружен
+            rows = []
+        sch = "".join(f'<tr><td class="kind">{time.strftime("%d.%m %H:%M", time.gmtime(r["run_at"] + 10800))}</td>'
+                      f'<td>{esc(r["title"])}</td><td><form method="post" action="/g/{g.id}/unschedule/{r["id"]}">'
+                      f'<input type="hidden" name="csrf" value="{csrf_of(sess)}"><button class="btn ghost sm" '
+                      f'type="submit">Отменить</button></form></td></tr>' for r in rows) or \
+            '<tr><td class="muted">Ничего не запланировано</td></tr>'
+        return form + (f'<div class="card"><h2>⏰ Запланированные объявления</h2><div class="tbl"><table>{sch}</table>'
+                       '</div></div>')
+
+    async def h_send(self, request):
+        sess = self.need(request)
+        g = self.guild_for(request, sess)
+        back = f"/g/{g.id}?tab=post"
+        data = await request.post()
+        if not hmac.compare_digest(str(data.get("csrf", "")).encode(), csrf_of(sess).encode()):
+            raise web.HTTPFound(back + "&err=" + urllib.parse.quote("Форма устарела — обнови страницу"))
+        title = str(data.get("title") or "").strip()[:250]
+        text = str(data.get("text") or "").replace("\r\n", "\n").strip()[:4000]
+        if not title and not text:
+            raise web.HTTPFound(back + "&err=" + urllib.parse.quote("Пустое сообщение"))
+        ping = str(data.get("ping") or "")
+        if str(data.get("when_kind")) == "later":
+            import datetime as dt
+            try:
+                at = dt.datetime.strptime(str(data.get("at") or ""), "%Y-%m-%dT%H:%M")
+                ts = int(at.replace(tzinfo=dt.timezone(dt.timedelta(hours=3))).timestamp())
+            except ValueError:
+                raise web.HTTPFound(back + "&err=" + urllib.parse.quote("Укажи дату и время"))
+            if ts < time.time() + 30 or ts > time.time() + 60 * 86400:
+                raise web.HTTPFound(back + "&err=" + urllib.parse.quote("Время — в будущем и не дальше 60 дней"))
+            self.bot.db.q("INSERT INTO scheduled(guild_id, author_id, title, text, ping_all, voice, run_at, created) "
+                          "VALUES(?,?,?,?,?,?,?,?)", g.id, sess["u"], title or "Объявление", text[:3500],
+                          int(ping == "everyone"), 0, ts, int(time.time()))
+            self.bot.spawn(self.announce(g, sess, [f"Запланировано объявление «{title[:60]}»"]), name="web-announce")
+            raise web.HTTPFound(back + "&saved=" + urllib.parse.quote("Запланировано"))
+        cid = str(data.get("channel") or "")
+        ch = g.get_channel(int(cid)) if cid.isdigit() else None
+        if not ch:
+            raise web.HTTPFound(back + "&err=" + urllib.parse.quote("Канал не найден"))
+        col = str(data.get("color") or "#d9b25f")
+        e = discord.Embed(title=title or None, description=text or None,
+                          colour=discord.Colour(int(col[1:], 16)) if re.fullmatch(r"#[0-9a-fA-F]{6}", col) else None)
+        img = str(data.get("image") or "").strip()
+        if img.startswith("https://") and " " not in img:
+            e.set_image(url=img[:500])
+        content, allowed = None, discord.AllowedMentions.none()
+        if ping in ("here", "everyone"):
+            content, allowed = f"@{ping}", discord.AllowedMentions(everyone=True)
+        elif ping.isdigit() and g.get_role(int(ping)):
+            content, allowed = f"<@&{ping}>", discord.AllowedMentions(roles=True)
+        try:
+            await ch.send(content=content, embed=e, allowed_mentions=allowed)
+        except discord.HTTPException as ex:
+            raise web.HTTPFound(back + "&err=" + urllib.parse.quote(f"Discord не дал отправить ({ex.status}) — проверь "
+                                                                     "права бота в канале"))
+        self.bot.spawn(self.announce(g, sess, [f"Сообщение в #{ch.name}: «{(title or text)[:60]}»"]),
+                       name="web-announce")
+        raise web.HTTPFound(back + "&saved=" + urllib.parse.quote(f"Отправлено в #{ch.name}"))
+
+    async def h_unschedule(self, request):
+        sess = self.need(request)
+        g = self.guild_for(request, sess)
+        data = await request.post()
+        if hmac.compare_digest(str(data.get("csrf", "")).encode(), csrf_of(sess).encode()):
+            sid = request.match_info.get("sid", "")
+            if sid.isdigit():
+                self.bot.db.q("UPDATE scheduled SET status='cancel' WHERE id=? AND guild_id=? AND status='wait'",
+                              int(sid), g.id)
+        raise web.HTTPFound(f"/g/{g.id}?tab=post&saved=" + urllib.parse.quote("Отменено"))
 
     def t_modules(self, g, sess):
         db = self.bot.db
@@ -1497,6 +1675,13 @@ class Web(commands.Cog, PublicPages):
         return out, None
 
     async def announce(self, g, sess, changes):
+        try:
+            self.bot.db.c.executescript(AUDIT_SCHEMA)
+            for c in changes[:30]:
+                self.bot.db.q("INSERT INTO web_audit(guild_id, user_id, user_name, text, ts) VALUES(?,?,?,?,?)",
+                              g.id, sess["u"], sess.get("n") or "", str(c)[:300], int(time.time()))
+        except Exception:  # noqa: BLE001
+            log.exception("Сайт: журнал изменений")
         ch = self.bot.ch(g, "botcmd")
         if not ch:
             return

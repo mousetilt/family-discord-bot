@@ -407,6 +407,70 @@ class Pages(unittest.TestCase):
                 tmp.cleanup()
         self.run_app(fn)
 
+    def test_send_and_schedule(self):
+        async def fn(c, bot, cog):
+            import discord
+            bot.db.c.executescript("CREATE TABLE IF NOT EXISTS scheduled(id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                                   "guild_id INTEGER NOT NULL, author_id INTEGER, title TEXT, text TEXT, ping_all INTEGER "
+                                   "DEFAULT 0, voice INTEGER DEFAULT 0, run_at INTEGER NOT NULL, status TEXT DEFAULT "
+                                   "'wait', created INTEGER)")
+            ch = MagicMock()
+            ch.id, ch.name, ch.position = 700, "новости", 1
+            ch.send = AsyncMock()
+            self_g = bot.home_guilds[0]
+            self_g.text_channels = [ch]
+            self_g.get_channel.side_effect = lambda cid: ch if cid == 700 else None
+            sess = {"k": "s", "u": LEAD, "n": "Глава", "e": int(time.time()) + 600}
+            c.session.cookie_jar.update_cookies({w.COOKIE: w.sign(sess)})
+            self.assertEqual((await c.get("/g/5?tab=post")).status, 200)
+            r = await c.post("/g/5/send", data={"csrf": w.csrf_of(sess), "channel": "700", "title": "Сбор",
+                                                 "text": "в 20:00", "color": "#ff0000", "ping": "everyone",
+                                                 "image": "https://x/y.png", "when_kind": "now"}, allow_redirects=False)
+            self.assertIn("saved=", r.headers["Location"])
+            kw = ch.send.call_args.kwargs
+            self.assertEqual(kw["content"], "@everyone")
+            self.assertEqual(kw["embed"].colour, discord.Colour(0xff0000))
+            self.assertEqual(kw["embed"].image.url, "https://x/y.png")
+            r = await c.post("/g/5/send", data={"csrf": w.csrf_of(sess), "title": "Позже", "text": "т",
+                                                 "when_kind": "later", "at": "2099-01-01T20:00"}, allow_redirects=False)
+            self.assertIn("err=", r.headers["Location"])  # дальше 60 дней
+            import datetime as dt
+            at = (dt.datetime.utcnow() + dt.timedelta(days=1, hours=3)).strftime("%Y-%m-%dT%H:%M")
+            r = await c.post("/g/5/send", data={"csrf": w.csrf_of(sess), "title": "Позже", "text": "т",
+                                                 "when_kind": "later", "at": at}, allow_redirects=False)
+            self.assertIn("saved=", r.headers["Location"])
+            row = bot.db.one("SELECT * FROM scheduled")
+            self.assertEqual((row["title"], row["status"]), ("Позже", "wait"))
+            self.assertIn("Позже", await (await c.get("/g/5?tab=post")).text())
+            await c.post(f"/g/5/unschedule/{row['id']}", data={"csrf": w.csrf_of(sess)}, allow_redirects=False)
+            self.assertEqual(bot.db.one("SELECT status FROM scheduled")["status"], "cancel")
+        self.run_app(fn)
+
+    def test_my_profile(self):
+        async def fn(c, bot, cog):
+            from core import stats
+            now = int(time.time())
+            stats.add_voice(bot.db, 5, OWNER, 100, now - 7200, now - 3600)
+            stats.add_voice(bot.db, 5, LEAD, 100, now - 7000, now - 3000)
+            bot.db.q("INSERT INTO fines(guild_id, user_id, actor_id, amount, reason, paid, ts) VALUES(5,?,?,?,?,0,?)",
+                     OWNER, LEAD, 50000, "опоздал", now)
+            sess = {"k": "s", "u": OWNER, "n": "Я", "e": now + 600}
+            c.session.cookie_jar.update_cookies({w.COOKIE: w.sign(sess)})
+            t = await (await c.get("/")).text()
+            self.assertIn("/me/5", t)
+            r = await c.get("/me/5?p=month")
+            t = await r.text()
+            self.assertEqual(r.status, 200)
+            self.assertIn("Штрафы", t)
+            self.assertIn("должен", t)
+            self.assertIn("Человек 11", t)  # с кем сидел
+            self.assertNotIn("tab=stats&u=", t)  # чужие профили отсюда не открыть
+            sess = {"k": "s", "u": STRANGER, "n": "x", "e": now + 600}
+            c.session.cookie_jar.update_cookies({w.COOKIE: w.sign(sess)})
+            r = await c.get("/me/5", allow_redirects=False)
+            self.assertEqual(r.status, 302)
+        self.run_app(fn)
+
     def test_servers_to_add(self):
         async def fn(c, bot, cog):
             cog.uguilds[STRANGER] = {"t": time.time(), "list": w.manageable([
