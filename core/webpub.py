@@ -145,6 +145,18 @@ class PublicPages:
     # ---------- поддержка ----------
     def ensure_tickets(self):
         self.bot.db.c.executescript(SUPPORT_SCHEMA)
+        have = self.bot.db._cols("web_tickets")
+        for col in ("ai_answer", "status"):  # status: ai (ответил ИИ) · human (ждёт разработчика) · closed (помогло)
+            if col not in have:
+                self.bot.db.c.execute(f"ALTER TABLE web_tickets ADD COLUMN {col} TEXT")
+
+    def support_ai(self):
+        g = self.bot.get_guild(self.bot.home_id) if self.bot.home_id else None
+        try:
+            ai = self.bot.ai_for(g) if g else None
+        except Exception:  # noqa: BLE001
+            ai = None
+        return ai if ai is not None and getattr(ai, "on", False) else None
 
     async def h_support(self, request):
         from cogs.web import csrf_of
@@ -167,9 +179,12 @@ class PublicPages:
                     f'<label class="f">Сервер</label><select name="guild">{gopts}</select>'
                     '<label class="f">Что случилось / что хочешь</label><textarea name="text" maxlength="3000" required '
                     'placeholder="Опиши как можно подробнее: что делал, что ожидал, что получилось"></textarea>'
+                    '<label class="chk" style="margin-top:10px"><input type="checkbox" name="human" value="1"> хочу ответ '
+                    'от человека (разработчика), а не от ИИ</label>'
                     '<div style="margin-top:14px"><button class="btn" type="submit">✉️ Отправить</button></div></form>')
-        body = (f'<h1>🛟 Поддержка</h1><p class="muted">Сначала загляни в <a href="/faq">частые вопросы</a> — там '
-                f'ответы на самое частое.</p>{msg}{form}')
+        body = (f'<h1>🛟 Поддержка</h1><p class="muted">Сначала загляни в <a href="/faq">частые вопросы</a>. Обращение '
+                f'сначала читает ИИ-помощник — отвечает сразу. Не помог — одной кнопкой передашь разработчику.</p>'
+                f'{msg}{form}')
         return self.pub("Поддержка", body, request)
 
     async def h_support_post(self, request):
@@ -192,11 +207,75 @@ class PublicPages:
         topic = topic if topic in TOPICS else "other"
         gid = int(data.get("guild")) if str(data.get("guild") or "").isdigit() else None
         self.ensure_tickets()
-        self.bot.db.q("INSERT INTO web_tickets(user_id, user_name, guild_id, topic, text, ts) VALUES(?,?,?,?,?,?)",
-                      sess["u"], sess.get("n") or "", gid, topic, text, int(time.time()))
-        tid = self.bot.db.one("SELECT MAX(id) id FROM web_tickets")["id"]
+        tid = self.bot.db.q("INSERT INTO web_tickets(user_id, user_name, guild_id, topic, text, ts, status) "
+                            "VALUES(?,?,?,?,?,?,?)", sess["u"], sess.get("n") or "", gid, topic, text,
+                            int(time.time()), "human").lastrowid
+        ai = None if data.get("human") == "1" else self.support_ai()
+        res = None
+        if ai is not None:
+            from core import helpdesk
+            g = self.bot.get_guild(gid) if gid else None
+            state = helpdesk.family_state(self.bot, g) if g and self.bot.is_family(g) else ""
+            res = await helpdesk.answer(ai, f"[{TOPICS[topic]}] {text}",
+                                        helpdesk.knowledge(self.bot, self.command_list()), state)
+        if res and not res["human"]:
+            self.bot.db.q("UPDATE web_tickets SET ai_answer=?, status='ai' WHERE id=?", res["answer"], tid)
+            raise web.HTTPFound(f"/support/t/{tid}")
+        if res:  # ИИ сам сказал «нужен человек» — его черновик разработчику пригодится
+            self.bot.db.q("UPDATE web_tickets SET ai_answer=? WHERE id=?", res["answer"], tid)
         self.bot.spawn(self.notify_ticket(tid), name="web-ticket")
         raise web.HTTPFound("/support?sent=1")
+
+    async def h_ticket(self, request):
+        """Обращение глазами автора: ответ ИИ и кнопки «Помогло» / «Позвать разработчика»."""
+        from cogs.web import csrf_of
+        from core import helpdesk
+        sess = self.need(request)
+        self.ensure_tickets()
+        tid = request.match_info.get("tid", "")
+        r = self.bot.db.one("SELECT * FROM web_tickets WHERE id=?", int(tid)) if tid.isdigit() else None
+        if not r or r["user_id"] != sess["u"]:
+            return self.pub("Обращение", '<h1>Обращение не найдено</h1>', request, 404)
+        st = r["status"] or "human"
+        ai = (f'<div class="card"><h2>🤖 Ответ помощника</h2><p>{helpdesk.render(r["ai_answer"], r["guild_id"])}</p>'
+              f'</div>' if r["ai_answer"] and st != "human" else "")
+        if st == "ai":
+            act = (f'<form class="card" method="post" action="/support/t/{r["id"]}"><input type="hidden" name="csrf" '
+                   f'value="{csrf_of(sess)}"><h2>Помогло?</h2><div class="btns"><button class="btn" name="do" '
+                   f'value="ok">✅ Да, спасибо</button><button class="btn ghost" name="do" value="human">🙋 Нет — '
+                   f'позвать разработчика</button></div></form>')
+        elif st == "closed":
+            act = '<div class="flash">✅ Рады, что помогло!</div>'
+        else:
+            act = ('<div class="flash">📨 Обращение у разработчика — ответ придёт тебе в ЛС от бота.</div>' +
+                   (f'<div class="card"><h2>Ответ</h2><p style="white-space:pre-wrap">{esc(r["answer"])}</p></div>'
+                    if r["answer"] else ""))
+        body = (f'<h1>🛟 Обращение №{r["id"]}</h1><div class="card"><div class="muted small">'
+                f'{esc(TOPICS.get(r["topic"], r["topic"]))}</div><p style="white-space:pre-wrap">{esc(r["text"])}</p>'
+                f'</div>{ai}{act}<a class="btn ghost" href="/support">↩️ Поддержка</a>')
+        return self.pub("Обращение", body, request)
+
+    async def h_ticket_post(self, request):
+        from aiohttp import web
+
+        from cogs.web import csrf_of
+        import hmac
+        sess = self.need(request)
+        data = await request.post()
+        tid = request.match_info.get("tid", "")
+        back = f"/support/t/{tid}"
+        if not tid.isdigit() or not hmac.compare_digest(str(data.get("csrf", "")).encode(), csrf_of(sess).encode()):
+            raise web.HTTPFound(back)
+        self.ensure_tickets()
+        r = self.bot.db.one("SELECT * FROM web_tickets WHERE id=?", int(tid))
+        if not r or r["user_id"] != sess["u"] or r["status"] != "ai":
+            raise web.HTTPFound(back)
+        if data.get("do") == "ok":
+            self.bot.db.q("UPDATE web_tickets SET status='closed' WHERE id=?", r["id"])
+        else:
+            self.bot.db.q("UPDATE web_tickets SET status='human' WHERE id=?", r["id"])
+            self.bot.spawn(self.notify_ticket(r["id"]), name="web-ticket")
+        raise web.HTTPFound(back)
 
     async def notify_ticket(self, tid):
         r = self.bot.db.one("SELECT * FROM web_tickets WHERE id=?", tid)
@@ -205,7 +284,8 @@ class PublicPages:
         g = self.bot.get_guild(r["guild_id"]) if r["guild_id"] else None
         text = (f"🛟 **Обращение №{tid}** с сайта — {TOPICS.get(r['topic'], r['topic'])}\nОт: <@{r['user_id']}> "
                 f"({r['user_name']})" + (f" · сервер «{g.name}»" if g else "") + f"\n\n{r['text'][:1500]}\n\n"
-                f"Ответить: {self.base_url()}/admin#t{tid}")
+                + (f"🤖 ИИ отвечал (не помогло): {str(r['ai_answer'])[:400]}\n\n" if r["ai_answer"] else "")
+                + f"Ответить: {self.base_url()}/admin#t{tid}")
         for uid in self.owner_ids():
             try:
                 u = self.bot.get_user(uid) or await self.bot.fetch_user(uid)
@@ -216,7 +296,8 @@ class PublicPages:
     def tickets_block(self, sess):
         from cogs.web import csrf_of
         self.ensure_tickets()
-        rows = self.bot.db.all("SELECT * FROM web_tickets ORDER BY answer IS NOT NULL, id DESC LIMIT 30")
+        rows = self.bot.db.all("SELECT * FROM web_tickets WHERE COALESCE(status,'human')='human' "
+                               "ORDER BY answer IS NOT NULL, id DESC LIMIT 30")
         if not rows:
             return '<div class="card"><h2>🛟 Обращения</h2><p class="muted">Пока нет.</p></div>'
         items = []
@@ -226,7 +307,9 @@ class PublicPages:
             head = (f'<div class="mod-h"><b>№{r["id"]} · {esc(TOPICS.get(r["topic"], r["topic"]))}</b><span class="pill '
                     f'{"ok" if r["answer"] else "warn"}">{"отвечено" if r["answer"] else "ждёт ответа"}</span></div>'
                     f'<div class="muted small">{esc(r["user_name"])} ({r["user_id"]}) · {when}'
-                    f'{(" · " + esc(g.name)) if g else ""}</div><p style="white-space:pre-wrap">{esc(r["text"])}</p>')
+                    f'{(" · " + esc(g.name)) if g else ""}</div><p style="white-space:pre-wrap">{esc(r["text"])}</p>'
+                    + (f'<div class="muted small">🤖 ИИ отвечал:</div><p class="muted small" style="white-space:pre-wrap">'
+                       f'{esc(r["ai_answer"])}</p>' if r["ai_answer"] else ""))
             if r["answer"]:
                 tail = f'<div class="muted small">Ответ:</div><p style="white-space:pre-wrap">{esc(r["answer"])}</p>'
             else:

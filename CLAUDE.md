@@ -451,6 +451,11 @@ flags — состояние при входе; снимки `snap`+`here` ра�
   `hub.make_private` (подмена `inter._cs_response` на `PrivateResponse`). Решённые заявки — `Applications.archive`
   (копия в `app_archive`/hrlog, карточка из `review` удаляется, `applications.archived`), старые — `archive_old` на старте.
   Удалённый руками канал/роль бота → `choff`/`roleoff` (`ServerSetup.on_guild_channel_delete/role_delete`, >3 за минуту — снос, не помечаем).
+- **ИИ-справочная** (`core/helpdesk.py`: `knowledge` — FAQ+вкладки `TABS_HELP`+модули+команды, `family_state` — тариф/ИИ/
+  «Проверка»/модули, `answer` → {answer, human}, `render` — ссылки `[Имя](tab:ключ)`). Поддержка (`webpub`): тикет
+  `status` ai/human/closed + `ai_answer`; ИИ хоста отвечает, страница `/support/t/<id>` — «Помогло»/«Позвать
+  разработчика»; галочка «хочу человека» — сразу владельцу. Вкладка семьи `assistant` — `core/webhelp.py`
+  (`/g/<id>/ask`, история `help:chat`, на `bot.ai_for`). Новая вкладка сайта — строка и в `helpdesk.TABS_HELP`.
 - **Свои эмодзи** (`core/appemoji.py`, `assets/emoji/`): эмодзи ПРИЛОЖЕНИЯ, бот загружает сам в `setup_hook` (`sync`).
   В кнопках/меню — `appemoji.get("📋")`, в тексте — `appemoji.text(...)`; нет загруженного — обычный символ.
   Сейчас — разделы и действия панели (`hub.py`). Рисовалка — `tools/brand_emoji.py`, бренд — `docs/БРЕНД.md`.
