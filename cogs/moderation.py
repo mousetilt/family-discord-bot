@@ -287,14 +287,33 @@ class Moderation(commands.Cog):
                     m = batch[int(c.get("i"))]
                 except (TypeError, ValueError, IndexError, AttributeError):
                     continue
-                await self.conflict(g, m, c)
+                await self.conflict(g, m, c, batch)
 
-    async def conflict(self, g, m, c):
+    def note_conflict(self, g, m, c, batch):
+        """Кто участвовал в споре — для сводки старшему составу на сайте (flags, status='conflict': не в очереди
+        модерации). Имена из ответа ИИ сверяем с авторами пачки — выдуманного человека не запишем."""
+        names = {str(x).strip().lower() for x in (c.get("who") or []) if str(x).strip()}
+        who = {m.author}
+        for msg in batch:
+            if getattr(msg.author, "display_name", "").lower() in names or msg.author.name.lower() in names:
+                who.add(msg.author)
+        for a in who:
+            if getattr(a, "bot", False):
+                continue
+            try:
+                self.bot.db.q("INSERT INTO flags(guild_id, user_id, channel_id, message_id, content, category, reason, "
+                              "status, created_at) VALUES(?,?,?,?,?,?,?,?,?)", g.id, a.id, m.channel.id, m.id, "",
+                              "спор", str(c.get("summary") or "")[:300], "conflict", now_iso())
+            except Exception:  # noqa: BLE001
+                log.exception("Спор: не записал")
+
+    async def conflict(self, g, m, c, batch=()):
         """Разгорается спор — тихо сообщить руководству (без наказаний), кнопка «медленный режим» в том канале."""
         key = f"conflict:{m.channel.id}"
         if time.time() - float(self.bot.db.gget(g, key) or 0) < 1800:
             return  # по одному каналу — не чаще раза в полчаса
         self.bot.db.gset(g, key, time.time())
+        self.note_conflict(g, m, c, batch)
         target = self.bot.ch(g, "modqueue") or self.bot.ch(g, "council_chat")
         if not target:
             return

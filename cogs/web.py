@@ -39,6 +39,7 @@ from core import webfamily
 from core.webfamily import FamilyPages
 from core.weblayout import LayoutPages
 from core.websetup import SetupPages
+from core.webpeople import PeoplePages
 from core.family import (FIELDS, MODULES, NUMBER_GROUPS, NUMBERS, TEXTS, action_on, module_on, set_action,
                          set_module)
 
@@ -405,7 +406,7 @@ class SecretView(discord.ui.View):
         await inter.response.send_modal(SecretModal(self.cog))
 
 
-class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, SetupPages):
+class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, SetupPages, PeoplePages):
     def __init__(self, bot):
         self.bot = bot
         self.runner = None
@@ -471,6 +472,9 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         r.add_post("/g/{gid}/img/{key}", self.h_img_post)
         r.add_post("/g/{gid}/suggest", self.h_suggest)
         r.add_get("/setup/{gid}", self.h_setup)
+        r.add_post("/me/{gid}/prefs", self.h_me_prefs)
+        r.add_get("/team/{gid}", self.h_team)
+        r.add_post("/team/{gid}/ai", self.h_team_ai)
         r.add_post("/setup/{gid}/connect", self.h_setup_connect)
         r.add_post("/admin/fam/{gid}", self.h_admin_fam)
         r.add_post("/g/{gid}/aiscan", self.h_aiscan)
@@ -623,7 +627,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         if member_of:
             body.append('<h2 class="section">Мой профиль</h2><div class="grid">' + "".join(
                 f'<a class="card srv" href="/me/{g.id}">{guild_icon(g)}<div><b>{esc(g.name)}</b><div class="muted small">'
-                'Моя статистика, с кем сидел, выговоры</div></div></a>' for g in member_of) + "</div>")
+                'Статистика, мои настройки, рекомендации</div></div></a>' for g in member_of) + "</div>")
         if connect:
             body.append('<h2 class="section">Бот есть, семья не подключена</h2><div class="grid">' + "".join(connect)
                         + "</div>")
@@ -786,7 +790,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
             tab = "overview"
         side = "".join(f'<a class="{"on" if t == tab else ""}" href="/g/{g.id}?tab={t}">{i} {esc(n)}</a>'
                        for t, i, n in TABS)
-        side += '<a href="/">↩️ Все семьи</a>'
+        side += f'<a href="/team/{g.id}">👥 Люди семьи</a><a href="/">↩️ Все семьи</a>'
         flash = ""
         if request.query.get("saved"):
             flash = f'<div class="flash">✅ {esc(request.query.get("saved"))}</div>'
@@ -1354,8 +1358,10 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         if not g or g not in self.bot.home_guilds or not g.get_member(sess["u"]):
             raise web.HTTPFound("/")
         self.q = request.query
+        flash = f'<div class="flash">✅ {esc(request.query.get("saved"))}</div>' if request.query.get("saved") else ""
         body = (f'<div class="gh">{guild_icon(g)}<div><h1>{esc(g.name)}</h1><div class="muted">Мой профиль</div>'
-                f'</div></div>' + self.person(g, sess, sess["u"], me=True))
+                f'</div></div>' + flash + self.me_extra(g, sess, "top") + self.person(g, sess, sess["u"], me=True)
+                + self.me_extra(g, sess, "bottom"))
         return self.html(page("Мой профиль", body, sess, self.bot_name(), self.invite()))
 
     def log_text(self, g, text):
