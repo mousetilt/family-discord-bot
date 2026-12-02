@@ -577,7 +577,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages):
     async def h_index(self, request):
         sess = self.session(request)
         if not sess:
-            return self.html(self.landing())
+            return self.html(self.landing(request.query.get("next")))
         uid = sess["u"]
         gs = self.my_guilds(uid)
         cards = []
@@ -631,10 +631,11 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages):
                         'семьи, ошибки, версия.</p><a class="btn" href="/admin">Открыть раздел «Бот»</a></div>')
         return self.html(page("Мои семьи", "".join(body), sess, self.bot_name(), self.invite()))
 
-    def landing(self):
+    def landing(self, nxt=None):
         ok = bool(self.client_secret())
         add = self.invite()
-        btn = '<a class="btn discord" href="/login">Войти через Discord</a>'
+        nq = ("?next=" + urllib.parse.quote(safe_path(nxt))) if nxt and safe_path(nxt) != "/" else ""
+        btn = f'<a class="btn discord" href="/login{nq}">Войти через Discord</a>'
         if add:
             btn += (f' <a class="btn ghost" style="padding:14px 22px" href="{esc(add)}" target="_blank" '
                     'rel="noopener">➕ Добавить на сервер</a>')
@@ -691,6 +692,8 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages):
                                     "prompt": "none"})
         resp = web.HTTPFound(f"https://discord.com/oauth2/authorize?{q}")
         resp.set_cookie(STATE_COOKIE, state, max_age=600, httponly=True, secure=self.secure(), samesite="Lax")
+        resp.set_cookie("shv_next", safe_path(request.query.get("next")), max_age=600, httponly=True,
+                        secure=self.secure(), samesite="Lax")
         raise resp
 
     async def h_callback(self, request):
@@ -711,8 +714,9 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages):
               if user.get("avatar") else None)
         sess = {"k": "s", "u": int(user["id"]), "n": (user.get("global_name") or user.get("username") or "")[:40], "a": av,
                 "e": int(time.time()) + SESSION_DAYS * 86400}
-        resp = self.login_resp(sess)
+        resp = self.login_resp(sess, request.cookies.get("shv_next") or "/")
         resp.del_cookie(STATE_COOKIE)
+        resp.del_cookie("shv_next")
         log.info("Сайт: вошёл %s", sess["u"])
         raise resp
 
@@ -749,8 +753,8 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages):
 
     def need(self, request):
         sess = self.session(request)
-        if not sess:
-            raise web.HTTPFound("/")
+        if not sess:  # после входа — обратно сюда
+            raise web.HTTPFound("/?next=" + urllib.parse.quote(safe_path(request.path_qs)))
         return sess
 
     def guild_for(self, request, sess):

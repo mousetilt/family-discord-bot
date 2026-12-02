@@ -600,6 +600,19 @@ class Pages(unittest.TestCase):
         self.assertIn("scope=bot+applications.commands", u)
         self.assertIn("disable_guild_select=true", u)
 
+    def test_next_after_login(self):
+        async def fn(c, bot, cog):
+            r = await c.get("/g/5?tab=stats", allow_redirects=False)
+            loc = r.headers["Location"]
+            self.assertTrue(loc.startswith("/?next=/g/5"), loc)
+            t = await (await c.get(loc)).text()
+            self.assertIn('href="/login?next=/g/5%3Ftab%3Dstats"', t)
+            t = await (await c.get("/?next=/g/5%3Ftab%3Dstats")).text()
+            self.assertIn('href="/login?next=/g/5%3Ftab%3Dstats"', t)
+            t = await (await c.get("/?next=//evil.example")).text()
+            self.assertNotIn("evil", t)
+        self.run_app(fn)
+
     def test_stranger(self):
         async def fn(c, bot, cog):
             sess = {"k": "s", "u": STRANGER, "n": "x", "e": int(time.time()) + 600}
