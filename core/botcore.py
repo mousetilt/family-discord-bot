@@ -15,6 +15,7 @@ from .db import DB, gid_of as guild_id_of
 from . import family as family_mod
 from .family import brand as family_brand, feature as family_feature, profile as family_profile
 from .kb import KnowledgeBase
+from . import billing
 
 log = logging.getLogger("family-bot")
 
@@ -186,6 +187,7 @@ class FamilyBot(commands.Bot):
         self.families = {int(r["guild_id"]) for r in self.db.all(
             "SELECT guild_id FROM guild_settings WHERE key='family:enabled' AND value='1'")}
         self._synced_ids = set()
+        billing.ensure(self.db)
         self._ai_cache = {}  # guild_id -> (ключи, AI) для семей со своими ключами
         global _BRAND
         _BRAND = self.brand
@@ -249,6 +251,11 @@ class FamilyBot(commands.Bot):
             return self.ai
         ai = self._ai_for(guild)
         ai.claude_limit, ai.claude_scope = self.num(guild, "claude_daily"), guild_id_of(guild)
+        gid = guild_id_of(guild)
+        if gid != self.home_id and self.home_id is not None and not self.db.gget(gid, "ai:claude"):
+            # Claude хоста по подписке: семья может только уменьшить лимит, не поднять выше тарифа
+            cap = billing.claude_cap(self.db)
+            ai.claude_limit = min(ai.claude_limit, cap) if ai.claude_limit else cap
         from .projects import info as project_info
         ai.project = project_info(self.db, guild_id_of(guild))
         return ai
@@ -259,19 +266,34 @@ class FamilyBot(commands.Bot):
         keys = {p: k for p, k in keys.items() if k}
         primary = self.db.gget(gid, "ai:primary") or None  # /ии основной; нет — AI_PROVIDER / бесплатный
         home = self.home_id is None or gid == self.home_id
+        tier = "pro" if home else self.plan(gid)
         if home:
             if not keys and not primary:
                 return self.ai
-            # свой ключ главнее; ключ хоста (в т.ч. ANTHROPIC_API_KEY) — запасной. Чужим семьям ключи хоста
-            # не даём (решение владельца: лимит и платный Claude хоста не делим) — у них только свои.
+            # свой ключ главнее; ключ хоста (в т.ч. ANTHROPIC_API_KEY) — запасной. Бесплатным чужим семьям ключи
+            # хоста не даём (решение владельца: лимит и платный Claude хоста не делим) — у них только свои.
             keys = {**{p: k for p, k in self.ai.keys.items() if p in KEYED}, **keys}
-        sig = (home, primary) + tuple(sorted(keys.items()))
+        elif tier in billing.PAID:
+            # подписка: «Плюс» — бесплатные ключи хоста, «Про» — ещё и Claude хоста; свой ключ семьи главнее
+            host = {p: k for p, k in self.ai.keys.items() if p in KEYED and (p != "claude" or tier == "pro")}
+            keys = {**host, **keys}
+            if tier == "pro" and "claude" in host and not primary:
+                primary = "claude"
+        sig = (home, tier, primary) + tuple(sorted(keys.items()))
         cached = self._ai_cache.get(gid)
         if cached and cached[0] == sig:
             return cached[1]
         ai = AI(self.db, keys=keys, scope=None if home else gid, primary=primary)  # дневной лимит домашнего — общий, как раньше
         self._ai_cache[gid] = (sig, ai)
         return ai
+
+    def plan(self, guild):
+        """Тариф семьи: free · plus · pro (core/billing). Главный сервер — всегда pro."""
+        gid = guild_id_of(guild)
+        try:
+            return billing.tier_of(self.db, gid, home=self.home_id is None or gid == self.home_id)
+        except Exception:  # noqa: BLE001 — база не готова и т.п.: бесплатный
+            return "free"
 
     def feature(self, guild, key):
         """Включён ли модуль у этой семьи (/настройки)."""

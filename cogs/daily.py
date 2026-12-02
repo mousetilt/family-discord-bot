@@ -200,7 +200,7 @@ def strip_foreign(conn, gid):
                                          "AND name NOT LIKE 'sqlite_%'")]
     for t in tables:
         cols = {r[1] for r in conn.execute(f"PRAGMA table_info({t})")}
-        if t in ("settings", "ai_usage", "bot_errors"):
+        if t in ("settings", "ai_usage", "bot_errors", "promos"):
             conn.execute(f"DELETE FROM {t}")
         elif "guild_id" in cols:
             conn.execute(f"DELETE FROM {t} WHERE guild_id<>?", (gid,))

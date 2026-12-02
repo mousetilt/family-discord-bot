@@ -444,6 +444,22 @@ flags — состояние при входе; снимки `snap`+`here` ра�
 - **Фоновые задачи** — только `bot.spawn(coro)` (ссылка хранится, падение → журнал ошибок), не голый `create_task`.
   Разбор HTML/PDF — `asyncio.to_thread`.
 
+## Подписки (2026.12.03.13)
+- `core/billing.py` — без Discord и сети: таблицы `subs` (тариф СЕРВЕРА: tier free/plus/pro, until 0 — навсегда, source
+  pay/gift/code/manual), `sub_log`, `promos`, `promo_uses`, `payments` (UNIQUE провайдер+внешний id — повтор вебхука ничего
+  не даёт). `grant` (тот же тариф — продление с конца срока, другой — пересчёт оставшихся дней по цене; «навсегда» не
+  портим), `revoke`, `tier_of` (у `pay` — `GRACE_DAYS`=3 льготы), `expiring`/`ended`. Промокоды: percent · fixed (валюта)
+  · bonus (+дни) · days (подарок, вводится во вкладке «Тариф»); ограничения: tier, min_months, max_uses (0 — без лимита),
+  per_guild, starts/expires, first_only, only_guild, active. `quote` — расчёт, `apply_payment` — зачисление.
+  Цены — `settings` `bill:price:<tier>:<RUB|EUR>`, `bill:disc:<мес>`, лимит Claude «Про» на ключе хоста — `bill:claude_cap`.
+- `bot.plan(guild)`; главный сервер — всегда pro. `_ai_for`: plus → бесплатные ключи хоста, pro → ещё Claude хоста
+  (основным, если семья не выбрала); свой ключ семьи главнее; `claude_daily` семьи не может превысить `claude_cap`.
+- `cogs/billing.py` — цикл раз в час: напоминание за 3 дня (`bill:warned`), конец → `revoke` + сообщение.
+- Сайт: `core/webbilling.py` (`BillingPages`): вкладка `plan`, `/g/<id>/redeem`, `/admin/billing` (+ `/admin/billing/<act>`:
+  grant · revoke · promo (пачка = одноразовые) · promo_toggle · payment (вручную) · prices).
+- Онлайн-оплата — `webbilling.PROVIDERS` пуст: провайдер (Россия + Европа) ещё не выбран; вебхук → `apply_payment`.
+- `promos` вырезается из копий базы чужим семьям (`daily.strip_foreign`).
+
 ## Конвенции
 - Весь текст для пользователей — на русском, в характере бота где уместно.
 - Админские ответы — `ephemeral=True`.

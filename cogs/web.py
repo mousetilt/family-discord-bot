@@ -40,6 +40,7 @@ from core.webfamily import FamilyPages
 from core.weblayout import LayoutPages
 from core.websetup import SetupPages
 from core.webpeople import PeoplePages
+from core.webbilling import BillingPages
 from core.family import (FIELDS, MODULES, NUMBER_GROUPS, NUMBERS, TEXTS, action_on, module_on, set_action,
                          set_module)
 
@@ -65,7 +66,7 @@ MOD_NUMBERS = {  # числа, которые показываем прямо в
 TABS = (("overview", "🏠", "Обзор"), ("setup", "🚀", "Мастер"), ("check", "🩺", "Проверка"), ("modules", "🧩", "Модули"),
         ("numbers", "🔢", "Числа"), ("texts", "📜", "Тексты"), ("roles", "🎭", "Роли"), ("channels", "💬", "Каналы"),
         ("roster", "👥", "Состав"), ("stats", "📊", "Статистика"), ("voice", "🎙", "Войс"), ("journal", "🗒", "Журнал"),
-        ("post", "📢", "Сообщения"), ("more", "🧰", "Ещё"), ("profile", "🪪", "Профиль семьи"), ("ai", "🤖", "ИИ"))
+        ("post", "📢", "Сообщения"), ("more", "🧰", "Ещё"), ("profile", "🪪", "Профиль семьи"), ("ai", "🤖", "ИИ"), ("plan", "💎", "Тариф"))
 MANAGE = 0x8 | 0x20  # administrator | manage_guild — где человек может добавить бота
 INVITE_PERMS = 8     # бот собирает сервер (роли, каналы, права) — просим администратора, человек может снять галочки
 MAGIC_MIN = 10  # ссылка входа из /семья сайт живёт столько минут и срабатывает один раз
@@ -406,7 +407,7 @@ class SecretView(discord.ui.View):
         await inter.response.send_modal(SecretModal(self.cog))
 
 
-class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, SetupPages, PeoplePages):
+class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, SetupPages, PeoplePages, BillingPages):
     def __init__(self, bot):
         self.bot = bot
         self.runner = None
@@ -419,6 +420,8 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         if getattr(bot, "db", None) is not None:
             from core import stats
             stats.ensure(bot.db)  # одноразовые ссылки входа, уже использованные: nonce → срок
+            from core import billing
+            billing.ensure(bot.db)
 
     # ---------- запуск ----------
     async def cog_load(self):
@@ -467,6 +470,9 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         r.add_post("/admin/ticket/{tid}", self.h_ticket_answer)
         r.add_get("/health", self.h_health)
         r.add_get("/admin", self.h_admin)
+        r.add_get("/admin/billing", self.h_billing)
+        r.add_post("/admin/billing/{act}", self.h_billing_post)
+        r.add_post("/g/{gid}/redeem", self.h_redeem)
         r.add_get("/g/{gid}", self.h_guild)
         r.add_get("/g/{gid}/img/{key}", self.h_img)
         r.add_post("/g/{gid}/img/{key}", self.h_img_post)
@@ -2172,6 +2178,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
                      f"{time.strftime('%d.%m %H:%M', time.gmtime((r['last_ts'] or 0) + 3 * 3600))}</td></tr>"
                      for r in errs) or "<tr><td colspan=3 class='muted'>Ошибок нет 🎉</td></tr>"
         body = (f'<h1>🛠 Бот</h1><p class="muted">Видно только владельцу бота.</p><div class="stats">{st}</div>'
+                f'<div class="btns"><a class="btn" href="/admin/billing">💎 Подписки и промокоды</a></div>'
                 f'<h2 class="section">Серверы</h2><div class="grid">{"".join(cards)}</div>'
                 f'<div class="card" style="margin-top:16px"><h2>Последние ошибки</h2><table><tr>'
                 f'<th>Ошибка</th><th>Раз</th><th>Когда (МСК)</th></tr>{er}</table></div>'
