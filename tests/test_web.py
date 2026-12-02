@@ -21,6 +21,12 @@ def make_bot():
     bot.db = DB(":memory:")
     g = MagicMock()
     g.id, g.name, g.member_count, g.icon, g.owner_id = 5, "Тест <сервер>", 42, None, OWNER
+    role = MagicMock()
+    role.id, role.name, role.position, role.managed = 300, "Главный", 5, False
+    role.is_default.return_value = False
+    g.roles = [role]
+    g.get_role.side_effect = lambda rid: role if rid == 300 else None
+    g.get_channel.return_value = None
     g.get_member.side_effect = lambda uid: MagicMock() if uid in (OWNER, LEAD) else None
     bot.home_guilds = [g]
     bot.guilds = [g]
@@ -116,6 +122,8 @@ class Pages(unittest.TestCase):
             app.router.add_get("/admin", cog.h_admin)
             app.router.add_get("/g/{gid}", cog.h_guild)
             app.router.add_post("/g/{gid}/{what}", cog.h_save)
+            app.router.add_get("/magic", cog.h_magic)
+            app.router.add_get("/g/{gid}/export", cog.h_export)
             async with TestClient(TestServer(app)) as c:
                 await fn(c, bot, cog)
         asyncio.run(go())
@@ -124,7 +132,7 @@ class Pages(unittest.TestCase):
         async def fn(c, bot, cog):
             r = await c.get("/")
             self.assertIn("Панель управления", await r.text())
-            sess = {"u": LEAD, "n": "Глава", "a": None, "e": int(time.time()) + 600}
+            sess = {"k": "s", "u": LEAD, "n": "Глава", "a": None, "e": int(time.time()) + 600}
             c.session.cookie_jar.update_cookies({w.COOKIE: w.sign(sess)})
             r = await c.get("/")
             t = await r.text()
@@ -144,11 +152,37 @@ class Pages(unittest.TestCase):
             self.assertEqual(r.status, 302)
             r = await c.get("/admin", allow_redirects=False)
             self.assertEqual(r.status, 302)
+            r = await c.post("/g/5/roles", data={"csrf": w.csrf_of(sess), "r:leader": "300"}, allow_redirects=False)
+            self.assertEqual(bot.db.gget(5, "role:leader"), "300")
+            self.assertEqual(bot.db.gget(5, "rolemap:leader"), "1")
+            r = await c.get("/g/5/export")
+            self.assertIn("settings", await r.text())
+        self.run_app(fn)
+
+    def test_magic_link(self):
+        async def fn(c, bot, cog):
+            m = MagicMock()
+            m.id, m.display_name, m.display_avatar.url = LEAD, "Глава", "https://cdn/x.png"
+            link = w.magic_link("https://site", m)
+            path = link.replace("https://site", "")
+            r = await c.get(path, allow_redirects=False)
+            self.assertEqual(r.status, 302)
+            self.assertIn(w.COOKIE, r.cookies)
+            sess = w.unsign(r.cookies[w.COOKIE].value)
+            self.assertEqual((sess["k"], sess["u"]), ("s", LEAD))
+            r = await c.get(path, allow_redirects=False)
+            self.assertEqual(r.status, 400)  # одноразовая
+            # токен ссылки — не сессия: в куку его не подсунуть
+            tok = path.split("t=", 1)[1]
+            c.session.cookie_jar.clear()
+            c.session.cookie_jar.update_cookies({w.COOKIE: tok})
+            r = await c.get("/")
+            self.assertIn("Панель управления", await r.text())
         self.run_app(fn)
 
     def test_stranger(self):
         async def fn(c, bot, cog):
-            sess = {"u": STRANGER, "n": "x", "e": int(time.time()) + 600}
+            sess = {"k": "s", "u": STRANGER, "n": "x", "e": int(time.time()) + 600}
             c.session.cookie_jar.update_cookies({w.COOKIE: w.sign(sess)})
             r = await c.get("/g/5", allow_redirects=False)
             self.assertEqual(r.status, 302)

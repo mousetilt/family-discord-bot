@@ -538,6 +538,23 @@ class Families(commands.Cog):
         await inter.response.send_message(embed=health_embed(self.bot, inter.guild, items),
                                           view=HealthView(self.bot, inter.guild, items), ephemeral=True)
 
+    @group.command(name="сайт", description="Сайт-панель бота: личная ссылка для входа (10 минут, один раз)")
+    async def site_cmd(self, inter: discord.Interaction):
+        if not self.bot.is_family(inter.guild):
+            return await inter.response.send_message("Сначала подключи семью: `/семья подключить`.", ephemeral=True)
+        if not can_manage(self.bot, inter):
+            return await inter.response.send_message("⛔ Сайт — для владельца сервера, Главы и заместителя.",
+                                                     ephemeral=True)
+        web = self.bot.get_cog("Web")
+        if not web or not web.started:
+            return await inter.response.send_message("🌐 Сайт сейчас не запущен — попробуй позже.", ephemeral=True)
+        from cogs.web import MAGIC_MIN, magic_link
+        v = discord.ui.View()
+        v.add_item(discord.ui.Button(label="Открыть панель", emoji="🌐", url=magic_link(web.base_url(), inter.user)))
+        await inter.response.send_message(
+            f"Твоя личная ссылка на сайт-панель — работает **{MAGIC_MIN} минут и один раз**, никому не пересылай. "
+            f"Дальше сайт помнит тебя неделю.\nАдрес сайта: {web.base_url()}", view=v, ephemeral=True)
+
     @group.command(name="экспорт", description="Настройки семьи файлом: для переезда или чтобы поделиться (без ключей)")
     async def export_cmd(self, inter: discord.Interaction):
         if not self.bot.is_family(inter.guild):
