@@ -628,6 +628,61 @@ class ServerSetup(commands.Cog):
             except Exception:
                 log.exception("Досоздание каналов на %s", g.name)
 
+    # ---------- семья сама удалила канал/роль бота — запоминаем «не нужен», сборка их больше не создаёт ----------
+    def _mass(self, gid):
+        """Больше 3 удалений за минуту — похоже на снос сервера: ничего не помечаем, чтобы сборка всё вернула."""
+        now_ = asyncio.get_event_loop().time()
+        hits = [t for t in self.__dict__.setdefault("_del", {}).get(gid, []) if now_ - t < 60] + [now_]
+        self._del[gid] = hits
+        return len(hits) > 3
+
+    @commands.Cog.listener()
+    async def on_guild_channel_delete(self, channel):
+        g = channel.guild
+        if not self.bot.is_family(g):
+            return
+        db = self.bot.db
+        keys = [r["key"][3:] for r in db.all("SELECT key FROM guild_settings WHERE guild_id=? AND key LIKE 'ch:%' "
+                                              "AND value=?", g.id, str(channel.id))]
+        keys = [k for k in keys if any(k == key for key, *_ in layout.purposes())]
+        if not keys or self._mass(g.id):
+            return
+        for k in keys:
+            db.gdel(g.id, f"ch:{k}")
+            db.gdel(g.id, f"chmap:{k}")
+            db.gset(g.id, f"choff:{k}", 1)
+        log.info("«%s»: канал %s удалён вручную → не создаём (%s)", g.name, channel.name, ", ".join(keys))
+        await self.bot.log(g, f"🗑 Канал «{channel.name}» удалён — я его больше не создаю. Вернуть: сайт → «Каналы» "
+                              "→ «Чего у вас нет».")
+
+    @commands.Cog.listener()
+    async def on_guild_role_delete(self, role):
+        g = role.guild
+        if not self.bot.is_family(g) or self._mass(g.id):
+            return
+        db = self.bot.db
+        hit = []
+        for key in dict.fromkeys(list(layout.KEYS) + [k for k, *_ in config.ROLES]):
+            ids = layout.key_ids(db, g, key)
+            if role.id not in ids:
+                continue
+            rest = [x for x in ids if x != role.id and g.get_role(x)]
+            db.gdel(g.id, f"role:{key}")
+            db.gdel(g.id, f"rolex:{key}")
+            db.gdel(g.id, f"rolemap:{key}")
+            if rest:  # остались другие роли этого уровня — главной станет первая из них
+                db.gset(g.id, f"role:{key}", rest[0])
+                db.gset(g.id, f"rolemap:{key}", 1)
+                if rest[1:]:
+                    db.gset(g.id, f"rolex:{key}", ",".join(map(str, rest[1:])))
+            else:
+                db.gset(g.id, f"roleoff:{key}", 1)
+                hit.append(key)
+        db.gdel(g.id, f"rolelvl:{role.id}")
+        if hit:
+            log.info("«%s»: роль %s удалена вручную → не создаём (%s)", g.name, role.name, ", ".join(hit))
+            await self.bot.log(g, f"🗑 Роль «{role.name}» удалена — я её больше не создаю. Вернуть: сайт → «Роли».")
+
     async def open_wizard(self, inter: discord.Interaction):
         if not can_manage(self.bot, inter):
             return await deny(inter)
