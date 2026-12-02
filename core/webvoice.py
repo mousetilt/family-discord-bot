@@ -178,6 +178,16 @@ if(!LIVE)setPlay(false)})();
 """
 
 
+def sid(x):
+    """ID Discord — строкой: в JS числа больше 2^53 округляются (…041 → …040) и имя/канал не находится."""
+    return None if x is None else str(x)
+
+
+def sev(e):
+    """Событие [ts, uid, канал, вид, флаги] — с ID строками."""
+    return [e[0], sid(e[1]), sid(e[2]), e[3], e[4]]
+
+
 class VoicePages:
     """Вкладка «Войс» и данные для проигрывателя."""
 
@@ -192,7 +202,7 @@ class VoicePages:
                 if c.id in seen:
                     continue
                 seen.add(c.id)
-                out.append({"id": c.id, "name": c.name, "cat": getattr(cat, "name", "") if cat else "",
+                out.append({"id": sid(c.id), "name": c.name, "cat": getattr(cat, "name", "") if cat else "",
                             "limit": int(getattr(c, "user_limit", 0) or 0)})
         return out
 
@@ -261,7 +271,8 @@ class VoicePages:
         a, b, live = self.voice_range(q)
         data = voicelog.replay(self.bot.db, g.id, a, b)
         uids = set(data["init"]) | {e[1] for e in data["events"]}
-        payload = {"start": a, "end": b, "live": live, "init": data["init"], "events": data["events"],
+        payload = {"start": a, "end": b, "live": live, "init": {k: [sid(v[0]), v[1]] for k, v in data["init"].items()},
+                   "events": [sev(e) for e in data["events"]],
                    "channels": self.voice_channels(g), "users": self.voice_users(g, uids),
                    "feed": f"/g/{g.id}/voice.json?x=1",
                    "at": float(q.get("at")) if str(q.get("at") or "").isdigit() else None}
@@ -317,7 +328,7 @@ class VoicePages:
         rows = self.bot.db.all("SELECT user_id, channel_id, kind, flags, ts FROM voice_ev WHERE guild_id=? AND ts>? "
                                "AND kind NOT IN ('snap','here') ORDER BY ts, id LIMIT 2000", g.id, since)
         evs = [[round(r["ts"], 1), r["user_id"], r["channel_id"], r["kind"], r["flags"] or 0] for r in rows]
-        return web.json_response({"now": time.time(), "events": evs,
+        return web.json_response({"now": time.time(), "events": [sev(e) for e in evs],
                                   "users": self.voice_users(g, {e[1] for e in evs})})
 
 GANTT_CSS = """

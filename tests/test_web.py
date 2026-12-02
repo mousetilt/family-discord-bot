@@ -554,6 +554,7 @@ class Pages(unittest.TestCase):
             self.assertIn('"live": false', t)
             j = await (await c.get(f"/g/5/voice.json?x=1&since={now - 400}")).json()
             self.assertEqual([e[3] for e in j["events"]], ["mute"])
+            self.assertIsInstance(j["events"][0][1], str)  # ID строкой — в JS большие числа округляются
             self.assertIn(str(OWNER), j["users"])
         self.run_app(fn)
 
