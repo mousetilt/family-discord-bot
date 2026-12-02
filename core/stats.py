@@ -197,3 +197,29 @@ def heatmap(db, gid, frm, to, extra=()):
             grid[d.weekday()][d.hour] += min(b, nxt) - a
             a = min(b, nxt)
     return grid
+
+
+def family_daily(db, gid, frm, to, extra=()):
+    """Вся семья по дням: [(день, человеко-секунды войса, сообщений, людей)]."""
+    days = {}
+    d = dt.datetime.fromtimestamp(frm, MSK).date()
+    end = dt.datetime.fromtimestamp(max(frm, to - 1), MSK).date()
+    while d <= end:
+        days[d.isoformat()] = [0, 0, set()]
+        d += dt.timedelta(days=1)
+    for s in sessions(db, gid, frm, to, extra=extra):
+        a, b = max(s["start"], frm), min(s["end"], to)
+        while a < b:
+            nxt = int((dt.datetime.fromtimestamp(a, MSK).replace(hour=0, minute=0, second=0, microsecond=0)
+                       + dt.timedelta(days=1)).timestamp())
+            k = day_of(a)
+            if k in days:
+                days[k][0] += min(b, nxt) - a
+                days[k][2].add(s["user_id"])
+            a = min(b, nxt)
+    for r in db.all("SELECT day, user_id, SUM(n) n FROM msg_day WHERE guild_id=? AND day>=? AND day<=? "
+                    "GROUP BY day, user_id", gid, day_of(frm), day_of(max(frm, to - 1))):
+        if r["day"] in days:
+            days[r["day"]][1] += r["n"]
+            days[r["day"]][2].add(r["user_id"])
+    return [(k, v[0], v[1], len(v[2])) for k, v in days.items()]

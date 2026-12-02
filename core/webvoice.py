@@ -172,7 +172,7 @@ document.addEventListener('keydown',function(e){if(e.target.tagName==='INPUT'||e
 if(LIVE){setInterval(function(){fetch(D.feed+'&since='+(EV.length?EV[EV.length-1][0]:S),{credentials:'same-origin'}).then(function(r){return r.json()}).then(function(d){
  Object.assign(U,d.users||{});var atEnd=t>=E-2;(d.events||[]).forEach(function(e){EV.push(e);FEED.push({ts:e[0],uid:e[1],k:e[3],a:e[2]})});
  E=Math.max(E,d.now||E);if(atEnd)go(E);buildFeed();drawTL();render()}).catch(function(){})},10000)}
-build();reset();seek(LIVE?E:S);buildFeed();drawTL();render();if(LIVE)feed.scrollTop=feed.scrollHeight;window.addEventListener('resize',drawTL);
+build();reset();seek(LIVE?E:(D.at?Math.min(E,Math.max(S,D.at-2)):S));buildFeed();drawTL();render();if(LIVE)feed.scrollTop=feed.scrollHeight;window.addEventListener('resize',drawTL);
 if(!LIVE)setPlay(false)})();
 """
 
@@ -214,6 +214,10 @@ class VoicePages:
     def voice_range(self, q):
         """Отрезок из параметров (?day=ГГГГ-ММ-ДД&from=ЧЧ:ММ&to=ЧЧ:ММ) → (начало, конец, живой ли)."""
         now = time.time()
+        at = str(q.get("at") or "")
+        if at.isdigit():  # «▶» из журнала: ±45 минут вокруг момента
+            t = float(at)
+            return max(0, t - 2700), min(now, t + 2700), False
         day = str(q.get("day") or "")
         if not day:
             hrs = q.get("h", "3")
@@ -247,7 +251,8 @@ class VoicePages:
         uids = set(data["init"]) | {e[1] for e in data["events"]}
         payload = {"start": a, "end": b, "live": live, "init": data["init"], "events": data["events"],
                    "channels": self.voice_channels(g), "users": self.voice_users(g, uids),
-                   "feed": f"/g/{g.id}/voice.json?x=1"}
+                   "feed": f"/g/{g.id}/voice.json?x=1",
+                   "at": float(q.get("at")) if str(q.get("at") or "").isdigit() else None}
         blob = json.dumps(payload, ensure_ascii=False).replace("</", "<\\/")
         day = esc(q.get("day") or dt.datetime.fromtimestamp(time.time(), MSK).strftime("%Y-%m-%d"))
         hours = "".join(f'<option value="{h}"{" selected" if str(q.get("h", "3")) == str(h) else ""}>{h} ч</option>'

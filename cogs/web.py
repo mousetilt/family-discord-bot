@@ -242,6 +242,15 @@ img.prev{display:block;max-width:100%;max-height:260px;border-radius:10px;margin
 input[type=file]{width:100%;padding:10px;border:1px dashed var(--line);border-radius:10px;background:var(--bg);color:var(--muted)}
 .btns{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
 .btn.sm{padding:6px 12px;font-size:13px}
+a.play{display:inline-grid;place-items:center;width:22px;height:22px;border-radius:50%;background:var(--gold);color:#1a1405;
+ font-size:10px;margin-left:6px;vertical-align:middle;text-decoration:none;transition:transform .15s}
+a.play:hover{transform:scale(1.2);text-decoration:none}
+.spark{display:flex;align-items:flex-end;gap:6px;height:130px;margin-top:10px}
+.spark .col{flex:1;display:flex;flex-direction:column;align-items:center;gap:4px;height:100%;justify-content:flex-end}
+.spark .b{width:100%;border-radius:6px 6px 2px 2px;background:linear-gradient(180deg,#f1d18a,#d9b25f);min-height:3px;
+ animation:rise .9s cubic-bezier(.2,.7,.2,1) both;transform-origin:bottom;position:relative}
+.spark .b.z{background:var(--panel2)}.spark .d{font-size:10px;color:var(--muted)}
+.spark .col:hover .b{filter:brightness(1.2)}
 .av{border-radius:50%;object-fit:cover;flex:none}
 .livedot{width:9px;height:9px;border-radius:50%;background:#3ecf8e;display:inline-block;margin-right:4px;
  box-shadow:0 0 0 0 rgba(62,207,142,.7);animation:ping 1.6s infinite}
@@ -294,6 +303,9 @@ NAV = ('<nav class="nav"><a href="/commands">Команды</a><a href="/faq">В
        '<a href="/support">Поддержка</a></nav>')
 
 
+OG = {}  # картинка превью ссылки (аватар бота) — ставит Web при старте сайта
+
+
 def invite_url(app_id, gid=None):
     q = {"client_id": app_id, "permissions": INVITE_PERMS, "scope": "bot applications.commands"}
     if gid:
@@ -308,10 +320,16 @@ def page(title, body, user=None, bot_name="Швейцар", invite=None):
         av = f'<img src="{esc(user.get("a"))}" alt="">' if user.get("a") else '<div class="av"></div>'
         me += (f'<div class="me">{av}<span>{esc(user.get("n"))}</span>'
                f'<a class="btn ghost" href="/logout">Выйти</a></div>')
+    og_img = f'<meta property="og:image" content="{esc(OG.get("image"))}">' if OG.get("image") else ""
     return f"""<!doctype html><html lang="ru"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#0d1017"><meta name="color-scheme" content="dark">
 <meta name="robots" content="noindex"><title>{esc(title)} · {esc(bot_name)}</title>
+<meta property="og:type" content="website"><meta property="og:site_name" content="{esc(bot_name)}">
+<meta property="og:title" content="{esc(title)} · {esc(bot_name)}">
+<meta property="og:description" content="Бесплатный бот для RP-семей в Discord: ИИ-помощник, юрист, кадры, казна, статистика и запись войса — всё настраивается на сайте.">
+{og_img}
+<link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🎩</text></svg>">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&display=swap" rel="stylesheet">
 <style>{CSS}{webstyle.CSS}</style></head><body>
@@ -400,6 +418,12 @@ class Web(commands.Cog, PublicPages, VoicePages):
             log.warning("Сайт не поднялся на порту %s: %s", p, e)
 
     def make_app(self):
+        try:
+            av = self.bot.user.display_avatar.url
+            if isinstance(av, str):
+                OG["image"] = av
+        except Exception:  # noqa: BLE001
+            pass
         app = web.Application(client_max_size=6 * 1024 * 1024, middlewares=[self.guard])
         r = app.router
         r.add_get("/", self.h_index)
@@ -752,7 +776,7 @@ class Web(commands.Cog, PublicPages, VoicePages):
         offs = [MODULES[m][0] for m in MODULES if not module_on(db, g.id, m)]
         tail = (f'<div class="card"><h2>Выключено</h2><div class="muted">{esc(", ".join(offs))}</div></div>'
                 if offs else "")
-        return (self.hello_card(g, sess) + f'<div class="stats">{st}</div>' + self.live_voice(g) +
+        return (self.hello_card(g, sess) + f'<div class="stats">{st}</div>' + self.live_voice(g) + self.spark(g) +
                 f'{self.tips(g, sess)}{self.audit_block(g)}{tail}<div class="card"><h2>Как это работает</h2><p class="muted">'
                 'Сайт меняет те же настройки, что <code>/настройки</code> в Discord, — изменения применяются сразу, '
                 'бота перезапускать не нужно. О каждом сохранении бот пишет в канал бот-команд семьи.</p></div>')
@@ -769,6 +793,29 @@ class Web(commands.Cog, PublicPages, VoicePages):
                       f'<td class="kind">{esc(r["user_name"] or r["user_id"])}</td><td>{esc(r["text"])}</td></tr>'
                       for r in rows)
         return (f'<div class="card"><h2>🕘 Изменения на сайте</h2><div class="tbl"><table>{trs}</table></div></div>')
+
+    def spark(self, g):
+        from core import stats
+        now = time.time()
+        frm = now - 14 * 86400
+        try:
+            days = stats.family_daily(self.bot.db, g.id, frm, now, extra=stats.live_sessions(self.bot, g, frm, now))
+        except Exception:  # noqa: BLE001
+            return ""
+        days = days[-14:]
+        if not any(v for _, v, _, _ in days):
+            return ""
+        mx = max(v for _, v, _, _ in days) or 1
+        wd = ["пн", "вт", "ср", "чт", "пт", "сб", "вс"]
+        import datetime as dt
+        cols = "".join(
+            f'<div class="col" title="{k[8:10]}.{k[5:7]}: войс {stats.hours(v)}, сообщений {n}, людей {p}">'
+            f'<div class="b{"" if v else " z"}" style="height:{max(3, int(100 * v / mx))}%;animation-delay:{i * 0.04:.2f}s">'
+            f'</div><div class="d">{wd[dt.date.fromisoformat(k).weekday()]}</div></div>'
+            for i, (k, v, n, p) in enumerate(days))
+        total = sum(v for _, v, _, _ in days)
+        return (f'<div class="card"><div class="mod-h"><h2>📈 Семья в войсе — 14 дней</h2><span class="muted small">'
+                f'всего {stats.hours(total)}</span></div><div class="spark">{cols}</div></div>')
 
     def live_voice(self, g):
         rows = []
@@ -1236,8 +1283,10 @@ class Web(commands.Cog, PublicPages, VoicePages):
     def log_tr(self, g, r):
         from cogs.journal import KINDS
         when = time.strftime("%d.%m %H:%M", time.gmtime(r["ts"] + 3 * 3600))
+        play = (f' <a class="play" href="/g/{g.id}?tab=voice&at={int(r["ts"])}" title="Открыть в записи войса">▶</a>'
+                if r["kind"] in ("voice", "mic") else "")
         return (f'<tr><td class="kind">{when}</td><td class="kind">{esc(KINDS.get(r["kind"], r["kind"]))}</td>'
-                f'<td>{self.log_text(g, r["text"] or "")}</td></tr>')
+                f'<td>{self.log_text(g, r["text"] or "")}{play}</td></tr>')
 
     def t_journal(self, g, sess):
         from cogs.journal import KINDS

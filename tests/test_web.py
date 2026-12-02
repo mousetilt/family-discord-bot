@@ -515,6 +515,9 @@ class Pages(unittest.TestCase):
             self.assertIn('"mute"', t)
             r = await c.get("/g/5?tab=voice&day=2026-12-01&from=20:00&to=21:00")
             self.assertEqual(r.status, 200)
+            t = await (await c.get(f"/g/5?tab=voice&at={int(now - 300)}")).text()
+            self.assertIn(f'"at": {float(int(now - 300))}', t)  # из журнала — сразу на нужный момент
+            self.assertIn('"live": false', t)
             j = await (await c.get(f"/g/5/voice.json?x=1&since={now - 400}")).json()
             self.assertEqual([e[3] for e in j["events"]], ["mute"])
             self.assertIn(str(OWNER), j["users"])
