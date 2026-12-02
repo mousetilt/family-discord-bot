@@ -528,6 +528,27 @@ class Pages(unittest.TestCase):
             self.assertIn(str(OWNER), j["users"])
         self.run_app(fn)
 
+    def test_public_family(self):
+        async def fn(c, bot, cog):
+            g = bot.home_guilds[0]
+            g.voice_channels = []
+            bot.welcome_text.side_effect = lambda guild: "Мы — <семья>"
+            self.assertEqual((await c.get("/f/5", allow_redirects=False)).status, 404)  # выключена
+            bot.db.gset(5, "site:public", "1")
+            ch = MagicMock()
+            ch.create_invite = AsyncMock(return_value=MagicMock(code="abc", url="https://discord.gg/abc"))
+            bot.ch.side_effect = lambda guild, key: ch if key == "welcome" else None
+            r = await c.get("/f/5")
+            t = await r.text()
+            self.assertEqual(r.status, 200)
+            self.assertIn("https://discord.gg/abc", t)
+            self.assertIn("Мы — &lt;семья&gt;", t)
+            self.assertEqual(bot.db.gget(5, "site:invite"), "abc")
+            await c.get("/f/5")
+            ch.create_invite.assert_awaited_once()  # приглашение — один раз
+            self.assertIn("/f/5", await (await c.get("/")).text())  # витрина на главной
+        self.run_app(fn)
+
     def test_servers_to_add(self):
         async def fn(c, bot, cog):
             cog.uguilds[STRANGER] = {"t": time.time(), "list": w.manageable([

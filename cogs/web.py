@@ -35,6 +35,8 @@ from core import secret
 from core.webpub import PublicPages
 from core.webvoice import VoicePages
 from core import webstyle
+from core import webfamily
+from core.webfamily import FamilyPages
 from core.family import (FIELDS, MODULES, NUMBER_GROUPS, NUMBERS, TEXTS, action_on, module_on, set_action,
                          set_module)
 
@@ -346,7 +348,7 @@ def page(title, body, user=None, bot_name="Швейцар", invite=None):
 <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🎩</text></svg>">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&display=swap" rel="stylesheet">
-<style>{CSS}{webstyle.CSS}</style></head><body>
+<style>{CSS}{webstyle.CSS}{webfamily.CSS}</style></head><body>
 <div class="top"><a class="brand" href="/"><div class="logo">🎩</div>{esc(bot_name)}</a>{NAV}<div class="sp"></div>{me}</div>
 <div class="wrap">{body}<div class="foot"><div class="flinks"><a href="/commands">Команды</a><a href="/faq">Вопросы</a>
 <a href="/changelog">Что нового</a><a href="/status">Статус</a><a href="/support">Поддержка</a>
@@ -398,7 +400,7 @@ class SecretView(discord.ui.View):
         await inter.response.send_modal(SecretModal(self.cog))
 
 
-class Web(commands.Cog, PublicPages, VoicePages):
+class Web(commands.Cog, PublicPages, VoicePages, FamilyPages):
     def __init__(self, bot):
         self.bot = bot
         self.runner = None
@@ -448,6 +450,8 @@ class Web(commands.Cog, PublicPages, VoicePages):
         r.add_get("/g/{gid}/export", self.h_export)
         r.add_get("/g/{gid}/stats.csv", self.h_stats_csv)
         r.add_get("/me/{gid}", self.h_me)
+        r.add_get("/f/{gid}", self.h_family)
+        r.add_get("/f/{gid}/img", self.h_family_img)
         r.add_get("/g/{gid}/voice.json", self.h_voice_json)
         for path, h in (("/commands", self.h_commands), ("/faq", self.h_faq), ("/changelog", self.h_changelog),
                         ("/status", self.h_status), ("/support", self.h_support), ("/privacy", self.h_privacy),
@@ -663,7 +667,7 @@ class Web(commands.Cog, PublicPages, VoicePages):
                 '<p class="lead">Бесплатный бот-помощник для RP-семей в Discord: ИИ, юрист, кадры, казна, статистика '
                 f'— и сайт, где всё это настраивается.</p><div class="cta">{btn}</div><div class="nums">{nums}</div>'
                 f'</div><h2 class="section center">Что умеет</h2><div class="feat">{f}</div>'
-                f'<h2 class="section center">Как начать</h2><div class="steps">{steps}</div>'
+                f'<h2 class="section center">Как начать</h2><div class="steps">{steps}</div>{self.families_block()}'
                 '<div class="card center" style="margin-top:24px"><h2>Остались вопросы?</h2><p class="muted">Ответы на '
                 'частые — в разделе вопросов, остальное — в поддержку.</p><div class="btns" style="justify-content:'
                 'center"><a class="btn ghost" href="/faq">❓ Вопросы</a><a class="btn ghost" href="/commands">📖 '
@@ -1717,6 +1721,12 @@ class Web(commands.Cog, PublicPages, VoicePages):
                 f'<input type="text" name="names" maxlength="120" value="{esc(names)}" placeholder="Барон, Кеша">'
                 '<div class="muted small">«Барон, включи музыку» — бот поймёт, как «Швейцар, …». Работает в падежах и с '
                 'одной опечаткой. Обычное имя тоже продолжает работать.</div></div>')
+        pub = self.bot.db.gget(g.id, "site:public") == "1"
+        botc += (f'<div class="card"><div class="mod-h"><h2>🌍 Публичная страница семьи</h2>{switch("public", pub)}</div>'
+                 '<p class="muted small">Страница для набора: название, «О семье», картинка, общие цифры (без ников и '
+                 'личной статистики) и кнопка «Вступить» — бот сам сделает приглашение. Попадёт в список «Семьи с '
+                 'нашим ботом» на главной.' + (f' Ссылка: <a href="/f/{g.id}" target="_blank">{esc(self.base_url())}'
+                                               f'/f/{g.id}</a>' if pub else "") + '</p></div>')
         return (self.form(g, sess, "profile", f'<div class="card"><h2>Профиль семьи</h2>{f}</div>{botc}',
                           "Подставляется во все тексты бота") +
                 '<div class="card" style="margin-top:16px"><h2>📤 Настройки семьи файлом</h2><p class="muted">Модули, '
@@ -1978,6 +1988,11 @@ class Web(commands.Cog, PublicPages, VoicePages):
             if v != p[k]:
                 self.bot.db.gset(g.id, f"family:{k}", v)
                 out.append(f"{FIELDS[k][0]}: {v}")
+        if "nick" in data:  # форма профиля целиком: галочка «публичная страница»
+            want = data.get("public") == "1"
+            if want != (self.bot.db.gget(g.id, "site:public") == "1"):
+                self.bot.db.gset(g.id, "site:public", "1" if want else "0")
+                out.append("Публичная страница: " + ("включена" if want else "выключена"))
         if "names" in data:
             from core.addressing import names_of
             new = ", ".join(n.capitalize() for n in names_of(data.get("names")))
