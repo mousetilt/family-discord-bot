@@ -1655,14 +1655,27 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages):
 
     def t_texts(self, g, sess):
         from cogs.control import text_default
+        fc = self.bot.family_color(g) if hasattr(self.bot, "family_color") else None
+        color = f"#{fc:06x}" if isinstance(fc, int) else "#7a1022"
         parts = []
         for k, (title, hint) in TEXTS.items():
             own = bool(self.bot.db.gget(g.id, f"text:{k}"))
+            prev = ""
+            if k in ("rules", "welcome"):
+                head = "📜 Правила семьи" if k == "rules" else f"🏛 Семья {self.bot.family(g)['name']}"
+                prev = (f'<label class="f small">Как будет выглядеть в Discord</label><div class="dpv"><div class="dbar" '
+                        f'style="background:{color}"></div><div class="dbody"><div class="dt">{esc(head)}</div>'
+                        f'<div class="dd" data-src="t:{k}"></div></div></div>')
             parts.append(f'<div class="card"><div class="mod-h"><h2>{esc(title)}</h2><span class="pill '
                          f'{"ok" if own else ""}">{"свой" if own else "стандартный"}</span></div>'
                          f'<div class="muted small">{esc(hint)}</div><textarea name="t:{k}" maxlength="4000">'
-                         f'{esc(text_default(self.bot, g, k)[:4000])}</textarea></div>')
-        return self.form(g, sess, "texts", "".join(parts), "Очисти поле — вернётся стандартный текст") + \
+                         f'{esc(text_default(self.bot, g, k)[:4000])}</textarea>{prev}</div>')
+        js = ('<script>(function(){function md(s){var e=document.createElement("div");e.innerText=s;s=e.innerHTML;'
+              'return s.replace(/\\*\\*(.+?)\\*\\*/g,"<b>$1</b>").replace(/__(.+?)__/g,"<u>$1</u>")'
+              '.replace(/\\*(.+?)\\*/g,"<i>$1</i>")}document.querySelectorAll(".dd[data-src]").forEach(function(d){'
+              'var t=document.querySelector(\'textarea[name="\'+d.dataset.src+\'"]\');if(!t)return;'
+              'function up(){d.innerHTML=md(t.value.slice(0,4000))}t.addEventListener("input",up);up()})})()</script>')
+        return self.form(g, sess, "texts", "".join(parts), "Очисти поле — вернётся стандартный текст") + js + \
             self.images_block(g, sess)
 
     def images_block(self, g, sess):
