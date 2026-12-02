@@ -251,6 +251,8 @@ img.prev{display:block;max-width:100%;max-height:260px;border-radius:10px;margin
 input[type=file]{width:100%;padding:10px;border:1px dashed var(--line);border-radius:10px;background:var(--bg);color:var(--muted)}
 .btns{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
 .btn.sm{padding:6px 12px;font-size:13px}
+.fmini{display:flex;flex-wrap:wrap;gap:8px 14px;margin-top:12px;font-size:13px;color:var(--muted)}.fmini b{color:var(--text)}
+.srvc .srv{transform:none!important;box-shadow:none!important}
 .dl{font-size:12px;color:var(--muted);margin-top:4px;font-weight:600}.dl.up{color:var(--ok)}.dl.down{color:var(--bad)}
 .badges{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}
 .badge{display:flex;align-items:center;gap:6px;padding:6px 12px 6px 8px;border-radius:999px;font-weight:600;font-size:13px;
@@ -2068,25 +2070,46 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages):
         from cogs.maintenance import START_TS, load_changelog
         cl = load_changelog()
         up = int(time.time() - START_TS)
-        stats = [("Версия", cl[0]["v"] if cl else "?"), ("Аптайм", f"{up // 3600} ч {up % 3600 // 60} мин"),
-                 ("Серверов", len(self.bot.guilds)), ("Пинг", f"{round(self.bot.latency * 1000)} мс")]
-        st = "".join(f'<div class="card"><div class="muted small">{esc(k)}</div><div class="stat{' s' if len(str(v)) > 9 else ''}">{esc(v)}</div></div>'
-                     for k, v in stats)
-        rows = []
+        try:
+            from cogs.maintenance import mem_usage
+            used, lim = mem_usage()
+            mem = f"{used // 2**20} МБ" + (f" из {lim // 2**20}" if lim else "")
+        except Exception:  # noqa: BLE001
+            mem = "?"
+        stats = [("Версия", cl[0]["v"] if cl else "?"), ("Аптайм", f"{up // 86400} д {up % 86400 // 3600} ч"),
+                 ("Серверов", len(self.bot.guilds)), ("Пинг", f"{round(self.bot.latency * 1000)} мс"),
+                 ("Память", mem), ("Людей всего", sum(int(g.member_count or 0) for g in self.bot.guilds))]
+        st = "".join(f'<div class="card"><div class="muted small">{esc(k)}</div><div class="stat{" s" if len(str(v)) > 9 else ""}">'
+                     f'{esc(v)}</div></div>' for k, v in stats)
+        cards = []
         for g in sorted(self.bot.guilds, key=lambda x: -(x.member_count or 0)):
             fam = self.bot.is_family(g)
-            kind = ("главный" if self.bot.is_home(g) and self.bot.home_id else "семья") if fam else "без семьи"
+            kind = ("🏠 главный" if self.bot.is_home(g) and self.bot.home_id else "👪 семья") if fam else "🚪 без семьи"
             ai = self.bot.ai_for(g) if fam else None
-            rows.append(f"<tr><td>{esc(g.name)}</td><td><span class='pill {'ok' if fam else ''}'>{kind}</span></td>"
-                        f"<td>{g.member_count or 0}</td><td>{esc(ai.name if ai and ai.on else '—')}</td></tr>")
+            line = ""
+            if fam:
+                try:
+                    n = self.family_numbers(g)
+                    line = (f'<div class="fmini"><span>👥 <b>{n["members"]}</b> в семье</span><span>🔥 <b>{n["active"]}</b> '
+                            f'активных</span><span>🎙 <b>{n["voice"] // 3600}</b> ч за неделю</span><span>🟢 <b>'
+                            f'{n["online"]}</b> в войсе</span></div>')
+                except Exception:  # noqa: BLE001
+                    line = ""
+            pub = self.bot.db.gget(g.id, "site:public") == "1"
+            links = ((f'<a class="btn ghost sm" href="/g/{g.id}">🎛 Панель</a>' if self.can_manage(g, sess["u"]) else "")
+                     + (f'<a class="btn ghost sm" href="/f/{g.id}" target="_blank">🌍 Страница</a>' if pub else ""))
+            cards.append(f'<div class="card srvc"><div class="mod-h"><div class="srv">{guild_icon(g)}<div><b>{esc(g.name)}'
+                         f'</b><div class="muted small">{kind} · {g.member_count or 0} участников · ИИ: '
+                         f'{esc(ai.name if ai and ai.on else "—")}</div></div></div></div>{line}'
+                         f'<div class="btns">{links}</div></div>')
         errs = self.bot.db.all("SELECT title, count, last_ts FROM bot_errors ORDER BY last_ts DESC LIMIT 15") \
             if self.bot.db.one("SELECT name FROM sqlite_master WHERE name='bot_errors'") else []
         er = "".join(f"<tr><td>{esc(r['title'])[:160]}</td><td>{r['count']}</td><td>"
                      f"{time.strftime('%d.%m %H:%M', time.gmtime((r['last_ts'] or 0) + 3 * 3600))}</td></tr>"
                      for r in errs) or "<tr><td colspan=3 class='muted'>Ошибок нет 🎉</td></tr>"
         body = (f'<h1>🛠 Бот</h1><p class="muted">Видно только владельцу бота.</p><div class="stats">{st}</div>'
-                f'<div class="card"><h2>Серверы</h2><table><tr><th>Сервер</th><th>Тип</th><th>Людей</th><th>ИИ</th>'
-                f'</tr>{"".join(rows)}</table></div><div class="card"><h2>Последние ошибки</h2><table><tr>'
+                f'<h2 class="section">Серверы</h2><div class="grid">{"".join(cards)}</div>'
+                f'<div class="card" style="margin-top:16px"><h2>Последние ошибки</h2><table><tr>'
                 f'<th>Ошибка</th><th>Раз</th><th>Когда (МСК)</th></tr>{er}</table></div>'
                 + self.tickets_block(sess) + '<a class="btn ghost" href="/">↩️ Назад</a>')
         return self.html(page("Бот", body, sess, self.bot_name(), self.invite()))

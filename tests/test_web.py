@@ -388,6 +388,11 @@ class Pages(unittest.TestCase):
                              allow_redirects=False)
             self.assertIsNone(bot.db.one("SELECT answer FROM web_tickets")["answer"])
             cog.owner_ids = lambda: {LEAD}
+            bot.guilds = bot.home_guilds
+            bot.home_guilds[0].voice_channels = []
+            r = await c.get("/admin")
+            self.assertEqual(r.status, 200)
+            self.assertIn("Не работает казна", await r.text())  # обращение видно владельцу
             r = await c.post(f"/admin/ticket/{t['id']}", data={"csrf": w.csrf_of(sess), "answer": "Починили"},
                              allow_redirects=False)
             self.assertEqual(bot.db.one("SELECT answer FROM web_tickets")["answer"], "Починили")
