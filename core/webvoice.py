@@ -43,7 +43,7 @@ CSS = """
 .vtime{font-size:34px;font-weight:700;font-variant-numeric:tabular-nums;letter-spacing:.02em}
 .vdate{color:var(--muted)}
 .vctl{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
-.vctl .btn{padding:9px 14px}.vctl select{width:auto}
+.vctl .btn{padding:9px 14px}.vctl select{width:auto;max-width:100%;min-width:0}
 .vtl{position:relative;height:56px;background:var(--bg);border-radius:10px;border:1px solid var(--line);overflow:hidden;
  cursor:pointer}
 .vtl canvas{position:absolute;inset:0;width:100%;height:100%}
