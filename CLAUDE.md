@@ -448,6 +448,11 @@ flags — состояние при входе; снимки `snap`+`here` ра�
   `persona:character`; в `assistant.CORE` вместо характера — `character.MARK`, подставляет `character.apply` (свой или
   `DEFAULT`) + неотменяемый `SAFETY`; голос — `persona.VOICE_CUSTOM` + `character.voice`. Образы — `PRESETS`,
   генерация/проверка — `h_persona_ai` (черновик `persona:draft`, не сохраняется сам). Тесты — `tests/test_character.py`.
+  **Жёсткий режим** (`persona:hard`=1, решение владельца 2026.12.06): включает ТОЛЬКО владелец сервера с галочкой
+  согласия (`h_persona_hard`, `/g/<id>/persona_hard`), не переносится экспортом. `character.rules(db, gid, nsfw)` →
+  `SAFETY_HARD`: мат/грубость/жёсткий стёб без смягчений, 18+ словами — только в канале Discord с отметкой 18+
+  (`channel.is_nsfw()`, в войсе — нет). Неснимаемый минимум: реальные угрозы, травля, дискриминация, деанон,
+  сексуальное с несовершеннолетними (это же банят ИИ-провайдеры). Полностью «без правил» — НЕ делаем.
 - **Чистые каналы**: панель руководства — канал `lead_panel` (send=[], AUTO_CHANNELS), участника — `panel`; в них
   `Hub.on_message`/`sweep` убирают всё, кроме самой панели. Команды из кнопок панели отвечают ephemeral —
   `hub.make_private` (подмена `inter._cs_response` на `PrivateResponse`). Решённые заявки — `Applications.archive`

@@ -38,10 +38,14 @@ class PersonaPages:
         note = ('<p class="muted small">⚠️ Это черновик (сгенерирован или проверен) — он ещё НЕ сохранён. Нажми '
                 '«💾 Сохранить», чтобы Швейцар заговорил так.</p>' if draft.get("text") else "")
         csrf = csrf_of(sess)
+        hard = character.hard(db, g.id)
+        rules_note = ("⚠️ Включён <b>жёсткий режим</b>: мат, грубость и жёсткий стёб без смягчений, 18+ — только в "
+                      "каналах с отметкой 18+." if hard else
+                      "Правила безопасности (без травли, угроз, дискриминации, 18+) действуют всегда — характер их не "
+                      "отменяет. Снять часть ограничений может владелец сервера — блок «Жёсткий режим» ниже.")
         form = (f'<div class="card"><div class="mod-h"><h2>🗣 Характер Швейцара</h2><span class="pill">{state}</span>'
                 f'</div><p class="muted small">Как Швейцар говорит и шутит в чате и голосом у вашей семьи. Пиши обычными '
-                f'словами, «ты …». Правила безопасности (без травли, угроз, дискриминации, 18+) действуют всегда — '
-                f'их характер не отменяет. До {character.MAX} знаков.</p>{note}'
+                f'словами, «ты …». {rules_note} До {character.MAX} знаков.</p>{note}'
                 f'<label class="f">Готовые образы — нажми, чтобы подставить</label><div class="btns">{presets}</div>'
                 f'<label class="f">Характер</label><textarea name="character" id="chr" class="plain" rows="12" '
                 f'maxlength="{character.MAX}">{esc(text)}</textarea><div class="muted small"><span id="chrn"></span> / '
@@ -65,7 +69,56 @@ class PersonaPages:
               'document.getElementById("tryf").addEventListener("submit",function(){'
               'document.getElementById("chr2").value=t.value})})()</script>')
         return self.form(g, sess, "persona", form, "Сохранится сразу — бот подхватит без перезапуска") + gen + test + \
-            sample + js
+            sample + self.hard_block(g, sess, hard) + js
+
+    def hard_block(self, g, sess, on):
+        from cogs.web import csrf_of
+        owner = sess.get("u") == getattr(g, "owner_id", None)
+        what = ('<ul class="muted small"><li>✅ Станет можно: мат без ограничений, грубость, чёрный юмор, жёсткий стёб и '
+                'подколы без смягчений; в каналах Discord с отметкой <b>18+</b> — пошлый юмор и взрослые темы.</li>'
+                '<li>⛔ Останется нельзя: реальные угрозы, травля, оскорбления по национальности/расе/религии/полу/'
+                'ориентации/болезни, личные данные, сексуальное с несовершеннолетними. Это не снимают и сами ИИ '
+                '(Gemini, Groq, Claude) — за такое они блокируют ключ.</li><li>Ответственность за то, что бот говорит '
+                'на сервере, — на владельце сервера. По правилам Discord взрослое — только в каналах 18+.</li></ul>')
+        if not owner:
+            return (f'<div class="card"><div class="mod-h"><h2>🔞 Жёсткий режим</h2><span class="pill">'
+                    f'{"включён" if on else "выключен"}</span></div><p class="muted small">Включает и выключает только '
+                    f'владелец сервера.</p>{what}</div>')
+        if on:
+            act = ('<button class="btn ghost" name="hard" value="0">Выключить жёсткий режим</button>')
+        else:
+            act = ('<label class="chk"><input type="checkbox" name="agree" value="1" required> Я владелец сервера, '
+                   'понимаю, что Швейцар станет грубым, и беру ответственность на себя</label><div class="btns">'
+                   '<button class="btn" name="hard" value="1">🔞 Включить жёсткий режим</button></div>')
+        return (f'<form class="card" method="post" action="/g/{g.id}/persona_hard"><input type="hidden" name="csrf" '
+                f'value="{csrf_of(sess)}"><div class="mod-h"><h2>🔞 Жёсткий режим</h2><span class="pill">'
+                f'{"включён" if on else "выключен"}</span></div><p class="muted small">Снимает «вежливые» ограничения '
+                f'с характера Швейцара — для семей, которым так веселее.</p>{what}{act}</form>')
+
+    async def h_persona_hard(self, request):
+        from cogs.web import csrf_of
+        sess = self.need(request)
+        g = self.guild_for(request, sess)
+        back = f"/g/{g.id}?tab=persona"
+        data = await request.post()
+        if not hmac.compare_digest(str(data.get("csrf", "")).encode(), csrf_of(sess).encode()):
+            raise web.HTTPFound(back + "&err=" + urllib.parse.quote("Форма устарела — обнови страницу"))
+        if sess.get("u") != getattr(g, "owner_id", None):
+            raise web.HTTPFound(back + "&err=" + urllib.parse.quote("Жёсткий режим меняет только владелец сервера"))
+        db = self.bot.db
+        if data.get("hard") == "1":
+            if data.get("agree") != "1":
+                raise web.HTTPFound(back + "&err=" + urllib.parse.quote("Поставь галочку согласия"))
+            db.gset(g.id, character.HARD_KEY, "1")
+            msg = "Жёсткий режим характера: включён (владелец сервера)"
+        else:
+            db.gdel(g.id, character.HARD_KEY)
+            msg = "Жёсткий режим характера: выключен"
+        try:
+            await self.announce(g, sess, [msg])
+        except Exception:  # noqa: BLE001
+            pass
+        raise web.HTTPFound(back + "&saved=" + urllib.parse.quote(msg))
 
     def save_persona(self, g, data):
         db = self.bot.db
@@ -110,7 +163,8 @@ class PersonaPages:
                 wish = str(data.get("wish") or "").strip()[:400]
                 if len(wish) < 3:
                     raise web.HTTPFound(back + "&err=" + urllib.parse.quote("Опиши, каким должен быть Швейцар"))
-                text = character.clean(await ai.ask(character.GEN_SYSTEM, f"Пожелание владельца: {wish}",
+                gen_sys = character.GEN_SYSTEM + (character.GEN_HARD if character.hard(db, g.id) else "")
+                text = character.clean(await ai.ask(gen_sys, f"Пожелание владельца: {wish}",
                                                      max_tokens=700))
                 if len(text) < 20:
                     raise web.HTTPFound(back + "&err=" + urllib.parse.quote("ИИ ответил пусто — попробуй ещё раз"))
@@ -121,7 +175,7 @@ class PersonaPages:
                 q = str(data.get("msg") or TRY_MSG).strip()[:300] or TRY_MSG
                 system = self.bot.brand(g, (
                     "Ты «Швейцар» — помощник RP-семьи «Ульяновы» в Discord. Ответь на сообщение 1–3 фразами, "
-                    "строго в своём характере. Только текст ответа.\n" + text + "\n" + character.SAFETY))
+                    "строго в своём характере. Только текст ответа.\n" + text + "\n" + character.rules(db, g.id)))
                 sample = str(await ai.ask(system, f"Сообщение от участника семьи: {q}", max_tokens=200) or "").strip()
                 draft = {"text": text, "sample": sample[:600], "msg": q}
                 msg = "Вот как ответит Швейцар"

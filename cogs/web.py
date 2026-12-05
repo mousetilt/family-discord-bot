@@ -499,6 +499,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         r.add_post("/g/{gid}/rolenew", self.h_role_new)
         r.add_post("/g/{gid}/send", self.h_send)
         r.add_post("/g/{gid}/persona_ai", self.h_persona_ai)
+        r.add_post("/g/{gid}/persona_hard", self.h_persona_hard)
         r.add_post("/g/{gid}/ask", self.h_ask)
         r.add_post("/g/{gid}/unschedule/{sid}", self.h_unschedule)
         r.add_post("/g/{gid}/{what}", self.h_save)

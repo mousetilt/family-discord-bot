@@ -892,7 +892,9 @@ class Assistant(commands.Cog):
                 if ai.is_claude:  # многошаговые цепочки и зрение — только на Claude (бесплатным промпт прежний)
                     system = system[:-len(TAIL)] + agent.PROMPT + vision.PROMPT + TAIL
                     seen = await self.look(ctx, ai, request, send)
-                system = self.bot.brand(ctx.author.guild, character.apply(system, self.bot.db, ctx.author.guild.id))
+                nsfw = bool(getattr(getattr(ctx, "channel", None), "is_nsfw", lambda: False)())
+                system = self.bot.brand(ctx.author.guild,
+                                        character.apply(system, self.bot.db, ctx.author.guild.id, nsfw))
                 prompt = (f"{self.context(ctx)}\n\n{card}{self.chat(ctx)}{self.history(ctx)}"
                           + (vision.to_prompt(seen) + "\n\n" if seen else "") +
                           f"Сообщение от {ctx.author.display_name}: {request}")
