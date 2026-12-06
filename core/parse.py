@@ -133,3 +133,49 @@ def parse_when(text, base=None, max_days=60, grace_min=0):
     if t < base - grace or t - base > dt.timedelta(days=max_days):
         return None
     return t.astimezone(dt.timezone.utc)
+
+
+# ─────────────────────────────── срок (отпуск и т.п.) ───────────────────────────────
+FOREVER_DAYS = 3650  # «бессрочно / до возвращения» — 10 лет, снимается вручную («вернулся»)
+_UNITS = [(r"д(ен|н|ня|ней)?|сут\w*", 1), (r"нед\w*", 7), (r"мес\w*", 30), (r"(год|года|лет)", 365)]
+
+
+def parse_period(text, base=None, max_days=FOREVER_DAYS):
+    """Срок до даты (конец дня МСК) → datetime UTC или None. Понимает: число дней (7), «2 недели», «3 месяца»,
+    «год», «полгода», «до 15.03», «до 15.03.2027», «15.03.27», «бессрочно», «до возвращения», «армия».
+    Прошедшая дата без года — следующий год. Больше max_days — max_days."""
+    base = base or dt.datetime.now(dt.timezone.utc)
+    if isinstance(text, (int, float)) and not isinstance(text, bool):
+        days = int(text)
+        return base + dt.timedelta(days=max(1, min(max_days, days))) if days > 0 else None
+    s = " ".join(str(text or "").lower().replace("ё", "е").split())
+    if not s:
+        return None
+    if re.search(r"бессроч|до возвращ|пока не верн|неопредел|навсегда|арми|служб", s):
+        return base + dt.timedelta(days=max_days)
+    m = re.search(r"(\d{1,2})[./](\d{1,2})(?:[./](\d{2,4}))?", s)
+    if m:
+        d, mo, y = int(m.group(1)), int(m.group(2)), m.group(3)
+        local = base.astimezone(MSK)
+        year = (int(y) + 2000 if len(y) == 2 else int(y)) if y else local.year
+        try:
+            day = dt.datetime(year, mo, d, 23, 59, tzinfo=MSK)
+        except ValueError:
+            return None
+        if not y and day < local:
+            day = day.replace(year=year + 1)
+        if day <= base:
+            return None
+        return min(day.astimezone(dt.timezone.utc), base + dt.timedelta(days=max_days))
+    if "полгода" in s or "пол года" in s:
+        return base + dt.timedelta(days=182)
+    m = re.search(r"(\d+)?\s*(" + "|".join(u for u, _n in _UNITS) + r")\b", s)
+    if m:
+        n = int(m.group(1) or 1)
+        unit = next(k for u, k in _UNITS if re.fullmatch(u, m.group(2)))
+        days = n * unit
+        return base + dt.timedelta(days=max(1, min(max_days, days)))
+    m = re.fullmatch(r"\d+", s)
+    if m:
+        return base + dt.timedelta(days=max(1, min(max_days, int(s))))
+    return None

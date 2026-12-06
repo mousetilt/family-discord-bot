@@ -320,18 +320,41 @@ class Staff(commands.Cog):
         await self.bot.log(inter.guild, f"🔇 {member.mention} мут на {minutes} мин ({inter.user.mention}): {reason}")
 
     @app_commands.default_permissions(manage_messages=True)  # участникам — кнопкой (панель) или речью
-    @app_commands.command(name="отпуск", description="Уйти в отпуск (не будешь считаться неактивным)")
-    @app_commands.rename(days="дней", reason="причина")
-    async def vacation(self, inter: discord.Interaction, days: app_commands.Range[int, 1, 60], reason: str):
-        await answer_after(inter, self.start_vacation(inter.guild, inter.user, days, reason), ephemeral=True)
+    @app_commands.command(name="отпуск", description="Отпуск на любой срок (не будешь считаться неактивным)")
+    @app_commands.rename(days="дней", reason="причина", until="до", member="участник")
+    @app_commands.describe(days="Сколько дней (до 3650). Можно не указывать, если задано «до»",
+                           until="До даты или срок: 15.03.2027 · 3 месяца · год · бессрочно (армия)",
+                           member="Кому оформить (руководство и кадры). Пусто — себе")
+    async def vacation(self, inter: discord.Interaction, reason: str,
+                       days: app_commands.Range[int, 1, 3650] | None = None, until: str | None = None,
+                       member: discord.Member | None = None):
+        await answer_after(inter, self.start_vacation(inter.guild, member or inter.user, days, reason, until,
+                                                      by=inter.user), ephemeral=True)
 
-    async def start_vacation(self, guild, member, days, reason):
-        """Отпуск (команда, кнопка и речь «ухожу в отпуск на неделю»). → текст ответа."""
+    def may_vacation(self, by, member):
+        """Себе — любой из семьи; другому — руководство и кадры."""
+        return by is None or by.id == member.id or self.bot.has(by, config.HR)
+
+    async def start_vacation(self, guild, member, days=None, reason=None, until=None, by=None):
+        """Отпуск на любой срок (команда, кнопка, речь, сайт). days — число дней; until — «15.03.2027», «3 месяца»,
+        «бессрочно» (армия и т.п. — 10 лет, снимается «вернулся»); by — кто оформил (другому — только HR). → текст."""
+        from core.parse import FOREVER_DAYS, parse_period
+        if not self.may_vacation(by, member):
+            return "⛔ Оформить отпуск другому может только руководство или кадры."
         if not self.bot.in_family(member):
             return "Только для членов семьи."
-        days = max(1, min(60, int(days or 7)))
+        try:
+            n = int(days) if days not in (None, "") else None
+        except (TypeError, ValueError):
+            n = None
+        end = parse_period(until) if until else None
+        if end is None:
+            end = parse_period(n if n else 7)
+        if end is None:
+            return "❌ Не понял срок. Пример: «14», «3 месяца», «до 15.03.2027», «бессрочно»."
+        until = end
         reason = str(reason or "без причины")[:200]
-        until = now() + dt.timedelta(days=days)
+        forever = (until - now()).days >= FOREVER_DAYS - 2
         self.bot.db.q("INSERT OR REPLACE INTO vacations(guild_id, user_id, until, reason) VALUES(?,?,?,?)",
                       guild.id, member.id, until.isoformat(), reason)
         r = self.bot.role(guild, "vacation")
@@ -340,9 +363,14 @@ class Staff(commands.Cog):
                 await member.add_roles(r)
             except discord.HTTPException:
                 pass
-        await self.bot.log(guild, f"🌙 {member.mention} в отпуске до {discord.utils.format_dt(until, 'D')}: {reason}",
-                           "hrlog")
-        return f"🌙 Отпуск до {discord.utils.format_dt(until, 'D')}. Отдыхай!"
+        till = "бессрочно (до возвращения)" if forever else f"до {discord.utils.format_dt(until, 'D')}"
+        who = f" (оформил {by.mention})" if by is not None and by.id != member.id else ""
+        await self.bot.log(guild, f"🌙 {member.mention} в отпуске {till}{who}: {reason}", "hrlog")
+        if by is not None and by.id != member.id:
+            await safe_dm(member, f"🌙 Тебе оформили отпуск в семье {config.FAMILY} {till}. Вернёшься раньше — "
+                                  "напиши «Швейцар, я вернулся» или `/вернулся`.")
+            return f"🌙 {member.display_name} в отпуске {till}."
+        return f"🌙 Отпуск {till}. Отдыхай!"
 
     async def end_vacation(self, guild, member):
         self.bot.db.q("DELETE FROM vacations WHERE guild_id=? AND user_id=?", guild.id, member.id)

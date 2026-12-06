@@ -193,7 +193,9 @@ ACT_ALL = """ДЕЙСТВИЯ, доступные всем (поле "type"):
 - invite: {"user":id,"names":["как назвали"],"text":"что передать, одной фразой"} — позвать человека в войс к автору
   («позови Дашу»): ты тегнешь его в общем чате
 - forget — стереть своё досье на автора («забудь про меня»)
-- vacation: {"days":1..60,"reason":"..."} — АВТОР уходит в отпуск («я в отпуск на неделю»); vacation_end — вернулся
+- vacation: {"days":число дней или null,"until":"15.03.2027" | "3 месяца" | "бессрочно" или null,"reason":"...",
+  "user":id или null,"names":["кому"]} — отпуск на ЛЮБОЙ срок («в отпуск на неделю», «ухожу в армию на год», «до
+  марта»); по умолчанию АВТОРУ, другому — только если просят оформить кому-то (проверка прав внутри); vacation_end — вернулся
 - room: {"op":"lock"|"unlock"|"limit"|"name","value":число или название} — своя личная комната автора
   («закрой мою комнату», «лимит 3», «назови комнату Кухня 2»)
 - paid_claim: {"what":"due"|"fine","amount":"100к" или null} — АВТОР САМ говорит, что сдал взнос / оплатил штраф
@@ -1900,8 +1902,15 @@ class Assistant(commands.Cog):
                     out.append(f"⛔ Я сейчас занят — меня позвал {self.name(g, li.owner)}.")
                 elif t in ("vacation", "vacation_end"):
                     st = bot.get_cog("Staff")
-                    out.append((await st.start_vacation(g, me, a.get("days"), a.get("reason")) if t == "vacation"
-                                else await st.end_vacation(g, me)) if st else "❌ Модуль кадров не загружен.")
+                    who = (self.one(g, a) if (a.get("user") or a.get("names")) else None) or me
+                    if st and t == "vacation":
+                        out.append(await st.start_vacation(g, who, a.get("days"), a.get("reason"), a.get("until"),
+                                                           by=me))
+                    elif st:
+                        out.append(await st.end_vacation(g, who) if st.may_vacation(me, who)
+                                   else "⛔ Вернуть из отпуска другого может только руководство или кадры.")
+                    else:
+                        out.append("❌ Модуль кадров не загружен.")
                 elif t == "room":
                     vr = bot.get_cog("VoiceRooms")
                     out.append(await vr.room_speech(me, str(a.get("op") or ""), a.get("value")) if vr

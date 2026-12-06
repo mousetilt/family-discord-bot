@@ -83,3 +83,20 @@ class Search(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Period(unittest.TestCase):
+    def test_parse_period(self):
+        from core.parse import parse_period, FOREVER_DAYS
+        b = dt.datetime(2026, 12, 6, 12, tzinfo=dt.timezone.utc)
+        day = lambda t: parse_period(t, b).strftime("%Y-%m-%d")  # noqa: E731
+        self.assertEqual(day("7"), "2026-12-13")
+        self.assertEqual(day(30), "2027-01-05")
+        self.assertEqual(day("2 недели"), "2026-12-20")
+        self.assertEqual(day("3 месяца"), "2027-03-06")
+        self.assertEqual(day("полгода"), "2027-06-06")
+        self.assertEqual(day("до 15.03"), "2027-03-15")
+        self.assertEqual(day("до 15.03.2028"), "2028-03-15")
+        self.assertEqual((parse_period("ухожу в армию", b) - b).days, FOREVER_DAYS)
+        self.assertIsNone(parse_period("абв", b))
+        self.assertIsNone(parse_period("01.01.2020", b))
