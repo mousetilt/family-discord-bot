@@ -45,6 +45,26 @@ CLAUDE_FALLBACK_MODELS = ("claude-sonnet-5-5", "claude-opus-5-5", "claude-opus-5
                           "claude-fable-5-2")
 
 
+_WD = ("понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье")
+_MON = ("января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября",
+        "декабря")
+
+
+def with_date(system, prompt, at=None):
+    """Дата — в конец system (меняется раз в сутки: кэш Claude живёт весь день), время МСК — в начало запроса."""
+    import datetime as _dt
+    m = at or (_dt.datetime.now(_dt.timezone.utc) + _dt.timedelta(hours=3))
+    day = (f"СЕГОДНЯ: {_WD[m.weekday()]}, {m.day} {_MON[m.month - 1]} {m.year} года (Москва). Это настоящая текущая "
+           f"дата — опирайся на неё, а не на свои знания: сейчас {m.year} год.")
+    s = str(system or "")
+    if "СЕГОДНЯ:" not in s:
+        s = (s + "\n\n" + day) if s else day
+    p = str(prompt or "")
+    if not p.startswith("[Сейчас "):
+        p = f"[Сейчас {m:%H:%M} МСК, {m:%d.%m.%Y}]\n" + p
+    return s, p
+
+
 class AIUnavailable(Exception):
     pass
 
@@ -183,7 +203,7 @@ class AI:
         return f"ни одна модель не ответила ({last})"
 
     async def ask(self, system, prompt, max_tokens=800, smart=False, cache=False, light=False, json_mode=False,
-                  images=None):
+                  images=None, when=True):
         """Запрос к ИИ, возвращает текст ответа. Заодно — здоровье для сторожа (ok_ts / fail_since / fail_reason).
         json_mode — просить у провайдера строгий JSON (Gemini responseMimeType, Groq response_format).
         images — [(mime, bytes)]: картинки для разбора (Gemini бесплатно или Claude); smart/light — уровень модели
@@ -192,6 +212,8 @@ class AI:
             if self.project:
                 from .projects import rebrand
                 system = rebrand(system, self.project)
+            if when:  # модели не знают, какой сейчас год, — без этого Швейцар живёт в 2024-м
+                system, prompt = with_date(system, prompt)
             text = await self._ask(system, prompt, max_tokens, smart, cache, light, json_mode, images)
         except AIUnavailable as e:
             if self.on:
