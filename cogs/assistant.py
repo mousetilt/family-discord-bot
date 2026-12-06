@@ -38,7 +38,7 @@ INFO = "\u200b"   # пометка «это ответ-справка»: пок�
 # справки — только чтение, выполняются сразу
 ASK = {"law", "profile", "top", "inactive", "people", "warns", "bl_check", "market", "digest", "queue", "roll", "recruit_stats",
        "car_list", "events", "jobs",
-       "web_search", "missed", "draft",
+       "web_search", "missed", "draft", "chat_find",
        "treasury_balance", "treasury_debtors", "salary_rates", "fine_list", "forum_check", "law_doc", "brief", "insights"}
 # казна (cogs/treasury.py): запись — после «Выполнить», справки — сразу
 TREASURY_ACTS = {"treasury_in", "treasury_out", "treasury_due", "treasury_balance", "treasury_debtors", "dues_set",
@@ -52,7 +52,7 @@ GARAGE_BY = config.LEAD + ["senior", "treasurer"]  # ведут автопарк
 CHANNEL_ONLY = {"purge", "slowmode", "poll"}  # работают с текущим каналом — в ЛС их не выполняем
 # болтать со Швейцаром может вся семья и друзья; им доступны только безобидные вещи
 EVERYONE = config.FAMILY_PLUS
-FOR_ALL = {"jobs", "events", "forum_check", "law_doc", "paid_claim", "vacation", "vacation_end", "room", "car_list", "web_search", "missed", "law", "roll", "queue", "top", "profile", "remind", "market", "music_play", "music_skip", "music_stop",
+FOR_ALL = {"chat_find", "jobs", "events", "forum_check", "law_doc", "paid_claim", "vacation", "vacation_end", "room", "car_list", "web_search", "missed", "law", "roll", "queue", "top", "profile", "remind", "market", "music_play", "music_skip", "music_stop",
            "music_pause", "music_resume", "music_volume", "listen", "listen_stop", "leave", "invite", "forget"}
 INVITE_GAP = 10 * 60  # один человек зовёт кого-то в войс через бота не чаще раза в 10 минут
 # живые отговорки вместо казённых фраз
@@ -81,7 +81,7 @@ PERMS = {"law": USERS, "profile": USERS, "top": USERS, "inactive": USERS, "peopl
          "leave": USERS, "listen": USERS, "listen_stop": USERS, "move": USERS, "disconnect": USERS, "say": USERS, "music_play": USERS, "music_skip": USERS,
          "music_stop": USERS, "music_volume": USERS, "gather": config.ORGANIZERS, "announce": config.LEAD + ["events"],  # как /запланировать
          "alarm": config.LEAD, "car_list": USERS, "jobs": config.FAMILY_PLUS, **{t: GARAGE_BY for t in ("car_add", "car_give", "car_status", "car_remove")},
-         "events": USERS, "web_search": USERS, "missed": USERS, "draft": config.LEAD + ["events", "hr_head", "recruiter", "diplomat"],
+         "events": USERS, "web_search": USERS, "missed": USERS, "chat_find": config.FAMILY_PLUS, "draft": config.LEAD + ["events", "hr_head", "recruiter", "diplomat"],
          "accept": config.HR, "recruit_stats": config.HR + ["treasurer"], "mute": MOD, "unmute": MOD, "warn": MOD, "purge": MOD, "rank": config.LEAD,
          "promote_newbies": config.HR,  # как accept: кадры и руководство
          **{t: config.TREASURY for t in TREASURY_ACTS}, "dues_set": LEADS, "salary_rate_set": LEADS,
@@ -106,7 +106,7 @@ LABEL = {"law": "⚖️ Юрист", "profile": "🪪 Профиль", "top": "�
          "mute": "🔇 Мут", "unmute": "🔊 Снять мут", "warn": "⚖️ Выговор", "purge": "🧹 Очистить чат",
          "rank": "🔁 Ранг", "accept": "🛂 Принять в семью", "promote_newbies": "🎓 Новичков — в Члены семьи", "car_list": "🚗 Автопарк", "jobs": "💼 Кто где работает", "car_add": "🚗 Добавить машину",
          "car_give": "🔁 Передать машину", "car_status": "🔧 Статус машины", "car_remove": "🗑 Списать машину",
-         "events": "📅 Ближайшие сборы", "web_search": "🔎 Поиск", "missed": "🕰 Что я пропустил", "draft": "📝 Черновик",
+         "events": "📅 Ближайшие сборы", "web_search": "🔎 Поиск", "missed": "🕰 Что я пропустил", "chat_find": "🔎 Поиск по чату", "draft": "📝 Черновик",
          "recruit_stats": "📊 Статистика рекрутёров", "treasury_in": "➕ Приход в казну", "treasury_out": "➖ Расход из казны",
          "treasury_due": "✅ Взнос", "treasury_balance": "💰 Баланс казны", "treasury_debtors": "📋 Должники",
          "dues_set": "⚙️ Настройка взноса", "salary_rates": "💸 Ставки зарплат",
@@ -180,6 +180,10 @@ ACT_ALL = """ДЕЙСТВИЯ, доступные всем (поле "type"):
 - web_search: {"query":"что искать"} — свежие факты, новости, курсы, погода, что угодно из интернета, чего ты
   точно не знаешь. Анекдоты, шутки, тосты, стишки — рассказывай САМ в "reply", без поиска
 - missed: {"hours":1..72} — «что я пропустил», сводка семьи за последние часы (по умолчанию 12)
+- chat_find: {"question":"вопрос целиком","user":id или null,"names":["про кого"],"words":["улетел","уехал","армия"],
+  "days":1..400,"channel":id или null} — ЛЮБОЙ вопрос о том, что, когда и кто писал в чатах сервера: «когда Вова
+  писал, что уехал», «сколько дней прошло с тех пор, как…», «кто говорил про …», «что Петя писал про сбор». words —
+  3–8 слов и синонимов, которыми это могли написать. Сам из головы не отвечай
 - events: {"days":1..30} — ближайшие сборы семьи («какие сборы на неделе», «когда сбор», «что сегодня»)
 - market: {"query":"..."} — рынок семьи; top: {"period":"week"|"all"}; roll: {"max":2..1000000}
 - profile: {"user":id} — профиль; remind: {"minutes":1..1440,"text":"..."} — напомнить автору
@@ -1452,6 +1456,27 @@ class Assistant(commands.Cog):
             title_, text = await auto.draft(g, str(a.get("kind") or "announce"), str(a.get("topic") or ""))
             return (f"📝 **{title_}**\n{text}\n\n_Это черновик. Опубликовать: «Швейцар, объяви это» или `/черновик`._"
                     if text else title_)
+        if t == "chat_find":
+            if not bot.feature(g, "assistant:history"):
+                return "🔎 Поиск по истории чата у семьи выключен (сайт → «Модули» → Швейцар в чате)."
+            ai = bot.ai_for(g)
+            if not getattr(ai, "on", False):
+                return "🔎 Искать по чату без ИИ не умею — у семьи не подключён ИИ."
+            from core import chatsearch
+            who = self.one(g, a) if (a.get("user") or a.get("names")) else None
+            q = str(a.get("question") or "").strip() or " ".join(str(x) for x in (a.get("words") or []))
+            keys = chatsearch.stems(a.get("words") or [])
+            try:
+                days = int(a.get("days") or 365)
+            except (TypeError, ValueError):
+                days = 365
+            try:
+                chan = int(a.get("channel")) if a.get("channel") else None
+            except (TypeError, ValueError):
+                chan = None
+            found, scanned, cut = await chatsearch.collect(g, me, who, keys, days, chan, bot.db)
+            msgs = chatsearch.pick(found, keys)
+            return await chatsearch.answer(ai, q, msgs, scanned, cut, getattr(who, "display_name", None))
         if t == "events":
             gat = bot.get_cog("Gatherings")
             try:
