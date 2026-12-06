@@ -466,6 +466,18 @@ flags — состояние при входе; снимки `snap`+`here` ра�
 - **Свои эмодзи** (`core/appemoji.py`, `assets/emoji/`): эмодзи ПРИЛОЖЕНИЯ, бот загружает сам в `setup_hook` (`sync`).
   В кнопках/меню — `appemoji.get("📋")`, в тексте — `appemoji.text(...)`; нет загруженного — обычный символ.
   Сейчас — разделы и действия панели (`hub.py`). Рисовалка — `tools/brand_emoji.py`, бренд — `docs/БРЕНД.md`.
+- **Дата в ИИ** (`ai.with_date`, в каждом `AI.ask`, `when=False` — отключить): дата МСК — в конец system (кэш Claude
+  живёт сутки), время — в начало запроса. Без неё модели думали, что сейчас 2024 год.
+- **Поиск по истории чата** (`core/chatsearch.py`, речь `chat_find`, ASK + FOR_ALL, модуль `assistant:history`): текст
+  сообщений НЕ храним — читаем историю Discord вживую в каналах, видимых спросившему. Шаг 1 — сообщения человека по
+  дням/каналам из `msg_day`; шаг 2 — все каналы по словам (`stems`) и имени. Бюджет `SCAN_MAX`/`SCAN_SEC`. Ответ ИИ с
+  датой, днями, ссылками (`refs`) и строкой «прочитано N с даты». Тесты — `tests/test_chatsearch.py`.
+- **Отпуск на любой срок** (`Staff.start_vacation(…, until, by)`, `core.parse.parse_period`: дни, «3 месяца», «до
+  15.03.2027», «бессрочно»/армия = `FOREVER_DAYS`); другому — только HR (`may_vacation`), в речи `vacation` {user/names, until}.
+- **Управление людьми на сайте** (`core/webmanage.py`, `ManagePages`): карточка `?tab=stats&u=` у руководства → ранг,
+  должности (`can_post`), роли сервера (`editable_roles`: ниже бота и вошедшего), отпуск, работа (`Jobs.set_job`),
+  выговор/снять — POST `/g/<id>/manage/<uid>` от имени вошедшего (`actor`), с теми же проверками, что команды.
+  Вкладка `exam` — живые `Applications.sessions` через `/g/<id>/exam.json`. Тесты — `tests/test_webmanage.py`.
 - **Фоновые задачи** — только `bot.spawn(coro)` (ссылка хранится, падение → журнал ошибок), не голый `create_task`.
   Разбор HTML/PDF — `asyncio.to_thread`.
 
