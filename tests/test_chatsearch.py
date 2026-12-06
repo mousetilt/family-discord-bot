@@ -10,6 +10,7 @@ from core import chatsearch
 class FakeMsg:
     def __init__(self, author, text, when, ch):
         self.author, self.content, self.created_at, self.channel = author, text, when, ch
+        self.id = id(self)
         self.embeds, self.attachments = [], []
         self.jump_url = f"https://discord.com/channels/1/{ch.id}/{int(when.timestamp())}"
 
@@ -50,28 +51,39 @@ class Search(unittest.TestCase):
         self.assertTrue(chatsearch.matches("Я УЛЕТЕЛ!", chatsearch.stems(["улетел"])))
 
     def test_collect_by_words_and_person(self):
-        found, scanned, cut = asyncio.run(chatsearch.collect(self.g, MagicMock(), None, ["улетел"], 365))
+        found, info = asyncio.run(chatsearch.collect(self.g, MagicMock(), None, ["улетел"], 365))
         self.assertEqual([m["author"] for m in found], ["Вова"])
-        self.assertFalse(cut)
-        found, _s, _c = asyncio.run(chatsearch.collect(self.g, MagicMock(), self.vova, [], 365))
+        self.assertFalse(info["cut"])
+        self.assertEqual(info["scanned"], 3)
+        found, _i = asyncio.run(chatsearch.collect(self.g, MagicMock(), self.vova, [], 365))
         self.assertEqual(len(found), 2)  # все сообщения Вовы, по порядку
         self.assertLess(found[0]["ts"], found[1]["ts"])
-        found, _s, _c = asyncio.run(chatsearch.collect(self.g, MagicMock(), self.vova, [], 7))
+        found, _i = asyncio.run(chatsearch.collect(self.g, MagicMock(), self.vova, [], 7))
         self.assertEqual(found, [])  # за неделю Вова молчал
+        # про отъезд написал другой — найдём по словам и имени
+        self.ch.msgs.append(FakeMsg(self.petya, "Вова уехал в армию", dt.datetime.now(dt.timezone.utc)
+                                    - dt.timedelta(days=50), self.ch))
+        self.ch.msgs.pop(0)
+        found, _i = asyncio.run(chatsearch.collect(self.g, MagicMock(), self.vova, ["уехал"], 365))
+        self.assertIn("Вова уехал в армию", [m["text"] for m in found])
+        found, _i = asyncio.run(chatsearch.collect(self.g, MagicMock(), None, ["уехал"], 365, names=["Вова"]))
+        self.assertEqual([m["author"] for m in found], ["Петя"])
 
     def test_answer(self):
-        found, scanned, cut = asyncio.run(chatsearch.collect(self.g, MagicMock(), self.vova, [], 365))
+        found, info = asyncio.run(chatsearch.collect(self.g, MagicMock(), self.vova, [], 365))
         msgs = chatsearch.pick(found, chatsearch.stems(["улетел"]))
         ai = MagicMock()
         ai.ask = AsyncMock(return_value=json.dumps({"answer": "Вова улетел 55 дней назад", "refs": [2, 99, "x"]}))
-        text = asyncio.run(chatsearch.answer(ai, "когда Вова улетел", msgs, scanned, cut))
+        text = asyncio.run(chatsearch.answer(ai, "когда Вова улетел", msgs, info))
         self.assertIn("55 дней", text)
+        self.assertIn("Прочитал 3 сообщений (с ", text)
         self.assertIn(msgs[1]["url"], text)
         self.assertIn("СООБЩЕНИЯ", ai.ask.call_args[0][1])
-        text = asyncio.run(chatsearch.answer(ai, "когда", [], 100, False, "Вова"))
-        self.assertIn("ничего подходящего", text)
+        text = asyncio.run(chatsearch.answer(ai, "когда", [], {"scanned": 100, "cut": True}, "Вова"))
+        self.assertIn("Ничего подходящего от Вова", text)
+        self.assertIn("не всю историю", text)
         ai.ask = AsyncMock(side_effect=RuntimeError("лимит"))
-        self.assertIn("Нашёл вот что", asyncio.run(chatsearch.answer(ai, "когда", msgs, 3, False)))
+        self.assertIn("Нашёл вот что", asyncio.run(chatsearch.answer(ai, "когда", msgs, info)))
 
     def test_wired(self):
         from cogs import assistant

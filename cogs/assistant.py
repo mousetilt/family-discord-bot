@@ -1476,9 +1476,11 @@ class Assistant(commands.Cog):
                 chan = int(a.get("channel")) if a.get("channel") else None
             except (TypeError, ValueError):
                 chan = None
-            found, scanned, cut = await chatsearch.collect(g, me, who, keys, days, chan, bot.db)
+            names = [str(x) for x in (a.get("names") or []) if x][:3]
+            found, info = await chatsearch.collect(g, me, who, keys, days, chan, bot.db, names)
             msgs = chatsearch.pick(found, keys)
-            return await chatsearch.answer(ai, q, msgs, scanned, cut, getattr(who, "display_name", None))
+            return await chatsearch.answer(ai, q, msgs, info, getattr(who, "display_name", None) or
+                                           (names[0] if names else None))
         if t == "events":
             gat = bot.get_cog("Gatherings")
             try:

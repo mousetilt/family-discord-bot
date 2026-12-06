@@ -11,8 +11,8 @@ import datetime as dt
 import re
 import time
 
-SCAN_MAX = 6000      # сообщений за один вопрос
-SCAN_SEC = 35        # секунд на чтение истории
+SCAN_MAX = 15000     # сообщений за один вопрос
+SCAN_SEC = 55        # секунд на чтение истории
 HITS = 160           # строк в ИИ
 DAYS_MAX = 400
 MSK = dt.timezone(dt.timedelta(hours=3))
@@ -74,8 +74,11 @@ def _msg(m):
             "text": " ".join(text.split())[:300], "url": m.jump_url}
 
 
-async def collect(guild, member, who=None, keys=None, days=365, channel=None, db=None):
-    """Прочитать историю → (список сообщений dict, сколько прочитано, обрезано ли по бюджету)."""
+async def collect(guild, member, who=None, keys=None, days=365, channel=None, db=None, names=None):
+    """Прочитать историю → (сообщения dict, info{scanned, cut, oldest}).
+    Шаг 1 (спросили про человека): его сообщения в днях и каналах, где он писал (по статистике msg_day).
+    Шаг 2 (есть слова, а среди его сообщений совпадений нет, или человек не указан): все видимые каналы подряд —
+    сообщения со словами или с его именем («Вова уехал» мог написать и другой)."""
     import discord
     days = max(1, min(DAYS_MAX, int(days or 365)))
     since = discord.utils.utcnow() - dt.timedelta(days=days)
@@ -85,47 +88,60 @@ async def collect(guild, member, who=None, keys=None, days=365, channel=None, db
         chans = [c for c in chans if c.id == channel]
     by_id = {c.id: c for c in chans}
     keys = keys or []
-    found, scanned, cut, t0 = [], 0, False, time.monotonic()
+    name_keys = stems(list(names or []) + ([who.display_name, getattr(who, "name", "")] if who is not None else []))
+    found, seen, info, t0 = [], set(), {"scanned": 0, "cut": False, "oldest": None}, time.monotonic()
 
-    def want(m):
-        if not (m.content or m.embeds or m.attachments):
-            return False
-        if who is not None and m.author.id != who.id:
-            return False
-        if keys and who is None:
-            return matches(m.content + " " + " ".join((e.description or "") for e in m.embeds), keys)
-        return True
+    def text_of(m):
+        return (m.content or "") + " " + " ".join((e.description or "") for e in m.embeds)
 
-    async def read(ch, **kw):
-        nonlocal scanned, cut
+    async def read(ch, want, **kw):
         try:
             async for m in ch.history(**kw):
-                scanned += 1
-                if want(m):
+                info["scanned"] += 1
+                ts = int(m.created_at.timestamp())
+                info["oldest"] = ts if info["oldest"] is None else min(info["oldest"], ts)
+                if m.id not in seen and (m.content or m.embeds or m.attachments) and want(m):
+                    seen.add(m.id)
                     found.append(_msg(m))
-                if scanned >= SCAN_MAX or time.monotonic() - t0 > SCAN_SEC:
-                    cut = True
+                if info["scanned"] >= SCAN_MAX or time.monotonic() - t0 > SCAN_SEC:
+                    info["cut"] = True
                     return
         except discord.HTTPException:
             return
 
-    days_plan = plan_days(db, guild.id, who.id, since.astimezone(MSK).strftime("%Y-%m-%d"), by_id) \
-        if (who is not None and db is not None) else []
-    if days_plan:
-        for cid, day in days_plan:
-            d0 = dt.datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=MSK)
-            await read(by_id[cid], after=d0 - dt.timedelta(minutes=1), before=d0 + dt.timedelta(days=1), limit=400)
-            if cut:
-                break
-    else:
-        chans.sort(key=lambda c: c.last_message_id or 0, reverse=True)
-        per = max(200, SCAN_MAX // max(1, len(chans)))
-        for ch in chans:
-            await read(ch, after=since, limit=per, oldest_first=False)
-            if cut:
+    # шаг 1 — сообщения самого человека
+    if who is not None:
+        plan = plan_days(db, guild.id, who.id, since.astimezone(MSK).strftime("%Y-%m-%d"), by_id) if db else []
+        mine = lambda m: m.author.id == who.id  # noqa: E731
+        if plan:
+            for cid, day in plan:
+                d0 = dt.datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=MSK)
+                await read(by_id[cid], mine, after=d0 - dt.timedelta(minutes=1), before=d0 + dt.timedelta(days=1),
+                           limit=500)
+                if info["cut"]:
+                    break
+        elif not keys:
+            for ch in sorted(chans, key=lambda c: c.last_message_id or 0, reverse=True):
+                await read(ch, mine, after=since, limit=max(300, SCAN_MAX // max(1, len(chans))), oldest_first=False)
+                if info["cut"]:
+                    break
+    # шаг 2 — по словам и имени во всех каналах
+    if keys and not info["cut"] and not any(matches(m["text"], keys) for m in found):
+        allk = keys + [k for k in name_keys if k not in keys]
+
+        def hit(m):
+            t = text_of(m)
+            if who is not None and m.author.id == who.id:
+                return matches(t, keys)
+            return matches(t, allk) if who is None else (matches(t, keys) and matches(t + " " + m.author.display_name,
+                                                                                       name_keys or keys))
+        per = max(500, (SCAN_MAX - info["scanned"]) // max(1, len(chans)))
+        for ch in sorted(chans, key=lambda c: c.last_message_id or 0, reverse=True):
+            await read(ch, hit, after=since, limit=per, oldest_first=False)
+            if info["cut"]:
                 break
     found.sort(key=lambda m: m["ts"])
-    return found, scanned, cut
+    return found, info
 
 
 def pick(found, keys, limit=HITS):
@@ -138,13 +154,16 @@ def pick(found, keys, limit=HITS):
     return found[-limit:]
 
 
-async def answer(ai, question, msgs, scanned, cut, who_name=None):
-    """→ готовый текст ответа (со ссылками на найденное)."""
+async def answer(ai, question, msgs, info, who_name=None):
+    """→ готовый текст ответа (со ссылками на найденное) + строка «сколько прочитано»."""
     from .ai import parse_json
+    scanned, cut = info.get("scanned", 0), info.get("cut")
+    since = (dt.datetime.fromtimestamp(info["oldest"], MSK).strftime("%d.%m.%Y") if info.get("oldest") else None)
+    cover = f"-# Прочитал {scanned} сообщений" + (f" (с {since})" if since else "") + \
+        (" — не всю историю, её много: для точности назови канал или период" if cut else "")
     if not msgs:
-        whom = f" от {who_name}" if who_name else ""
-        return (f"🔎 Прочитал {scanned} сообщений{whom} в доступных тебе каналах — ничего подходящего не нашёл."
-                + (" Читал не всё (слишком много истории) — уточни канал или период." if cut else ""))
+        whom = f" от {who_name} или про него" if who_name else ""
+        return f"🔎 Ничего подходящего{whom} в доступных тебе каналах не нашёл.\n{cover}"
     blob = "\n".join(fmt_line(i + 1, m) for i, m in enumerate(msgs))[-14000:]
     try:
         raw = await ai.ask(SYSTEM, f"ВОПРОС: {question[:500]}\n\nНАЙДЕННЫЕ СООБЩЕНИЯ:\n{blob}", max_tokens=600,
@@ -154,7 +173,8 @@ async def answer(ai, question, msgs, scanned, cut, who_name=None):
         d = None
     if not isinstance(d, dict) or not str(d.get("answer") or "").strip():
         last = msgs[-3:]
-        return "🔎 Нашёл вот что:\n" + "\n".join(f"• {fmt_line(i + 1, m)[:200]} — {m['url']}" for i, m in enumerate(last))
+        return ("🔎 Нашёл вот что:\n" + "\n".join(f"• {fmt_line(i + 1, m)[:200]} — {m['url']}"
+                                                for i, m in enumerate(last)) + "\n" + cover)
     text = str(d["answer"]).strip()[:900]
     refs = []
     for r in (d.get("refs") or [])[:3]:
@@ -166,6 +186,4 @@ async def answer(ai, question, msgs, scanned, cut, who_name=None):
             refs.append(msgs[n - 1]["url"])
     if refs:
         text += "\n" + "\n".join(f"↪ {u}" for u in refs)
-    if cut:
-        text += "\n-# Читал не всю историю (её много) — для точности назови канал или период."
-    return text
+    return text + "\n" + cover

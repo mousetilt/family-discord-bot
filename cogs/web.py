@@ -43,6 +43,7 @@ from core.webpeople import PeoplePages
 from core.webbilling import BillingPages
 from core.webpersona import PersonaPages
 from core.webhelp import HelpPages
+from core.webmanage import ManagePages
 from core.family import (FIELDS, MODULES, NUMBER_GROUPS, NUMBERS, TEXTS, action_on, module_on, set_action,
                          set_module)
 
@@ -68,7 +69,7 @@ MOD_NUMBERS = {  # числа, которые показываем прямо в
 TABS = (("overview", "🏠", "Обзор"), ("setup", "🚀", "Мастер"), ("check", "🩺", "Проверка"), ("modules", "🧩", "Модули"),
         ("numbers", "🔢", "Числа"), ("texts", "📜", "Тексты"), ("roles", "🎭", "Роли"), ("channels", "💬", "Каналы"),
         ("roster", "👥", "Состав"), ("stats", "📊", "Статистика"), ("voice", "🎙", "Войс"), ("journal", "🗒", "Журнал"),
-        ("post", "📢", "Сообщения"), ("more", "🧰", "Ещё"), ("profile", "🪪", "Профиль семьи"), ("persona", "🗣", "Характер"), ("ai", "🤖", "ИИ"), ("plan", "💎", "Тариф"), ("assistant", "💬", "Помощник"))
+        ("post", "📢", "Сообщения"), ("more", "🧰", "Ещё"), ("profile", "🪪", "Профиль семьи"), ("persona", "🗣", "Характер"), ("ai", "🤖", "ИИ"), ("plan", "💎", "Тариф"), ("assistant", "💬", "Помощник"), ("exam", "🧠", "Экзамен"))
 MANAGE = 0x8 | 0x20  # administrator | manage_guild — где человек может добавить бота
 INVITE_PERMS = 8     # бот собирает сервер (роли, каналы, права) — просим администратора, человек может снять галочки
 MAGIC_MIN = 10  # ссылка входа из /семья сайт живёт столько минут и срабатывает один раз
@@ -410,7 +411,7 @@ class SecretView(discord.ui.View):
 
 
 class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, SetupPages, PeoplePages, BillingPages,
-          PersonaPages, HelpPages):
+          PersonaPages, HelpPages, ManagePages):
     def __init__(self, bot):
         self.bot = bot
         self.runner = None
@@ -500,6 +501,8 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         r.add_post("/g/{gid}/send", self.h_send)
         r.add_post("/g/{gid}/persona_ai", self.h_persona_ai)
         r.add_post("/g/{gid}/persona_hard", self.h_persona_hard)
+        r.add_post("/g/{gid}/manage/{uid}", self.h_manage)
+        r.add_get("/g/{gid}/exam.json", self.h_exam_json)
         r.add_post("/g/{gid}/ask", self.h_ask)
         r.add_post("/g/{gid}/unschedule/{sid}", self.h_unschedule)
         r.add_post("/g/{gid}/{what}", self.h_save)
@@ -1102,11 +1105,12 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
             seen = (a["last_seen"] or "")[:10] if a else ""
             w = warns.get(m.id, 0)
             wcell = f'<span class="pill bad">{w}</span>' if w else "0"
-            rows.append(f"<tr><td>{esc(m.display_name)}</td><td>{esc(rank)}</td><td>{voice}</td><td>{msgs}</td>"
+            rows.append(f'<tr><td><a href="/g/{g.id}?tab=stats&u={m.id}">{esc(m.display_name)}</a></td>'
+                        f"<td>{esc(rank)}</td><td>{voice}</td><td>{msgs}</td>"
                         f"<td>{wcell}</td><td>{esc(seen)}</td></tr>")
         body = "".join(rows) or '<tr><td colspan="6" class="muted">В семье пока никого (роли семьи не выданы)</td></tr>'
         return (f'<div class="card"><h2>Состав: {len(people)}</h2><p class="muted small">Войс и сообщения — за эту '
-                f'неделю.</p><div class="tbl"><table><tr><th>Ник</th><th>Ранг</th><th>Войс</th><th>Сообщ.</th>'
+                f'неделю. Нажми на ник — карточка человека: ранг, должности, роли, отпуск, работа, выговоры.</p><div class="tbl"><table><tr><th>Ник</th><th>Ранг</th><th>Войс</th><th>Сообщ.</th>'
                 f'<th>Выговоры</th><th>Был</th></tr>{body}</table></div></div>')
 
     # ---------- статистика и журнал ----------
@@ -1358,7 +1362,8 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         except Exception:  # noqa: BLE001
             pass
         action = f"/me/{g.id}" if me else None
-        return (f'<div class="mod-h" style="margin-bottom:12px"><h2>👤 {esc(name)}</h2>{back}</div>{job}'
+        manage = "" if me or not self.can_manage(g, sess["u"]) else self.manage_block(g, sess, uid)
+        return (f'<div class="mod-h" style="margin-bottom:12px"><h2>👤 {esc(name)}</h2>{back}</div>{job}{manage}'
                 + self.badges_html(g, uid)
                 + self.filter_form(g, "stats", "" if me else extra, action) + f'<div class="stats">{st}</div>{chart}'
                 f'<div class="grid"><div class="card"><h2>С кем был в войсе</h2><div class="tbl"><table>{trs}</table>'
