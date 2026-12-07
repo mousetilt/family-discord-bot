@@ -113,6 +113,7 @@ class Mentorship(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self._assigning = set()  # (guild, newbie): событие «ранг новичок» и «принят» приходят почти одновременно
+        self.last_why = {}  # (guild, newbie) → почему не вышло назначить наставника (для ответа человеку)
         self.due_loop.start()
 
     def cog_unload(self):
@@ -207,18 +208,32 @@ class Mentorship(commands.Cog):
         return user.id == row["mentor_id"] or self.bot.has(user, config.MENTORS)
 
     # ---------- назначение ----------
+    def mentor_ids(self, guild):
+        """Роли наставников: основная + доп. с сайта (rolex:mentor); не привязаны — роли с «наставник» в названии."""
+        ids = self.bot.role_ids(guild, ["mentor"])
+        if not ids:
+            ids = {r.id for r in getattr(guild, "roles", []) if "наставник" in str(r.name).lower()}
+        return ids
+
     def pick_mentor(self, guild, exclude_id):
-        role = self.bot.role(guild, "mentor")
+        ids = self.mentor_ids(guild)
         vac = self.bot.role(guild, "vacation")
-        if not role:
+        if not ids:
             return None
-        cands = [m for m in role.members if not m.bot and m.id != exclude_id and not (vac and vac in m.roles)]
+        cands = [m for m in guild.members if not m.bot and m.id != exclude_id and not (vac and vac in m.roles)
+                 and any(r.id in ids for r in m.roles)]
         if not cands:
             return None
         load = {m.id: self.bot.db.one("SELECT COUNT(*) n FROM mentorships WHERE guild_id=? AND mentor_id=? AND "
                                       "status='active'", guild.id, m.id)["n"] for m in cands}
         low = min(load.values())
         return random.choice([m for m in cands if load[m.id] == low])
+
+    def why_not(self, guild, newbie):
+        why = getattr(self, "last_why", {}).get((guild.id, newbie.id))
+        if (guild.id, newbie.id) in getattr(self, "_assigning", set()):
+            why = "назначение уже идёт — подожди пару секунд"
+        return (why or "нет свободного наставника (роль 🎓 Наставник)") + "."
 
     async def assign(self, guild, newbie, mentor=None, by=None, keep=None):
         """Завести испытательный срок (и наставника, если есть). keep — строка старого срока без наставника:
@@ -240,12 +255,30 @@ class Mentorship(commands.Cog):
             if row:
                 return row  # срок уже идёт
         mentor = mentor or self.pick_mentor(guild, newbie.id)
-        ch = bot.ch(guild, "mentoring") if mentor else None
-        thread = None
-        if ch:
-            thread = await ch.create_thread(name=f"🎓 {newbie.display_name}"[:100],
-                                            type=discord.ChannelType.private_thread, invitable=False,
-                                            auto_archive_duration=10080)
+        thread, why = None, None
+        if mentor is None:
+            why = ("нет свободного наставника: роль 🎓 Наставник ни у кого не стоит или все наставники в отпуске "
+                   "(привяжи свою роль на сайте → «Роли» → доступ «Наставник»)")
+        # ветка — в канале наставничества; нет его — в кадровом журнале или общем чате (приватная ветка)
+        for key in ("mentoring", "hrlog", "chat") if mentor else ():
+            ch = bot.ch(guild, key)
+            if not isinstance(ch, discord.TextChannel):
+                continue
+            if not ch.permissions_for(guild.me).create_private_threads:
+                why = f"у бота нет права «Создавать приватные ветки» в #{ch.name}"
+                continue
+            try:
+                thread = await ch.create_thread(name=f"🎓 {newbie.display_name}"[:100],
+                                                type=discord.ChannelType.private_thread, invitable=False,
+                                                auto_archive_duration=10080)
+                break
+            except discord.HTTPException as e:
+                why = f"Discord не дал создать ветку в #{ch.name}: {str(e)[:80]}"
+        else:
+            if mentor is not None and why is None:
+                why = "нет канала наставничества (создай его на сайте → «Каналы» или кнопкой «Собрать сервер»)"
+        self.__dict__.setdefault("last_why", {})[(guild.id, newbie.id)] = why
+        if thread:
             for u in (newbie, mentor):
                 try:
                     await thread.add_user(u)
@@ -266,8 +299,9 @@ class Mentorship(commands.Cog):
                        (start + dt.timedelta(days=days)).isoformat(), a["voice_seconds"] if a else 0).lastrowid
         row = db.one("SELECT * FROM mentorships WHERE id=?", rid)
         if not thread:
-            await bot.log(guild, f"⚠️ {newbie.mention}: испытательный срок начат ({days} дн.), но свободного "
-                                 f"наставника нет. Назначьте: `/наставник назначить`", "hrlog", 0xFB8C00)
+            await bot.log(guild, f"⚠️ {newbie.mention}: испытательный срок начат ({days} дн.), но наставника не "
+                                 f"назначил — {why or 'причина неизвестна'}. Назначьте: `/наставник назначить`",
+                          "hrlog", 0xFB8C00)
             return row
         msg = await thread.send(content=f"{newbie.mention} {mentor.mention}", embed=self.card(guild, row),
                                 view=self.view(row))
@@ -830,13 +864,14 @@ class Mentorship(commands.Cog):
     async def set_mentor(self, guild, newbie, mentor, by):
         """Речь «назначь Пете наставником Дашу» (mentor=None — подобрать свободного). → текст ответа."""
         db = self.bot.db
-        if mentor is not None and (mentor.bot or not self.bot.has(mentor, config.MENTORS)):
+        if mentor is not None and (mentor.bot or not (self.bot.has(mentor, config.MENTORS) or
+                                                      any(r.id in self.mentor_ids(guild) for r in mentor.roles))):
             return f"❌ {mentor.display_name} — не наставник (нужна роль 🎓 Наставник)."
         row = db.one("SELECT * FROM mentorships WHERE guild_id=? AND newbie_id=? AND status='active'", guild.id, newbie.id)
         if not row or not row["thread_id"]:
             r = await self.assign(guild, newbie, mentor, by=by, keep=row)
             return (f"✅ {newbie.display_name}: наставник назначен." if r and r["thread_id"]
-                    else "❌ Свободного наставника нет (нужна роль 🎓 Наставник).")
+                    else "❌ Не назначил: " + self.why_not(guild, newbie))
         if not mentor:
             return f"У {newbie.display_name} уже есть наставник — скажи, кого назначить вместо."
         db.q("UPDATE mentorships SET mentor_id=? WHERE id=?", mentor.id, row["id"])
@@ -879,7 +914,7 @@ class Mentorship(commands.Cog):
             r = await self.assign(inter.guild, newbie, mentor, by=inter.user, keep=row)
             ok = bool(r and r["thread_id"])
             return await inter.followup.send("✅ Наставник назначен." if ok else
-                                             "❌ Не нашлось наставника (нужна роль 🎓 Наставник).", ephemeral=True)
+                                             "❌ Не назначил: " + self.why_not(inter.guild, newbie), ephemeral=True)
         if row:
             if not mentor:
                 return await inter.response.send_message("У новичка уже есть наставник. Укажи нового, чтобы сменить.",
@@ -897,7 +932,8 @@ class Mentorship(commands.Cog):
             return await inter.response.send_message("✅ Наставник сменён.", ephemeral=True)
         await inter.response.defer(ephemeral=True)
         r = await self.assign(inter.guild, newbie, mentor, by=inter.user)
-        await inter.followup.send("✅ Наставник назначен." if r else "❌ Не нашлось наставника (нужна роль 🎓 Наставник).",
+        await inter.followup.send("✅ Наставник назначен." if r and r["thread_id"] else
+                                  "❌ Не назначил: " + self.why_not(inter.guild, newbie),
                                   ephemeral=True)
 
     @group.command(name="срок", description="Длительность испытательного срока для новых новичков (в днях)")
