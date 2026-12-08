@@ -265,8 +265,37 @@ class VoicePages:
         d = time.strftime("%d.%m", time.gmtime(t + 3 * 3600))
         return f" История до включения записи восстановлена из журнала действий (с {d})."
 
-    def t_voice(self, g, sess):
+    # ---------- доступ: запись войса видят и старший состав / совет (не только те, кто управляет семьёй) ----------
+    def can_voice(self, g, uid):
+        from core import config
+        m = g.get_member(uid)
+        if not m:
+            return False
+        return self.can_manage(g, uid) or bool(self.bot.has(m, config.LEAD + ["senior"]))
+
+    def voice_guild(self, request, sess):
+        try:
+            g = self.bot.get_guild(int(request.match_info["gid"]))
+        except (KeyError, ValueError):
+            g = None
+        if not g or g not in self.bot.home_guilds or not self.can_voice(g, sess["u"]):
+            raise web.HTTPFound("/")
+        return g
+
+    async def h_voice_page(self, request):
+        """/voice/<id> — запись войса для старшего состава и совета (отдельная страница, без панели управления)."""
+        sess = self.need(request)
+        g = self.voice_guild(request, sess)
+        self.q = request.query
+        body = (f'<div class="mod-h" style="margin-bottom:12px"><h1>🎙 Запись войса · {esc(g.name)}</h1>'
+                f'<a class="btn ghost" href="/me/{g.id}">↩️ Мой профиль</a></div>'
+                + self.t_voice(g, sess, base=f"/voice/{g.id}"))
+        return self.html(self.page_of("Запись войса", body, sess))
+
+    def t_voice(self, g, sess, base=None):
         voicelog.ensure(self.bot.db)
+        own = base is not None
+        base = base or f"/g/{g.id}"
         q = self.q
         a, b, live = self.voice_range(q)
         data = voicelog.replay(self.bot.db, g.id, a, b)
@@ -274,7 +303,7 @@ class VoicePages:
         payload = {"start": a, "end": b, "live": live, "init": {k: [sid(v[0]), v[1]] for k, v in data["init"].items()},
                    "events": [sev(e) for e in data["events"]],
                    "channels": self.voice_channels(g), "users": self.voice_users(g, uids),
-                   "feed": f"/g/{g.id}/voice.json?x=1",
+                   "feed": f"{base}/voice.json?x=1",
                    "at": float(q.get("at")) if str(q.get("at") or "").isdigit() else None}
         blob = json.dumps(payload, ensure_ascii=False).replace("</", "<\\/")
         day = esc(q.get("day") or dt.datetime.fromtimestamp(time.time(), MSK).strftime("%Y-%m-%d"))
@@ -284,7 +313,8 @@ class VoicePages:
         who = '<option value="">Все</option>' + "".join(f'<option value="{u}">{esc(n)}</option>' for u, n in people)
         n_ev = len(data["events"])
         controls = (
-            f'<form class="card filters" method="get" action="/g/{g.id}"><input type="hidden" name="tab" value="voice">'
+            f'<form class="card filters" method="get" action="{base}">'
+            + ("" if own else '<input type="hidden" name="tab" value="voice">') +
             f'<div><label class="f small">Живой режим: последние</label><select name="h">{hours}</select></div>'
             f'<div><button class="btn ghost" type="submit">🔴 Сейчас</button></div>'
             f'<div><label class="f small">или день</label><input type="date" name="day" value="{day if q.get("day") else ""}">'
@@ -318,7 +348,7 @@ class VoicePages:
     async def h_voice_json(self, request):
         """Живой режим: новые события после since."""
         sess = self.need(request)
-        g = self.guild_for(request, sess)
+        g = self.voice_guild(request, sess)
         voicelog.ensure(self.bot.db)
         try:
             since = float(request.query.get("since") or 0)

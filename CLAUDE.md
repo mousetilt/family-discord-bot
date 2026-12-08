@@ -254,7 +254,8 @@ LEAD + senior + hr_head: ярлыки по фактам (`tags_of`: мотор, 
 «Запись войса» — `core/voicelog.py`: таблица `voice_ev` (join/leave/mute/unmute/deaf/undeaf/smute/sdeaf/stream/video,
 flags — состояние при входе; снимки `snap`+`here` раз в 30 мин и на старте, `Activity.snapshots`), 30 дней;
 `state_at`, `replay`. Проигрыватель — `core/webvoice.py` (`VoicePages`: вкладка `voice`, `/g/<id>/voice.json` для
-живого режима; JS без библиотек). Приветствие — `core/webfun.py` (`greeting`: подкол по цифрам, фраза меняется раз в
+живого режима; JS без библиотек). Отдельная страница `/voice/<id>` (+ `/voice/<id>/voice.json`) — для LEAD + senior
+(`can_voice`/`voice_guild`), ссылка — в «Моём профиле»; `t_voice(g, sess, base)`. Приветствие — `core/webfun.py` (`greeting`: подкол по цифрам, фраза меняется раз в
 день). Анимации — `core/webstyle.py` (CSS+JS во всех страницах; prefers-reduced-motion — без анимаций). JS страниц
 проверять `node --check`.
 Ещё на сайте: значки недели (`webfun.badges`), публичная страница семьи `/f/<id>` (`core/webfamily.py`, `site:public`,

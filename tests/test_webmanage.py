@@ -124,3 +124,29 @@ class Manage(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class VoiceView(unittest.TestCase):
+    def test_senior_sees_voice_only(self):
+        async def go():
+            bot, g = make_bot()
+            bot.has.side_effect = lambda m, keys: "senior" in keys  # старший состав: не Глава и не зам
+            cog = w.Web(bot)
+            async with TestClient(TestServer(cog.make_app())) as c:
+                sess = {"k": "s", "u": LEAD, "n": "Старший", "e": int(time.time()) + 600}
+                c.session.cookie_jar.update_cookies({w.COOKIE: w.sign(sess)})
+                r = await c.get("/g/5?tab=voice", allow_redirects=False)
+                self.assertEqual(r.status, 302)  # панель управления — нельзя
+                r = await c.get("/voice/5")
+                t = await r.text()
+                self.assertEqual(r.status, 200)
+                self.assertIn("Запись войса", t)
+                self.assertIn('/voice/5/voice.json', t)
+                self.assertIn('action="/voice/5"', t)
+                r = await c.get("/voice/5/voice.json")
+                self.assertEqual(r.status, 200)
+                self.assertIn("events", await r.json())
+                bot.has.side_effect = lambda m, keys: False  # рядовой
+                r = await c.get("/voice/5", allow_redirects=False)
+                self.assertEqual(r.status, 302)
+        asyncio.run(go())

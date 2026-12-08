@@ -468,6 +468,8 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         r.add_get("/f/{gid}", self.h_family)
         r.add_get("/f/{gid}/img", self.h_family_img)
         r.add_get("/g/{gid}/voice.json", self.h_voice_json)
+        r.add_get("/voice/{gid}", self.h_voice_page)
+        r.add_get("/voice/{gid}/voice.json", self.h_voice_json)
         for path, h in (("/commands", self.h_commands), ("/faq", self.h_faq), ("/changelog", self.h_changelog),
                         ("/status", self.h_status), ("/support", self.h_support), ("/privacy", self.h_privacy),
                         ("/terms", self.h_terms)):
