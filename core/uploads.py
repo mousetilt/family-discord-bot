@@ -19,7 +19,7 @@ KINDS = {  # ключ → (что это, стандартный файл, ка�
     "welcome": ("Картинка «О семье»", "emblem.png", "thumb"),
     "apply": ("Картинка в заявке", "banner.png", "image"),
     "chronicle": ("Значок летописи", "emblem.png", "thumb"),
-    "newcard": ("Фон карточки «Новый член семьи»", "welcome_bg.png", "card"),
+    "newcard": ("Фон карточек: «Добро пожаловать» и «Новый член семьи»", "welcome_bg.png", "card"),
 }
 # как показываем → (рекомендуемая ширина, высота, пропорции, минимум ширина×высота)
 SIZES = {"image": (1200, 600, "2:1", (400, 150)), "thumb": (512, 512, "1:1", (128, 128)),
@@ -155,6 +155,14 @@ def resolve(db, gid, key):
         return None  # чужой семье — без картинки, пока не загрузит свою
     default = KINDS[key][1]
     return config.ASSETS / default, default, mode(db, gid, key)
+
+
+def card_bg(db, gid):
+    """Фон для images.welcome_card: свой файл семьи, "default" (герб Ульяновых — только домашней) или None (тёмный)."""
+    pic = resolve(db, gid, "newcard")
+    if not pic:
+        return None
+    return "default" if pic[1] == KINDS["newcard"][1] else pic[0]
 
 
 # ---------- картинки объявлений с сайта («Сообщения») ----------

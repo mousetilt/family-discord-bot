@@ -7,7 +7,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from core import config, images, layout
+from core import config, images, layout, uploads
 from core.botcore import safe_dm
 
 log = logging.getLogger("family-bot.setup")
@@ -854,7 +854,8 @@ class ServerSetup(commands.Cog):
                 avatar = None
             card = await asyncio.to_thread(images.welcome_card, avatar, "Добро пожаловать", member.display_name,
                                            f"Гость №{member.guild.member_count} · семья "
-                                           f"{self.bot.family(member.guild)['name']}")
+                                           f"{self.bot.family(member.guild)['name']}",
+                                           uploads.card_bg(bot.db, member.guild.id))
             await c.send(content=f"👋 {member.mention}, рады видеть! Хочешь к нам — жми кнопку в "
                                  f"{apply.mention if apply else '#подать-заявку'}. Вопросы — пиши сюда.",
                          file=discord.File(card, filename="welcome.png"))

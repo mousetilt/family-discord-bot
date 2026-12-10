@@ -33,3 +33,14 @@ class NewCard(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CardBg(unittest.TestCase):
+    def test_card_bg(self):
+        from core.db import DB
+        db = DB(":memory:")
+        db.set("home_guild", 5)
+        self.assertEqual(uploads.card_bg(db, 5), "default")  # домашняя — герб Ульяновых
+        self.assertIsNone(uploads.card_bg(db, 6))  # чужая семья без своей картинки — тёмный фон
+        db.gset(6, "img:newcard", "none")
+        self.assertIsNone(uploads.card_bg(db, 6))

@@ -957,8 +957,7 @@ class Applications(commands.Cog):
                 avatar = await member.display_avatar.replace(size=256, static_format="png").read()
             except discord.HTTPException:
                 avatar = None
-            pic = uploads.resolve(bot.db, g.id, "newcard")  # свой фон с сайта; чужим семьям — без Ульяновых
-            bgsrc = (pic[0] if pic and pic[1] != "welcome_bg.png" else "default") if pic else None
+            bgsrc = uploads.card_bg(bot.db, g.id)  # свой фон с сайта; чужим семьям — без Ульяновых
             card = await asyncio.to_thread(images.welcome_card, avatar, "Новый член семьи",
                                            card_name(bot.family(g), a["nick"], None, member.display_name),
                                            f"Добро пожаловать в семью {bot.family(g)['gen']}!", bgsrc)
