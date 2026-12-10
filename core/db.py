@@ -104,7 +104,9 @@ MIGRATIONS = {
     "applications": {"exam_score": "INTEGER", "exam_total": "INTEGER", "exam_attempt": "INTEGER",
                      "exam_wrong": "TEXT", "situational": "TEXT", "ai_review": "TEXT", "decided_at": "TEXT",
                      "manual": "INTEGER DEFAULT 0",
-                     "archived": "INTEGER DEFAULT 0"},  # 1 — карточка перенесена из «заявок» в архив  # 1 — принят вручную, минуя экзамен
+                     "archived": "INTEGER DEFAULT 0",
+                     "exam_skipped": "INTEGER DEFAULT 0", "exam_skip_by": "INTEGER"},  # тест пропущен по решению HR
+    "exam_attempts": {"details": "TEXT", "app_id": "INTEGER"},  # details — JSON: вопрос, варианты, ответ, верный  # 1 — карточка перенесена из «заявок» в архив  # 1 — принят вручную, минуя экзамен
     "mentorships": {"reminded": "INTEGER DEFAULT 0"},  # 1 — напомнили на середине срока, 2 — за сутки до конца
     "events": {"created_at": "TEXT"},
 }

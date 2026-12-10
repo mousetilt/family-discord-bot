@@ -290,38 +290,162 @@ class ManagePages:
                         "training": bool(s.training), "app": s.app_id, "qs": qs})
         return out
 
-    def t_exam(self, g, sess):
-        from cogs.web import esc
-        db = self.bot.db
+    # ---------- кто видит экзамены: руководство, кадры, рекрутеры ----------
+    def can_exam(self, g, uid):
+        from core import config
+        m = g.get_member(int(uid or 0))
+        if not m:
+            return False
+        return self.can_manage(g, uid) or bool(self.bot.has(m, config.HR))
+
+    def exam_guild(self, request, sess):
         try:
-            rows = db.all("SELECT user_id, score, total, passed, training, created_at FROM exam_attempts "
-                          "WHERE guild_id=? ORDER BY id DESC LIMIT 25", g.id)
+            g = self.bot.get_guild(int(request.match_info["gid"]))
+        except (KeyError, ValueError):
+            g = None
+        if not g or g not in self.bot.home_guilds or not self.can_exam(g, sess["u"]):
+            raise web.HTTPFound("/")
+        return g
+
+    async def h_exam_page(self, request):
+        """/exam/<id> — экзамены для рекрутёров и кадров (без остальной панели семьи)."""
+        from cogs.web import esc
+        sess = self.need(request)
+        g = self.exam_guild(request, sess)
+        self.q = request.query
+        flash = ""
+        if request.query.get("saved"):
+            flash = f'<div class="flash">{esc(request.query.get("saved"))}</div>'
+        body = (f'<div class="mod-h" style="margin-bottom:12px"><h1>🧠 Экзамены · {esc(g.name)}</h1>'
+                f'<a class="btn ghost" href="/me/{g.id}">↩️ Мой профиль</a></div>{flash}'
+                + self.t_exam(g, sess, base=f"/exam/{g.id}"))
+        return self.html(self.page_of("Экзамены", body, sess))
+
+    def t_exam(self, g, sess, base=None):
+        from cogs.web import csrf_of, esc
+        db = self.bot.db
+        base = base or f"/g/{g.id}"
+        csrf = csrf_of(sess)
+        skip_url = f"/exam/{g.id}/skip"
+
+        def skip_btn(uid, label="⏭ Пропустить тест"):
+            return (f'<form method="post" action="{skip_url}" style="display:inline"><input type="hidden" name="csrf" '
+                    f'value="{csrf}"><input type="hidden" name="uid" value="{uid}"><input type="hidden" name="back" '
+                    f'value="{esc(base)}"><button class="btn ghost sm">{label}</button></form>')
+        try:
+            rows = db.all("SELECT id, user_id, score, total, passed, training, created_at, details FROM exam_attempts "
+                          "WHERE guild_id=? ORDER BY id DESC LIMIT 40", g.id)
         except Exception:  # noqa: BLE001
             rows = []
-        hist = "".join(f'<tr><td>{esc((r["created_at"] or "")[:16].replace("T", " "))}</td><td>'
-                       f'{esc(self.name_of(g, r["user_id"]))}</td><td>{r["score"]}/{r["total"]}</td><td>'
-                       f'{"🎓 тренировка" if r["training"] else ("✅ сдал" if r["passed"] else "❌ не сдал")}</td></tr>'
-                       for r in rows) or '<tr><td colspan="4" class="muted">Попыток пока не было</td></tr>'
-        js = (f'<script>(function(){{var box=document.getElementById("live");function e(s){{var d=document.createElement'
-              f'("div");d.textContent=s==null?"":String(s);return d.innerHTML}}function draw(list){{if(!list.length){{box.'
-              f'innerHTML=\'<p class="muted">Сейчас никто не проходит тест. Страница обновится сама, как только начнут.'
-              f'</p>\';return}}box.innerHTML=list.map(function(s){{var q=s.qs.map(function(x,i){{if(x.state=="now")'
-              f'return \'<li><b>⏳ \'+e(x.q)+\'</b><div class="muted small">\'+x.options.map(e).join(" · ")+\'</div></li>\';'
-              f'return \'<li>\'+(x.state=="ok"?"✅ ":"❌ ")+e(x.q)+\'<div class="muted small">ответил: \'+e(x.picked)+'
-              f'(x.state=="bad"?" · верно: "+e(x.right):"")+\'</div></li>\'}}).join("");var m=Math.floor(s.left/60),'
-              f'sec=("0"+s.left%60).slice(-2);return \'<div class="card"><div class="mod-h"><h2>\'+e(s.name)+'
+        hist = "".join(
+            f'<tr><td>{esc((r["created_at"] or "")[:16].replace("T", " "))}</td><td>{esc(self.name_of(g, r["user_id"]))}'
+            f'</td><td>{r["score"]}/{r["total"]}</td><td>'
+            f'{"🎓 тренировка" if r["training"] else ("✅ сдал" if r["passed"] else "❌ не сдал")}</td><td>'
+            + (f'<a href="/exam/{g.id}/a/{r["id"]}">ответы →</a>' if r["details"] else '<span class="muted">—</span>')
+            + '</td></tr>' for r in rows) or '<tr><td colspan="5" class="muted">Попыток пока не было</td></tr>'
+        # застряли на тесте или не сдали (заявка не дошла до вопросов о себе)
+        try:
+            stuck = db.all("SELECT id, user_id, status, exam_score, exam_total, created_at FROM applications WHERE "
+                           "guild_id=? AND status IN ('exam','exam_failed') AND (situational IS NULL OR situational='') "
+                           "AND COALESCE(exam_skipped,0)=0 ORDER BY id DESC LIMIT 20", g.id)
+        except Exception:  # noqa: BLE001
+            stuck = []
+        st = "".join(f'<tr><td>№{r["id"]}</td><td>{esc(self.name_of(g, r["user_id"]))}</td><td>'
+                     f'{"❌ не сдал " + str(r["exam_score"]) + "/" + str(r["exam_total"]) if r["status"] == "exam_failed" else "на тесте / не закончил"}'
+                     f'</td><td>{skip_btn(r["user_id"])}</td></tr>' for r in stuck)
+        stuck_html = (f'<div class="card"><h2>⏳ На тесте или не сдали</h2><p class="muted small">Пропустить тест — '
+                      f'человек сразу перейдёт к вопросам о себе, заявка придёт как обычно (принимать её всё равно '
+                      f'вам).</p><div class="tbl"><table>{st}</table></div></div>' if st else "")
+        # заранее: гости сервера без ролей семьи — новые сверху
+        guests = [m for m in g.members if not m.bot and not self.bot.in_family(m)]
+        guests.sort(key=lambda m: getattr(m, "joined_at", None) or 0, reverse=True)
+        opts = "".join(f'<option value="{m.id}">{esc(m.display_name)}</option>' for m in guests[:150])
+        pre = (f'<form class="card" method="post" action="{skip_url}"><input type="hidden" name="csrf" value="{csrf}">'
+               f'<input type="hidden" name="back" value="{esc(base)}"><h2>⏭ Разрешить без теста заранее</h2><p class="muted '
+               f'small">Человек ещё не подал заявку (например, только зашёл, роль «Гость»). Когда подаст — теста не '
+               f'будет, сразу вопросы о себе.</p><select name="uid">{opts}</select><div class="btns"><button class="btn" '
+               f'type="submit">Разрешить без теста</button></div></form>' if opts else "")
+        js = (f'<script>(function(){{var box=document.getElementById("live"),CS={__import__("json").dumps(csrf)},'
+              f'SK={__import__("json").dumps(skip_url)},BK={__import__("json").dumps(base)};function e(s){{var d=document.'
+              f'createElement("div");d.textContent=s==null?"":String(s);return d.innerHTML}}function draw(list){{if(!list.'
+              f'length){{box.innerHTML=\'<p class="muted">Сейчас никто не проходит тест. Страница обновится сама, как '
+              f'только начнут.</p>\';return}}box.innerHTML=list.map(function(s){{var q=s.qs.map(function(x){{if(x.state=='
+              f'"now")return \'<li><b>⏳ \'+e(x.q)+\'</b><div class="muted small">\'+x.options.map(e).join(" · ")+'
+              f'\'</div></li>\';return \'<li>\'+(x.state=="ok"?"✅ ":"❌ ")+e(x.q)+\'<div class="muted small">ответил: \''
+              f'+e(x.picked)+(x.state=="bad"?" · верно: "+e(x.right):"")+\'</div></li>\'}}).join("");var m=Math.floor('
+              f's.left/60),sec=("0"+s.left%60).slice(-2);var sk=s.training?"":\'<form method="post" action="\'+SK+\'" '
+              f'style="display:inline"><input type="hidden" name="csrf" value="\'+CS+\'"><input type="hidden" name="uid" '
+              f'value="\'+s.uid+\'"><input type="hidden" name="back" value="\'+e(BK)+\'"><button class="btn ghost sm">'
+              f'⏭ Пропустить тест</button></form>\';return \'<div class="card"><div class="mod-h"><h2>\'+e(s.name)+'
               f'(s.training?" · тренировка":"")+\'</h2><span class="pill">вопрос \'+Math.min(s.idx+1,s.total)+" из "+'
               f's.total+\'</span></div><p>✅ \'+s.right+\' · ❌ \'+s.wrong+\' · нужно \'+s.need+\' · ⏱ \'+m+":"+sec+'
-              f'\'</p><ol>\'+q+\'</ol></div>\'}}).join("")}}function tick(){{fetch("/g/{g.id}/exam.json",'
+              f'\'</p><ol>\'+q+\'</ol>\'+sk+\'</div>\'}}).join("")}}function tick(){{fetch(BK+"/exam.json",'
               f'{{credentials:"same-origin"}}).then(function(r){{return r.json()}}).then(draw).catch(function(){{}})}}'
               f'tick();setInterval(tick,3000)}})()</script>')
         return (f'<div class="card"><h2>🧠 Экзамен — прямо сейчас</h2><p class="muted small">Видно, на каком вопросе '
-                f'человек, что ответил и сколько осталось времени. Обновляется само каждые 3 секунды.</p>'
-                f'<div id="live"><p class="muted">Загружаю…</p></div></div><div class="card"><h2>Последние попытки</h2>'
-                f'<div class="tbl"><table><tr><th>Когда</th><th>Кто</th><th>Счёт</th><th>Итог</th></tr>{hist}'
-                f'</table></div></div>{js}')
+                f'человек, что ответил, где ошибся и сколько осталось времени. Обновляется само каждые 3 секунды.</p>'
+                f'<div id="live"><p class="muted">Загружаю…</p></div></div>{stuck_html}{pre}'
+                f'<div class="card"><h2>Последние попытки</h2><div class="tbl"><table><tr><th>Когда</th><th>Кто</th>'
+                f'<th>Счёт</th><th>Итог</th><th></th></tr>{hist}</table></div></div>{js}')
 
     async def h_exam_json(self, request):
         sess = self.need(request)
-        g = self.guild_for(request, sess)
+        g = self.exam_guild(request, sess)
         return web.json_response(self.exam_state(g))
+
+    async def h_exam_skip(self, request):
+        from cogs.web import csrf_of
+        sess = self.need(request)
+        g = self.exam_guild(request, sess)
+        data = await request.post()
+        back = str(data.get("back") or f"/exam/{g.id}")
+        if not back.startswith((f"/exam/{g.id}", f"/g/{g.id}")):
+            back = f"/exam/{g.id}"
+        back += "?tab=exam" if back.startswith("/g/") else ""
+        sep = "&" if "?" in back else "?"
+        if not hmac.compare_digest(str(data.get("csrf", "")).encode(), csrf_of(sess).encode()):
+            raise web.HTTPFound(back + sep + "err=" + urllib.parse.quote("Форма устарела — обнови страницу"))
+        apps, by = self.bot.get_cog("Applications"), self.actor(g, sess)
+        uid = str(data.get("uid") or "")
+        if apps is None or by is None or not uid.isdigit():
+            raise web.HTTPFound(back + sep + "err=" + urllib.parse.quote("Не получилось"))
+        msg = await apps.skip_exam(g, int(uid), by)
+        try:
+            await self.announce(g, sess, [f"Тест пропущен: {self.name_of(g, int(uid))}"])
+        except Exception:  # noqa: BLE001
+            pass
+        raise web.HTTPFound(back + sep + "saved=" + urllib.parse.quote(msg))
+
+    async def h_exam_attempt(self, request):
+        """Одна попытка: каждый вопрос, что ответил, верный ответ."""
+        import json as _json
+
+        from cogs.web import esc
+        sess = self.need(request)
+        g = self.exam_guild(request, sess)
+        try:
+            aid = int(request.match_info["aid"])
+        except (KeyError, ValueError):
+            raise web.HTTPFound(f"/exam/{g.id}")
+        r = self.bot.db.one("SELECT * FROM exam_attempts WHERE guild_id=? AND id=?", g.id, aid)
+        if not r:
+            raise web.HTTPFound(f"/exam/{g.id}")
+        try:
+            items = _json.loads(r["details"] or "[]")
+        except ValueError:
+            items = []
+        li = []
+        for i, x in enumerate(items, 1):
+            ok = x.get("picked") == x.get("correct")
+            opts = x.get("options") or []
+            picked = opts[x["picked"]] if isinstance(x.get("picked"), int) and 0 <= x["picked"] < len(opts) else "—"
+            right = opts[x["correct"]] if isinstance(x.get("correct"), int) and 0 <= x["correct"] < len(opts) else "—"
+            li.append(f'<div class="card"><b>{i}. {"✅" if ok else "❌"} {esc(x.get("q"))}</b><div class="muted small">'
+                      f'{esc(x.get("topic") or "")}</div><p>Ответил: <b>{esc(picked)}</b>'
+                      + ("" if ok else f'<br>Верно: <b>{esc(right)}</b>') + '</p></div>')
+        head = (f'<div class="mod-h" style="margin-bottom:12px"><h1>🧠 {esc(self.name_of(g, r["user_id"]))} · '
+                f'{r["score"]}/{r["total"]} {"✅ сдал" if r["passed"] else "❌ не сдал"}</h1><a class="btn ghost" '
+                f'href="/exam/{g.id}">↩️ Ко всем</a></div><p class="muted">{esc((r["created_at"] or "")[:16].replace("T", " "))}'
+                f'{" · тренировка" if r["training"] else ""}</p>')
+        body = head + ("".join(li) or '<p class="muted">Подробностей нет — попытка была до обновления.</p>')
+        return self.html(self.page_of("Попытка экзамена", body, sess))

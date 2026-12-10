@@ -150,3 +150,84 @@ class VoiceView(unittest.TestCase):
                 r = await c.get("/voice/5", allow_redirects=False)
                 self.assertEqual(r.status, 302)
         asyncio.run(go())
+
+
+class ExamSkip(unittest.TestCase):
+    def test_skip_exam_logic(self):
+        from cogs.applications import Applications
+        from core.db import DB
+        ap = Applications.__new__(Applications)
+        ap.bot = MagicMock()
+        ap.bot.db = DB(":memory:")
+        ap.bot.has.return_value = True
+        ap.bot.in_family.return_value = False
+        ap.bot.log = AsyncMock()
+        ap.sessions = {}
+        g = MagicMock(id=5)
+        guest = MagicMock(id=TGT, mention="<@13>")
+        guest.send = AsyncMock()
+        g.get_member.return_value = guest
+        by = MagicMock(id=LEAD, mention="<@11>")
+        # ещё не подавал — разрешение заранее
+        self.assertIn("Когда он подаст", asyncio.run(ap.skip_exam(g, TGT, by)))
+        self.assertEqual(ap.bot.db.gget(5, f"exam:skip:{TGT}"), str(LEAD))
+        # не сдал — заявка снова на шаге 3, ЛС с кнопкой
+        aid = ap.bot.db.q("INSERT INTO applications(guild_id, user_id, status, exam_score, exam_total, created_at) "
+                          "VALUES(5,?, 'exam_failed', 3, 10, '2026-12-10')", TGT).lastrowid
+        self.assertIn(f"№{aid}", asyncio.run(ap.skip_exam(g, TGT, by)))
+        row = ap.bot.db.one("SELECT * FROM applications WHERE id=?", aid)
+        self.assertEqual((row["status"], row["exam_skipped"], row["exam_skip_by"]), ("exam", 1, LEAD))
+        guest.send.assert_awaited()
+        from cogs.applications import step3_pending
+        self.assertTrue(step3_pending(row, True))
+        # идёт тест — сессия помечена и закрыта
+        s = MagicMock(training=False, app_id=aid)
+        ap.sessions[(5, TGT)] = s
+        asyncio.run(ap.skip_exam(g, TGT, by))
+        self.assertTrue(s.skipped)
+        self.assertNotIn((5, TGT), ap.sessions)
+        # без прав — нельзя
+        ap.bot.has.return_value = False
+        self.assertIn("⛔", asyncio.run(ap.skip_exam(g, TGT, by)))
+
+    def test_exam_page_for_recruiter(self):
+        async def go():
+            bot, g, people, roles, staff, jobs = setup_bot()
+            from core import config
+            bot.has.side_effect = lambda m, keys: list(keys) == list(config.HR)  # только рекрутер
+            bot.in_family.return_value = False
+            g.members = [people[TGT]]
+            apps = bot.get_cog("Applications")
+            apps.skip_exam = AsyncMock(return_value="✅ Тест пропущен")
+            aid = bot.db.q("INSERT INTO exam_attempts(guild_id, user_id, score, total, passed, training, created_at, "
+                           "details) VALUES(5,?,1,2,0,0,'2026-12-10T10:00', ?)", TGT,
+                           '[{"q":"Что такое ДМ?","options":["убийство","танец"],"correct":0,"picked":1}]').lastrowid
+            cog = w.Web(bot)
+            cog.announce = AsyncMock()
+            async with TestClient(TestServer(cog.make_app())) as c:
+                sess = {"k": "s", "u": LEAD, "n": "Рекрутер", "e": int(time.time()) + 600}
+                c.session.cookie_jar.update_cookies({w.COOKIE: w.sign(sess)})
+                self.assertEqual((await c.get("/g/5?tab=exam", allow_redirects=False)).status, 302)
+                t = await (await c.get("/exam/5")).text()
+                self.assertIn("Экзамен — прямо сейчас", t)
+                self.assertIn("Разрешить без теста", t)
+                self.assertIn(f"/exam/5/a/{aid}", t)
+                d = await (await c.get(f"/exam/5/a/{aid}")).text()
+                self.assertIn("Ответил: <b>танец</b>", d)
+                self.assertIn("Верно: <b>убийство</b>", d)
+                self.assertEqual(len((await (await c.get("/exam/5/exam.json")).json())), 1)
+                r = await c.post("/exam/5/skip", data={"csrf": w.csrf_of(sess), "uid": str(TGT), "back": "/exam/5"},
+                                 allow_redirects=False)
+                self.assertIn("saved=", r.headers["Location"])
+                apps.skip_exam.assert_awaited_once()
+                # JS страницы — без синтаксических ошибок
+                import re
+                import shutil
+                import subprocess
+                import tempfile
+                js = re.findall(r"<script>(.*?)</script>", t, re.S)[-1]
+                if shutil.which("node"):
+                    with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as f:
+                        f.write(js)
+                    self.assertEqual(subprocess.run(["node", "--check", f.name]).returncode, 0)
+        asyncio.run(go())

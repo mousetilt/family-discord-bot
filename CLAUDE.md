@@ -479,6 +479,11 @@ flags — состояние при входе; снимки `snap`+`here` ра�
   должности (`can_post`), роли сервера (`editable_roles`: ниже бота и вошедшего), отпуск, работа (`Jobs.set_job`),
   выговор/снять — POST `/g/<id>/manage/<uid>` от имени вошедшего (`actor`), с теми же проверками, что команды.
   Вкладка `exam` — живые `Applications.sessions` через `/g/<id>/exam.json`. Тесты — `tests/test_webmanage.py`.
+- **Экзамены для рекрутёров и пропуск теста**: страница `/exam/<id>` (`can_exam`: руководство + `config.HR`; ссылка в
+  «Моём профиле»; `t_exam(g, sess, base)`): живые тесты, «застряли/не сдали», «разрешить без теста заранее» (гости),
+  история `exam_attempts.details` (JSON ответов, `/exam/<id>/a/<aid>`). Пропуск — `Applications.skip_exam(guild, uid, by)`:
+  идёт тест → `s.skipped` (`show_skipped` + кнопка шага 3), есть заявка exam/exam_failed → `status='exam'`,
+  `exam_skipped=1` + ЛС с шагом 3, нет заявки → `exam:skip:<uid>` (тест не дадут при подаче). `/экзамен пропустить`.
 - **Фоновые задачи** — только `bot.spawn(coro)` (ссылка хранится, падение → журнал ошибок), не голый `create_task`.
   Разбор HTML/PDF — `asyncio.to_thread`.
 

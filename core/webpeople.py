@@ -90,6 +90,10 @@ class PeoplePages:
         team = (f'<div class="card"><h2>👥 Люди семьи</h2><p class="muted">Для старшего состава: кто активный, кто '
                 f'пропал, с кем бывают споры — и что учесть.</p><a class="btn" href="/team/{g.id}">Открыть</a></div>'
                 if self.can_team(g, uid) else "")
+        if self.can_exam(g, uid):
+            team += (f'<div class="card"><h2>🧠 Экзамены</h2><p class="muted">Для рекрутёров и кадров: кто проходит тест '
+                     f'прямо сейчас, ответы и ошибки, пропустить тест человеку.</p>'
+                     f'<a class="btn" href="/exam/{g.id}">Открыть</a></div>')
         if self.can_voice(g, uid):
             team += (f'<div class="card"><h2>🎙 Запись войса</h2><p class="muted">Для старшего состава и совета: кто в '
                      f'каком войсе сидел, когда заходил и выходил, микрофоны — вживую и за любой день.</p>'

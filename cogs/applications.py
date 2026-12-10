@@ -111,6 +111,9 @@ def app_embed(bot, a, user, guild):
         e.add_field(name="🧠 Тест по правилам", value=txt[:1024], inline=False)
     for item in json.loads(a["situational"] or "[]"):
         e.add_field(name=f"💬 {item['q'][:250]}", value=(item["a"] or "—")[:350], inline=False)
+    if col(a, "exam_skipped"):
+        e.add_field(name="🧠 Тест пропущен", value=f"по решению <@{a['exam_skip_by']}>" if col(a, "exam_skip_by")
+                    else "по решению руководства", inline=False)
     if a["manual"]:
         e.add_field(name="🛂 Принят вручную", value="минуя экзамен — решение руководства", inline=False)
     if a["ai_review"]:
@@ -180,11 +183,19 @@ def modal_values(data):
     return out
 
 
+def col(row, key, default=None):
+    """Поле строки базы или словаря; нет такой колонки (старая база, тест) — default."""
+    try:
+        return row[key] if key in row.keys() else default
+    except (AttributeError, IndexError, KeyError):
+        return default
+
+
 def step3_pending(a, exam_on):
     """Заявка дошла до шага 3 (тест сдан или выключен), но «вопросы о себе» не отправлены."""
     if not a or a["status"] != "exam" or a["situational"]:
         return False
-    return bool(a["exam_total"]) or not exam_on
+    return bool(a["exam_total"]) or bool(col(a, "exam_skipped")) or not exam_on
 
 
 # Окна заявки разбирает слушатель Applications.on_interaction по постоянному custom_id — а не объект окна в памяти
@@ -215,6 +226,8 @@ class StartExamView(discord.ui.View):
 
     @discord.ui.button(label="Начать тест", emoji="▶️", style=discord.ButtonStyle.success)
     async def go(self, inter: discord.Interaction, _):
+        if getattr(self.s, "skipped", False):
+            return await self.cog.show_skipped(inter, self.s)
         self.s.started = now()
         await inter.response.edit_message(embed=self.cog.question_embed(self.s, inter.guild),
                                           view=QuestionView(self.cog, self.s))
@@ -574,6 +587,13 @@ class Applications(commands.Cog):
         # экзамен можно выключить в /настройки → Кадры: тогда анкета сразу идёт к вопросам о себе
         conf = self.conf(gid)
         questions = pick_questions(db, gid, conf["n"]) if bot.feature(inter.guild, "hr:exam") else []
+        pre = db.gget(gid, f"exam:skip:{u.id}")
+        if pre and questions:  # рекрутер заранее разрешил без теста
+            db.gdel(gid, f"exam:skip:{u.id}")
+            db.q("UPDATE applications SET exam_skipped=1, exam_skip_by=? WHERE id=?", int(pre), app_id)
+            return await inter.response.send_message(
+                embed=bot.embed("✅ Анкета сохранена", "Тест тебе разрешили пропустить. Последний шаг — ответь на 2 "
+                                "вопроса о себе.", config.GREEN), view=step3_view(app_id), ephemeral=True)
         if not questions:
             return await inter.response.send_message(
                 embed=bot.embed("✅ Анкета сохранена", "Последний шаг — ответь на 2 вопроса о себе.", config.GREEN),
@@ -600,6 +620,8 @@ class Applications(commands.Cog):
     async def answer(self, inter: discord.Interaction, s: ExamSession, i: int):
         if inter.user.id != s.user_id:
             return await inter.response.send_message("Это не твой тест.", ephemeral=True)
+        if getattr(s, "skipped", False):
+            return await self.show_skipped(inter, s)
         if s.expired:
             key = (inter.guild.id if inter.guild else 0, s.user_id)
             if self.sessions.get(key) is s:
@@ -634,8 +656,12 @@ class Applications(commands.Cog):
         score = total - len(wrong)
         need = s.need()
         passed = score >= need
-        db.q("INSERT INTO exam_attempts(guild_id, user_id, score, total, passed, training, created_at) "
-             "VALUES(?,?,?,?,?,?,?)", inter.guild.id, s.user_id, score, total, int(passed), int(s.training), now_iso())
+        details = json.dumps([{"q": q["q"], "options": q["options"], "correct": q["correct"],
+                               "picked": a, "topic": q.get("topic")} for q, a in zip(s.questions, s.answers)],
+                             ensure_ascii=False)
+        db.q("INSERT INTO exam_attempts(guild_id, user_id, score, total, passed, training, created_at, details, app_id) "
+             "VALUES(?,?,?,?,?,?,?,?,?)", inter.guild.id, s.user_id, score, total, int(passed), int(s.training),
+             now_iso(), details, s.app_id)
         wrong_text = "\n".join(f"• {q['q']}\n  ✅ {q['options'][q['correct']]}" for q in wrong[:8])
         if s.training:
             e = bot.embed("🎓 Тренировка завершена",
@@ -678,6 +704,56 @@ class Applications(commands.Cog):
                       f"Результат: **{score}/{total}**.\n\n**Шаг 3 из 3.** Ответь на 2 вопроса о себе — честно и "
                       "развёрнуто, ответы прочитает отдел кадров.", config.GREEN, inter.guild)
         await inter.response.edit_message(embed=e, view=step3_view(s.app_id))
+
+    # ---------- пропуск теста (рекрутёр/руководство): заявка идёт дальше, к вопросам о себе ----------
+    async def show_skipped(self, inter, s):
+        e = self.bot.embed("⏭ Тест пропущен", "Руководство разрешило тебе пропустить тест. Последний шаг — ответь на 2 "
+                           "вопроса о себе.", config.GREEN, inter.guild)
+        await inter.response.edit_message(embed=e, view=step3_view(s.app_id) if s.app_id else None)
+
+    async def skip_exam(self, guild, user_id, by):
+        """Пропустить тест человеку: идёт тест — останавливаем; не сдал или застрял на тесте — заявка снова на шаге 3;
+        ещё не подавал — разрешаем заранее (exam:skip:<uid>). → текст для того, кто пропустил."""
+        bot, db = self.bot, self.bot.db
+        if not bot.has(by, config.HR):
+            return "⛔ Пропустить тест может руководство, отдел кадров или рекрутер."
+        member = guild.get_member(user_id)
+        if member is not None and bot.in_family(member):
+            return "Он уже в семье — тест для вступления не нужен."
+        s = self.sessions.get((guild.id, user_id))
+        app_id = None
+        if s is not None and not s.training:
+            s.skipped = True
+            self.sessions.pop((guild.id, user_id), None)
+            app_id = s.app_id
+        if app_id is None:
+            row = db.one("SELECT id FROM applications WHERE guild_id=? AND user_id=? AND status IN ('exam','exam_failed') "
+                         "AND (situational IS NULL OR situational='') ORDER BY id DESC LIMIT 1", guild.id, user_id)
+            app_id = row["id"] if row else None
+        name = getattr(member, "mention", f"<@{user_id}>")
+        if app_id is None:
+            db.gset(guild.id, f"exam:skip:{user_id}", by.id)
+            await bot.log(guild, f"⏭ {name}: тест при подаче заявки пропустится (разрешил {by.mention})", "hrlog")
+            return "✅ Когда он подаст заявку, теста не будет — сразу вопросы о себе."
+        db.q("UPDATE applications SET status='exam', exam_skipped=1, exam_skip_by=? WHERE id=?", by.id, app_id)
+        await bot.log(guild, f"⏭ {name}: тест пропущен (заявка №{app_id}, решил {by.mention}) — ждём вопросы о себе",
+                      "hrlog")
+        if member is not None and (s is None or s.training):
+            try:  # тест уже закрыт — кнопку шага 3 присылаем в ЛС
+                await member.send(embed=bot.embed("⏭ Тест можно пропустить",
+                                                  "Руководство семьи разрешило тебе пропустить тест. Остался "
+                                                  "последний шаг — 2 вопроса о себе.", config.GREEN, guild),
+                                  view=step3_view(app_id))
+            except (discord.HTTPException, AttributeError):
+                pass
+        return f"✅ Тест пропущен (заявка №{app_id}). Человек сразу перейдёт к вопросам о себе, заявка придёт как обычно."
+
+    @exam.command(name="пропустить", description="Пропустить тест человеку — заявка пойдёт дальше без него")
+    @app_commands.rename(member="кто")
+    @staff_only(config.HR)
+    async def exam_skip(self, inter: discord.Interaction, member: discord.Member):
+        await inter.response.defer(ephemeral=True)
+        await inter.followup.send(await self.skip_exam(inter.guild, member.id, inter.user), ephemeral=True)
 
     async def submit(self, inter: discord.Interaction, app_id, answers):
         bot, db = self.bot, self.bot.db
