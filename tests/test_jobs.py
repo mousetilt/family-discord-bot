@@ -78,7 +78,8 @@ class Flow(unittest.TestCase):
         self.assertIsNone(self.db.one("SELECT post FROM member_jobs WHERE user_id=1")["post"])
         self.click(2, mvd)
         jobs, by, missing, other = jb.roster(self.bot, self.guild)
-        self.assertIn("Petr_Ulyanov [123]", by[jobs[0]][0][1])
+        self.assertIn("ID 123", by[jobs[0]][0][1])  # старое имя из анкеты не показываем
+        self.assertNotIn("Petr_Ulyanov", by[jobs[0]][0][1])
         self.assertEqual([m.display_name for m in missing], ["Коля"])
         e = jb.board_embed(self.bot, self.guild)
         self.assertIn("<@3>", e.fields[-1].value)
