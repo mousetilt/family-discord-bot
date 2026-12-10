@@ -85,9 +85,11 @@ def roster(bot, guild):
         if not m or getattr(m, "bot", False):
             continue  # ушёл с сервера — в таблице не показываем (запись остаётся, вернётся — место на месте)
         marked.add(m.id)
-        nick, static = ids.get(m.id, ("", ""))
-        game = f"{nick} [{static}]" if nick and static else nick
-        line = m.mention + (f" — {game}" if game and game.lower() not in m.display_name.lower() else "") + \
+        _nick, static = ids.get(m.id, ("", ""))
+        # игровое имя из анкеты — старое (до вступления в семью фамилия другая), показываем только Static,
+        # если его нет в нике на сервере
+        game = f"ID {static}" if static and static not in m.display_name else ""
+        line = m.mention + (f" — {game}" if game else "") + \
             (f" · {r['post']}" if r["post"] else "") + ("" if m.id in members else " · 🤝 не из семьи")
         (by[r["job"]] if r["job"] in by else other).append((m, line if r["job"] in by else f"{line} ({r['job']})"))
     for j in by:

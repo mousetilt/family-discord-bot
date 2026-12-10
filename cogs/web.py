@@ -1767,14 +1767,21 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
                    if home else "")
             mopts = "".join(f'<option value="{m}"{" selected" if m == mode else ""}>{n}</option>'
                             for m, n in (("image", "Большая картинка под текстом"), ("thumb", "Значок справа")))
+            card = uploads.KINDS[key][2] == "card"
+            if card:
+                state = "своя" if own and own != "none" else ("стандартная" if home and own != "none" else "тёмный фон")
+                prev = f'<img class="prev" src="/g/{g.id}/img/{key}?v={int(time.time())}" alt="">' if state != "тёмный фон" else ""
+            size_note = (f'Рекомендуемый размер: <b>{uploads.recommended("card")}</b> — слева аватар новичка, справа '
+                         f'текст (правую часть бот затемнит, чтобы читалось). Без своей картинки — тёмный фон.'
+                         if card else f'Рекомендуемый размер: <b>{uploads.recommended("image")}</b> — для большой, '
+                         f'<b>{uploads.recommended("thumb")}</b> — для значка')
+            how = ("" if card else f'<label class="f small">Как показывать</label><select name="mode">{mopts}</select>')
             cards.append(
                 f'<div class="card"><div class="mod-h"><h2>🖼 {esc(title)}</h2><span class="pill">{state}</span></div>'
                 f'{prev}<form method="post" action="/g/{g.id}/img/{key}" enctype="multipart/form-data">'
                 f'<input type="hidden" name="csrf" value="{csrf_of(sess)}"><label class="f small">Новая картинка '
                 f'(PNG, JPG, GIF, WEBP, до 8 МБ)</label><input type="file" name="file" accept="image/*">'
-                f'<div class="muted small">Рекомендуемый размер: <b>{uploads.recommended("image")}</b> — для большой, '
-                f'<b>{uploads.recommended("thumb")}</b> — для значка</div>'
-                f'<label class="f small">Как показывать</label><select name="mode">{mopts}</select>'
+                f'<div class="muted small">{size_note}</div>{how}'
                 f'<div class="btns"><button class="btn" name="do" value="upload" type="submit">⬆️ Сохранить</button>'
                 f'{std}<button class="btn ghost" name="do" value="none" type="submit">🚫 Без картинки</button></div>'
                 f'</form></div>')

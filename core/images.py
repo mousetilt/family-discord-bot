@@ -126,8 +126,38 @@ def _png(img):
     return buf
 
 
-def welcome_card(avatar_bytes, title, name, subtitle):
-    bg = Image.open(config.ASSETS / "welcome_bg.png").convert("RGBA")
+CARD_SIZE = (1100, 400)
+
+
+def card_background(src=None):
+    """Фон карточки: свой (путь или байты — обрезаем под 1100×400 и чуть затемняем, чтобы текст читался),
+    стандартный (src="default", только домашняя семья) или нейтральный тёмный без чужих гербов (src=None)."""
+    w, h = CARD_SIZE
+    if src == "default":
+        return Image.open(config.ASSETS / "welcome_bg.png").convert("RGBA").resize(CARD_SIZE)
+    if src is not None:
+        try:
+            im = Image.open(io.BytesIO(src) if isinstance(src, (bytes, bytearray)) else src).convert("RGBA")
+            im = ImageOps.fit(im, CARD_SIZE, Image.LANCZOS)
+            shade = Image.linear_gradient("L").rotate(90).resize(CARD_SIZE)  # слева светлее, справа (текст) темнее
+            dark = Image.new("RGBA", CARD_SIZE, (0, 0, 0, 0))
+            dark.putalpha(shade.point(lambda v: 70 + v * 110 // 255))
+            im.alpha_composite(dark)
+            return im
+        except Exception:  # noqa: BLE001 — битый файл: нейтральный фон
+            pass
+    bg = Image.new("RGBA", CARD_SIZE, (16, 15, 18, 255))
+    glow = Image.new("RGBA", CARD_SIZE, (0, 0, 0, 0))
+    ImageDraw.Draw(glow).ellipse((-200, -260, 620, 660), fill=(201, 162, 85, 38))
+    bg.alpha_composite(glow.filter(ImageFilter.GaussianBlur(90)))
+    frame = Image.new("RGBA", CARD_SIZE, (0, 0, 0, 0))
+    ImageDraw.Draw(frame).rounded_rectangle((10, 10, w - 11, h - 11), radius=18, outline=(201, 162, 85, 90), width=2)
+    bg.alpha_composite(frame)
+    return bg
+
+
+def welcome_card(avatar_bytes, title, name, subtitle, background="default"):
+    bg = card_background(background)
     size = 236
     cx, cy = 185, 200
     glow = Image.new("RGBA", bg.size, (0, 0, 0, 0))

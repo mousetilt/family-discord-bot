@@ -183,6 +183,32 @@ def modal_values(data):
     return out
 
 
+MALE_A = {"никита", "илья", "данила", "кузьма", "фома", "савва", "лука", "саша", "миша", "женя", "ваня", "дима",
+          "паша", "коля", "серёжа", "сережа", "лёша", "леша", "вова", "петя", "гоша", "гриша", "юра", "слава", "толя",
+          "костя", "стёпа", "степа", "жора", "алёша", "алеша", "лёва", "лева", "яша", "федя", "витя", "боря", "тёма", "тема"}
+
+
+def card_name(fam, game_nick, server_nick=None, display=None):
+    """Имя нового члена семьи: имя + фамилия СЕМЬИ («Андрей_Егоров» в семье «Легасовы» → «Андрей Легасов», женское имя —
+    «Легасова»). Фамилию из названия семьи не вывести — ник на сервере без [ID], иначе как в анкете."""
+    import re as _re
+    words = [w for w in _re.split(r"[ _]+", str(game_nick or "").strip()) if w]
+    first = words[0] if words else ""
+    fname = str((fam or {}).get("name") or "").strip()
+    sur = ""
+    m = _re.fullmatch(r"([А-ЯЁA-Z][а-яёa-z\-]+?)(ы|и)", fname)
+    if m and len(fname.split()) == 1:
+        sur = m.group(1)
+        low = first.lower()
+        if low.endswith(("а", "я")) and low not in MALE_A:  # женское имя — Легасова, Ульянова
+            sur += "а" if sur.endswith(("ов", "ев", "ёв", "ин", "ын")) else ""
+    if first and sur:
+        return f"{first} {sur}"
+    if server_nick:
+        return _re.sub(r"\s*[\[(][^\])]*[\])]\s*$", "", str(server_nick)).strip() or str(server_nick)
+    return " ".join(words) or str(display or "")
+
+
 def col(row, key, default=None):
     """Поле строки базы или словаря; нет такой колонки (старая база, тест) — default."""
     try:
@@ -908,8 +934,8 @@ class Applications(commands.Cog):
             if bot.db.gget(g, "nick:template"):
                 from cogs.nickcheck import build_nick
                 nick = build_nick(bot.db.gget(g, "nick:template"), a["nick"], a["static_id"])
-            if not nick and a["static_id"]:
-                nick = f"{a['nick']} [{a['static_id']}]"
+            if not nick and a["static_id"]:  # без шаблона: имя + фамилия семьи + Static («Андрей Легасов [137700]»)
+                nick = f"{card_name(bot.family(g), a['nick'])} [{a['static_id']}]"
             if nick:
                 try:
                     await member.edit(nick=nick[:32])
@@ -923,9 +949,11 @@ class Applications(commands.Cog):
                 avatar = await member.display_avatar.replace(size=256, static_format="png").read()
             except discord.HTTPException:
                 avatar = None
+            pic = uploads.resolve(bot.db, g.id, "newcard")  # свой фон с сайта; чужим семьям — без Ульяновых
+            bgsrc = (pic[0] if pic and pic[1] != "welcome_bg.png" else "default") if pic else None
             card = await asyncio.to_thread(images.welcome_card, avatar, "Новый член семьи",
-                                           a["nick"] or member.display_name,
-                                           f"Добро пожаловать в семью {bot.family(g)['gen']}!")
+                                           card_name(bot.family(g), a["nick"], None, member.display_name),
+                                           f"Добро пожаловать в семью {bot.family(g)['gen']}!", bgsrc)
             await chat.send(content=f"🎉 Встречайте нового члена семьи — {member.mention}! Принял: {by.mention}",
                             file=discord.File(card, filename="new_member.png"))
         manual = " **вручную, минуя экзамен**" if a["manual"] else ""
