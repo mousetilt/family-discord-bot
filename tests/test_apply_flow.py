@@ -54,6 +54,6 @@ class Listener(unittest.IsolatedAsyncioTestCase):
         cog.anketa_submitted.assert_awaited_once()
         self.assertEqual(cog.anketa_submitted.call_args[0][1], {"nick": "A_B"})
         await cog.on_interaction(inter("appsit:5", [{"custom_id": "q0", "value": "длинный ответ"}]))
-        self.assertEqual(cog.submit.call_args[0][1:], (5, [{"q": "Вопрос. подсказка", "a": "длинный ответ"}]))
+        self.assertEqual(cog.submit.call_args[0][1:3], (5, [{"q": "Вопрос. подсказка", "a": "длинный ответ"}]))
         await cog.on_interaction(inter("other", []))  # чужие окна не трогаем
         self.assertEqual(cog.submit.await_count, 1)

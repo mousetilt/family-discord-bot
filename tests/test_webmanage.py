@@ -231,3 +231,33 @@ class ExamSkip(unittest.TestCase):
                         f.write(js)
                     self.assertEqual(subprocess.run(["node", "--check", f.name]).returncode, 0)
         asyncio.run(go())
+
+
+class Step3FromDM(unittest.TestCase):
+    def test_button_and_submit_in_dm(self):
+        from cogs.applications import Applications, Step3Button
+        from core.db import DB
+        bot = MagicMock()
+        bot.db = DB(":memory:")
+        g = MagicMock(id=5)
+        bot.get_guild.side_effect = lambda gid: g if gid == 5 else None
+        bot.situational.return_value = [("Почему мы?", "п"), ("Твой онлайн?", "п")]
+        aid = bot.db.q("INSERT INTO applications(guild_id, user_id, status, exam_skipped, created_at) "
+                       "VALUES(5, ?, 'exam', 1, '2026-12-10')", TGT).lastrowid
+        inter = MagicMock(guild=None, client=bot)
+        inter.user.id, inter.user.created_at = TGT, None
+        inter.response.send_modal = AsyncMock()
+        asyncio.run(Step3Button(aid).callback(inter))  # раньше: TypeError «не могу определить сервер из NoneType»
+        inter.response.send_modal.assert_awaited_once()
+        bot.situational.assert_called_with(g)
+        ap = Applications.__new__(Applications)
+        ap.bot = bot
+        ap.refresh_panel = MagicMock()
+        review = MagicMock()
+        review.send = AsyncMock(return_value=MagicMock(id=999))
+        bot.ch.return_value = review
+        bot.ai_for.return_value.on = False
+        inter.response.send_message = AsyncMock()
+        asyncio.run(ap.submit(inter, aid, [{"q": "Почему мы?", "a": "потому что"}], g))
+        self.assertEqual(bot.db.one("SELECT status FROM applications WHERE id=?", aid)["status"], "new")
+        review.send.assert_awaited_once()

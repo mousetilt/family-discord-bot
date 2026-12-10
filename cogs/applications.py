@@ -290,13 +290,14 @@ class Step3Button(discord.ui.DynamicItem[discord.ui.Button], template=r"appstep3
         return cls(int(match["id"]))
 
     async def callback(self, inter: discord.Interaction):
-        a = inter.client.db.one("SELECT user_id, status FROM applications WHERE id=?", self.app_id)
+        a = inter.client.db.one("SELECT user_id, status, guild_id FROM applications WHERE id=?", self.app_id)
         if not a or a["user_id"] != inter.user.id:
             return await inter.response.send_message("Это не твоя заявка.", ephemeral=True)
         if a["status"] != "exam":
             return await inter.response.send_message("Эта заявка уже отправлена или закрыта — посмотреть: "
                                                      "«Где моя заявка?».", ephemeral=True)
-        await inter.response.send_modal(SituationalModal(self.app_id, inter.client.situational(inter.guild)))
+        g = inter.guild or inter.client.get_guild(a["guild_id"])  # кнопка могла прийти в ЛС (тест пропустили)
+        await inter.response.send_modal(SituationalModal(self.app_id, inter.client.situational(g or a["guild_id"])))
 
 
 def step3_view(app_id):
@@ -566,18 +567,24 @@ class Applications(commands.Cog):
     @commands.Cog.listener()
     async def on_interaction(self, inter: discord.Interaction):
         """Окна заявки (шаги 1 и 3) — по постоянному custom_id, см. ApplicationModal."""
-        if inter.type != discord.InteractionType.modal_submit or not inter.guild:
+        if inter.type != discord.InteractionType.modal_submit:
             return
         cid = str((inter.data or {}).get("custom_id") or "")
         if cid != FORM_ID and not cid.startswith(SIT_ID):
             return
+        if not inter.guild and not cid.startswith(SIT_ID):
+            return  # анкету (шаг 1) — только на сервере; шаг 3 можно и из ЛС
         vals = modal_values(inter.data)
         try:
             if cid == FORM_ID:
                 await self.anketa_submitted(inter, vals)
             elif cid[len(SIT_ID):].isdigit():
-                await self.submit(inter, int(cid[len(SIT_ID):]),
-                                  situational_answers(vals, self.bot.situational(inter.guild)))
+                aid = int(cid[len(SIT_ID):])
+                row = self.bot.db.one("SELECT guild_id FROM applications WHERE id=?", aid)
+                g = inter.guild or (self.bot.get_guild(row["guild_id"]) if row else None)
+                if g is None:
+                    return await inter.response.send_message("Заявка не найдена.", ephemeral=True)
+                await self.submit(inter, aid, situational_answers(vals, self.bot.situational(g)), g)
         except Exception:
             log.exception("Окно заявки %s от %s", cid, inter.user)
             if not inter.response.is_done():
@@ -781,15 +788,16 @@ class Applications(commands.Cog):
         await inter.response.defer(ephemeral=True)
         await inter.followup.send(await self.skip_exam(inter.guild, member.id, inter.user), ephemeral=True)
 
-    async def submit(self, inter: discord.Interaction, app_id, answers):
+    async def submit(self, inter: discord.Interaction, app_id, answers, guild=None):
         bot, db = self.bot, self.bot.db
+        g = guild or inter.guild  # из ЛС — сервер заявки
         a = db.one("SELECT * FROM applications WHERE id=?", app_id)
-        if not a or a["user_id"] != inter.user.id or a["guild_id"] != inter.guild.id:
+        if not a or g is None or a["user_id"] != inter.user.id or a["guild_id"] != g.id:
             return await inter.response.send_message("Это не твоя заявка.", ephemeral=True)
         if a["status"] not in ("exam",):
             return await inter.response.send_message("Эта заявка уже отправлена или устарела — посмотреть: "
                                                      "«Где моя заявка?».", ephemeral=True)
-        review = bot.ch(inter.guild, "review")
+        review = bot.ch(g, "review")
         if not review:
             return await inter.response.send_message("Канал заявок не настроен — сообщи руководству.", ephemeral=True)
         db.q("UPDATE applications SET situational=?, status='new' WHERE id=?",
@@ -797,13 +805,13 @@ class Applications(commands.Cog):
         await inter.response.send_message(f"✅ Заявка №{app_id} отправлена! Ответ придёт в личные сообщения.",
                                           ephemeral=True)
         a = db.one("SELECT * FROM applications WHERE id=?", app_id)
-        ping = bot.role(inter.guild, "recruiter")
-        msg = await review.send(content=ping.mention if ping else None, embed=app_embed(bot, a, inter.user, inter.guild),
+        ping = bot.role(g, "recruiter")
+        msg = await review.send(content=ping.mention if ping else None, embed=app_embed(bot, a, inter.user, g),
                                 view=app_view(app_id), allowed_mentions=discord.AllowedMentions(roles=True))
         db.q("UPDATE applications SET message_id=? WHERE id=?", msg.id, app_id)
-        self.refresh_panel(inter.guild)
-        if bot.ai_for(inter.guild).on:
-            self.bot.spawn(self.ai_review(inter.guild, app_id, msg, inter.user))
+        self.refresh_panel(g)
+        if bot.ai_for(g).on:
+            self.bot.spawn(self.ai_review(g, app_id, msg, g.get_member(inter.user.id) or inter.user))
 
     def history_facts(self, guild, a, user):
         """Проверенные факты о кандидате из НАШЕЙ базы (только этот сервер): прошлые заявки, отказы и причины, был ли
