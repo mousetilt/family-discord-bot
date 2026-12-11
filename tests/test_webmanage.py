@@ -186,7 +186,14 @@ class ExamSkip(unittest.TestCase):
         asyncio.run(ap.skip_exam(g, TGT, by))
         self.assertTrue(s.skipped)
         self.assertNotIn((5, TGT), ap.sessions)
-        # без прав — нельзя
+        # рекрутёр (HR, но не EXAM_SKIP) — нельзя
+        from core import config
+        self.assertNotIn("recruiter", config.EXAM_SKIP)
+        for k in ("senior", "hr_head", "council"):
+            self.assertIn(k, config.EXAM_SKIP)
+        ap.bot.has.side_effect = lambda m, keys: list(keys) == list(config.HR)
+        self.assertIn("⛔", asyncio.run(ap.skip_exam(g, TGT, by)))
+        ap.bot.has.side_effect = None
         ap.bot.has.return_value = False
         self.assertIn("⛔", asyncio.run(ap.skip_exam(g, TGT, by)))
 
@@ -210,7 +217,8 @@ class ExamSkip(unittest.TestCase):
                 self.assertEqual((await c.get("/g/5?tab=exam", allow_redirects=False)).status, 302)
                 t = await (await c.get("/exam/5")).text()
                 self.assertIn("Экзамен — прямо сейчас", t)
-                self.assertIn("Разрешить без теста", t)
+                self.assertNotIn("Разрешить без теста", t)  # рекрутёр только смотрит
+                self.assertNotIn("/exam/5/skip", t)
                 self.assertIn(f"/exam/5/a/{aid}", t)
                 d = await (await c.get(f"/exam/5/a/{aid}")).text()
                 self.assertIn("Ответил: <b>танец</b>", d)
@@ -219,7 +227,12 @@ class ExamSkip(unittest.TestCase):
                 r = await c.post("/exam/5/skip", data={"csrf": w.csrf_of(sess), "uid": str(TGT), "back": "/exam/5"},
                                  allow_redirects=False)
                 self.assertIn("saved=", r.headers["Location"])
-                apps.skip_exam.assert_awaited_once()
+                apps.skip_exam.assert_awaited_once()  # на сервере права проверяет сам skip_exam
+                # старший состав видит кнопки
+                bot.has.side_effect = lambda m, keys: True
+                t2 = await (await c.get("/exam/5")).text()
+                self.assertIn("Разрешить без теста", t2)
+                self.assertIn("/exam/5/skip", t2)
                 # JS страницы — без синтаксических ошибок
                 import re
                 import shutil

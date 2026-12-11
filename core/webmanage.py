@@ -298,6 +298,12 @@ class ManagePages:
             return False
         return self.can_manage(g, uid) or bool(self.bot.has(m, config.HR))
 
+    def can_skip(self, g, sess):
+        """Кнопка «пропустить тест» — только совет, начальник кадров, старший состав (и Глава/замы)."""
+        from core import config
+        m = self.actor(g, sess)
+        return bool(m is not None and self.bot.has(m, config.EXAM_SKIP))
+
     def exam_guild(self, request, sess):
         try:
             g = self.bot.get_guild(int(request.match_info["gid"]))
@@ -326,9 +332,12 @@ class ManagePages:
         db = self.bot.db
         base = base or f"/g/{g.id}"
         csrf = csrf_of(sess)
-        skip_url = f"/exam/{g.id}/skip"
+        can_skip = self.can_skip(g, sess)
+        skip_url = f"/exam/{g.id}/skip" if can_skip else ""
 
         def skip_btn(uid, label="⏭ Пропустить тест"):
+            if not can_skip:
+                return ""
             return (f'<form method="post" action="{skip_url}" style="display:inline"><input type="hidden" name="csrf" '
                     f'value="{csrf}"><input type="hidden" name="uid" value="{uid}"><input type="hidden" name="back" '
                     f'value="{esc(base)}"><button class="btn ghost sm">{label}</button></form>')
@@ -353,9 +362,10 @@ class ManagePages:
         st = "".join(f'<tr><td>№{r["id"]}</td><td>{esc(self.name_of(g, r["user_id"]))}</td><td>'
                      f'{"❌ не сдал " + str(r["exam_score"]) + "/" + str(r["exam_total"]) if r["status"] == "exam_failed" else "на тесте / не закончил"}'
                      f'</td><td>{skip_btn(r["user_id"])}</td></tr>' for r in stuck)
-        stuck_html = (f'<div class="card"><h2>⏳ На тесте или не сдали</h2><p class="muted small">Пропустить тест — '
-                      f'человек сразу перейдёт к вопросам о себе, заявка придёт как обычно (принимать её всё равно '
-                      f'вам).</p><div class="tbl"><table>{st}</table></div></div>' if st else "")
+        note = ("Пропустить тест — человек сразу перейдёт к вопросам о себе, заявка придёт как обычно (принимать её "
+                "всё равно вам)." if can_skip else "Пропустить тест могут совет семьи, начальник отдела кадров и "
+                "старший состав.")
+        stuck_html = (f'<div class="card"><h2>⏳ На тесте или не сдали</h2><p class="muted small">{note}</p><div class="tbl"><table>{st}</table></div></div>' if st else "")
         # заранее: гости сервера без ролей семьи — новые сверху
         guests = [m for m in g.members if not m.bot and not self.bot.in_family(m)]
         guests.sort(key=lambda m: getattr(m, "joined_at", None) or 0, reverse=True)
@@ -364,7 +374,7 @@ class ManagePages:
                f'<input type="hidden" name="back" value="{esc(base)}"><h2>⏭ Разрешить без теста заранее</h2><p class="muted '
                f'small">Человек ещё не подал заявку (например, только зашёл, роль «Гость»). Когда подаст — теста не '
                f'будет, сразу вопросы о себе.</p><select name="uid">{opts}</select><div class="btns"><button class="btn" '
-               f'type="submit">Разрешить без теста</button></div></form>' if opts else "")
+               f'type="submit">Разрешить без теста</button></div></form>' if opts and can_skip else "")
         js = (f'<script>(function(){{var box=document.getElementById("live"),CS={__import__("json").dumps(csrf)},'
               f'SK={__import__("json").dumps(skip_url)},BK={__import__("json").dumps(base)};function e(s){{var d=document.'
               f'createElement("div");d.textContent=s==null?"":String(s);return d.innerHTML}}function draw(list){{if(!list.'
@@ -373,7 +383,7 @@ class ManagePages:
               f'"now")return \'<li><b>⏳ \'+e(x.q)+\'</b><div class="muted small">\'+x.options.map(e).join(" · ")+'
               f'\'</div></li>\';return \'<li>\'+(x.state=="ok"?"✅ ":"❌ ")+e(x.q)+\'<div class="muted small">ответил: \''
               f'+e(x.picked)+(x.state=="bad"?" · верно: "+e(x.right):"")+\'</div></li>\'}}).join("");var m=Math.floor('
-              f's.left/60),sec=("0"+s.left%60).slice(-2);var sk=s.training?"":\'<form method="post" action="\'+SK+\'" '
+              f's.left/60),sec=("0"+s.left%60).slice(-2);var sk=(s.training||!SK)?"":\'<form method="post" action="\'+SK+\'" '
               f'style="display:inline"><input type="hidden" name="csrf" value="\'+CS+\'"><input type="hidden" name="uid" '
               f'value="\'+s.uid+\'"><input type="hidden" name="back" value="\'+e(BK)+\'"><button class="btn ghost sm">'
               f'⏭ Пропустить тест</button></form>\';return \'<div class="card"><div class="mod-h"><h2>\'+e(s.name)+'

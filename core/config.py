@@ -110,6 +110,7 @@ ROLE_NAMES = {k: n for k, n, *_ in ROLES}
 
 LEAD = ["leader", "deputy", "council"]
 HR = LEAD + ["hr_head", "recruiter"]
+EXAM_SKIP = ["leader", "deputy", "council", "hr_head", "senior"]  # «пропустить тест» (рекрутёры — только смотрят)
 DIPLO = LEAD + ["diplomat"]
 ORGANIZERS = LEAD + ["events", "senior"]
 MOD_EXEMPT = LEAD + ["hr_head", "senior"]  # без автонаказаний модерации и анти-спама (остальные должности — как все)

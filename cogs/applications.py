@@ -748,8 +748,8 @@ class Applications(commands.Cog):
         """Пропустить тест человеку: идёт тест — останавливаем; не сдал или застрял на тесте — заявка снова на шаге 3;
         ещё не подавал — разрешаем заранее (exam:skip:<uid>). → текст для того, кто пропустил."""
         bot, db = self.bot, self.bot.db
-        if not bot.has(by, config.HR):
-            return "⛔ Пропустить тест может руководство, отдел кадров или рекрутер."
+        if not bot.has(by, config.EXAM_SKIP):
+            return "⛔ Пропустить тест могут только совет семьи, начальник отдела кадров и старший состав."
         member = guild.get_member(user_id)
         if member is not None and bot.in_family(member):
             return "Он уже в семье — тест для вступления не нужен."
@@ -783,7 +783,7 @@ class Applications(commands.Cog):
 
     @exam.command(name="пропустить", description="Пропустить тест человеку — заявка пойдёт дальше без него")
     @app_commands.rename(member="кто")
-    @staff_only(config.HR)
+    @staff_only(config.EXAM_SKIP)
     async def exam_skip(self, inter: discord.Interaction, member: discord.Member):
         await inter.response.defer(ephemeral=True)
         await inter.followup.send(await self.skip_exam(inter.guild, member.id, inter.user), ephemeral=True)
