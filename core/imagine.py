@@ -34,6 +34,8 @@ NO_KEY = ("Чтобы править фото, нужен бесплатный �
           "«Картинки». Рисовать с нуля («Швейцар, нарисуй…») можно и без него.")
 POLL_URL = "https://image.pollinations.ai/prompt/"
 POLL_GAP = 46        # пауза между картинками Pollinations (правило сервиса: 45 с на IP)
+POLL_TRIES = 3       # сбой на их стороне (503 и т. п.) — повторяем
+POLL_WAIT_MAX = 90
 POLL_QUEUE = 3       # сколько человек могут ждать очереди
 PROMPT_MAX = 900
 MAX_BYTES = 8 * 1024 * 1024
@@ -273,7 +275,29 @@ async def _cf(account, token, model, **body):
         raise Limited("Cloudflare прислал битый файл.") from e
 
 
-async def pollinations(prompt, shape):
+async def _poll_once(prompt, shape):
+    """Один запрос к Pollinations. → (байты, None) или (None, сколько ждать до повтора) — сбой на их стороне."""
+    w, h = SHAPES[shape]
+    q = urllib.parse.urlencode({"width": w, "height": h, "seed": random.randint(1, 10 ** 8), "safe": "true"})
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=90)) as s:
+            async with s.get(POLL_URL + urllib.parse.quote(prompt, safe="") + "?" + q) as r:
+                if r.status < 400:
+                    return _valid(await r.read()), None
+                log.warning("Картинки: Pollinations ответил %d", r.status)
+                if r.status < 500 and r.status not in (402, 408, 429):  # просьбу отклонили — повтор не поможет
+                    raise Limited("Сервис картинок отклонил эту просьбу. Опиши картинку иначе.")
+                wait = r.headers.get("Retry-After", "")
+                return None, max(POLL_GAP, min(POLL_WAIT_MAX, int(wait) if wait.isdigit() else 0))
+    except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+        log.warning("Картинки: Pollinations не ответил — %s", type(e).__name__)
+        return None, POLL_GAP
+    finally:
+        _poll["last"] = time.monotonic()
+
+
+async def pollinations(prompt, shape, on_wait=None):
+    """on_wait(попытка) — сказать человеку, что сервис сбоит и пробуем ещё раз."""
     if _poll["wait"] >= POLL_QUEUE:
         raise Limited("Сейчас слишком много желающих порисовать. Попробуй через пару минут.")
     _poll["lock"] = _poll["lock"] or asyncio.Lock()
@@ -281,25 +305,20 @@ async def pollinations(prompt, shape):
     try:
         async with _poll["lock"]:
             pause = _poll["last"] + POLL_GAP - time.monotonic() if _poll["last"] else 0
-            if pause > 0:
-                await asyncio.sleep(pause)
-            w, h = SHAPES[shape]
-            q = urllib.parse.urlencode({"width": w, "height": h, "seed": random.randint(1, 10 ** 8), "safe": "true"})
-            try:
-                async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=90)) as s:
-                    async with s.get(POLL_URL + urllib.parse.quote(prompt, safe="") + "?" + q) as r:
-                        if r.status >= 400:
-                            raise Limited("Запасной сервис картинок сейчас не принимает запросы. Попробуй позже."
-                                          if r.status in (402, 429) else
-                                          f"Запасной сервис картинок ответил ошибкой {r.status}.")
-                        return _valid(await r.read())
-            finally:
-                _poll["last"] = time.monotonic()
+            for n in range(1, POLL_TRIES + 1):
+                if pause > 0:
+                    await asyncio.sleep(pause)
+                data, pause = await _poll_once(prompt, shape)
+                if data:
+                    return data
+                if on_wait and n < POLL_TRIES:
+                    await on_wait(n + 1)
+            raise Limited("Бесплатный сервис картинок сейчас перегружен, за несколько попыток не ответил. Попробуй позже.")
     finally:
         _poll["wait"] -= 1
 
 
-async def draw(prompt, shape, cf=None):
+async def draw(prompt, shape, cf=None, on_wait=None):
     """→ (байты, имя сервиса). cf — (account, token) или None."""
     if cf:
         try:
@@ -307,10 +326,7 @@ async def draw(prompt, shape, cf=None):
             return await asyncio.to_thread(fit, data, shape), "Cloudflare"
         except (ImageError, aiohttp.ClientError, asyncio.TimeoutError) as e:
             log.warning("Картинки: Cloudflare не нарисовал — %s", str(e)[:150] or type(e).__name__)
-    try:
-        return await pollinations(prompt, shape), "Pollinations"
-    except (aiohttp.ClientError, asyncio.TimeoutError) as e:
-        raise ImageError("Сервис картинок не отвечает. Попробуй через пару минут.") from e
+    return await pollinations(prompt, shape, on_wait), "Pollinations"
 
 
 # ---------- дневные лимиты ----------

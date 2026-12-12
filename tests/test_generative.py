@@ -137,6 +137,41 @@ class Service(unittest.TestCase):
             self.assertEqual(asyncio.run(imagine.draw("cat", "wide", ("a", "b"))), (b"pic", "Pollinations"))
 
 
+class Retry(unittest.TestCase):
+    def go(self, *codes):
+        """Настоящий HTTP: сервис отвечает кодами по очереди → (результат, сколько запросов, сколько раз предупредили)."""
+        from aiohttp import web
+        from aiohttp.test_utils import TestServer
+        left, told = list(codes), []
+
+        async def h(_request):
+            c = left.pop(0)
+            return web.Response(body=jpeg(64, 64), content_type="image/jpeg") if c == 200 else web.Response(status=c)
+
+        async def warn(n):
+            told.append(n)
+
+        async def run():
+            app = web.Application()
+            app.router.add_get("/{p}", h)
+            async with TestServer(app) as srv:
+                with patch.object(imagine, "POLL_URL", str(srv.make_url("/"))), patch.object(imagine, "POLL_GAP", 0.01), \
+                        patch.dict(imagine._poll, {"last": 0.0, "wait": 0, "lock": None}):
+                    try:
+                        return await imagine.pollinations("cat", "wide", warn)
+                    except imagine.ImageError as e:
+                        return str(e)
+        return asyncio.run(run()), len(codes) - len(left), told
+
+    def test_retries(self):
+        data, n, told = self.go(503, 429, 200)
+        self.assertEqual((data[:2], n, told), (b"\xff\xd8", 3, [2, 3]))
+        text, n, _ = self.go(503, 503, 503, 200)
+        self.assertIn("перегружен", text)
+        self.assertEqual(n, 3)
+        self.assertIn("отклонил", self.go(400, 200)[0])  # просьбу не приняли — не долбим
+
+
 class Cog(unittest.TestCase):
     def setUp(self):
         from cogs.pictures import Pictures

@@ -247,7 +247,10 @@ class Pictures(commands.Cog):
             else:
                 spec = {k: base[k] for k in ("prompt", "shape", "title")}
             if src is None:
-                data, service = await imagine.draw(spec["prompt"], spec["shape"], self.creds(g)[0])
+                data, service = await imagine.draw(
+                    spec["prompt"], spec["shape"], self.creds(g)[0],
+                    lambda n: self.tell(channel, msg, f"🎨 Сервис картинок сбоит, пробую ещё раз ({n} из "
+                                                      f"{imagine.POLL_TRIES}). Подожди минуту…"))
             # чьё фото в основе: у правки нашей же картинки — автор самого первого снимка
             whose = (base["src_user"] if base is not None and base["src_user"] else src.user_id) if src else None
             pid = bot.db.q("INSERT INTO pictures(guild_id, user_id, prompt, shape, title, ts, src_channel, src_msg, src_user) "
