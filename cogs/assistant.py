@@ -6,6 +6,7 @@
 Доступно руководству, отделу кадров, рекрутерам, организаторам и старшему составу."""
 import asyncio
 import datetime as dt
+import io
 import logging
 import random
 import collections
@@ -17,7 +18,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from core import addressing, agent, alive, character, config, vision
+from core import addressing, agent, alive, analyst, character, config, imagine, plots, vision
 from core.forum import forum_intent
 
 # «дай ссылку на сайт», «скинь мой кабинет» — без ИИ: личная ссылка в ЛС (форум — не сюда)
@@ -37,22 +38,24 @@ MOD = config.LEAD + ["hr_head"]
 INFO = "\u200b"   # пометка «это ответ-справка»: показываем целиком и зачитываем в голосе
 # справки — только чтение, выполняются сразу
 ASK = {"law", "profile", "top", "inactive", "people", "warns", "bl_check", "market", "digest", "queue", "roll", "recruit_stats",
-       "car_list", "events", "jobs",
+       "car_list", "events", "jobs", "data",
        "web_search", "missed", "draft", "chat_find",
        "treasury_balance", "treasury_debtors", "salary_rates", "fine_list", "forum_check", "law_doc", "brief", "insights"}
 # казна (cogs/treasury.py): запись — после «Выполнить», справки — сразу
+# вопросы по данным, на которые сначала отвечает аналитик (сам собирает ответ), а готовая справка — запасной вариант
+BY_DATA = (alive.TYPES - {"queue", "bl_check"}) | {"data"}
 TREASURY_ACTS = {"treasury_in", "treasury_out", "treasury_due", "treasury_balance", "treasury_debtors", "dues_set",
                  "salary_rates", "salary_rate_set", "salary_ranks", "salary_role", "salary_pay",
                  "fine_add", "fine_list", "fine_paid"}
 SAFE = {"move", "disconnect", "say", "ask_voice", "music_play", "music_skip", "music_stop", "music_volume", "listen",
         "listen_stop", "leave", "music_pause", "music_resume", "voice_mute", "voice_unmute", "remind", "invite",
-        "forget", "paid_claim", "undo", "vacation", "vacation_end", "room", "image"} | ASK  # paid_claim только создаёт заявку казначею — проводит человек
+        "forget", "paid_claim", "undo", "vacation", "vacation_end", "room", "image", "image_edit"} | ASK  # paid_claim только создаёт заявку казначею — проводит человек
 LEADS = ["leader", "deputy"]
 GARAGE_BY = config.LEAD + ["senior", "treasurer"]  # ведут автопарк (cogs/garage.py)
 CHANNEL_ONLY = {"purge", "slowmode", "poll"}  # работают с текущим каналом — в ЛС их не выполняем
 # болтать со Швейцаром может вся семья и друзья; им доступны только безобидные вещи
 EVERYONE = config.FAMILY_PLUS
-FOR_ALL = {"image", "chat_find", "jobs", "events", "forum_check", "law_doc", "paid_claim", "vacation", "vacation_end", "room", "car_list", "web_search", "missed", "law", "roll", "queue", "top", "profile", "remind", "market", "music_play", "music_skip", "music_stop",
+FOR_ALL = {"image", "image_edit", "chat_find", "jobs", "events", "forum_check", "law_doc", "paid_claim", "vacation", "vacation_end", "room", "car_list", "web_search", "missed", "law", "roll", "queue", "top", "profile", "remind", "market", "music_play", "music_skip", "music_stop",
            "music_pause", "music_resume", "music_volume", "listen", "listen_stop", "leave", "invite", "forget"}
 INVITE_GAP = 10 * 60  # один человек зовёт кого-то в войс через бота не чаще раза в 10 минут
 # живые отговорки вместо казённых фраз
@@ -71,7 +74,7 @@ RELAY_SEC = 24 * 3600  # ответ на ЛС «от руководства» п
 RELAY_SCHEMA = """CREATE TABLE IF NOT EXISTS dm_relay(
     msg_id INTEGER PRIMARY KEY, guild_id INTEGER NOT NULL, recipient_id INTEGER NOT NULL, sender_id INTEGER NOT NULL,
     question TEXT, ts INTEGER, answered INTEGER DEFAULT 0);"""
-PERMS = {"image": config.FAMILY_PLUS, "law": USERS, "profile": USERS, "top": USERS, "inactive": USERS, "people": USERS, "warns": USERS, "bl_check": USERS,
+PERMS = {"image": config.FAMILY_PLUS, "image_edit": config.FAMILY_PLUS, "data": config.FAMILY_RANKS, "law": USERS, "profile": USERS, "top": USERS, "inactive": USERS, "people": USERS, "warns": USERS, "bl_check": USERS,
          "market": USERS, "queue": USERS, "roll": USERS, "digest": config.LEAD, "music_pause": USERS,
          "music_resume": USERS, "voice_mute": USERS, "voice_unmute": USERS, "remind": USERS,
          "post": config.POST_GIVERS, "unwarn": MOD, "expel": LEADS, "bl_add": MOD, "kick": config.LEAD, "ban": LEADS,
@@ -91,7 +94,7 @@ PERMS = {"image": config.FAMILY_PLUS, "law": USERS, "profile": USERS, "top": USE
          "relation_set": config.DIPLO, "protocol": config.LEAD, "bot_request": ["leader", "deputy"], "ask_yesno": config.LEAD,
          "law_doc": USERS, "brief": USERS, "insights": USERS, "case_add": config.LEAD + ["senior"],
          "forum_check": config.FAMILY_RANKS}  # себя — любой из семьи; другого — руководство и старший состав (проверка внутри)
-LABEL = {"image": "🎨 Картинка", "law": "⚖️ Юрист", "profile": "🪪 Профиль", "top": "🏆 Топ активности", "inactive": "💤 Неактив", "people": "👥 Кто в семье",
+LABEL = {"image": "🎨 Картинка", "image_edit": "🎨 Правка фото", "data": "📊 Ответ по данным", "law": "⚖️ Юрист", "profile": "🪪 Профиль", "top": "🏆 Топ активности", "inactive": "💤 Неактив", "people": "👥 Кто в семье",
          "warns": "⚖️ Выговоры", "bl_check": "⛔ Проверка ЧС", "market": "🛒 Рынок", "queue": "🎶 Очередь",
          "roll": "🎲 Кубик", "digest": "🗞 Сводка", "music_pause": "⏸ Пауза", "music_resume": "▶️ Продолжить",
          "voice_mute": "🎙 Выключить микрофоны", "voice_unmute": "🎙 Включить микрофоны", "remind": "⏰ Напоминание",
@@ -178,6 +181,11 @@ ACT_ALL = """ДЕЙСТВИЯ, доступные всем (поле "type"):
   («кто у нас в МВД», «к кому обратиться в больнице», «где работает Петя»); отвечай только по этой справке
 - image: {"text":"что нарисовать, подробно, словами автора"} — нарисовать картинку («нарисуй», «сгенерируй картинку»,
   «сделай арт, афишу, обои»). В "reply" — короткая фраза, что берёшься; саму картинку бот пришлёт отдельно
+- image_edit: {"text":"что изменить, словами автора"} — ИЗМЕНИТЬ присланную картинку: автор ответил на сообщение с фото
+  или приложил его («поменяй ему кроссовки на розовые», «вместо жигулей ламборгини», «убери фон», «дорисуй усы»)
+- data: {"question":"вопрос целиком, своими словами"} — ЛЮБОЙ вопрос о данных семьи: кто, сколько, когда, чаще, реже,
+  сравни, почему просел, кто не делает, с кем сидит, динамика, таблица, график. Бот сам соберёт ответ из войса,
+  сообщений, заявок, рекрутёров, сборов, казны, выговоров, ролей. "reply" оставь пустым
 - law: {"question":"..."} — ЛЮБОЙ вопрос про законы, штрафы, правила проекта и устав; сам по памяти не отвечай
 - web_search: {"query":"что искать"} — свежие факты, новости, курсы, погода, что угодно из интернета, чего ты
   точно не знаешь. Анекдоты, шутки, тосты, стишки — рассказывай САМ в "reply", без поиска
@@ -288,8 +296,9 @@ ACT_MGMT = f"""ДЕЙСТВИЯ УПРАВЛЕНИЯ:
 Кто в каком войсе — видно в списке каналов, на это отвечай сам.
 """
 TAIL = """КАК ДУМАТЬ: понимай СМЫСЛ, а не слова — подбирай подходящее действие из списков, даже если сказали иначе, чем
-в примерах. Вопрос о данных семьи или форума (кто, сколько, у кого, есть ли, на кого жалобы) — бери справочное
-действие (people, profile, warns, top, car_list, forum_check, treasury_balance, fine_list…), не отвечай из головы.
+в примерах. Вопрос о данных семьи (кто, сколько, у кого, есть ли, сравни, почему) — действие data; про жалобы и суды человека —
+forum_check. Не отвечай из головы. Вопрос не про семью (объясни, придумай, сравни, посоветуй, сочини) — отвечай САМ в
+"reply", по существу и так подробно, как нужно, до 1200 знаков.
 Имена, статики, номера дел, суммы — ТОЛЬКО из данных ниже или из ответа действия, НИКОГДА не выдумывай. Наказания,
 роли, казна, рассылки — только по прямой просьбе: права и подтверждение бот проверит сам, ты просто верни действие.
 Нет подходящего действия и это не болтовня — честно скажи в характере, что так не умеешь, или задай ОДИН вопрос.
@@ -884,7 +893,10 @@ class Assistant(commands.Cog):
             return "ИИ не настроен"
         persona = self.bot.get_cog("Persona")
         seen = None
-        if fi is None and not ai.vision and vision.has_images(ctx) and vision.ABOUT_PICTURE.search(request or ""):
+        from cogs.pictures import find_picture
+        pic = await find_picture(ctx) if fi is None else None
+        redraw = pic is not None and imagine.wants_edit(request)  # «поменяй…» рядом с картинкой
+        if fi is None and not redraw and not ai.vision and vision.has_images(ctx) and vision.ABOUT_PICTURE.search(request or ""):
             await send(content="Картинки мой ИИ сейчас не видит — перескажи суть текстом.")
             return "Картинки не вижу, перескажи текстом"
         if fi is None and site_intent(request):
@@ -899,16 +911,18 @@ class Assistant(commands.Cog):
                     system = system[:-len(TAIL)] + ACT_TREASURY + TAIL
                 if ai.is_claude:  # многошаговые цепочки и зрение — только на Claude (бесплатным промпт прежний)
                     system = system[:-len(TAIL)] + agent.PROMPT + vision.PROMPT + TAIL
-                    seen = await self.look(ctx, ai, request, send)
+                    seen = None if redraw else await self.look(ctx, ai, request, send)
                 nsfw = bool(getattr(getattr(ctx, "channel", None), "is_nsfw", lambda: False)())
                 system = self.bot.brand(ctx.author.guild,
                                         character.apply(system, self.bot.db, ctx.author.guild.id, nsfw))
                 prompt = (f"{self.context(ctx)}\n\n{card}{self.chat(ctx)}{self.history(ctx)}"
-                          + (vision.to_prompt(seen) + "\n\n" if seen else "") +
+                          + (vision.to_prompt(seen) + "\n\n" if seen else "")
+                          + ("[Автор приложил картинку или отвечает на сообщение с картинкой. Просит её изменить — это "
+                             "image_edit.]\n" if pic else "") +
                           f"Сообщение от {ctx.author.display_name}: {request}")
                 # сильная модель (у Claude — Sonnet) — руководству; рядовым и болтовне — быстрая (Haiku): дешевле.
                 # У бесплатных ИИ smart ни на что не влияет
-                data = await ai.ask_json(system, prompt, max_tokens=500, cache=True,
+                data = await ai.ask_json(system, prompt, max_tokens=900, cache=True,
                                          smart=self.bot.has(ctx.author, USERS))
             except Exception as e:
                 log.warning("Швейцар: ИИ не ответил — %s", str(e)[:200])
@@ -930,7 +944,7 @@ class Assistant(commands.Cog):
         if seen and not plan and seen.get("complaint") and self.may(ctx.author, "case_add"):
             plan = [vision.case_action(seen)]  # жалоба на скрине — предложить завести дело (через «Выполнить»)
             data["reply"] = (str(data.get("reply") or "") + "\nЗавести это дело в список дел семьи?").strip()
-        reply = str(data.get("reply") or "")[:agent.REPLY_CHARS if data.get("_agent") else 500]
+        reply = str(data.get("reply") or "")[:agent.REPLY_CHARS if data.get("_agent") else 1300]
         if not plan:
             reply = reply or random.choice(HUH)
             self.remember(ctx, request, reply, ask="?" in reply)
@@ -1046,6 +1060,18 @@ class Assistant(commands.Cog):
 
     async def proceed(self, ctx, request, send, plan, reply):
         """Выполнить план (безопасное — сразу, серьёзное — через «Выполнить»)."""
+        if plan and all(a["type"] in BY_DATA for a in plan):
+            said = await self.analyse(ctx, request, send, plan)
+            if said:
+                return said
+            plan = [a for a in plan if a["type"] != "data"]  # не вышло — готовая справка, если модель её назвала
+            if not plan:
+                text = ("Не смог собрать ответ по данным. Спроси чуть иначе или конкретнее: про кого и за какой срок."
+                        if self.bot.feature(ctx.guild, "assistant:analyst") else
+                        "Ответы по данным у семьи выключены (сайт → «Модули» → Швейцар в чате → «Аналитик»).")
+                self.remember(ctx, request, text)
+                await send(content=text)
+                return text
         if all(a["type"] in SAFE for a in plan):
             extra = []
             res = await self.run(ctx, plan, extra)
@@ -1086,6 +1112,44 @@ class Assistant(commands.Cog):
         view = Confirm(self, ctx.author.id, plan, ctx)
         view.sent = await send(embed=e, view=view)
         return "Подтверди кнопкой в чате"
+
+    async def analyse(self, ctx, request, send, plan):
+        """Аналитик (core/analyst): ИИ сам собирает ответ из данных. → текст для озвучки или None (не вышло)."""
+        g, me = ctx.guild, ctx.author
+        if not self.bot.feature(g, "assistant:analyst") or not self.may(me, "data"):
+            return None
+        nsfw = bool(getattr(getattr(ctx, "channel", None), "is_nsfw", lambda: False)())
+        q = request
+        asked = next((str(a.get("question") or "") for a in plan if a["type"] == "data"), "")
+        if asked and norm(asked) != norm(request):
+            q = f"{request}\n(речь о: {asked[:300]})"
+        res = await analyst.ask(self.bot, g, me, q, self.history(ctx), nsfw)
+        if not res:
+            return None
+        kw = {}
+        if not getattr(ctx, "voice", False):
+            try:
+                files = await asyncio.to_thread(plots.files, res)
+                if files:
+                    kw["files"] = [discord.File(io.BytesIO(b), n) for n, b in files]
+            except Exception:  # noqa: BLE001 — картинка не вышла: ответ словами важнее
+                log.exception("Аналитик: таблица не нарисована")
+        self.remember(ctx, request, res["text"][:300], ask=res["text"].split("\n-#")[0].rstrip().endswith("?"))
+        try:
+            await send(content=res["text"][:1990], **kw)
+        except discord.HTTPException:
+            if not kw:
+                raise
+            await send(content=res["text"][:1990])  # нет права «Прикреплять файлы»
+        who = next((a for a in plan if a["type"] == "people"), None)
+        if who is not None and not getattr(ctx, "voice", False):  # действия над списком — как раньше, кнопками
+            from core import people
+            found = people.query(self.bot, g, who)
+            v = people.view_for(self.bot, me, found)
+            if v is not None:
+                await send(content=f"Что сделать со списком «{people.criteria(found['filters'])}» "
+                                   f"({len(found['rows'])} чел.)?", view=v)
+        return re.sub(r"<[^>]+>|[*_`#>]|\[[^\]]*\]\([^)]*\)", "", res["text"].split("\n-#")[0])[:380]
 
     # ---------- «отмени последнее» ----------
     UNDO_SEC = 600
@@ -1345,6 +1409,11 @@ class Assistant(commands.Cog):
         g, me, bot, db, t = message.guild, message.author, self.bot, self.bot.db, a["type"]
         if t == "forum_check":
             return await self.forum_check(message, g, me, a)
+        if t == "data":  # внутри цепочки Claude: ответ и таблица текстом
+            if not bot.feature(g, "assistant:analyst"):
+                return "Ответы по данным выключены в /настройки → Швейцар."
+            res = await analyst.ask(bot, g, me, str(a.get("question") or message.content or "")[:700])
+            return analyst.plain(res) if res else "По данным ответить не вышло — спроси конкретнее."
         if t == "insights":
             if not bot.feature(g, "reports:insights"):
                 return "Разбор по цифрам выключен в /настройки → Отчёты."
@@ -1536,6 +1605,10 @@ class Assistant(commands.Cog):
                     pics = bot.get_cog("Pictures")
                     out.append(pics.start(message.channel, me, str(a.get("text") or message.content or ""))
                                if pics and message.channel else "❌ Рисовать сейчас не могу.")
+                elif t == "image_edit":
+                    pics = bot.get_cog("Pictures")
+                    out.append(await pics.start_edit(message, me, str(a.get("text") or message.content or ""))
+                               if pics and message.channel else "❌ Править картинки сейчас не могу.")
                 elif t in ("music_pause", "music_resume"):
                     vc = music.vc(g) if music else None
                     if not vc or not music.player(g).current:

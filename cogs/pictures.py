@@ -1,23 +1,78 @@
 # -*- coding: utf-8 -*-
-"""«Швейцар, нарисуй…» — картинки по описанию (сервисы и лимиты — core/imagine.py).
-Рисование — в фоне, под картинкой постоянные кнопки: ещё вариант · изменить · опубликовать в объявлениях."""
+"""«Швейцар, нарисуй…» — картинки по описанию, и правка готовых: ответить на фото «Швейцар, сделай кроссовки розовыми»
+(сервисы и лимиты — core/imagine.py). Рисование — в фоне, под картинкой постоянные кнопки: ещё вариант · изменить ·
+опубликовать в объявлениях · убрать (заказчик, автор исходного фото, руководство).
+Исходник не храним: помним сообщение, где он лежит (src_*), и берём его оттуда заново."""
+import asyncio
 import io
 import logging
 import time
+import urllib.parse
 
+import aiohttp
 import discord
 from discord.ext import commands
 
-from core import config, imagine
+from core import config, imagine, vision
 
 log = logging.getLogger("family-bot.pictures")
 
 SCHEMA = """CREATE TABLE IF NOT EXISTS pictures(
     id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL, prompt TEXT, shape TEXT,
     title TEXT, ts INTEGER);"""
+COLUMNS = {"src_channel": "INTEGER", "src_msg": "INTEGER", "src_user": "INTEGER"}  # откуда фото для правки
 PUBLISHERS = config.LEAD + ["events"]  # как объявления
 FREE_CAP = 20    # картинок в день семье без своего ключа: запасной сервис один на всех
 HOST_CAP = 30    # …и семье на подписке, которая рисует ключом хоста
+
+
+class Source:
+    """Картинка в сообщении: вложение или эмбед (наши рисунки — эмбед). Читаем только с серверов Discord."""
+
+    def __init__(self, message, att=None, url=None):
+        self.channel_id = getattr(getattr(message, "channel", None), "id", None)
+        self.msg_id, self.user_id = getattr(message, "id", None), getattr(getattr(message, "author", None), "id", None)
+        self.att, self.url = att, url
+
+    async def read(self, bot):
+        if self.att is not None:
+            if (getattr(self.att, "size", 0) or 0) > imagine.MAX_BYTES:
+                raise imagine.ImageError("Картинка больше 8 МБ — пришли поменьше.")
+            return await self.att.read()
+        return await bot.http.get_from_cdn(self.url)
+
+
+def picture_in(message):
+    """Source первой картинки сообщения или None."""
+    for a in getattr(message, "attachments", None) or []:
+        if (getattr(a, "content_type", None) or "").split(";")[0].strip().lower() in vision.IMAGE_TYPES:
+            return Source(message, att=a)
+    for e in getattr(message, "embeds", None) or []:
+        for pic in (e.image, e.thumbnail):
+            for url in (getattr(pic, "url", None), getattr(pic, "proxy_url", None)):
+                if isinstance(url, str) and urllib.parse.urlsplit(url).hostname in imagine.CDN:
+                    return Source(message, url=url)
+    return None
+
+
+async def find_picture(ctx):
+    """Картинка, о которой говорит человек: в самом сообщении или в том, на которое он ответил."""
+    own = picture_in(ctx)
+    if own:
+        return own
+    ref = getattr(ctx, "reference", None)
+    mid = getattr(ref, "message_id", None)
+    if not mid:
+        return None
+    msg = getattr(ref, "resolved", None) or getattr(ref, "cached_message", None)
+    if not isinstance(msg, discord.Message):
+        if isinstance(msg, discord.DeletedReferencedMessage):
+            return None
+        try:
+            msg = await ctx.channel.fetch_message(mid)
+        except (discord.HTTPException, AttributeError):
+            return None
+    return picture_in(msg)
 
 
 class EditModal(discord.ui.Modal, title="Что изменить?"):
@@ -32,8 +87,9 @@ class EditModal(discord.ui.Modal, title="Что изменить?"):
         await self.cog.again(inter, self.row, str(self.text.value))
 
 
-class PicButton(discord.ui.DynamicItem[discord.ui.Button], template=r"pic:(?P<id>\d+):(?P<act>again|edit|pub)"):
-    LABELS = {"again": ("Ещё вариант", "🔄"), "edit": ("Изменить", "✏️"), "pub": ("Опубликовать", "📢")}
+class PicButton(discord.ui.DynamicItem[discord.ui.Button], template=r"pic:(?P<id>\d+):(?P<act>again|edit|pub|del)"):
+    LABELS = {"again": ("Ещё вариант", "🔄"), "edit": ("Изменить", "✏️"), "pub": ("Опубликовать", "📢"),
+              "del": ("Убрать", "🗑️")}
 
     def __init__(self, pic_id, act):
         label, emoji = self.LABELS[act]
@@ -53,6 +109,8 @@ class PicButton(discord.ui.DynamicItem[discord.ui.Button], template=r"pic:(?P<id
                                                      ephemeral=True)
         if self.act == "pub":
             return await cog.publish(inter, row)
+        if self.act == "del":
+            return await cog.remove(inter, row)
         err = cog.refuse(inter, row)
         if err:
             return await inter.response.send_message(err, ephemeral=True)
@@ -63,7 +121,7 @@ class PicButton(discord.ui.DynamicItem[discord.ui.Button], template=r"pic:(?P<id
 
 def pic_view(pic_id):
     v = discord.ui.View(timeout=None)
-    for act in ("again", "edit", "pub"):
+    for act in ("again", "edit", "pub", "del"):
         v.add_item(PicButton(pic_id, act))
     return v
 
@@ -74,6 +132,10 @@ class Pictures(commands.Cog):
         self.busy = set()  # (guild_id, user_id) — рисуем по одной на человека
         if getattr(bot, "db", None) is not None:
             bot.db.c.executescript(SCHEMA)
+            have = {r["name"] for r in bot.db.all("PRAGMA table_info(pictures)")}
+            for col, typ in COLUMNS.items():
+                if col not in have:
+                    bot.db.q(f"ALTER TABLE pictures ADD COLUMN {col} {typ}")
 
     def row(self, pic_id):
         return self.bot.db.one("SELECT * FROM pictures WHERE id=?", pic_id)
@@ -128,26 +190,73 @@ class Pictures(commands.Cog):
         self.spawn(channel, member, text=text)
         return "🎨 Картинка будет здесь через минуту"
 
+    async def start_edit(self, ctx, member, text):
+        """Из речи: «поменяй ему кроссовки на розовые» ответом на фото → строка для ответа."""
+        err = self.deny(member.guild, member)
+        if err:
+            return "❌ " + err
+        src = await find_picture(ctx)
+        if src is None:
+            return ("❌ Не вижу, какую картинку править. Ответь на сообщение с фото: «Швейцар, сделай кроссовки розовыми» — "
+                    "или приложи фото к просьбе.")
+        if not self.creds(member.guild)[0]:
+            return "❌ " + imagine.NO_KEY
+        self.spawn(ctx.channel, member, text=text, src=src)
+        return "🎨 Исправленная картинка будет здесь через минуту"
+
     def spawn(self, channel, member, **kw):
         g = member.guild
         self.busy.add((g.id, member.id))
         imagine.bump(self.bot.db, g.id, member.id)  # место занимаем сразу, не вышло — вернём
         self.bot.spawn(self.paint(channel, member, **kw))
 
-    async def paint(self, channel, member, text=None, base=None):
+    async def redo(self, member, text, src, prompt=None):
+        """Правка фото → (описание, байты, сервис). prompt — повторить готовое задание («Ещё вариант»)."""
+        cf = self.creds(member.guild)[0]
+        if not cf:
+            raise imagine.ImageError(imagine.NO_KEY)
+        small, w, h = await asyncio.to_thread(imagine.prepare, await src.read(self.bot))
+        spec = prompt or await imagine.compose_edit(self.bot.ai_for(member.guild), text, small)
+        try:
+            return spec, await imagine.cloudflare_edit(*cf, spec["prompt"], small, w, h), "Cloudflare"
+        except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+            raise imagine.ImageError("Сервис картинок не отвечает. Попробуй через пару минут.") from e
+
+    async def source_of(self, guild, row):
+        """Исходное фото прошлой правки — из того же сообщения; удалено или не видно — ошибка для человека."""
+        c = guild.get_channel_or_thread(row["src_channel"]) or self.bot.get_channel(row["src_channel"])
+        try:
+            src = picture_in(await c.fetch_message(row["src_msg"])) if c else None
+        except discord.HTTPException:
+            src = None
+        if src is None:
+            raise imagine.ImageError("Исходное фото уже удалили — пришли его заново.")
+        return src
+
+    async def paint(self, channel, member, text=None, base=None, src=None):
         bot, g, msg, done = self.bot, member.guild, None, False
         try:
             msg = await channel.send("🎨 Рисую…")
-            if text:
+            if src is None and base is not None and not text and base["src_msg"]:
+                src = await self.source_of(g, base)  # «Ещё вариант» правки — снова из исходного фото
+            if src is not None:
+                old = {k: base[k] for k in ("prompt", "shape", "title")} if base is not None and not text else None
+                spec, data, service = await self.redo(member, text, src, old)
+            elif text:
                 spec = await imagine.compose(bot.ai_for(g), text, base["prompt"] if base else None)
             else:
                 spec = {k: base[k] for k in ("prompt", "shape", "title")}
-            data, service = await imagine.draw(spec["prompt"], spec["shape"], self.creds(g)[0])
-            pid = bot.db.q("INSERT INTO pictures(guild_id, user_id, prompt, shape, title, ts) VALUES(?,?,?,?,?,?)", g.id,
-                           member.id, spec["prompt"], spec["shape"], spec["title"], int(time.time())).lastrowid
+            if src is None:
+                data, service = await imagine.draw(spec["prompt"], spec["shape"], self.creds(g)[0])
+            # чьё фото в основе: у правки нашей же картинки — автор самого первого снимка
+            whose = (base["src_user"] if base is not None and base["src_user"] else src.user_id) if src else None
+            pid = bot.db.q("INSERT INTO pictures(guild_id, user_id, prompt, shape, title, ts, src_channel, src_msg, src_user) "
+                           "VALUES(?,?,?,?,?,?,?,?,?)", g.id, member.id, spec["prompt"], spec["shape"], spec["title"],
+                           int(time.time()), src.channel_id if src else None, src.msg_id if src else None,
+                           whose).lastrowid
             e = bot.embed(f"🎨 {spec['title']}", None, config.COLOR, g)
             e.set_image(url="attachment://picture.jpg")
-            e.set_footer(text=f"Нарисовал ИИ ({service}) · заказ: {member.display_name}")
+            e.set_footer(text=f"{'Изменено' if src else 'Нарисовал'} ИИ ({service}) · заказ: {member.display_name}")
             await msg.edit(content=None, embed=e, attachments=[discord.File(io.BytesIO(data), "picture.jpg")],
                            view=pic_view(pid))
             done = True
@@ -178,7 +287,32 @@ class Pictures(commands.Cog):
             return await inter.response.send_message(err, ephemeral=True)
         await inter.response.send_message("🎨 Принял, рисую.", ephemeral=True)
         member = self.bot.get_guild(row["guild_id"]).get_member(inter.user.id)
-        self.spawn(inter.channel, member, text=text, base=row)
+        # «Изменить» — правим саму картинку (есть ключ); без ключа рисуем заново по исправленному описанию
+        src = picture_in(inter.message) if text and self.creds(member.guild)[0] else None
+        if text and src is None and row["src_msg"]:
+            src = await self.source_of_safe(member.guild, row)
+        self.spawn(inter.channel, member, text=text, base=row, src=src)
+
+    async def source_of_safe(self, guild, row):
+        try:
+            return await self.source_of(guild, row)
+        except imagine.ImageError:
+            return None
+
+    async def remove(self, inter, row):
+        """«Убрать»: заказчик, тот, чьё фото в основе, или руководство."""
+        g = self.bot.get_guild(row["guild_id"])
+        m = g.get_member(inter.user.id) if g else None
+        if m is None or (m.id not in (row["user_id"], row["src_user"]) and not self.bot.has(m, config.LEAD)):
+            return await inter.response.send_message("⛔ Убрать может тот, кто заказал, автор исходного фото или "
+                                                     "руководство.", ephemeral=True)
+        await inter.response.defer(ephemeral=True)
+        try:
+            await inter.message.delete()
+        except discord.HTTPException:
+            return await inter.followup.send("❌ Не смог удалить сообщение.", ephemeral=True)
+        self.bot.db.q("DELETE FROM pictures WHERE id=?", row["id"])
+        await inter.followup.send("🗑️ Убрал.", ephemeral=True)
 
     # ---------- публикация ----------
     async def publish(self, inter, row):

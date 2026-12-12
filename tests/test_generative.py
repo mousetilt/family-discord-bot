@@ -171,7 +171,7 @@ class Cog(unittest.TestCase):
         line, ch = self.paint()
         self.assertTrue(line.startswith("🎨"))
         kw = ch.send.return_value.edit.await_args.kwargs
-        self.assertEqual(len(kw["view"].children), 3)
+        self.assertEqual(len(kw["view"].children), 4)
         self.assertEqual(self.bot.db.one("SELECT prompt FROM pictures")["prompt"], "cars")
         self.assertEqual(imagine.used(self.bot.db, 5, 11), 1)
         self.paint()
@@ -217,6 +217,7 @@ class Speech(unittest.TestCase):
         bot.brand.side_effect = lambda g, t: t
         bot.ai_for.return_value = ai({"answer": "Ваня впереди всех.", "list": False})
         cog = Assistant(bot)
+        cog.analyse = AsyncMock(return_value=None)  # аналитик не справился — готовая справка своими словами
         cog.run = AsyncMock(return_value=[INFO + "1. Ваня — 🎙 5 ч"])
         ctx, send = MagicMock(), AsyncMock()
         ctx.guild.id = 5

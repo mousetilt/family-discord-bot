@@ -1903,10 +1903,11 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         """Ключ для картинок (Cloudflare Workers AI, бесплатно) — вкладка «ИИ»."""
         from core import imagine
         own = imagine.creds(self.bot.db, g.id)
-        return (f'<div class="card"><div class="mod-h"><h2>🎨 Картинки: «Швейцар, нарисуй…»</h2><span class="pill '
+        return (f'<div class="card"><div class="mod-h"><h2>🎨 Картинки: рисовать и править фото</h2><span class="pill '
                 f'{"ok" if own else ""}">{"Cloudflare подключён" if own else "без ключа"}</span></div>'
-                f'<p class="muted small">Работает и без ключа, но медленнее: одна картинка в 45 секунд на всех и '
-                f'маленький логотип в углу. С бесплатным ключом Cloudflare картинки быстрее и без логотипа. Карта не '
+                f'<p class="muted small">«Швейцар, нарисуй…» работает и без ключа, но медленнее: одна картинка в 45 секунд на '
+                f'всех и маленький логотип в углу. <b>Править готовые фото</b> (ответить на фото: «Швейцар, сделай кроссовки '
+                f'розовыми») можно только с бесплатным ключом Cloudflare. С ним и рисунки быстрее, без логотипа. Карта не '
                 f'нужна; кончится дневной лимит — бот перейдёт на запасной сервис.</p><ol class="small"><li>Открой '
                 f'<a href="https://dash.cloudflare.com/?to=/:account/ai/workers-ai" target="_blank" rel="noopener">'
                 f'Cloudflare → Workers AI</a> и нажми «Use REST API».</li><li>Создай токен: «Create a Workers AI API '
