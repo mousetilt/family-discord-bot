@@ -14,7 +14,7 @@ PREFIXES = ("mod:", "set:", "text:", "salary:", "recruit:rate:", "alias:", "pers
 KEYS = {"family:name", "family:gen", "family:server", "family:title", "family:project", "nick:template",
         "probation:days", "tts:voice", "ai:primary", "dues:amount", "dues:period", "forum:titles", "forum:ignore",
         "forum:interval", "forum:surname", "music:autoplay", "jobs:list", "bot:names", "site:public", "family:color", "family:footer"}
-SECRET_WORDS = ("pass", "cookie", "token", "ai:groq", "ai:gemini", "ai:claude")
+SECRET_WORDS = ("pass", "cookie", "token", "ai:groq", "ai:gemini", "ai:claude", "ai:cloudflare")
 MAX_BYTES = 512 * 1024
 
 

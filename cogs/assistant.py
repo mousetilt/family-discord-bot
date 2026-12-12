@@ -17,7 +17,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from core import addressing, agent, character, config, vision
+from core import addressing, agent, alive, character, config, vision
 from core.forum import forum_intent
 
 # «дай ссылку на сайт», «скинь мой кабинет» — без ИИ: личная ссылка в ЛС (форум — не сюда)
@@ -46,13 +46,13 @@ TREASURY_ACTS = {"treasury_in", "treasury_out", "treasury_due", "treasury_balanc
                  "fine_add", "fine_list", "fine_paid"}
 SAFE = {"move", "disconnect", "say", "ask_voice", "music_play", "music_skip", "music_stop", "music_volume", "listen",
         "listen_stop", "leave", "music_pause", "music_resume", "voice_mute", "voice_unmute", "remind", "invite",
-        "forget", "paid_claim", "undo", "vacation", "vacation_end", "room"} | ASK  # paid_claim только создаёт заявку казначею — проводит человек
+        "forget", "paid_claim", "undo", "vacation", "vacation_end", "room", "image"} | ASK  # paid_claim только создаёт заявку казначею — проводит человек
 LEADS = ["leader", "deputy"]
 GARAGE_BY = config.LEAD + ["senior", "treasurer"]  # ведут автопарк (cogs/garage.py)
 CHANNEL_ONLY = {"purge", "slowmode", "poll"}  # работают с текущим каналом — в ЛС их не выполняем
 # болтать со Швейцаром может вся семья и друзья; им доступны только безобидные вещи
 EVERYONE = config.FAMILY_PLUS
-FOR_ALL = {"chat_find", "jobs", "events", "forum_check", "law_doc", "paid_claim", "vacation", "vacation_end", "room", "car_list", "web_search", "missed", "law", "roll", "queue", "top", "profile", "remind", "market", "music_play", "music_skip", "music_stop",
+FOR_ALL = {"image", "chat_find", "jobs", "events", "forum_check", "law_doc", "paid_claim", "vacation", "vacation_end", "room", "car_list", "web_search", "missed", "law", "roll", "queue", "top", "profile", "remind", "market", "music_play", "music_skip", "music_stop",
            "music_pause", "music_resume", "music_volume", "listen", "listen_stop", "leave", "invite", "forget"}
 INVITE_GAP = 10 * 60  # один человек зовёт кого-то в войс через бота не чаще раза в 10 минут
 # живые отговорки вместо казённых фраз
@@ -71,7 +71,7 @@ RELAY_SEC = 24 * 3600  # ответ на ЛС «от руководства» п
 RELAY_SCHEMA = """CREATE TABLE IF NOT EXISTS dm_relay(
     msg_id INTEGER PRIMARY KEY, guild_id INTEGER NOT NULL, recipient_id INTEGER NOT NULL, sender_id INTEGER NOT NULL,
     question TEXT, ts INTEGER, answered INTEGER DEFAULT 0);"""
-PERMS = {"law": USERS, "profile": USERS, "top": USERS, "inactive": USERS, "people": USERS, "warns": USERS, "bl_check": USERS,
+PERMS = {"image": config.FAMILY_PLUS, "law": USERS, "profile": USERS, "top": USERS, "inactive": USERS, "people": USERS, "warns": USERS, "bl_check": USERS,
          "market": USERS, "queue": USERS, "roll": USERS, "digest": config.LEAD, "music_pause": USERS,
          "music_resume": USERS, "voice_mute": USERS, "voice_unmute": USERS, "remind": USERS,
          "post": config.POST_GIVERS, "unwarn": MOD, "expel": LEADS, "bl_add": MOD, "kick": config.LEAD, "ban": LEADS,
@@ -91,7 +91,7 @@ PERMS = {"law": USERS, "profile": USERS, "top": USERS, "inactive": USERS, "peopl
          "relation_set": config.DIPLO, "protocol": config.LEAD, "bot_request": ["leader", "deputy"], "ask_yesno": config.LEAD,
          "law_doc": USERS, "brief": USERS, "insights": USERS, "case_add": config.LEAD + ["senior"],
          "forum_check": config.FAMILY_RANKS}  # себя — любой из семьи; другого — руководство и старший состав (проверка внутри)
-LABEL = {"law": "⚖️ Юрист", "profile": "🪪 Профиль", "top": "🏆 Топ активности", "inactive": "💤 Неактив", "people": "👥 Кто в семье",
+LABEL = {"image": "🎨 Картинка", "law": "⚖️ Юрист", "profile": "🪪 Профиль", "top": "🏆 Топ активности", "inactive": "💤 Неактив", "people": "👥 Кто в семье",
          "warns": "⚖️ Выговоры", "bl_check": "⛔ Проверка ЧС", "market": "🛒 Рынок", "queue": "🎶 Очередь",
          "roll": "🎲 Кубик", "digest": "🗞 Сводка", "music_pause": "⏸ Пауза", "music_resume": "▶️ Продолжить",
          "voice_mute": "🎙 Выключить микрофоны", "voice_unmute": "🎙 Включить микрофоны", "remind": "⏰ Напоминание",
@@ -176,6 +176,8 @@ ACT_ALL = """ДЕЙСТВИЯ, доступные всем (поле "type"):
   music_volume: {"percent":5..150}; queue — что играет
 - jobs: {"place":"МВД" или null,"user":id или null,"names":["как назвал"]} — кто из семьи где работает в игре
   («кто у нас в МВД», «к кому обратиться в больнице», «где работает Петя»); отвечай только по этой справке
+- image: {"text":"что нарисовать, подробно, словами автора"} — нарисовать картинку («нарисуй», «сгенерируй картинку»,
+  «сделай арт, афишу, обои»). В "reply" — короткая фраза, что берёшься; саму картинку бот пришлёт отдельно
 - law: {"question":"..."} — ЛЮБОЙ вопрос про законы, штрафы, правила проекта и устав; сам по памяти не отвечай
 - web_search: {"query":"что искать"} — свежие факты, новости, курсы, погода, что угодно из интернета, чего ты
   точно не знаешь. Анекдоты, шутки, тосты, стишки — рассказывай САМ в "reply", без поиска
@@ -1051,6 +1053,12 @@ class Assistant(commands.Cog):
             acts = [r for r in res if not r.startswith(INFO)]
             failed = any(r.startswith(("❌", "⛔", "⚠️")) for r in acts)
             # получилось — отвечаем живым словом, а не протоколом; не получилось — показываем, что именно
+            if facts and alive.suits(plan) and self.bot.feature(ctx.guild, "assistant:alive"):
+                # справка — это факты; отвечаем на сам вопрос своими словами (не вышло — показываем справку)
+                nsfw = bool(getattr(getattr(ctx, "channel", None), "is_nsfw", lambda: False)())
+                own = await alive.answer(self.bot.ai_for(ctx.guild), self.bot.db, ctx.guild.id, request,
+                                         "\n\n".join(facts), lambda t: self.bot.brand(ctx.guild, t), nsfw)
+                facts = [own] if own else facts
             if facts:
                 text = "\n\n".join(facts) + ("\n" + "\n".join(acts) if acts else "")
             elif failed or not reply:
@@ -1524,6 +1532,10 @@ class Assistant(commands.Cog):
                     out.append(await tr.speech(g, me, a2, self.one(g, a)) if tr else "❌ Казна не загружена.")
                 elif t in ASK:
                     out.append(INFO + (await self.info(message, a, extra) or "Нет данных."))
+                elif t == "image":
+                    pics = bot.get_cog("Pictures")
+                    out.append(pics.start(message.channel, me, str(a.get("text") or message.content or ""))
+                               if pics and message.channel else "❌ Рисовать сейчас не могу.")
                 elif t in ("music_pause", "music_resume"):
                     vc = music.vc(g) if music else None
                     if not vc or not music.player(g).current:

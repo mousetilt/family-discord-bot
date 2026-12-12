@@ -146,7 +146,7 @@ class RestoreConfirm(discord.ui.View):
         await inter.response.edit_message(content="Отменил — база не тронута.", view=None)
 
 
-SECRET_GUILD_KEYS = ("forum:pass", "forum:cookies", "ai:groq", "ai:gemini", "ai:claude", "dev:gh_token")
+SECRET_GUILD_KEYS = ("forum:pass", "forum:cookies", "ai:groq", "ai:gemini", "ai:claude", "ai:cloudflare", "dev:gh_token")
 SECRET_KEYS = ("dev:gh_token", "forum:pass", "forum:cookies", "web:secret", "bill:cryptopay", "bill:polar")
 
 

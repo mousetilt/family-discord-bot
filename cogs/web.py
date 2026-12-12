@@ -58,7 +58,7 @@ AUDIT_SCHEMA = """CREATE TABLE IF NOT EXISTS web_audit(
     id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, user_id INTEGER, user_name TEXT, text TEXT,
     ts INTEGER NOT NULL);"""
 MOD_NUMBERS = {  # числа, которые показываем прямо в карточке модуля (вкладка «Модули»)
-    "assistant": ("follow_sec", "claude_daily"),
+    "assistant": ("follow_sec", "claude_daily", "image_daily", "image_person"),
     "persona": ("visit_from", "visit_to", "alone_min", "greet_hours"),
     "hr": ("probation_days", "warn_limit", "warn_days", "exam_questions", "exam_pass", "exam_time", "exam_retry",
            "app_ping_hours", "auto_idle_days"),
@@ -1899,6 +1899,47 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         return web.Response(body=portable.dumps(payload), content_type="application/json", headers={
             "Content-Disposition": "attachment; filename=family-settings.json"})
 
+    def cf_block(self, g):
+        """Ключ для картинок (Cloudflare Workers AI, бесплатно) — вкладка «ИИ»."""
+        from core import imagine
+        own = imagine.creds(self.bot.db, g.id)
+        return (f'<div class="card"><div class="mod-h"><h2>🎨 Картинки: «Швейцар, нарисуй…»</h2><span class="pill '
+                f'{"ok" if own else ""}">{"Cloudflare подключён" if own else "без ключа"}</span></div>'
+                f'<p class="muted small">Работает и без ключа, но медленнее: одна картинка в 45 секунд на всех и '
+                f'маленький логотип в углу. С бесплатным ключом Cloudflare картинки быстрее и без логотипа. Карта не '
+                f'нужна; кончится дневной лимит — бот перейдёт на запасной сервис.</p><ol class="small"><li>Открой '
+                f'<a href="https://dash.cloudflare.com/?to=/:account/ai/workers-ai" target="_blank" rel="noopener">'
+                f'Cloudflare → Workers AI</a> и нажми «Use REST API».</li><li>Создай токен: «Create a Workers AI API '
+                f'Token» → «Create API Token» → скопируй.</li><li>Там же скопируй Account ID и вставь оба сюда.</li></ol>'
+                f'<label class="f">Account ID</label><input type="text" name="cf:account" autocomplete="off" '
+                f'placeholder="32 знака · пусто — не менять · «-» — удалить"><label class="f">Токен</label><input '
+                f'type="password" name="cf:token" autocomplete="off" placeholder="вставь токен"></div>')
+
+    async def save_cf(self, g, data):
+        """Ключ картинок → (строка для журнала или None, ошибка или None). Проверяем одной картинкой."""
+        from core import imagine
+        acc, tok = ("".join(str(data.get(f"cf:{k}") or "").split())[:300] for k in ("account", "token"))
+        if acc == "-" or tok == "-":
+            self.bot.db.gdel(g.id, imagine.KEY)
+            return "Картинки: ключ Cloudflare удалён", None
+        if not acc and not tok:
+            return None, None
+        err = imagine.check_creds(acc, tok)
+        if err:
+            return None, f"Картинки: {err}"
+        try:
+            await imagine.cloudflare(acc, tok, "a calm sea at sunset", steps=1)
+        except imagine.ImageError as e:
+            if acc not in imagine._cool:  # лимит на сегодня — ключ рабочий
+                return None, f"Картинки: {e}"
+        except Exception as e:  # noqa: BLE001 — сеть
+            return None, f"Картинки: Cloudflare не ответил ({type(e).__name__}), попробуй ещё раз"
+        try:
+            self.bot.db.gset(g.id, imagine.KEY, imagine.pack(acc, tok))
+        except RuntimeError:
+            return None, "Картинки: на хосте нет ключа шифрования — сохранить нельзя"
+        return "Картинки: ключ Cloudflare проверен и сохранён", None
+
     def t_ai(self, g, sess):
         from cogs.control import mask
         from core.ai import KEYED, NAMES
@@ -1923,7 +1964,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
                  f'<p class="muted small">Лимит Claude в день — вкладка «Числа». Кончится лимит или деньги — бот сам '
                  f'перейдёт на бесплатный.</p></div><div class="card"><h2>🔑 Ключи семьи</h2><p class="muted small">'
                  'Ключ проверяется перед сохранением. Хранится только у бота, на сайте показывается замаскированным.'
-                 f'</p>{"".join(rows)}</div>')
+                 f'</p>{"".join(rows)}</div>' + self.cf_block(g))
         return self.form(g, sess, "ai", inner, "Ключи проверяются — это займёт пару секунд")
 
     # ---------- сохранение ----------
@@ -2134,6 +2175,11 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
                 return out, f"{NAMES.get(prov, prov)}: ключ не подошёл — {str(err)[:150]}"
             db.gset(g.id, f"ai:{prov}", val)
             out.append(f"{NAMES.get(prov, prov)}: ключ проверен и сохранён")
+        line, err = await self.save_cf(g, data)
+        if err:
+            return out, err
+        if line:
+            out.append(line)
         if out:
             log.warning("ИИ «%s»: изменено с сайта", g.name)
         return out, None

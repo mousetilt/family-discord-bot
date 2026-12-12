@@ -484,6 +484,15 @@ flags — состояние при входе; снимки `snap`+`here` ра�
   история `exam_attempts.details` (JSON ответов, `/exam/<id>/a/<aid>`). Пропуск — `Applications.skip_exam(guild, uid, by)` (права — `config.EXAM_SKIP`: совет, hr_head, senior + Глава/замы; рекрутёры только смотрят, кнопки на сайте — `can_skip`):
   идёт тест → `s.skipped` (`show_skipped` + кнопка шага 3), есть заявка exam/exam_failed → `status='exam'`,
   `exam_skipped=1` + ЛС с шагом 3, нет заявки → `exam:skip:<uid>` (тест не дадут при подаче). `/экзамен пропустить`.
+- **Картинки** (`core/imagine.py` + `cogs/pictures.py`, `assistant:image`, речь `image` {text}, FOR_ALL): `compose` — текстовый ИИ
+  пишет описание на английском и отсекает запрещённое (нет ИИ — не рисуем) → `draw`: Cloudflare (`ai:cloudflare` — зашифрованный
+  JSON account+token, сайт → «ИИ», `Web.save_cf`; 3036 — до полуночи UTC не зовём) → Pollinations без ключа (1 картинка в 45 с на
+  весь бот, логотип). Ключ хоста — только семьям Плюс/Про. Лимиты `image_daily`/`image_person` (счётчик `ai_usage`, ключ `img:…`),
+  без своего ключа — не больше `FREE_CAP`/`HOST_CAP`. Кнопки `pic:<id>:again|edit|pub`, таблица `pictures`. У Gemini картинки
+  платные (проверено 2026.12.12). Дальше по плану: генерация оформления на сайте, афиши (текст накладывает Pillow).
+- **Живые ответы** (`core/alive.py`, `assistant:alive`): сухие справки (`alive.TYPES`) в `Assistant.proceed` → ИИ отвечает на
+  вопрос своими словами; `honest` — числа/упоминания/метки только из справки, иначе показываем справку. Новую «сухую»
+  справку — добавь в `TYPES`. Тесты обоих — `tests/test_generative.py`.
 - **Фоновые задачи** — только `bot.spawn(coro)` (ссылка хранится, падение → журнал ошибок), не голый `create_task`.
   Разбор HTML/PDF — `asyncio.to_thread`.
 
