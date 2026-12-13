@@ -478,6 +478,9 @@ class Music(commands.Cog):
             if vc and ((alone and nobody) or not vc.is_playing()):
                 p.reset()  # до disconnect: его after и идущий подбор трека не должны ничего включать
                 await vc.disconnect()
+                jv = self.bot.get_cog("Jarvis")
+                if not jv or guild.id not in jv.listeners:
+                    self.hold.pop(guild.id, None)  # «сидеть в войсе» с пульта сайта кончилось: все вышли
                 await self.update_panel(guild)
         p.leave_task = asyncio.create_task(leave())
 

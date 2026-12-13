@@ -44,7 +44,8 @@ from core.webbilling import BillingPages
 from core.webpersona import PersonaPages
 from core.webhelp import HelpPages
 from core.webmanage import ManagePages
-from core.webdm import DmPages, ensure as dm_ensure
+from core.webconsole import ConsolePages
+from core.webdm import ensure as dm_ensure
 from core.family import (FIELDS, MODULES, NUMBER_GROUPS, NUMBERS, TEXTS, action_on, module_on, set_action,
                          set_module)
 
@@ -412,7 +413,7 @@ class SecretView(discord.ui.View):
 
 
 class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, SetupPages, PeoplePages, BillingPages,
-          PersonaPages, HelpPages, ManagePages, DmPages):
+          PersonaPages, HelpPages, ManagePages, ConsolePages):
     def __init__(self, bot):
         self.bot = bot
         self.runner = None
@@ -423,6 +424,8 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         self.q = {}
         self.ticket_ts = {}
         self.dm_human = {}  # uid → когда владелец бота писал ему с сайта (ИИ в этой личке молчит)
+        self.con_ver, self.con_typing = {}, {}  # пульт: канал → версия; канал → кто печатает
+        self.scan = {"on": False, "done": 0, "total": 0, "found": 0}  # поиск старых переписок
         if getattr(bot, "db", None) is not None:
             dm_ensure(bot.db)
             from core import stats
@@ -484,10 +487,9 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         r.add_get("/health", self.h_health)
         r.add_get("/admin", self.h_admin)
         r.add_get("/admin/billing", self.h_billing)
-        r.add_get("/admin/dm", self.h_dm)
-        r.add_get("/admin/dm/{uid}", self.h_dm_user)
-        r.add_get("/admin/dm/{uid}/new.json", self.h_dm_new)
-        r.add_post("/admin/dm/{uid}/send", self.h_dm_send)
+        r.add_get("/admin/console", self.h_console)
+        r.add_get("/admin/console/{what}", self.h_console_api)
+        r.add_post("/admin/console/{what}", self.h_console_api)
         r.add_post("/admin/billing/{act}", self.h_billing_post)
         r.add_post("/g/{gid}/redeem", self.h_redeem)
         r.add_post("/g/{gid}/pay", self.h_pay)
@@ -2312,7 +2314,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
                      for r in errs) or "<tr><td colspan=3 class='muted'>Ошибок нет 🎉</td></tr>"
         body = (f'<h1>🛠 Бот</h1><p class="muted">Видно только владельцу бота.</p><div class="stats">{st}</div>'
                 f'<div class="btns"><a class="btn" href="/admin/billing">💎 Подписки и промокоды</a>'
-                f'<a class="btn" href="/admin/dm">✉️ Личка бота{f" · новых: {self.dm_unread()}" if self.dm_unread() else ""}'
+                f'<a class="btn" href="/admin/console">🎮 Пульт бота: личка, каналы, войс{f" · новых: {self.dm_unread()}" if self.dm_unread() else ""}'
                 f'</a></div>'
                 f'<h2 class="section">Серверы</h2><div class="grid">{"".join(cards)}</div>'
                 f'<div class="card" style="margin-top:16px"><h2>Последние ошибки</h2><table><tr>'
