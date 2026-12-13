@@ -131,23 +131,26 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([t["id"] for t in quest.missing(self.bot.db, 5, 7)], ["bank"])  # остальное сохранилось
         await self.drain()
         self.bot.log.assert_not_awaited()
-        card = self.ch.send.await_args.kwargs["embed"]
-        self.assertIn("555111", str(card.to_dict()))
+        self.ch.send.assert_not_awaited()  # данные в канал не выкладываем
+        self.assertTrue(i.response.send_message.await_args.kwargs["ephemeral"])
         self.bot.db.q("INSERT INTO mentorships(guild_id, newbie_id, status, asked) VALUES(5,7,'active',1)")
         await self.cog.save(self.inter(), 5, 0, {"t:bank": "777", "t:phone": "555111"})
         await self.drain()
         self.bot.log.assert_awaited_once()  # кадры узнали один раз
         self.assertEqual(self.bot.db.one("SELECT asked FROM mentorships")["asked"], 0)  # решение о повышении вернулось
-        self.assertEqual(self.ch.send.await_count, 1)  # карточка одна — дальше правится
+        self.ch.send.assert_not_awaited()
         await self.cog.save(self.inter(), 5, 0, {"t:bank": "778"})
         await self.drain()
         self.assertEqual(self.bot.log.await_count, 1)
 
-    async def test_hidden_answer_not_on_card(self):
-        quest.save_tasks(self.bot.db, 5, [{"id": "a", "q": "Секрет", "kind": "text", "need": True, "open": False}])
-        quest.put(self.bot.db, 5, 7, "a", "ТАЙНА")
-        self.assertNotIn("ТАЙНА", str(self.cog.card(self.g, self.m).to_dict()))
-        self.assertIn("ТАЙНА", self.cog.progress(self.g, self.m).description)
+    async def test_old_cards_removed(self):
+        quest.state(self.bot.db, 5, 7)
+        self.bot.db.q("UPDATE quest_state SET message_id=500")
+        await self.cog.clear_cards(self.g)
+        await self.cog.clear_cards(self.g)
+        self.ch.get_partial_message.assert_called_once_with(500)
+        quest.put(self.bot.db, 5, 7, "bank", "777")
+        self.assertNotIn("777", str(self.cog.panel(self.g).to_dict()))  # на панели — только счётчики
 
     async def test_task_needs_judge(self):
         quest.save_tasks(self.bot.db, 5, [{"id": "two", "q": "Два сбора", "kind": "task", "need": True}])
@@ -217,6 +220,7 @@ class Flow(unittest.IsolatedAsyncioTestCase):
     async def test_left_family_data_erased(self):
         await self.cog.save(self.inter(), 5, 0, {"t:bank": "777", "t:phone": "555111"})
         await self.drain()
+        self.bot.db.q("UPDATE quest_state SET message_id=500")  # карточка старой версии
         await self.cog.on_family_event(self.g, "expelled", {"member": self.m})
         self.assertFalse(quest.answers(self.bot.db, 5, 7))
         self.ch.get_partial_message.return_value.delete.assert_awaited_once()

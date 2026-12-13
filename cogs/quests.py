@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
-"""База данных семьи (core/quest): канал «🗄・база-данных» с кнопкой, «Данные члена семьи» по шагам, карточки, поиск, зачёт заданий.
+"""База данных семьи (core/quest): канал «🗄・база-данных» с кнопкой, «Данные члена семьи» по шагам, поиск, зачёт заданий.
+В канале — ТОЛЬКО панель: данные людей туда не выкладываем, их видит тот, кто вводит или ищет (ephemeral).
 Без неё новичка не повысить (quest.rank_block). Карточки видит вся семья, вопросы с пометкой «только руководству» — нет.
 Окна и кнопки — по постоянному custom_id с ID сервера: работают после перезапуска бота и из ЛС."""
 import asyncio
@@ -15,7 +16,7 @@ from core import config, quest
 from core.botcore import guarded
 
 log = logging.getLogger("family-bot.quests")
-VERSION = 2
+VERSION = 3
 OLD_NAME, NAME = "📝・анкета-новичка", "🗄・база-данных"  # как назывался канал до 2026.12.14
 STAFF = config.HR + ["mentor", "senior"]  # засчитывают задания и видят скрытые ответы
 TELL_MAX, TELL_GAP = 3, 3 * 86400         # напоминаний новичку и пауза между ними
@@ -146,7 +147,7 @@ class Quests(commands.Cog):
         e.add_field(name="Как заполнить", value="Нажми «📝 Заполнить свои данные»: вопросы идут по шагам, ответы сохраняются после каждого. "
                                                 "Пиши **только игровые данные**: настоящие карты, телефоны и пароли бот не примет.",
                     inline=False)
-        e.add_field(name="Как посмотреть", value="«🔎 Найти человека» покажет данные любого из семьи. Видно всё, кроме пунктов с 🔒.",
+        e.add_field(name="Как посмотреть", value="«🔎 Найти человека» покажет данные любого из семьи, и увидишь их только ты. Видно всё, кроме пунктов с 🔒.",
                     inline=False)
         if all_:
             ok, n = len(all_) - len(no), len(all_)
@@ -159,12 +160,10 @@ class Quests(commands.Cog):
             e.add_field(name=f"⏳ Ещё не заполнили ({len(no)})", value=names, inline=False)
         return e
 
-    async def refresh(self, g, down=False):
-        """Обновить панель; down — переставить вниз, под новые карточки (кнопка всегда под рукой)."""
+    async def refresh(self, g):
+        """Обновить счётчики на панели."""
         async with self.locks.setdefault(g.id, asyncio.Lock()):
             try:
-                if down:
-                    return await self.post_panels(g, True)
                 c, mid = self.bot.ch(g, "quest"), self.bot.db.gget(g, "panel:quest")
                 if c and mid:
                     await c.get_partial_message(int(mid)).edit(embed=self.panel(g))
@@ -293,42 +292,26 @@ class Quests(commands.Cog):
         await inter.response.send_message(embed=e, view=self.next_view(g, m, step if errs else step + 1), ephemeral=True)
         self.bot.spawn(self.after(g, m, was))
 
-    # ---------- карточка человека ----------
-    def card(self, g, m):
-        items, have = quest.tasks(self.bot.db, g.id), quest.answers(self.bot.db, g.id, m.id)
-        left = quest.missing(self.bot.db, g.id, m.id, items)
-        e = self.bot.embed(f"{'⏳' if left else '✅'} {m.display_name}", f"{m.mention} · {self.bot.rank_name(m)}"
-                           + (f"\nОсталось обязательного: {len(left)}" if left else ""), config.GOLD if left else config.GREEN, g)
-        for t in items:
-            r = have.get(t["id"])
-            if r is None or not t["open"]:
+    # ---------- после сохранения ----------
+    async def clear_cards(self, g):
+        """В канале — только панель: карточки людей, которые бот выкладывал раньше (до 2026.12.14.2), удаляем."""
+        c, db = self.bot.ch(g, "quest"), self.bot.db
+        for r in db.all("SELECT user_id, message_id FROM quest_state WHERE guild_id=? AND message_id IS NOT NULL", g.id) if c else []:
+            try:
+                await c.get_partial_message(r["message_id"]).delete()
+            except discord.NotFound:
+                pass
+            except discord.HTTPException as e:
+                log.warning("База данных: старую карточку не удалил — %s", str(e)[:120])
                 continue
-            val = ("засчитано" if r["ok"] else "ждёт зачёта") if t["kind"] == "task" else \
-                f"`{r['value']}`" if t["kind"] == "number" else discord.utils.escape_mentions(r["value"])
-            e.add_field(name=t["q"][:256], value=val[:700], inline=t["kind"] == "number")
-        e.set_thumbnail(url=m.display_avatar.url)
-        return e
+            db.q("UPDATE quest_state SET message_id=NULL WHERE guild_id=? AND user_id=?", g.id, r["user_id"])
 
     async def after(self, g, m, was_missing):
-        """После сохранения: карточка в канале, панель, а если всё готово — сказать кадрам и вернуть решение о повышении."""
-        db, c = self.bot.db, self.bot.ch(g, "quest")
-        st, new = quest.state(db, g.id, m.id), False
-        if c and quest.answers(db, g.id, m.id):
-            try:
-                if st["message_id"]:
-                    await c.get_partial_message(st["message_id"]).edit(embed=self.card(g, m))
-                else:
-                    raise LookupError
-            except (LookupError, discord.NotFound):
-                try:
-                    msg = await c.send(embed=self.card(g, m))
-                    db.q("UPDATE quest_state SET message_id=? WHERE guild_id=? AND user_id=?", msg.id, g.id, m.id)
-                    new = True
-                except discord.HTTPException as e:
-                    log.warning("Анкета: карточку не отправил — %s", str(e)[:120])
-            except discord.HTTPException:
-                pass
-        await self.refresh(g, down=new)
+        """Обновить счётчик на панели, а если всё готово — сказать кадрам и вернуть решение о повышении. Сами данные в канал
+        не выкладываем: их видит только тот, кто вводит или ищет человека."""
+        db = self.bot.db
+        quest.state(db, g.id, m.id)
+        await self.refresh(g)
         if quest.missing(db, g.id, m.id):
             db.q("UPDATE quest_state SET done=0 WHERE guild_id=? AND user_id=?", g.id, m.id)
             return
@@ -475,6 +458,7 @@ class Quests(commands.Cog):
                 if not self.bot.ch(g, "quest"):
                     await self.make_channel(g)
                 await self.rename(g)
+                await self.clear_cards(g)
                 if self.bot.ch(g, "quest"):
                     await self.post_panels(g, False)  # нет или старой версии — поставит, свежая — не тронет
                     await self.refresh(g)             # состав меняется — счётчик и «не заполнили» догоняют
