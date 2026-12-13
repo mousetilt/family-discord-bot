@@ -11,6 +11,7 @@
 Владелец бота (владелец главного сервера + dev:user) — ещё и раздел «Бот»: все семьи, ошибки, версия.
 Сессия — подписанная кука (HMAC, ключ из окружения хоста), форма — с CSRF-токеном. Ничего не выполняет, кроме
 фиксированных действий над настройками (как и панель maintenance.py)."""
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -425,6 +426,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         self.ticket_ts = {}
         self.dm_human = {}  # uid → когда владелец бота писал ему с сайта (ИИ в этой личке молчит)
         self.con_ver, self.con_typing = {}, {}  # пульт: канал → версия; канал → кто печатает
+        self.updating = None  # задача «обновиться и перезапуститься» (кнопка на главной)
         self.scan = {"on": False, "done": 0, "total": 0, "found": 0}  # поиск старых переписок
         if getattr(bot, "db", None) is not None:
             dm_ensure(bot.db)
@@ -487,6 +489,8 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         r.add_get("/health", self.h_health)
         r.add_get("/admin", self.h_admin)
         r.add_get("/admin/billing", self.h_billing)
+        r.add_get("/admin/update", self.h_update)
+        r.add_post("/admin/update", self.h_update)
         r.add_get("/admin/console", self.h_console)
         r.add_get("/admin/console/{what}", self.h_console_api)
         r.add_post("/admin/console/{what}", self.h_console_api)
@@ -639,6 +643,8 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         home_g = next((x for x in self.bot.home_guilds if x.get_member(uid)), None)
         body = [self.hello_card(home_g, sess) if home_g else
                 f'<h1>Привет, {esc(sess.get("n") or "друг")} 👋</h1><p class="muted">Выбери сервер.</p>']
+        if uid in self.owner_ids():
+            body.append(self.update_card(sess))
         if cards:
             body.append('<h2 class="section">Твои семьи</h2><div class="grid">' + "".join(cards) + "</div>")
         connect, add = [], []
@@ -2263,6 +2269,60 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
             pass
 
     # ---------- раздел «Бот» (владелец) ----------
+    # ---------- «Обновить бота» (только владелец бота) ----------
+    def update_card(self, sess):
+        js = ('<script>(function(){var b=document.getElementById("upd"),t=document.getElementById("updt"),id=0;'
+              'function get(){return fetch("/admin/update",{credentials:"same-origin",cache:"no-store"}).then(function(r){'
+              'if(!r.ok)throw 0;return r.json()})}'
+              'get().then(function(j){id=j.start;t.textContent="Установлена версия "+j.local+". "+(j.remote?"Есть новая: "+'
+              'j.remote+(j.title?" — "+j.title:""):"Новых версий не вижу.");if(j.rec)b.dataset.rec=1}).catch(function(){});'
+              'b.onclick=function(){if(b.dataset.rec&&!confirm("Бот сейчас записывает собрание. Всё равно перезапустить?"))'
+              'return;b.disabled=true;t.textContent="Проверяю GitHub…";var f=new FormData();f.append("csrf",b.dataset.csrf);'
+              'fetch("/admin/update",{method:"POST",body:f,credentials:"same-origin"}).then(function(r){return r.json()})'
+              '.then(function(j){t.textContent=j.text;if(!j.ok){b.disabled=false;return}var n=0,w=setInterval(function(){n++;'
+              't.textContent="Обновляюсь… "+n*3+" с. Страница откроется сама.";get().then(function(x){if(x.start!==id){'
+              'clearInterval(w);location.reload()}}).catch(function(){});if(n>=80){clearInterval(w);b.disabled=false;'
+              't.textContent="Бот не вернулся за 4 минуты. Проверь его на хостинге."}},3000)})'
+              '.catch(function(){b.disabled=false;t.textContent="Сайт не ответил, попробуй ещё раз."})}})()</script>')
+        return (f'<div class="card" style="margin-top:18px"><h2>⬇️ Обновление бота</h2><p class="muted" id="updt" '
+                f'role="status">Проверяю версию…</p><button class="btn" type="button" id="upd" '
+                f'data-csrf="{csrf_of(sess)}">Обновить бота</button></div>{js}')
+
+    async def h_update(self, request):
+        """GET — версия здесь и на GitHub; POST — обновиться и перезапуститься."""
+        sess = self.need(request)
+        if sess["u"] not in self.owner_ids():
+            raise web.HTTPFound("/")
+        from cogs.maintenance import REMOTE_CHANGELOG, START_TS, load_changelog
+        local = load_changelog()
+        if request.method == "GET":
+            remote, jv = [], self.bot.get_cog("Jarvis")
+            try:
+                async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8)) as s:
+                    async with s.get(REMOTE_CHANGELOG) as r:
+                        remote = load_changelog(await r.text()) if r.status == 200 else []
+            except (aiohttp.ClientError, asyncio.TimeoutError):
+                pass
+            new = remote[0] if remote and remote[0]["v"] not in {e["v"] for e in local} else None
+            return web.json_response({
+                "start": int(START_TS), "local": local[0]["v"] if local else "?", "remote": new["v"] if new else "",
+                "title": str(new.get("title") or "") if new else "",
+                "rec": any(li.minutes is not None for li in jv.listeners.values()) if jv else False})
+        data = await request.post()
+        if not hmac.compare_digest(str(data.get("csrf", "")).encode(), csrf_of(sess).encode()):
+            return web.json_response({"ok": False, "text": "Страница устарела — обнови её и нажми ещё раз."})
+        cog = self.bot.get_cog("Maintenance")
+        if cog is None:
+            return web.json_response({"ok": False, "text": "Модуль обновления не загружен."})
+        if self.updating and not self.updating.done():
+            return web.json_response({"ok": True, "text": "Уже обновляюсь…"})
+        ok, text = await cog.fetch_update()
+        if ok:
+            log.warning("Обновление запущено с сайта (%s)", sess["u"])
+            # не bot.spawn: его задачи закрываются вместе с ботом, а эта должна пережить bot.close()
+            self.updating = asyncio.create_task(cog.restart_updated())
+        return web.json_response({"ok": ok, "text": text.replace("```", "").replace("`", "").strip()})
+
     async def h_admin(self, request):
         sess = self.need(request)
         if sess["u"] not in self.owner_ids():
@@ -2312,7 +2372,8 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         er = "".join(f"<tr><td>{esc(r['title'])[:160]}</td><td>{r['count']}</td><td>"
                      f"{time.strftime('%d.%m %H:%M', time.gmtime((r['last_ts'] or 0) + 3 * 3600))}</td></tr>"
                      for r in errs) or "<tr><td colspan=3 class='muted'>Ошибок нет 🎉</td></tr>"
-        body = (f'<h1>🛠 Бот</h1><p class="muted">Видно только владельцу бота.</p><div class="stats">{st}</div>'
+        body = (f'<h1>🛠 Бот</h1><p class="muted">Видно только владельцу бота.</p>{self.update_card(sess)}'
+                f'<div class="stats">{st}</div>'
                 f'<div class="btns"><a class="btn" href="/admin/billing">💎 Подписки и промокоды</a>'
                 f'<a class="btn" href="/admin/console">🎮 Пульт бота: личка, каналы, войс{f" · новых: {self.dm_unread()}" if self.dm_unread() else ""}'
                 f'</a></div>'

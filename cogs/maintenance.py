@@ -634,33 +634,38 @@ class Maintenance(commands.Cog):
         in_owner_dm = inter.guild is None and home is not None and inter.user.id == home.owner_id
         if not in_owner_dm and not self._allowed(inter):
             return await self._deny(inter)
+        await inter.response.defer(ephemeral=True)
+        ok, text = await self.fetch_update()
+        await inter.followup.send(text, ephemeral=True)
+        if ok:
+            await self.restart_updated()
+
+    async def fetch_update(self):
+        """Есть ли что ставить (кнопка в Discord и на сайте). → (перезапускаться ли, что сказать человеку)."""
         has_launcher = os.path.isfile(os.path.join(ROOT, "launcher.py"))
         has_git = os.path.isdir(os.path.join(ROOT, ".git")) and shutil.which("git")
         if not has_launcher and not has_git:
-            return await inter.response.send_message(
-                "❌ Нет ни `launcher.py`, ни git-репозитория — обновлять неоткуда.", ephemeral=True)
-        await inter.response.defer(ephemeral=True)
-        msg = "⬇️ Подтягиваю код из GitHub и перезапускаюсь… вернусь через ~20 секунд."
-        if has_git:
-            code, out = await _run(["git", "fetch", "-q", "origin", "main"])
+            return False, "❌ Нет ни `launcher.py`, ни git-репозитория — обновлять неоткуда."
+        if not has_git:
+            return True, "⬇️ Подтягиваю код из GitHub и перезапускаюсь… вернусь через ~20 секунд."
+        code, out = await _run(["git", "fetch", "-q", "origin", "main"])
+        if code != 0:
+            return False, f"❌ GitHub недоступен:\n```\n{out.strip()[-1500:] or '(пусто)'}\n```"
+        _, changes = await _run(["git", "log", "--oneline", "--no-decorate", "HEAD..origin/main"])
+        changes = changes.strip()
+        if not changes:
+            return False, "✅ Уже последняя версия."
+        if not has_launcher:  # старая схема без загрузчика — обновляем сами
+            code, out = await _run(["git", "reset", "-q", "--hard", "origin/main"])
             if code != 0:
-                return await inter.followup.send(
-                    f"❌ GitHub недоступен:\n```\n{out.strip()[-1500:] or '(пусто)'}\n```", ephemeral=True)
-            _, changes = await _run(["git", "log", "--oneline", "--no-decorate", "HEAD..origin/main"])
-            changes = changes.strip()
-            if not changes:
-                return await inter.followup.send("✅ Уже последняя версия.", ephemeral=True)
-            msg = f"⬇️ Новое в коде:\n```\n{changes[-1500:]}\n```\nОбновляюсь и перезапускаюсь…"
-            if not has_launcher:  # старая схема без загрузчика — обновляем сами
-                code, out = await _run(["git", "reset", "-q", "--hard", "origin/main"])
-                if code != 0:
-                    return await inter.followup.send(f"❌ Не смог обновиться:\n```\n{out[-1500:]}\n```",
-                                                     ephemeral=True)
-        await inter.followup.send(msg, ephemeral=True)
-        await asyncio.sleep(1.5)
+                return False, f"❌ Не смог обновиться:\n```\n{out[-1500:]}\n```"
+        return True, f"⬇️ Новое в коде:\n```\n{changes[-1500:]}\n```\nОбновляюсь и перезапускаюсь…"
+
+    async def restart_updated(self):
+        await asyncio.sleep(1.5)  # дать ответу дойти
         try:
-            await self.bot.close()
-        except Exception:
+            await asyncio.wait_for(self.bot.close(), timeout=20)
+        except Exception:  # noqa: BLE001 — что-то не закрылось: всё равно перезапускаемся
             pass
         _restart_in_place(via_launcher=True)
 
