@@ -47,6 +47,7 @@ from core.webhelp import HelpPages
 from core.webmanage import ManagePages
 from core.webrecruit import RecruitPages
 from core.webconsole import ConsolePages
+from core.webgame import GamePages
 from core.webdm import ensure as dm_ensure
 from core.family import (FIELDS, MODULES, NUMBER_GROUPS, NUMBERS, TEXTS, action_on, module_on, set_action,
                          set_module)
@@ -73,7 +74,7 @@ MOD_NUMBERS = {  # числа, которые показываем прямо в
 TABS = (("overview", "🏠", "Обзор"), ("setup", "🚀", "Мастер"), ("check", "🩺", "Проверка"), ("modules", "🧩", "Модули"),
         ("numbers", "🔢", "Числа"), ("texts", "📜", "Тексты"), ("roles", "🎭", "Роли"), ("channels", "💬", "Каналы"),
         ("roster", "👥", "Состав"), ("stats", "📊", "Статистика"), ("voice", "🎙", "Войс"), ("journal", "🗒", "Журнал"),
-        ("post", "📢", "Сообщения"), ("more", "🧰", "Ещё"), ("profile", "🪪", "Профиль семьи"), ("persona", "🗣", "Характер"), ("ai", "🤖", "ИИ"), ("plan", "💎", "Тариф"), ("assistant", "💬", "Помощник"), ("recruit", "🎯", "Набор"), ("exam", "🧠", "Экзамен"))
+        ("post", "📢", "Сообщения"), ("game", "🎮", "Игра"), ("more", "🧰", "Ещё"), ("profile", "🪪", "Профиль семьи"), ("persona", "🗣", "Характер"), ("ai", "🤖", "ИИ"), ("plan", "💎", "Тариф"), ("assistant", "💬", "Помощник"), ("recruit", "🎯", "Набор"), ("exam", "🧠", "Экзамен"))
 MANAGE = 0x8 | 0x20  # administrator | manage_guild — где человек может добавить бота
 INVITE_PERMS = 8     # бот собирает сервер (роли, каналы, права) — просим администратора, человек может снять галочки
 MAGIC_MIN = 10  # ссылка входа из /семья сайт живёт столько минут и срабатывает один раз
@@ -415,7 +416,7 @@ class SecretView(discord.ui.View):
 
 
 class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, SetupPages, PeoplePages, BillingPages,
-          PersonaPages, HelpPages, ManagePages, RecruitPages, ConsolePages):
+          PersonaPages, HelpPages, ManagePages, RecruitPages, ConsolePages, GamePages):
     def __init__(self, bot):
         self.bot = bot
         self.runner = None
@@ -493,6 +494,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         r.add_get("/admin", self.h_admin)
         r.add_get("/admin/billing", self.h_billing)
         r.add_post("/g/{gid}/recruit/{what}", self.h_recruit)
+        r.add_post("/g/{gid}/game/{what}", self.h_game)
         r.add_get("/admin/update", self.h_update)
         r.add_post("/admin/update", self.h_update)
         r.add_get("/admin/console", self.h_console)

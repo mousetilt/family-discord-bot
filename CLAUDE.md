@@ -536,6 +536,13 @@ flags — состояние при входе; снимки `snap`+`here` ра�
   `applications.form_fields`), число вопросов о себе (`about_questions`, 0 — сразу отправка), экзамен (правка `exam_questions`;
   `exam:own` — стандартные не возвращать), анкета новичка, тексты `rt:apply|accept|quest`. ИИ кладёт в черновик `recruit:draft`,
   добавляет человек галочками.
+- **Данные из игры** (`core/gameapi.py` + `cogs/game.py` + `core/webgame.py`, модуль `game`: prices · rating · zones, по умолч. ВЫКЛ —
+  включается при вводе ключа): официальный API (документация: api.majestic-files.net/id/docs/external-api). Ключ `game:key` у КАЖДОЙ
+  семьи свой, вводит только ВЛАДЕЛЕЦ сервера (сайт → «Игра»), зашифрован; ключ одной семьи другой не давать, запасного ключа хоста нет
+  (условия API). Лимит 5 запросов/мин на ключ — `ga.gate`; в сеть ходит только `Game.sync`, люди читают базу (`game_prices` — история,
+  `game_zones`/`game_zone_log`, `game_rating`, `game_sync`). Везде, где показываем данные, — строка `ga.source` (условие API).
+  Наша семья — `ga.our` (по названию или `game:family`). Канал `game` «🎮・события-игры». Речь `game_price/rating/zones` (`ACT_GAME`
+  в промпте только при подключённом ключе). Форматы ответов взяты из документации. Тесты — `tests/test_game.py`.
 - **Фоновые задачи** — только `bot.spawn(coro)` (ссылка хранится, падение → журнал ошибок), не голый `create_task`.
   Разбор HTML/PDF — `asyncio.to_thread`.
 

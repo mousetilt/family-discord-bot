@@ -38,7 +38,7 @@ MOD = config.LEAD + ["hr_head"]
 INFO = "\u200b"   # пометка «это ответ-справка»: показываем целиком и зачитываем в голосе
 # справки — только чтение, выполняются сразу
 ASK = {"law", "profile", "top", "inactive", "people", "warns", "bl_check", "market", "digest", "queue", "roll", "recruit_stats",
-       "car_list", "events", "jobs", "data",
+       "car_list", "events", "jobs", "data", "game_price", "game_rating", "game_zones",
        "web_search", "missed", "draft", "chat_find",
        "treasury_balance", "treasury_debtors", "salary_rates", "fine_list", "forum_check", "law_doc", "brief", "insights"}
 # казна (cogs/treasury.py): запись — после «Выполнить», справки — сразу
@@ -59,7 +59,7 @@ GARAGE_BY = config.LEAD + ["senior", "treasurer"]  # ведут автопарк
 CHANNEL_ONLY = {"purge", "slowmode", "poll"}  # работают с текущим каналом — в ЛС их не выполняем
 # болтать со Швейцаром может вся семья и друзья; им доступны только безобидные вещи
 EVERYONE = config.FAMILY_PLUS
-FOR_ALL = {"image", "image_edit", "chat_find", "jobs", "events", "forum_check", "law_doc", "paid_claim", "vacation", "vacation_end", "room", "car_list", "web_search", "missed", "law", "roll", "queue", "top", "profile", "remind", "market", "music_play", "music_skip", "music_stop",
+FOR_ALL = {"game_price", "game_rating", "game_zones", "image", "image_edit", "chat_find", "jobs", "events", "forum_check", "law_doc", "paid_claim", "vacation", "vacation_end", "room", "car_list", "web_search", "missed", "law", "roll", "queue", "top", "profile", "remind", "market", "music_play", "music_skip", "music_stop",
            "music_pause", "music_resume", "music_volume", "listen", "listen_stop", "leave", "invite", "forget"}
 INVITE_GAP = 10 * 60  # один человек зовёт кого-то в войс через бота не чаще раза в 10 минут
 # живые отговорки вместо казённых фраз
@@ -78,7 +78,7 @@ RELAY_SEC = 24 * 3600  # ответ на ЛС «от руководства» п
 RELAY_SCHEMA = """CREATE TABLE IF NOT EXISTS dm_relay(
     msg_id INTEGER PRIMARY KEY, guild_id INTEGER NOT NULL, recipient_id INTEGER NOT NULL, sender_id INTEGER NOT NULL,
     question TEXT, ts INTEGER, answered INTEGER DEFAULT 0);"""
-PERMS = {"image": config.FAMILY_PLUS, "image_edit": config.FAMILY_PLUS, "data": config.FAMILY_RANKS, "law": USERS, "profile": USERS, "top": USERS, "inactive": USERS, "people": USERS, "warns": USERS, "bl_check": USERS,
+PERMS = {**{t: config.FAMILY_PLUS for t in ("game_price", "game_rating", "game_zones")}, "image": config.FAMILY_PLUS, "image_edit": config.FAMILY_PLUS, "data": config.FAMILY_RANKS, "law": USERS, "profile": USERS, "top": USERS, "inactive": USERS, "people": USERS, "warns": USERS, "bl_check": USERS,
          "market": USERS, "queue": USERS, "roll": USERS, "digest": config.LEAD, "music_pause": USERS,
          "music_resume": USERS, "voice_mute": USERS, "voice_unmute": USERS, "remind": USERS,
          "post": config.POST_GIVERS, "unwarn": MOD, "expel": LEADS, "bl_add": MOD, "kick": config.LEAD, "ban": LEADS,
@@ -98,7 +98,7 @@ PERMS = {"image": config.FAMILY_PLUS, "image_edit": config.FAMILY_PLUS, "data": 
          "relation_set": config.DIPLO, "protocol": config.LEAD, "bot_request": ["leader", "deputy"], "ask_yesno": config.LEAD,
          "law_doc": USERS, "brief": USERS, "insights": USERS, "case_add": config.LEAD + ["senior"],
          "forum_check": config.FAMILY_RANKS}  # себя — любой из семьи; другого — руководство и старший состав (проверка внутри)
-LABEL = {"image": "🎨 Картинка", "image_edit": "🎨 Правка фото", "data": "📊 Ответ по данным", "law": "⚖️ Юрист", "profile": "🪪 Профиль", "top": "🏆 Топ активности", "inactive": "💤 Неактив", "people": "👥 Кто в семье",
+LABEL = {"game_price": "💵 Цена в игре", "game_rating": "🏆 Рейтинг семей", "game_zones": "⚔️ ПСН и капты", "image": "🎨 Картинка", "image_edit": "🎨 Правка фото", "data": "📊 Ответ по данным", "law": "⚖️ Юрист", "profile": "🪪 Профиль", "top": "🏆 Топ активности", "inactive": "💤 Неактив", "people": "👥 Кто в семье",
          "warns": "⚖️ Выговоры", "bl_check": "⛔ Проверка ЧС", "market": "🛒 Рынок", "queue": "🎶 Очередь",
          "roll": "🎲 Кубик", "digest": "🗞 Сводка", "music_pause": "⏸ Пауза", "music_resume": "▶️ Продолжить",
          "voice_mute": "🎙 Выключить микрофоны", "voice_unmute": "🎙 Включить микрофоны", "remind": "⏰ Напоминание",
@@ -312,6 +312,13 @@ forum_check. Не отвечай из головы. Вопрос не про с�
 Нет подходящего действия и это не болтовня — честно скажи в характере, что так не умеешь, или задай ОДИН вопрос.
 Непонятно или нужного человека/канала нет — "actions": [] и короткий вопрос в "reply".
 Верни JSON: {"reply":"что скажешь или сделаешь","actions":[{"type":"...", ...}],"mood":0,"remember":""}"""
+ACT_GAME = """ДАННЫЕ ИЗ ИГРЫ (официальное API, живые цифры; "reply" оставь пустым, сам цен и мест не называй):
+- game_price: {"query":"название товара, как в игре","kind":"vehicles"|"items"|"houses"|"apartments"|"warehouses"|"offices"|
+  "clothes" или null} — почём это ПРОДАЮТ на маркетплейсе игры («почём Sultan», «сколько стоит бронежилет», «цена на дом 12»,
+  «подорожала ли…»). Рынок семьи (объявления наших) — это market
+- game_rating: {"period":"week"|"period"|"season"} — рейтинг семей в игре, какое место у нас («мы какие в рейтинге?»)
+- game_zones: {"kind":"multipurpose" (ПСН) | "captures" (капты) | null} — кто держит ПСН и зоны, что наше
+"""
 ACT_TREASURY = """КАЗНА семьи (внутриигровые вирты; только когда просят про казну/взносы):
 - treasury_in: {"amount":"50к","user":id от кого или null,"names":["как назвал"],"reason":"за что"} — приход
 - treasury_out: {"amount":"20к","reason":"на что"} — расход из казны
@@ -920,6 +927,9 @@ class Assistant(commands.Cog):
                 system = SYSTEM if self.bot.has(ctx.author, USERS) else SYSTEM_LITE
                 if self.bot.feature(ctx.author.guild, "treasury") and self.bot.has(ctx.author, config.TREASURY):
                     system = system[:-len(TAIL)] + ACT_TREASURY + TAIL
+                game = self.bot.get_cog("Game")
+                if game and game.ready(ctx.author.guild):
+                    system = system[:-len(TAIL)] + ACT_GAME + TAIL
                 if ai.is_claude:  # многошаговые цепочки и зрение — только на Claude (бесплатным промпт прежний)
                     system = system[:-len(TAIL)] + agent.PROMPT + vision.PROMPT + TAIL
                     seen = None if redraw else await self.look(ctx, ai, request, send)
@@ -1634,6 +1644,14 @@ class Assistant(commands.Cog):
                 return "Модуль «кто где работает» не загружен."
             who = self.one(g, a) if (a.get("user") or a.get("names")) else None
             return jb.speech(g, str(a.get("place") or "").strip() or None, who)
+        if t in ("game_price", "game_rating", "game_zones"):
+            game = bot.get_cog("Game")
+            if not game:
+                return "Данные из игры не загружены."
+            text, pic = game.answer(g, t, a)
+            if pic is not None:
+                extra.append({"file": pic})
+            return text
         if t == "car_list":
             gar = bot.get_cog("Garage")
             return await gar.speech(g, me, a, self.one(g, a)) if gar else "Автопарк не загружен."

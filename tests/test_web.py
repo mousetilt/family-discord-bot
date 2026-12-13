@@ -186,7 +186,7 @@ class Logic(unittest.TestCase):
         self.assertFalse(fam.module_on(self.bot.db, 5, "jobs"))
         self.assertFalse(fam.action_on(self.bot.db, 5, "persona", "tease"))
         self.assertTrue(fam.module_on(self.bot.db, 5, "forum"))  # был выкл по умолчанию — включили
-        self.assertEqual(len(out), 3)
+        self.assertEqual(len(out), 4)  # jobs, tease, forum, game
         self.assertEqual(self.cog.save_modules(self.g, data)[0], [])  # повтор — без изменений
 
     def test_modules_with_numbers(self):

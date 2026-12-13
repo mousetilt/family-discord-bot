@@ -210,6 +210,8 @@ STRUCTURE = [
         ("voice", "silent", "🔇 Тихий режим", {}),
         ("text", "jobs", "💼・кто-где-работает", {"view": "all", "send": LEAD,
                                                  "topic": "Кто из семьи где работает в игре — отметь себя кнопкой под таблицей"}),
+        ("text", "game", "🎮・события-игры", {"send": LEAD, "topic": "ПСН, капты и место семьи в рейтинге — пишет бот. Цены: "
+                                                                  "«Швейцар, почём…»"}),
         ("text", "garage", "🚗・автопарк", {"send": LEAD + ["senior", "treasurer"],
                                           "topic": "Машины семьи: у кого какая, ремонт, история — ведёт бот"}),
     ]},
@@ -368,5 +370,5 @@ EXTENSIONS = [
     "cogs.maintenance", "cogs.families", "cogs.control", "cogs.hub",
     "cogs.treasury", "cogs.recruit", "cogs.nickcheck",
     "cogs.automation", "cogs.garage", "cogs.errorwatch", "cogs.journal", "cogs.export",
-    "cogs.forumwatch", "cogs.quiz", "cogs.choices", "cogs.devrequests", "cogs.jobs", "cogs.asks", "cogs.web", "cogs.billing", "cogs.pictures", "cogs.quests",
+    "cogs.forumwatch", "cogs.quiz", "cogs.choices", "cogs.devrequests", "cogs.jobs", "cogs.asks", "cogs.web", "cogs.billing", "cogs.pictures", "cogs.quests", "cogs.game",
 ]

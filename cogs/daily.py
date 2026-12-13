@@ -146,7 +146,7 @@ class RestoreConfirm(discord.ui.View):
         await inter.response.edit_message(content="Отменил — база не тронута.", view=None)
 
 
-SECRET_GUILD_KEYS = ("forum:pass", "forum:cookies", "ai:groq", "ai:gemini", "ai:claude", "ai:cloudflare", "dev:gh_token")
+SECRET_GUILD_KEYS = ("forum:pass", "forum:cookies", "ai:groq", "ai:gemini", "ai:claude", "ai:cloudflare", "dev:gh_token", "game:key")
 SECRET_KEYS = ("dev:gh_token", "forum:pass", "forum:cookies", "web:secret", "bill:cryptopay", "bill:polar")
 
 
@@ -442,6 +442,10 @@ class Daily(commands.Cog):
         market = db.one("SELECT COUNT(*) n FROM market WHERE guild_id=? AND status='active'", gid)["n"]
         tr = bot.get_cog("Treasury")
         money = tr.digest_line(guild) if tr else None
+        game = bot.get_cog("Game")
+        rate = game.digest_line(guild) if game else None
+        if rate:
+            e.add_field(name="🎮 В игре", value=rate[:1024], inline=False)
         e.add_field(name="Прочее", value=f"🛡 Жалоб и флагов модерации без решения: **{flags}**\n"
                                          f"🛒 Объявлений на рынке: **{market}**\n"
                                          f"💎 Бустов сервера: **{guild.premium_subscription_count or 0}**"
