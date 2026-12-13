@@ -27,7 +27,8 @@ log = logging.getLogger("family-bot.errors")
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_REPO = "mousetilt/family-discord-bot"
 NOISE = ("Attempting a reconnect", "Disconnected from voice", "Shard ID None", "WebSocket closed",
-         "Can't keep up", "heartbeat blocked")
+         "Can't keep up", "heartbeat blocked",
+         "eeu.discord.media", ".discord.media'")  # незакрытое соединение после переезда голосового сервера — безвредно
 def transient(exc_info):
     """Кратковременный обрыв сети хостинга (не достучались, соединение сброшено, 5xx Discord) — не баг кода.
     Долгий простой и так ловит сторож (maintenance.watchdog), отчёт разработчику тут не нужен."""

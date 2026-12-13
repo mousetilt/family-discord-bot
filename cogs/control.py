@@ -15,6 +15,7 @@ from discord.ext import commands
 from core import config
 from core.ai import AI, KEYED, NAMES
 from core.family import MODULES, NUMBER_GROUPS, NUMBERS, TEXTS, action_on, module_on, set_action, set_module
+from core.family import text as family_text
 
 log = logging.getLogger("family-bot.control")
 PROVIDERS = {"groq": "Groq — console.groq.com → API Keys", "gemini": "Gemini — aistudio.google.com → Get API key",
@@ -187,6 +188,8 @@ def text_default(bot, guild, key):
         return bot.welcome_text(guild)
     if key == "checklist":
         return "\n".join(bot.checklist(guild))
+    if key == "lawyer":
+        return family_text(bot.db, guild.id, key) or ""
     return "\n".join(f"{q} | {h}" for q, h in bot.situational(guild))
 
 

@@ -308,19 +308,25 @@ class KnowledgeBase:
         scored.sort(key=lambda x: x[0], reverse=True)
         return [c for _, c in scored[:k]] or None
 
-    async def context_smart(self, gid, query, ai, cats=None):
+    def big(self, gid):
+        """База не влезает в запрос целиком — ищем куски (и стоит подумать, чем искать)."""
+        return sum(len(d["content"] or "") for d in self.docs(gid)) > self.FULL_LIMIT
+
+    async def context_smart(self, gid, query, ai, cats=None, extra=()):
         """Как context(), но большая база — гибридом: смысл (эмбеддинги) + слова, объединённые по рангу (RRF).
-        Текста ИИ уходит меньше (SMART_CHARS), а нужный пункт находится, даже если сказано другими словами."""
+        Текста ИИ уходит меньше (SMART_CHARS), а нужный пункт находится, даже если сказано другими словами.
+        extra — ещё запросы для поиска по словам (как это же называется в законах)."""
         docs = self.docs(gid, cats)
         if sum(len(d["content"] or "") for d in docs) <= self.FULL_LIMIT:
             return self.context(gid, query, cats)
         big = getattr(ai, "is_claude", False)
         sem = await self.semantic(gid, query, ai, k=24 if big else 12, cats=cats)
-        if not sem:
+        extra = [str(x) for x in extra or [] if str(x).strip()][:5]
+        if not sem and not extra:
             return self.context(gid, query, cats)
         words = self.search(gid, query, k=24 if big else 12, cats=cats)
         rank = {}
-        for lst in (sem, words):
+        for lst in (sem or [], words, *(self.search(gid, x, k=8, cats=cats) for x in extra)):
             for i, c in enumerate(lst):
                 key = (c["doc_id"], c["n"])
                 rank.setdefault(key, [c, 0.0])[1] += 1.0 / (60 + i)

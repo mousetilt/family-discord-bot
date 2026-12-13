@@ -15,8 +15,9 @@ from core import config
 from core.ai import AIUnavailable
 from core.kb import FetchBlocked, LoginRequired, fetch_url, new_session, read_file
 from core.forum import SECTIONS, thread_id
+from core.family import text as family_text
 from core.vision import read_images
-from core.legal import SECTION_TEMPLATE, TEMPLATES, change_report, pick_template, verify
+from core.legal import SECTION_TEMPLATE, TEMPLATES, change_report, pick_template, topic_hints, verify
 
 log = logging.getLogger("family-bot.lawyer")
 REFRESH_SKIP_H = 24  # /база обновить без «всё заново» пропускает документы, обновлённые за это время
@@ -34,7 +35,16 @@ BASE_PROMPT = (
     "Отвечай по-русски, чётко и по делу — юрист здесь ты, без «обратитесь к юристу».\n\n"
     "ИСТОЧНИКИ — ТОЛЬКО документы ниже (база семьи). Реальные законы РФ здесь НЕ действуют: у сервера свои "
     "Конституция, кодексы и указы, номера статей и наказания в них другие. Знания о реальных законах не подставляй. "
-    "Нормы нет в документах — так и скажи: «в базе сервера этого нет» — и подскажи, какой документ добавить.\n\n"
+    "Номера статей, наказания, сроки и цитаты — ТОЛЬКО из документов.\n\n"
+    "ДУМАЙ КАК ЮРИСТ, а не как поиск:\n"
+    "— Пойми, что человеку нужно НА ДЕЛЕ: что сказать, сделать, не нарушить. Дай готовый к применению ответ.\n"
+    "— В вопросе может быть слово, которого нет в законах («Миранда», «отмазка», «предъява»). Найди нормы ПО СМЫСЛУ и "
+    "собери ответ из них; свяжи несколько норм, если одной мало.\n"
+    "— Прямой нормы нет: скажи об этом ОДНОЙ фразой, а дальше всё равно помоги: что следует из близких норм (со "
+    "ссылкой) и как безопаснее поступить. Вывод по аналогии или обычную практику RP помечай: «прямой нормы нет, "
+    "обычно так». Ответ «у нас этого нет», и всё — ЗАПРЕЩЁН.\n"
+    "— Просят текст, который надо произнести или отправить, — сначала сам текст целиком в блоке «> », потом основание.\n"
+    "— Предупреди, на чём чаще всего ошибаются и что за это грозит, если это есть в документах.\n\n"
     "ДВА МИРА — сначала определи, о каком речь, и не смешивай:\n"
     "1) ООС-правила проекта — правила для игроков (DM, NonRP, MG, PG, читы, оскорбления, багоюз…); наказывает "
     "администрация: бан, деморган, варн, мут, кик. Это не суд и не штраф в игре.\n"
@@ -63,13 +73,19 @@ CLARIFY = (
     "скриншоты, свидетели), о каком документе/суде речь? Если не хватает ВАЖНОГО — задай 1–3 коротких вопроса "
     "(по-русски, каждый до 100 знаков). Если фактов достаточно или это общий вопрос о законе — enough=true.\n"
     "Верни JSON: {\"enough\": true|false, \"questions\": [\"...\"]}")
+PLAN = (
+    "Человек спрашивает юриста RP-проекта. Ответ ищут по словам в законах и правилах сервера. Подумай, как нужные нормы "
+    "могут называться В ТЕКСТЕ ЗАКОНА (официальные слова, синонимы, какой кодекс), и какие соседние нормы нужны для "
+    "полного ответа. Верни JSON: {\"queries\": [\"2–5 коротких поисковых запросов, 2–7 слов каждый\"]}")
 MODES = {
     "q": ("Вопрос",
           "Ответь по структуре (пустые блоки пропусти, всего до 12 предложений):\n"
           "📌 **Коротко** — ответ в 1–2 предложениях: можно/нельзя, что грозит, ООС или IC\n"
           "📖 **Основание** — 1–3 самые точные нормы: документ, статья/пункт, цитата\n"
           "🔨 **Наказание** — точно как в тексте, и кто наказывает (администрация проекта или суд/полиция в игре)\n"
-          "💡 **Важно** — исключения, примечания, от чего зависит"),
+          "💡 **Важно** — исключения, примечания, от чего зависит\n"
+          "Просят готовый текст (зачитать, сказать, отправить) — вместо «Коротко» поставь первым блок 🗣 **Что сказать** с "
+          "полным текстом, затем ✅ **Порядок действий** по шагам; ограничение в 12 предложений тогда не действует."),
     "case": ("Разбор ситуации",
              "Разбери ситуацию пользователя. Структура ответа:\n⚖️ **Вывод** — кратко, кто прав/виноват "
              "(и в каком мире: ООС-правила или IC-законы)\n"
@@ -451,15 +467,22 @@ class Lawyer(commands.Cog):
             tmpl = (tmpl + "\n\n" + known).strip() if known else tmpl
         # в ветке ищем и по прошлому разговору: «а если повторно?» без него не найдёт нужную статью
         query = (history[-1500:] + "\n" + question) if history else question
-        context, sources, _ = await bot.kb.context_smart(gid, query, ai)  # смысл + слова; без Gemini — по словам
-        system = (f"{bot.brand(gid, BASE_PROMPT)}\n\nЗАДАЧА: {MODES[mode][1]}" + (f"\n\n{fam}" if fam else "") +
+        more = await self.plan_queries(gid, ai, query)
+        # смысл + слова; без Gemini — по словам
+        context, sources, _ = await bot.kb.context_smart(gid, query, ai, **({"extra": more} if more else {}))
+        own = family_text(bot.db, gid, "lawyer")
+        hints = topic_hints(query)
+        system = (f"{bot.brand(gid, BASE_PROMPT)}\n\nЗАДАЧА: {MODES[mode][1]}" +
+                  (f"\n\n{hints}" if hints else "") +
+                  (f"\n\nУКАЗАНИЯ СЕМЬИ ЮРИСТУ (стиль, порядок работы, местные договорённости; правил о ссылках и "
+                   f"источниках не отменяют):\n{own[:4000]}" if own else "") + (f"\n\n{fam}" if fam else "") +
                   (f"\n\n{THREAD_NOTE}{history}" if history else "") +
                   (f"\n\n{tmpl}" if tmpl else "") + f"\n\nДОКУМЕНТЫ:\n{context}")
         if images:
             system += "\n\nК вопросу приложены скриншоты — опирайся и на них (кто, против кого, суть, даты)."
         long = mode in ("doc", "defense")
         # Claude пишет документ целиком (дороже, но это и есть его работа); бесплатным — прежний объём
-        tokens = (3500 if getattr(ai, "is_claude", False) else 1600) if long else 900
+        tokens = (3500 if getattr(ai, "is_claude", False) else 1600) if long else 1400
         reply = await ai.ask(system, question, max_tokens=tokens, smart=True, cache=True, images=images)
         text, missing = verify(reply or "ИИ не дал ответа, попробуй переформулировать.", bot.kb.docs(gid))
         if missing:  # самопроверка: ссылок, которых нет в базе, ИИ мог выдумать
@@ -467,6 +490,18 @@ class Lawyer(commands.Cog):
                      " — эти ссылки могут быть неточными, сверь с первоисточником.")
         res.update(text=text, sources=sources, ai=True)
         return res
+
+    async def plan_queries(self, gid, ai, question):
+        """Чем искать в базе, чтобы найти нужное (лёгкая модель). Маленькая база идёт в запрос целиком — не нужно."""
+        try:
+            if not self.bot.kb.big(gid):
+                return []
+            d = await ai.ask_json(PLAN, question[-1500:], max_tokens=200, light=True)
+            q = d.get("queries") if isinstance(d, dict) else None
+            return [str(x)[:120] for x in q if str(x).strip()][:5] if isinstance(q, list) else []
+        except Exception as e:  # noqa: BLE001 — без плана ищем по самому вопросу
+            log.info("Юрист: план поиска не вышел — %s", str(e)[:120])
+            return []
 
     async def safe_full(self, gid, question, mode="q", **kw):
         try:
