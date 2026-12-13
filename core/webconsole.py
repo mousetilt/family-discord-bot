@@ -5,7 +5,7 @@
 Доступ: личка — вся (кроме скрытого, см. core/webdm). Серверы — только те, где владелец бота сам состоит, и только каналы,
 которые он и так видит в Discord своими глазами; писать — только туда, где может писать он сам. Так пульт не превращается
 в подглядывание за чужими семьями.
-Войс: зайти, сказать текст голосом бота (edge-tts через Music.announce), выйти. Запись собрания и музыку не сбиваем.
+Войс: зайти, сказать текст голосом бота (edge-tts через Music.announce), слышать людей (core/webears), выйти. Запись собрания и музыку не сбиваем.
 Обновления: счётчики `con_ver` (канал → версия) растут по событиям Discord, страница спрашивает их раз в 2 с (`poll`)."""
 import asyncio
 import hmac
@@ -19,6 +19,7 @@ from discord.ext import commands
 
 from . import config
 from .webdm import DmLog, avatar_of, hide, secretly
+from .webears import EarPages
 
 log = logging.getLogger("family-bot.console")
 
@@ -53,7 +54,7 @@ def can_write(ch, member):
     return p.send_messages_in_threads if isinstance(ch, discord.Thread) else p.send_messages
 
 
-class ConsolePages(DmLog):
+class ConsolePages(DmLog, EarPages):
     # ---------- живые обновления ----------
     def con_bump(self, key):
         self.con_ver[key] = self.con_ver.get(key, 0) + 1
@@ -418,14 +419,53 @@ class ConsolePages(DmLog):
         return {"ok": True}
 
     # ---------- войс ----------
-    async def api_post_voice(self, request, uid):
-        data = await request.post()
-        do, music = str(data.get("do") or ""), self.bot.get_cog("Music")
+    def con_music(self):
+        music = self.bot.get_cog("Music")
         if not music or not music.dn or not music.dn.is_ready():
             raise Bad("Голосовой модуль ещё запускается — попробуй через 10 секунд")
-        g, me = self.con_guild(data.get("g"), uid)
+        return music
+
+    def con_voice_channel(self, g, me, raw):
+        """Войс, куда владелец вправе зайти сам, а бот — зайти и говорить."""
+        ch = g.get_channel(int(raw)) if str(raw or "").isdigit() else None
+        if not isinstance(ch, (discord.VoiceChannel, discord.StageChannel)) or not ch.permissions_for(me).view_channel \
+                or not ch.permissions_for(me).connect:
+            raise Bad("Этот войс тебе недоступен")
+        bp = ch.permissions_for(g.me)
+        if not (bp.view_channel and bp.connect and bp.speak):
+            raise Bad("У бота нет прав зайти или говорить в этом войсе")
+        return ch
+
+    def con_here(self, g, ch, music):
+        """Бот уже в этом войсе? Занят в другом — не уводим."""
         vc = music.vc(g)
+        if vc and vc.channel and vc.channel.id == ch.id:
+            return True
+        busy = vc and vc.channel and self.con_busy(g, music, vc)
+        if busy:
+            raise Bad(f"Бот в «{vc.channel.name}» и {busy} — не увожу")
+        return False
+
+    async def con_join(self, g, ch, music):
+        if self.con_here(g, ch, music):
+            return
+        vc, dch = music.vc(g), music.dn.get_channel(ch.id)
+        try:
+            if vc:
+                await vc.move_to(dch)
+            else:
+                await dch.connect()
+        except Exception as e:  # noqa: BLE001 — голосовой сервер Discord
+            log.warning("Пульт: не зашёл в войс — %s", str(e)[:150])
+            raise Bad("Не получилось зайти в войс, попробуй ещё раз") from None
+        music.hold[g.id] = ch.id  # сидим, пока не выгонят с пульта (или все не выйдут)
+
+    async def api_post_voice(self, request, uid):
+        data = await request.post()
+        do, music = str(data.get("do") or ""), self.con_music()
+        g, me = self.con_guild(data.get("g"), uid)
         if do == "leave":
+            vc = music.vc(g)
             if vc and vc.channel:
                 busy = self.con_busy(g, music, vc)
                 if busy:
@@ -433,30 +473,12 @@ class ConsolePages(DmLog):
                 music.hold.pop(g.id, None)
                 await vc.disconnect()
             return {"bot": None}
-        ch = g.get_channel(int(data["c"])) if str(data.get("c") or "").isdigit() else None
-        if not isinstance(ch, (discord.VoiceChannel, discord.StageChannel)) or not ch.permissions_for(me).view_channel \
-                or not ch.permissions_for(me).connect:
-            raise Bad("Этот войс тебе недоступен")
-        bp = ch.permissions_for(g.me)
-        if not (bp.view_channel and bp.connect and bp.speak):
-            raise Bad("У бота нет прав зайти или говорить в этом войсе")
-        away = vc and vc.channel and vc.channel.id != ch.id and self.con_busy(g, music, vc)
-        if away:
-            raise Bad(f"Бот в «{vc.channel.name}» и {away} — не увожу")
+        ch = self.con_voice_channel(g, me, data.get("c"))
         if do == "join":
-            if not (vc and vc.channel and vc.channel.id == ch.id):
-                dch = music.dn.get_channel(ch.id)
-                try:
-                    if vc:
-                        await vc.move_to(dch)
-                    else:
-                        await dch.connect()
-                except Exception as e:  # noqa: BLE001 — голосовой сервер Discord
-                    log.warning("Пульт: не зашёл в войс — %s", str(e)[:150])
-                    raise Bad("Не получилось зайти в войс, попробуй ещё раз") from None
-                music.hold[g.id] = ch.id  # сидим, пока не выгонят с пульта (или все не выйдут)
+            await self.con_join(g, ch, music)
             return {"bot": self.con_bot_voice(g)}
         if do == "say":
+            self.con_here(g, ch, music)
             text = " ".join(str(data.get("text") or "").split())
             if not text or len(text) > SAY_MAX:
                 raise Bad(f"Нужна фраза до {SAY_MAX} знаков")

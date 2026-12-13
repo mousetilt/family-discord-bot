@@ -48,6 +48,7 @@ color:var(--head);font-weight:600;z-index:2}
 .row small{display:block;color:var(--muted);font-size:12px;font-weight:400;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .av{width:32px;height:32px;border-radius:50%;flex:none;object-fit:cover;background:var(--accent);color:#fff;display:grid;place-items:center;font-size:14px;font-weight:600;position:relative}
 .av.s{width:24px;height:24px;font-size:11px}
+.vm.talk .av{box-shadow:0 0 0 2px var(--green)}
 .vm{display:flex;align-items:center;gap:8px;padding:3px 8px 3px 36px;font-size:14px;color:var(--muted)}
 .vm>span:not(.av){overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
 .live{background:var(--red);color:#fff;font-size:10px;font-weight:700;border-radius:8px;padding:0 6px;flex:none}
@@ -115,7 +116,7 @@ color:var(--head);font-weight:600;z-index:2}
 #files{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:8px}#files span{background:var(--side);border-radius:6px;padding:6px 10px;font-size:13px;display:flex;gap:8px}
 #hint{font-size:12px;color:var(--muted);padding:4px 2px 8px;min-height:26px}
 .sw{display:flex;gap:4px;margin-bottom:8px}.sw button{padding:6px 12px;border-radius:4px;font-size:14px;font-weight:500;color:var(--muted)}.sw button.on{background:var(--sel);color:var(--head)}
-.sw .join{margin-left:auto;background:#248046;color:#fff}.sw .join.out{background:#da373c}
+.sw{flex-wrap:wrap}.sw .ear{margin-left:auto;background:var(--sel);color:var(--head)}.sw .ear.on{background:var(--accent)}.sw .join{background:#248046;color:#fff}.sw .join.out{background:#da373c}
 #emo{position:absolute;right:16px;bottom:90px;background:var(--side);border:1px solid var(--rail);border-radius:8px;box-shadow:0 8px 16px rgba(0,0,0,.4);padding:8px;display:grid;grid-template-columns:repeat(8,36px);z-index:5;max-height:240px;overflow:auto}
 #emo button{height:36px;font-size:22px;border-radius:4px}#emo button:hover{background:var(--hover)}
 /* участники */
@@ -232,11 +233,25 @@ g.cats.forEach(function(c){if(c.name){var h=el("button","cat"+(S.shut[c.id]?" sh
 c.channels.forEach(function(ch){var on=S.cur&&S.cur.id===ch.id,fresh=(S.ver[ch.id]||0)>(S.seen[ch.id]||0)&&!on,kids=(g.voice[ch.id]||[]);if(S.shut[c.id]&&!on&&!fresh&&!kids.length)return;
 var b=el("button","row"+(on?" on":"")+(fresh?" new":""),svg(ch.type==="text"?"hash":ch.type)+'<span class="nm">'+esc(ch.name)+"</span>"+(ch.lock?"🔒":""));
 if(ch.type==="forum"||!ch.r)b.onclick=function(){toast(ch.type==="forum"?"Открой ветку форума под ним":"Этот канал тебе не прочитать")};else b.onclick=function(){open(Object.assign({g:g.id},ch))};l.append(b);
-kids.forEach(function(p){l.append(el("div","vm",ava(p,"s")+"<span>"+esc(p.name)+"</span>"+(p.mute?"🔇":"")+(p.deaf?"🎧":"")+(p.live?'<b class="live">В ЭФИРЕ</b>':"")))});
+kids.forEach(function(p){var v=el("div","vm",ava(p,"s")+"<span>"+esc(p.name)+"</span>"+(p.mute?"🔇":"")+(p.deaf?"🎧":"")+(p.live?'<b class="live">В ЭФИРЕ</b>':""));v.dataset.u=p.id;l.append(v)});
 ch.threads.forEach(function(t){var b=el("button","row thread"+(S.cur&&S.cur.id===t.id?" on":""),'<span class="nm">'+esc(t.name)+"</span>");b.onclick=function(){open(Object.assign({g:g.id},t))};l.append(b)})})});l.scrollTop=top}
 function voicebar(){var p=$("vpanel"),b=S.g&&S.g.bot;p.hidden=!b;if(!b)return;p.innerHTML='<div class="t">Бот в войсе<small>'+esc(b.name)+(b.busy?" · "+esc(b.busy):"")+"</small></div>";
-var x=el("button","ico",svg("off"));x.title="Выйти из войса";x.setAttribute("aria-label",x.title);x.onclick=function(){voice("leave")};p.append(x)}
-function voice(act,c,text){return api("voice",{g:S.g.id,c:c||"",do:act,text:text||""}).then(function(j){if(S.g){S.g.bot=j.bot;voicebar();sw()}return true}).catch(function(e){toast(e.message);return false})}
+if(E.on)p.querySelector("small").textContent+=" · 🎧 "+E.note;var x=el("button","ico",svg("off"));x.title="Выйти из войса";x.setAttribute("aria-label",x.title);x.onclick=function(){voice("leave")};p.append(x)}
+/* ── слышать войс: кадр = 8 байт ID + PCM16 моно 24 кГц; у каждого голоса своя очередь воспроизведения ── */
+var E={on:false,note:"",at:{},talk:{},run:0};
+function hear(buf){if(buf.byteLength<12)return;var v=new DataView(buf),id=v.getBigUint64(0,true).toString(),n=(buf.byteLength-8)>>1,b=E.ctx.createBuffer(1,n,24000),d=b.getChannelData(0);
+for(var i=0;i<n;i++)d[i]=v.getInt16(8+i*2,true)/32768;var now=E.ctx.currentTime,t=E.at[id]||0;if(t<now+.02)t=now+.15;else if(t>now+1.2)return;var s=E.ctx.createBufferSource();s.buffer=b;s.connect(E.ctx.destination);s.start(t);E.at[id]=t+b.duration;E.talk[id]=Date.now()}
+function listen(c){if(E.on)return deaf();E.ctx=E.ctx||new(window.AudioContext||window.webkitAudioContext)();E.ctx.resume();E.on=true;E.c=c.id;E.g=c.g;E.at={};E.tries=0;E.note="подключаюсь…";sw();voicebar();tune(false)}
+function deaf(msg){E.run++;E.on=false;E.talk={};if(E.ws){E.ws.close();E.ws=null}if(E.ab){E.ab.abort();E.ab=null}if(E.ctx)E.ctx.suspend();if(msg)toast(msg);if(S.cur)sw();voicebar();glow()}
+function heard(){if(E.note!=="слышно"){E.note="слышно";voicebar();sw()}}
+function drop(run){if(run!==E.run||!E.on)return;if(++E.tries>5)return deaf("Связь с войсом оборвалась");E.note="переподключаюсь…";voicebar();setTimeout(function(){if(run===E.run&&E.on)tune(E.post)},2000)}
+function tune(post){var run=++E.run;E.post=post;if(post)return pipe(run);var ok=false,ws=E.ws=new WebSocket(location.origin.replace(/^http/,"ws")+API+"listen?"+q({g:E.g,c:E.c}));ws.binaryType="arraybuffer";ws.onopen=function(){ws.send(CSRF)};
+ws.onmessage=function(m){if(run!==E.run)return;if(typeof m.data!=="string"){E.tries=0;heard();hear(m.data)}else if(m.data==="ok"){ok=true;heard()}else deaf(m.data)};ws.onclose=function(){if(run!==E.run||!E.on)return;if(!ok&&!E.was){E.post=true}E.was=E.was||ok;drop(run)}}
+function pipe(run){var f=new FormData();f.append("g",E.g);f.append("c",E.c);E.ab=new AbortController();fetch(API+"listen",{method:"POST",body:f,credentials:"same-origin",headers:{"X-CSRF":CSRF},signal:E.ab.signal}).then(function(r){if(!r.ok)return r.json().then(function(j){deaf(j.err)});var rd=r.body.getReader(),rest=new Uint8Array(0);
+return rd.read().then(function step(x){if(run!==E.run)return;if(x.done)return drop(run);heard();var a=new Uint8Array(rest.length+x.value.length);a.set(rest);a.set(x.value,rest.length);var p=0;while(a.length-p>=4){var h=new DataView(a.buffer,p,4).getUint32(0,true),n=h&0x7fffffff;if(a.length-p-4<n)break;var part=a.slice(p+4,p+4+n);p+=4+n;if(h>>>31)return deaf(new TextDecoder().decode(part));if(n){E.tries=0;hear(part.buffer)}}rest=a.slice(p);return rd.read().then(step)})}).catch(function(){drop(run)})}
+function glow(){var n=Date.now();document.querySelectorAll(".vm[data-u]").forEach(function(v){v.classList.toggle("talk",n-(E.talk[v.dataset.u]||0)<400)})}
+setInterval(function(){if(E.on)glow()},200);
+function voice(act,c,text){if(act==="leave"&&E.on)deaf();return api("voice",{g:S.g.id,c:c||"",do:act,text:text||""}).then(function(j){if(S.g){S.g.bot=j.bot;voicebar();sw()}return true}).catch(function(e){toast(e.message);return false})}
 /* ── чат ── */
 function open(c){if(S.cur)S.drafts[S.cur.id]=$("txt").value;S.gen++;S.cur=c;S.msgs=new Map();S.names={u:{},r:{},c:{}};S.more=false;S.load=false;S.reply=S.edit=null;S.files=[];S.say=c.type==="voice"&&c.s;S.v=0;
 $("app").classList.remove("nav");location.hash=(c.g?"g"+c.g+"/":"")+c.id;$("title").textContent=c.name;$("topic").textContent=c.type==="dm"?"Личка с ботом":c.topic||"";
@@ -279,7 +294,7 @@ $("box").classList.toggle("say",S.say);$("plus").hidden=S.say||!can;var r=$("rba
 $("hint").textContent=c.type==="dm"?(S.paused?"ИИ здесь молчит: отвечаешь ты. Включится через 30 минут после твоего последнего сообщения.":"Пишешь от лица бота. После твоего сообщения ИИ здесь замолчит на 30 минут."):S.say?"Бот зайдёт, скажет вслух и вернётся. Чтобы остался в войсе, нажми «Зайти».":"Пишешь от лица бота, сообщение увидят все в канале.";
 var f=$("files");f.textContent="";S.files.forEach(function(x,i){var s=el("span","",esc(x.name)),b=el("button","","✕");b.setAttribute("aria-label","Убрать файл");b.onclick=function(){S.files.splice(i,1);foot()};s.append(b);f.append(s)});grow()}
 function sw(){var c=S.cur,w=$("sw");w.hidden=!c||c.type!=="voice";if(w.hidden)return;w.textContent="";[["🔊 Сказать голосом",true,c.s],["💬 Чат войса",false,true]].forEach(function(o){var b=el("button",S.say===o[1]?"on":"",o[0]);b.disabled=!o[2];b.onclick=function(){S.say=o[1];foot()};w.append(b)});
-if(c.s&&S.g){var here=S.g.bot&&S.g.bot.id===c.id,j=el("button","join"+(here?" out":""),here?"Выйти":"Зайти");j.onclick=function(){j.disabled=true;voice(here?"leave":"join",c.id).then(function(){j.disabled=false})};w.append(j)}}
+if(c.s&&S.g){var here=S.g.bot&&S.g.bot.id===c.id,j=el("button","join"+(here?" out":""),here?"Выйти":"Зайти");j.onclick=function(){j.disabled=true;voice(here?"leave":"join",c.id).then(function(){j.disabled=false})};var h=el("button","ear"+(E.on&&E.c===c.id?" on":""),E.on&&E.c===c.id?"🎧 Не слушать":"🎧 Слушать");h.onclick=function(){if(E.on&&E.c!==c.id)deaf();else if(!E.on&&!confirm("Бот зайдёт в войс и предупредит всех, что их слушают через пульт. Начать?"))return;listen(c)};w.append(h,j)}}
 function addFiles(l){Array.from(l).forEach(function(f){if(S.files.length>=5)toast("Не больше 5 файлов");else if(f.size>8*1048576)toast("«"+f.name+"» больше 8 МБ");else S.files.push(f)});foot()}
 function send(){var t=$("txt"),v=t.value.trim(),c=S.cur,gen=S.gen;if(!c||S.sending||t.disabled)return;if(S.say){if(!v)return;S.sending=true;t.value="";grow();$("hint").textContent="Говорю…";voice("say",c.id,v).then(function(ok){S.sending=false;if(gen!==S.gen)return;if(!ok)t.value=v;foot();t.focus()});return}
 if(!v&&!S.files.length)return;S.sending=true;var p;if(S.edit)p=api("edit",{c:c.id,id:S.edit.id,text:v});else{var f=new FormData();f.append("c",c.id);f.append("text",v);if(S.reply)f.append("reply",S.reply.id);S.files.forEach(function(x){f.append("file",x,x.name)});p=api("send",f)}

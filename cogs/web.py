@@ -426,6 +426,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         self.ticket_ts = {}
         self.dm_human = {}  # uid → когда владелец бота писал ему с сайта (ИИ в этой личке молчит)
         self.con_ver, self.con_typing = {}, {}  # пульт: канал → версия; канал → кто печатает
+        self.ears, self.ear_notes = {}, {}  # кто слушает войс с пульта; предупреждения людям в войсе
         self.updating = None  # задача «обновиться и перезапуститься» (кнопка на главной)
         self.scan = {"on": False, "done": 0, "total": 0, "found": 0}  # поиск старых переписок
         if getattr(bot, "db", None) is not None:
@@ -492,6 +493,8 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         r.add_get("/admin/update", self.h_update)
         r.add_post("/admin/update", self.h_update)
         r.add_get("/admin/console", self.h_console)
+        r.add_get("/admin/console/listen", self.h_listen_ws)
+        r.add_post("/admin/console/listen", self.h_listen_post)
         r.add_get("/admin/console/{what}", self.h_console_api)
         r.add_post("/admin/console/{what}", self.h_console_api)
         r.add_post("/admin/billing/{act}", self.h_billing_post)

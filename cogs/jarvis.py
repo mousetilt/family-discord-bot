@@ -203,8 +203,13 @@ def udp_reader(sock, cb, stop):
 
 
 class Listener:
+    radio = False  # Radio — только отдаёт звук на пульт сайта: не распознаёт, не копит, команд не выполняет
+
     def __init__(self, cog, guild, channel_id, owner, temp=False):
         self.cog, self.bot = cog, cog.bot
+        self.tap = None  # cb(user_id, pcm 48 кГц стерео) — пульт сайта слушает войс (core/webears)
+        if not self.radio and hasattr(cog, "radio_off"):
+            cog.radio_off(guild.id)  # сокет один: два читателя делили бы пакеты пополам
         self.temp = temp     # временный слушатель «спросил — жду ответ»: команд не выполняет, ловит одну фразу
         self.capture = None  # (user_id, Future) — ждём ответ этого человека (ask_voice)
         self.guild, self.channel_id, self.owner = guild, channel_id, owner
@@ -446,6 +451,10 @@ class Listener:
         if not pcm:
             return
         self.stats["decoded"] += 1
+        if self.tap:
+            self.tap(uid, pcm)
+        if self.radio:
+            return
         # Конец фразы считаем по ГРОМКОСТИ, а не по приходу пакетов: у кого микрофон включён постоянно, пакеты идут
         # и в тишине — раньше такая фраза не заканчивалась и резалась кусками по 15 секунд.
         a = array.array("h")
@@ -691,10 +700,20 @@ class Listener:
             log.warning("Голосовой Швейцар: фраза — %s", e)
 
 
+class Radio(Listener):
+    """Слушатель только для пульта сайта (core/webears): слышит всех людей в войсе, ничего не распознаёт и не хранит."""
+    radio = True
+
+    def allowed(self, uid):
+        ch = self.guild.get_channel(self.channel_id)
+        return any(m.id == uid and not m.bot for m in getattr(ch, "members", []))
+
+
 class Jarvis(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.listeners = {}
+        self.radios = {}    # guild_id → Radio: войс слушают на сайте, а голосовой Швейцар выключен
         self._whisper_by_key = {}  # ключ Groq -> метки последних распознаваний (минутный лимит)
         self.whisper_dead = set()  # модели, которых у Groq больше нет (до перезапуска)
         self.whisper_fail_since, self.whisper_fail_reason = None, ""  # для сторожа (cogs/maintenance.py)
@@ -709,8 +728,43 @@ class Jarvis(commands.Cog):
         self.users_roles = USERS
 
     def cog_unload(self):
-        for li in self.listeners.values():
+        for li in [*self.listeners.values(), *self.radios.values()]:
             li.stop()
+
+    # ---------- звук для пульта сайта ----------
+    def can_hear(self):
+        return READY
+
+    def tap(self, guild, channel_id, cb):
+        """Отдавать звук войса в cb. Вызывают раз в секунду: слушатель мог смениться."""
+        li = self.listeners.get(guild.id)
+        if li and li.running and li.channel_id == channel_id:
+            self.radio_off(guild.id)
+            li.tap = cb
+            return
+        if guild.id in self.asking:
+            return  # бот ждёт ответ на свой вопрос — сокет занят, через секунду попробуем снова
+        r = self.radios.get(guild.id)
+        if r is None or r.channel_id != channel_id or not r.running:
+            self.radio_off(guild.id)
+            try:
+                if not disnake.opus.is_loaded():
+                    disnake.opus._load_default()
+            except Exception:  # noqa: BLE001
+                pass
+            r = self.radios[guild.id] = Radio(self, guild, channel_id, 0, temp=True)
+        r.tap = cb
+
+    def untap(self, guild):
+        self.radio_off(guild.id)
+        li = self.listeners.get(guild.id)
+        if li:
+            li.tap = None
+
+    def radio_off(self, gid):
+        r = self.radios.pop(gid, None)
+        if r:
+            r.stop()
 
     # ---------- «сходи-спроси-принеси ответ» ----------
     def ask_busy(self, guild, channel):
