@@ -144,6 +144,8 @@ class Access(unittest.TestCase):
         bot, g, me = family()
         db = bot.db
         from cogs import choices, forumwatch, garage, jobs, journal
+        from core import quest
+        quest.ensure(db)
         for mod in (choices, forumwatch, garage, jobs, journal):
             db.c.executescript(next(getattr(mod, n) for n in ("SCHEMA",) if hasattr(mod, n)))
         for sql in (
@@ -157,6 +159,7 @@ class Access(unittest.TestCase):
             "INSERT INTO applications(guild_id, user_id, nick, status, created_at) VALUES(5,77,'Ник','accepted','2026-12-01')",
             "INSERT INTO exam_attempts(guild_id, user_id, score, total, passed) VALUES(5,2,9,10,1)",
             "INSERT INTO mentorships(guild_id, newbie_id, mentor_id) VALUES(5,3,2)",
+            "INSERT INTO quest_answers(guild_id, user_id, task, value, ts) VALUES(5,2,'bank','777',1765000000)",
             "INSERT INTO market(guild_id, user_id, kind, title) VALUES(5,2,'sell','Дом')",
             "INSERT INTO relations(guild_id, family, status) VALUES(5,'Легасовы','союз')",
             "INSERT INTO treaties(guild_id, family, title) VALUES(5,'Легасовы','Мир')",

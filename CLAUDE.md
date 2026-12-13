@@ -525,6 +525,16 @@ flags — состояние при входе; снимки `snap`+`here` ра�
   включаем. Не убирать. Тесты — `tests/test_webears.py`.
 - **Обновление с сайта**: карточка «Обновить бота» на главной и в `/admin` (`Web.update_card`, `/admin/update`, только `owner_ids`) →
   `Maintenance.fetch_update` + `restart_updated` — те же, что у `/бот обновить`. Тесты — `tests/test_web_update.py`.
+- **Анкета новичка** (`core/quest.py` + `cogs/quests.py`, `hr:quest`, по умолч. ВЫКЛ, у главного сервера включается сама один раз —
+  `quest:init`): задания `quest:form` (number · text · long · task — засчитывают STAFF кнопкой `questj:`), ответы
+  `quest_answers`, состояние `quest_state`. Канал `quest` «📝・анкета-новичка» (карточки видит семья, `open:false` — только
+  руководство). **Любое** повышение из новичков проверяет `quest.rank_block`/`quest.ready` (новый путь смены ранга — добавь
+  проверку). Зачесть без анкеты — `/анкета зачесть` (LEAD). Только игровые данные: `real_data` (ответы), `asks_real` (вопросы).
+  Ушёл из семьи — данные стираются (`drop`). Запуск — `launch` (кадрам и новичкам один раз). Тесты — `tests/test_quest.py`.
+- **Вкладка «Набор»** (`core/webrecruit.py`, `tab=recruit`, POST `/g/<id>/recruit/<что>`): этапы, вопросы заявки (`apply:form`,
+  `applications.form_fields`), число вопросов о себе (`about_questions`, 0 — сразу отправка), экзамен (правка `exam_questions`;
+  `exam:own` — стандартные не возвращать), анкета новичка, тексты `rt:apply|accept|quest`. ИИ кладёт в черновик `recruit:draft`,
+  добавляет человек галочками.
 - **Фоновые задачи** — только `bot.spawn(coro)` (ссылка хранится, падение → журнал ошибок), не голый `create_task`.
   Разбор HTML/PDF — `asyncio.to_thread`.
 

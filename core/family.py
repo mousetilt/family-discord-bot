@@ -57,6 +57,7 @@ MODULES = {
     }),
     "hr": ("🗂 Кадры", {
         "exam": "Экзамен при вступлении (выкл — анкета сразу к рекрутёрам)",
+        "quest": "Анкета новичка: без неё не повысить в Члены семьи (вопросы — сайт → «Набор»)",
         "auto": "Авто-перевод новичка в Члены семьи после срока (выкл — спросит)",
         "remind": "Напоминания наставнику по ходу испытательного срока",
         "ai_mentor": "ИИ-наставник: наставник не ответил новичку в ветке за 10 минут — бот отвечает по базе знаний",
@@ -127,6 +128,7 @@ NUMBERS = {
     "exam_questions": ("Вопросов в экзамене", config.EXAM_QUESTIONS, 3, 30),
     "exam_pass": ("Нужно верных ответов", config.EXAM_PASS, 1, 30),
     "exam_time": ("Время на экзамен, минут", config.EXAM_TIME_MIN, 3, 60),
+    "about_questions": ("Вопросов о себе в заявке (0 — не спрашивать)", 2, 0, 5),
     "exam_retry": ("Пересдача через, минут", config.EXAM_RETRY_MIN, 0, 10080),
     "journal_days": ("Журнал действий хранится, дней", 30, 1, 180),
     "app_ping_hours": ("Пинг кадрам, если заявку не взяли за, часов (0 — выкл)", 2, 0, 72),
@@ -148,7 +150,8 @@ NUMBER_GROUPS = {"discipline": ("⚖️ Дисциплина и новички",
                                                        "app_ping_hours", "choice_remind_hours"]),
                  "persona": ("🎩 Швейцар: войс и разговор", ["visit_from", "visit_to", "alone_min", "greet_hours",
                                                           "follow_sec"]),
-                 "exam": ("🧠 Экзамен", ["exam_questions", "exam_pass", "exam_time", "exam_retry"]),
+                 "exam": ("🧠 Экзамен", ["exam_questions", "exam_pass", "exam_time", "exam_retry",
+                                           "about_questions"]),
                  "ai": ("🤖 ИИ: Claude и картинки", ["claude_daily", "image_daily", "image_person"])}
 # Тексты семьи (/настройки → «📜 Тексты»): ключ text:<имя>. Пусто — текст по умолчанию из config (под семью).
 TEXTS = {
@@ -209,7 +212,7 @@ def situational(db, gid):
     return out if len(out) >= 2 else list(config.SITUATIONAL)
 
 
-DEFAULT_OFF = {"hr:auto", "hr:nick", "auto:relay", "moderation:automod", "forum", "lawyer:quiz"}  # "модуль" или "модуль:действие", которые по умолчанию выключены
+DEFAULT_OFF = {"hr:quest", "hr:auto", "hr:nick", "auto:relay", "moderation:automod", "forum", "lawyer:quiz"}  # "модуль" или "модуль:действие", которые по умолчанию выключены
 
 # старые ключи feat:* (до дерева) → новое место; старые значения читаются, если новое не задано
 LEGACY = {

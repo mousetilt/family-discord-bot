@@ -181,6 +181,7 @@ STRUCTURE = [
         ("text", "lawyer", "⚖️・юрист", {"topic": "Пиши вопрос — ИИ-юрист ответит по законам сервера и правилам проекта"}),
         ("text", "forumwatch", "⚖・суды-и-жалобы", {"send": LEAD, "topic": "Жалобы, иски и обращения против семьи на форуме — бот следит сам (/форум)"}),
         ("text", "newbie_q", "❔・вопросы-новичков", {}),
+        ("text", "quest", "📝・анкета-новичка", {"send": [], "topic": "Задание новичка: заполни игровые данные, чтобы стать Членом семьи"}),
         ("voice", "training", "🎓 Обучение", {}),
     ]},
     {"name": "🎙 ОБЩЕНИЕ", "view": FAMILY_PLUS, "send": "all", "channels": [
@@ -367,5 +368,5 @@ EXTENSIONS = [
     "cogs.maintenance", "cogs.families", "cogs.control", "cogs.hub",
     "cogs.treasury", "cogs.recruit", "cogs.nickcheck",
     "cogs.automation", "cogs.garage", "cogs.errorwatch", "cogs.journal", "cogs.export",
-    "cogs.forumwatch", "cogs.quiz", "cogs.choices", "cogs.devrequests", "cogs.jobs", "cogs.asks", "cogs.web", "cogs.billing", "cogs.pictures",
+    "cogs.forumwatch", "cogs.quiz", "cogs.choices", "cogs.devrequests", "cogs.jobs", "cogs.asks", "cogs.web", "cogs.billing", "cogs.pictures", "cogs.quests",
 ]

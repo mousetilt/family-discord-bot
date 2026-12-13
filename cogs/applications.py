@@ -29,9 +29,14 @@ TOPIC_BY_CAT = {"ooc": "проект", "laws": "законы", "family": "сем
 
 
 # ─────────────────────────────── вопросы ───────────────────────────────
+def exam_lock(db, gid):
+    """Вопросы правит семья: удалили все — стандартные сами не возвращаем."""
+    db.gset(gid, "exam:own", 1)
+
+
 def seed_questions(db, gid):
     """Базовые вопросы из data/exam_questions.json — каждой семье свой набор (его можно править)."""
-    if db.one("SELECT COUNT(*) n FROM exam_questions WHERE guild_id=?", gid)["n"]:
+    if db.gget(gid, "exam:own") or db.one("SELECT COUNT(*) n FROM exam_questions WHERE guild_id=?", gid)["n"]:
         return
     try:
         data = json.loads((config.DATA / "exam_questions.json").read_text(encoding="utf-8"))
@@ -97,9 +102,9 @@ def app_embed(bot, a, user, guild):
     e.add_field(name="Discord", value=f"<@{a['user_id']}>", inline=True)
     e.add_field(name="Ник", value=a["nick"] or "—", inline=True)
     e.add_field(name="Static ID", value=a["static_id"] or "—", inline=True)
-    e.add_field(name="Возраст / стаж", value=(a["age_exp"] or "—")[:1024], inline=False)
-    e.add_field(name="Почему мы", value=(a["reason"] or "—")[:700], inline=False)
-    e.add_field(name="Онлайн", value=(a["online"] or "—")[:1024], inline=True)
+    short = {"age_exp": "Возраст / стаж", "reason": "Почему мы", "online": "Онлайн"}
+    for k, label, _h in form_fields(bot.db, a["guild_id"]):
+        e.add_field(name=short[k] if label == FORM_FIELDS[k][0] else label[:256], value=(a[k] or "—")[:700], inline=k == "online")
     if user is not None and getattr(user, "created_at", None):
         days = (now() - user.created_at).days
         e.add_field(name="Аккаунт Discord", value=f"{days} дн.{' ⚠️ свежий' if days < 30 else ''}", inline=True)
@@ -160,6 +165,29 @@ class ApplyPanel(discord.ui.View):
     async def status(self, inter: discord.Interaction, _):
         await inter.response.send_message(inter.client.get_cog("Applications").status_text(inter.guild, inter.user),
                                           ephemeral=True)
+
+
+FORM_KEY = "apply:form"   # вопросы анкеты семьи: {поле: [вопрос, подсказка]}, пустой вопрос — не спрашивать
+FORM_FIELDS = {"age_exp": ("Возраст (реальный) и сколько играешь", "19 лет, играю 4 месяца", 100),
+               "reason": ("Почему именно мы? Где состоял раньше?", "", 800),
+               "online": ("Онлайн в день и в какое время", "3-4 часа, вечером", 100)}
+ACCEPT_DM = (f"🎉 Поздравляем! Ты принят в семью **{config.FAMILY}**!\n"
+             "Сейчас у тебя ранг 🆕 Новичок — испытательный срок. Скоро за тобой закрепят наставника.")
+
+
+def form_fields(db, gid, all_=False):
+    """[(поле, вопрос, подсказка)] анкеты семьи; all_ — вместе с выключенными (для сайта)."""
+    try:
+        own = json.loads(db.gget(gid, FORM_KEY) or "{}") if gid else {}
+    except ValueError:
+        own = {}
+    out = []
+    for k, (label, hint, _n) in FORM_FIELDS.items():
+        v = own.get(k) if isinstance(own, dict) else None
+        q, h = (str(v[0]), str(v[1])) if isinstance(v, list) and len(v) == 2 else (label, hint)
+        if q or all_:
+            out.append((k, q, h))
+    return out
 
 
 FORM_ID = "appform:v1"   # окно анкеты (шаг 1)
@@ -227,19 +255,18 @@ def step3_pending(a, exam_on):
 # Окна заявки разбирает слушатель Applications.on_interaction по постоянному custom_id — а не объект окна в памяти
 # бота: так анкета не теряется, если человек писал её дольше 20 минут или бот за это время перезапустился
 # (/бот обновить). Раньше в обоих случаях Discord показывал «что-то пошло не так», и заявка к нам не приходила.
-class ApplicationModal(discord.ui.Modal, title="Шаг 1 из 3 · Анкета"):
+class ApplicationModal(discord.ui.Modal, title="Заявка в семью · Анкета"):
     nick = discord.ui.TextInput(label="Ник в игре (Имя_Фамилия)", placeholder="Ivan_Ivanov", max_length=32,
                                 custom_id="nick")
     static = discord.ui.TextInput(label="Static ID", placeholder="123456", max_length=10, custom_id="static")
-    age_exp = discord.ui.TextInput(label="Возраст (реальный) и сколько играешь", placeholder="19 лет, играю 4 месяца",
-                                   max_length=100, custom_id="age_exp")
-    reason = discord.ui.TextInput(label="Почему именно мы? Где состоял раньше?", style=discord.TextStyle.paragraph,
-                                  max_length=800, custom_id="reason")
-    online = discord.ui.TextInput(label="Онлайн в день и в какое время", placeholder="3-4 часа, вечером",
-                                  max_length=100, custom_id="online")
 
-    def __init__(self):
+    def __init__(self, fields=None):
         super().__init__(timeout=6 * 3600, custom_id=FORM_ID)  # таймаут — только чистка памяти
+        for k, label, hint in fields if fields is not None else form_fields(None, 0):
+            n = FORM_FIELDS[k][2]
+            self.add_item(discord.ui.TextInput(
+                label=label[:45], placeholder=hint[:100] or None, max_length=n, custom_id=k,
+                style=discord.TextStyle.paragraph if n > 200 else discord.TextStyle.short))
 
     async def on_submit(self, inter: discord.Interaction):
         pass  # ответ даёт Applications.on_interaction
@@ -281,7 +308,7 @@ class Step3Button(discord.ui.DynamicItem[discord.ui.Button], template=r"appstep3
     """«Ответить на вопросы» — постоянная кнопка: работает и через час, и после перезапуска бота."""
 
     def __init__(self, app_id):
-        super().__init__(discord.ui.Button(label="Ответить на вопросы", emoji="✍️",
+        super().__init__(discord.ui.Button(label="Завершить заявку", emoji="✍️",
                                            style=discord.ButtonStyle.primary, custom_id=f"appstep3:{app_id}"))
         self.app_id = app_id
 
@@ -297,7 +324,11 @@ class Step3Button(discord.ui.DynamicItem[discord.ui.Button], template=r"appstep3
             return await inter.response.send_message("Эта заявка уже отправлена или закрыта — посмотреть: "
                                                      "«Где моя заявка?».", ephemeral=True)
         g = inter.guild or inter.client.get_guild(a["guild_id"])  # кнопка могла прийти в ЛС (тест пропустили)
-        await inter.response.send_modal(SituationalModal(self.app_id, inter.client.situational(g or a["guild_id"])))
+        n = inter.client.num(g or a["guild_id"], "about_questions")
+        cog = inter.client.get_cog("Applications")
+        if not n and cog:  # вопросов о себе у семьи нет — заявка уходит сразу
+            return await cog.submit(inter, self.app_id, [], g)
+        await inter.response.send_modal(SituationalModal(self.app_id, inter.client.situational(g or a["guild_id"]), n or 2))
 
 
 def step3_view(app_id):
@@ -311,10 +342,10 @@ def situational_pool(pool):
 
 
 class SituationalModal(discord.ui.Modal):
-    def __init__(self, app_id, pool=None):
-        super().__init__(title="Шаг 3 из 3 · Вопросы о тебе", timeout=6 * 3600, custom_id=f"{SIT_ID}{app_id}")
+    def __init__(self, app_id, pool=None, count=2):
+        super().__init__(title="Последний шаг · Вопросы о тебе", timeout=6 * 3600, custom_id=f"{SIT_ID}{app_id}")
         pool = situational_pool(pool)  # вопросы семьи — /настройки → «Тексты»
-        for k in random.sample(range(len(pool)), min(2, len(pool))):
+        for k in random.sample(range(len(pool)), min(count, len(pool))):
             label, ph = pool[k]
             # номер вопроса в custom_id: по нему слушатель восстановит текст вопроса
             self.add_item(discord.ui.TextInput(label=label[:45], placeholder=ph[:100], custom_id=f"q{k}",
@@ -499,18 +530,31 @@ class Applications(commands.Cog):
         return {"n": n(guild, "exam_questions"), "pass": n(guild, "exam_pass"), "time": n(guild, "exam_time"),
                 "retry": n(guild, "exam_retry")}  # (guild_id, user_id) -> ExamSession: заявки в разные семьи не мешают друг другу
 
+    def last_step(self, guild):
+        """Что осталось человеку после анкеты и теста — по числу вопросов о себе у семьи."""
+        n = int(self.bot.num(guild, "about_questions"))
+        return (f"**Последний шаг.** Ответь на вопросы о себе ({n}) — честно и развёрнуто, ответы прочитает отдел кадров." if n else
+                "**Последний шаг.** Нажми кнопку — и заявка уйдёт к нам.")
+
+    def steps_text(self, guild):
+        """Шаги заявки этой семьи — для панели (выключенных этапов в ней нет)."""
+        c, n = self.conf(guild), int(self.bot.num(guild, "about_questions"))
+        steps = ["Анкета: ник, Static ID и несколько вопросов"]
+        if self.bot.feature(guild, "hr:exam"):
+            steps.append(f"Тест по правилам семьи и проекта: {c['n']} вопросов, нужно {min(c['pass'], c['n'])} верных, {c['time']} минут")
+        if n:
+            steps.append(f"Вопросы о тебе: {n}")
+        steps.append("Собеседование с рекрутёром")
+        return "\n".join(f"**Шаг {i}.** {s}" for i, s in enumerate(steps, 1))
+
     async def post_panels(self, guild, repost):
         bot = self.bot
 
         async def make():
-            c = self.conf(guild)
-            e = bot.embed("📨 Заявка в семью",
-                          f"Хочешь стать частью семьи **{config.FAMILY}**?\n\n"
-                          f"**Шаг 1.** Анкета: ник, Static ID, возраст, опыт\n"
-                          f"**Шаг 2.** Тест по правилам семьи и проекта: {c['n']} вопросов, "
-                          f"нужно {min(c['pass'], c['n'])} верных, {c['time']} минут\n"
-                          f"**Шаг 3.** Два вопроса о тебе\n\n"
-                          "Потренироваться можно командой `/экзамен тренировка`.\n"
+            own = (bot.db.gget(guild, "rt:apply") or "").strip()  # свой текст — сайт → «Набор»
+            train = "Потренироваться можно командой `/экзамен тренировка`.\n" if bot.feature(guild, "hr:exam") else ""
+            e = bot.embed("📨 Заявка в семью", own or
+                          f"Хочешь стать частью семьи **{config.FAMILY}**?\n\n{self.steps_text(guild)}\n\n{train}"
                           "Ответ придёт в ЛС, так что **не закрывай личку от участников сервера**.",
                           config.COLOR, guild)
             out = {"embed": e, "view": ApplyPanel()}
@@ -543,7 +587,7 @@ class Applications(commands.Cog):
             return await inter.response.send_message(
                 embed=bot.embed(f"📄 Заявка №{half['id']} почти готова",
                                 "Анкета сохранена" + (" и тест сдан" if half["exam_total"] else "") +
-                                ". Остался последний шаг — ответь на 2 вопроса о себе, и заявка уйдёт к нам.",
+                                f". {self.last_step(gid)}",
                                 config.GREEN, inter.guild), view=step3_view(half["id"]), ephemeral=True)
         pending = db.one(f"SELECT id FROM applications WHERE guild_id=? AND user_id=? AND status IN {OPEN}", gid, u.id)
         if pending:
@@ -562,7 +606,7 @@ class Applications(commands.Cog):
         if last_deny and now() - parse_dt(last_deny["decided_at"] or last_deny["created_at"]) < dt.timedelta(hours=24):
             return await inter.response.send_message("⏳ После отказа повторно подать заявку можно через 24 часа.",
                                                      ephemeral=True)
-        await inter.response.send_modal(ApplicationModal())
+        await inter.response.send_modal(ApplicationModal(form_fields(db, gid)))
 
     @commands.Cog.listener()
     async def on_interaction(self, inter: discord.Interaction):
@@ -625,15 +669,15 @@ class Applications(commands.Cog):
             db.gdel(gid, f"exam:skip:{u.id}")
             db.q("UPDATE applications SET exam_skipped=1, exam_skip_by=? WHERE id=?", int(pre), app_id)
             return await inter.response.send_message(
-                embed=bot.embed("✅ Анкета сохранена", "Тест тебе разрешили пропустить. Последний шаг — ответь на 2 "
-                                "вопроса о себе.", config.GREEN), view=step3_view(app_id), ephemeral=True)
+                embed=bot.embed("✅ Анкета сохранена", f"Тест тебе разрешили пропустить. {self.last_step(gid)}", config.GREEN),
+                view=step3_view(app_id), ephemeral=True)
         if not questions:
             return await inter.response.send_message(
-                embed=bot.embed("✅ Анкета сохранена", "Последний шаг — ответь на 2 вопроса о себе.", config.GREEN),
+                embed=bot.embed("✅ Анкета сохранена", self.last_step(gid), config.GREEN),
                 view=step3_view(app_id), ephemeral=True)
         s = ExamSession(u.id, app_id, questions, attempt, conf=conf)
         self.sessions[(inter.guild.id if inter.guild else 0, u.id)] = s
-        e = bot.embed("✅ Анкета сохранена · Шаг 2 из 3 — тест",
+        e = bot.embed("✅ Анкета сохранена · дальше тест",
                       f"Сейчас будет **{len(questions)} вопросов** по правилам семьи и проекта «Россия Онлайн».\n"
                       f"Нужно ответить правильно минимум на **{s.need()}**. На всё — **{s.time_min} минут**.\n\n"
                       "Не закрывай это окно. Готов?", config.COLOR, inter.guild)
@@ -734,14 +778,13 @@ class Applications(commands.Cog):
                           config.RED, inter.guild)
             return await inter.response.edit_message(embed=e, view=None)
         e = bot.embed("✅ Тест сдан!",
-                      f"Результат: **{score}/{total}**.\n\n**Шаг 3 из 3.** Ответь на 2 вопроса о себе — честно и "
-                      "развёрнуто, ответы прочитает отдел кадров.", config.GREEN, inter.guild)
+                      f"Результат: **{score}/{total}**.\n\n{self.last_step(inter.guild.id)}", config.GREEN, inter.guild)
         await inter.response.edit_message(embed=e, view=step3_view(s.app_id))
 
     # ---------- пропуск теста (рекрутёр/руководство): заявка идёт дальше, к вопросам о себе ----------
     async def show_skipped(self, inter, s):
-        e = self.bot.embed("⏭ Тест пропущен", "Руководство разрешило тебе пропустить тест. Последний шаг — ответь на 2 "
-                           "вопроса о себе.", config.GREEN, inter.guild)
+        e = self.bot.embed("⏭ Тест пропущен", "Руководство разрешило тебе пропустить тест. "
+                           + self.last_step(inter.guild), config.GREEN, inter.guild)
         await inter.response.edit_message(embed=e, view=step3_view(s.app_id) if s.app_id else None)
 
     async def skip_exam(self, guild, user_id, by):
@@ -774,8 +817,8 @@ class Applications(commands.Cog):
         if member is not None and (s is None or s.training):
             try:  # тест уже закрыт — кнопку шага 3 присылаем в ЛС
                 await member.send(embed=bot.embed("⏭ Тест можно пропустить",
-                                                  "Руководство семьи разрешило тебе пропустить тест. Остался "
-                                                  "последний шаг — 2 вопроса о себе.", config.GREEN, guild),
+                                                  "Руководство семьи разрешило тебе пропустить тест. "
+                                                  + self.last_step(guild), config.GREEN, guild),
                                   view=step3_view(app_id))
             except (discord.HTTPException, AttributeError):
                 pass
@@ -949,8 +992,7 @@ class Applications(commands.Cog):
                     await member.edit(nick=nick[:32])
                 except discord.HTTPException:
                     pass
-        await safe_dm(member, f"🎉 Поздравляем! Ты принят в семью **{config.FAMILY}**!\n"
-                              "Сейчас у тебя ранг 🆕 Новичок — испытательный срок. Скоро за тобой закрепят наставника.")
+        await safe_dm(member, (bot.db.gget(g, "rt:accept") or "").strip() or ACCEPT_DM)
         chat = bot.ch(g, "chat")
         if chat:
             try:

@@ -70,6 +70,8 @@ TABLES = {
                    "application": "номер заявки", "date": "когда"}, config.HR + ["treasurer"], None),
     "exams": ("попытки экзамена", {"person": "кто", "score": "верных", "total": "вопросов", "passed": "1 — сдал",
               "training": "1 — тренировка", "date": "когда"}, "own", None),
+    "newbie_form": ("анкета новичка: игровые данные людей (счёт, телефон, статики…)", {"person": "кто", "question": "вопрос",
+                    "answer": "ответ", "confirmed": "1 — засчитано", "date": "когда"}, "all", "hr"),
     "mentoring": ("испытательный срок и наставники", {"newbie": "новичок", "mentor": "наставник или NULL",
                   "started": "начало", "due": "срок до", "status": "active — идёт", "closed": "закрыт"}, "staff", None),
     "warns": ("выговоры", {"person": "кому", "given_by": "кто выдал", "reason": "за что", "date": "когда",
@@ -299,6 +301,13 @@ class Space:
                  "training": r["training"], "date": msk(r["created_at"])}
                 for r in self.rows("SELECT * FROM exam_attempts WHERE guild_id=? ORDER BY id DESC", self.g.id)
                 if self.mine(r["user_id"])]
+
+    def l_newbie_form(self):
+        from . import quest
+        items = {t["id"]: t for t in quest.tasks(self.db, self.g.id)}
+        return [{"person": self.name(r["user_id"]), "question": items[r["task"]]["q"], "answer": r["value"], "confirmed": r["ok"],
+                 "date": msk(r["ts"])} for r in self.rows("SELECT * FROM quest_answers WHERE guild_id=?", self.g.id)
+                if r["task"] in items and (items[r["task"]]["open"] or self.mine(r["user_id"]))]
 
     def l_mentoring(self):
         return [{"newbie": self.name(r["newbie_id"]), "mentor": self.name(r["mentor_id"]), "started": msk(r["started_at"]),

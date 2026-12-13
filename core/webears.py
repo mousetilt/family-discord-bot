@@ -125,7 +125,7 @@ class EarPages:
             log.info("Пульт: владелец бота %s слушает войс %s", uid, ch.id)
             check, lost = 0.0, 0
             while ear.on and not self.bot.is_closed():
-                if time.monotonic() - check > 1:
+                if time.monotonic() - check >= 0.9:
                     check = time.monotonic()
                     vc = music.vc(g)
                     if not vc or not vc.channel or vc.channel.id != ch.id:

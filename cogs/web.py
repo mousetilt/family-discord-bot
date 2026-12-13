@@ -45,6 +45,7 @@ from core.webbilling import BillingPages
 from core.webpersona import PersonaPages
 from core.webhelp import HelpPages
 from core.webmanage import ManagePages
+from core.webrecruit import RecruitPages
 from core.webconsole import ConsolePages
 from core.webdm import ensure as dm_ensure
 from core.family import (FIELDS, MODULES, NUMBER_GROUPS, NUMBERS, TEXTS, action_on, module_on, set_action,
@@ -72,7 +73,7 @@ MOD_NUMBERS = {  # числа, которые показываем прямо в
 TABS = (("overview", "🏠", "Обзор"), ("setup", "🚀", "Мастер"), ("check", "🩺", "Проверка"), ("modules", "🧩", "Модули"),
         ("numbers", "🔢", "Числа"), ("texts", "📜", "Тексты"), ("roles", "🎭", "Роли"), ("channels", "💬", "Каналы"),
         ("roster", "👥", "Состав"), ("stats", "📊", "Статистика"), ("voice", "🎙", "Войс"), ("journal", "🗒", "Журнал"),
-        ("post", "📢", "Сообщения"), ("more", "🧰", "Ещё"), ("profile", "🪪", "Профиль семьи"), ("persona", "🗣", "Характер"), ("ai", "🤖", "ИИ"), ("plan", "💎", "Тариф"), ("assistant", "💬", "Помощник"), ("exam", "🧠", "Экзамен"))
+        ("post", "📢", "Сообщения"), ("more", "🧰", "Ещё"), ("profile", "🪪", "Профиль семьи"), ("persona", "🗣", "Характер"), ("ai", "🤖", "ИИ"), ("plan", "💎", "Тариф"), ("assistant", "💬", "Помощник"), ("recruit", "🎯", "Набор"), ("exam", "🧠", "Экзамен"))
 MANAGE = 0x8 | 0x20  # administrator | manage_guild — где человек может добавить бота
 INVITE_PERMS = 8     # бот собирает сервер (роли, каналы, права) — просим администратора, человек может снять галочки
 MAGIC_MIN = 10  # ссылка входа из /семья сайт живёт столько минут и срабатывает один раз
@@ -414,7 +415,7 @@ class SecretView(discord.ui.View):
 
 
 class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, SetupPages, PeoplePages, BillingPages,
-          PersonaPages, HelpPages, ManagePages, ConsolePages):
+          PersonaPages, HelpPages, ManagePages, RecruitPages, ConsolePages):
     def __init__(self, bot):
         self.bot = bot
         self.runner = None
@@ -427,6 +428,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         self.dm_human = {}  # uid → когда владелец бота писал ему с сайта (ИИ в этой личке молчит)
         self.con_ver, self.con_typing = {}, {}  # пульт: канал → версия; канал → кто печатает
         self.ears, self.ear_notes = {}, {}  # кто слушает войс с пульта; предупреждения людям в войсе
+        self.rec_ts = {}  # сервер → когда ИИ придумывал вопросы (вкладка «Набор»)
         self.updating = None  # задача «обновиться и перезапуститься» (кнопка на главной)
         self.scan = {"on": False, "done": 0, "total": 0, "found": 0}  # поиск старых переписок
         if getattr(bot, "db", None) is not None:
@@ -490,6 +492,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         r.add_get("/health", self.h_health)
         r.add_get("/admin", self.h_admin)
         r.add_get("/admin/billing", self.h_billing)
+        r.add_post("/g/{gid}/recruit/{what}", self.h_recruit)
         r.add_get("/admin/update", self.h_update)
         r.add_post("/admin/update", self.h_update)
         r.add_get("/admin/console", self.h_console)

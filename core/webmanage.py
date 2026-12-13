@@ -160,6 +160,9 @@ class ManagePages:
                     go("Себе ранг не меняют")
                 if not bot.has(by, config.LEAD + ["hr_head"]) or not bot.outranks(by, m):
                     go("Нет прав: ранг меняют руководство и начальник кадров, и только тем, кто ниже")
+                from . import quest
+                if why := quest.rank_block(bot, m, key):
+                    go(why.replace("`", ""))
                 await bot.set_rank(m, key, by, reason="Сайт")
                 msg = f"{m.display_name} → {config.BASE_RANKS[key]}"
             elif do == "posts":

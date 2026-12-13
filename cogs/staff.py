@@ -7,7 +7,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from core import config
+from core import config, quest
 from core.botcore import answer_after, attach_image, guarded, image_error, now, now_iso, safe_dm, staff_only
 
 
@@ -180,6 +180,8 @@ class Staff(commands.Cog):
         if not self.bot.outranks(inter.user, member):
             return await inter.response.send_message("⛔ Нельзя менять ранг тому, кто не ниже тебя по иерархии.",
                                                      ephemeral=True)
+        if why := quest.rank_block(self.bot, member, rank.value):
+            return await inter.response.send_message(why, ephemeral=True)
         await inter.response.defer(ephemeral=True)
         await self.bot.set_rank(member, rank.value, inter.user)
         await inter.followup.send(f"✅ {member.mention} теперь {rank.name}", ephemeral=True)

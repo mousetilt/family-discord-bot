@@ -9,7 +9,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from core import config
+from core import config, quest
 from core.botcore import fmt_hours, now, now_iso, parse_dt, safe_dm
 
 STAFF = config.LEAD + ["hr_head"]
@@ -194,6 +194,8 @@ class ContextMenus(commands.Cog):
             return await inter.response.send_message("⛔ Нельзя управлять тем, кто не ниже тебя по иерархии семьи.",
                                                      ephemeral=True)
         if kind == "rank":
+            if why := quest.rank_block(bot, target, arg):
+                return await inter.response.send_message(why, ephemeral=True)
             await inter.response.defer(ephemeral=True)
             await bot.set_rank(target, arg, inter.user)
             return await inter.followup.send(f"✅ {target.mention} → {config.BASE_RANKS[arg]}", ephemeral=True)

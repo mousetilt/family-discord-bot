@@ -18,7 +18,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from core import addressing, agent, alive, analyst, character, config, imagine, plots, vision
+from core import addressing, agent, alive, analyst, character, config, imagine, plots, quest, vision
 from core.forum import forum_intent
 
 # «дай ссылку на сайт», «скинь мой кабинет» — без ИИ: личная ссылка в ЛС (форум — не сюда)
@@ -2040,6 +2040,8 @@ class Assistant(commands.Cog):
                         out.append(f"⛔ {m.display_name}: ранг меняют только тем, кто ниже тебя по иерархии (себе — нельзя).")
                     elif not bot.in_family(m) and not bot.has(me, ["leader", "deputy"]):
                         out.append(f"⛔ {m.display_name} не в семье — принимают через заявку или «прими в семью».")
+                    elif why := quest.rank_block(bot, m, key):
+                        out.append("❌ " + why)
                     else:
                         was = next((k for k in config.BASE_RANKS if (r := bot.role(g, k)) and r in m.roles), None)
                         await bot.set_rank(m, key, me, reason="Через помощника")

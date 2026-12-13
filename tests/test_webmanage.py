@@ -255,6 +255,7 @@ class Step3FromDM(unittest.TestCase):
         g = MagicMock(id=5)
         bot.get_guild.side_effect = lambda gid: g if gid == 5 else None
         bot.situational.return_value = [("Почему мы?", "п"), ("Твой онлайн?", "п")]
+        bot.num.return_value = 2
         aid = bot.db.q("INSERT INTO applications(guild_id, user_id, status, exam_skipped, created_at) "
                        "VALUES(5, ?, 'exam', 1, '2026-12-10')", TGT).lastrowid
         inter = MagicMock(guild=None, client=bot)

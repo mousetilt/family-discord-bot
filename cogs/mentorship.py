@@ -14,7 +14,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from core import config
+from core import config, quest
 from core.botcore import answer_after, fmt_hours, guarded, now, now_iso, parse_dt, safe_dm, staff_only
 from core.people import INACTIVE_DAYS, is_inactive  # noqa: F401 — одна мерка «неактива» (отчёт, people, перевод)
 
@@ -128,6 +128,10 @@ class Mentorship(commands.Cog):
             return True
         apps = self.bot.get_cog("Applications")
         return apps.exam_passed(guild, user_id) if apps else True
+
+    def quest_ok(self, guild, user_id):
+        """Анкета новичка заполнена (или выключена / зачтена) — core/quest."""
+        return quest.ready(self.bot, guild, user_id)
 
     def stats(self, row):
         db = self.bot.db
@@ -581,6 +585,8 @@ class Mentorship(commands.Cog):
         if action == "promote" and not self.exam_ok(inter.guild, row["newbie_id"]):
             return await inter.response.send_message("📕 Новичок ещё не сдал экзамен — сначала `/экзамен сдать`. "
                                                      "Или продлите срок.", ephemeral=True)
+        if action == "promote" and newbie and (why := quest.rank_block(bot, newbie, "member")):
+            return await inter.response.send_message(why, ephemeral=True)
         if action == "extend":
             # от «сейчас», если срок уже прошёл (бот был выключен); напоминания по продлению — заново
             due = max(parse_dt(row["due_at"]), now()) + dt.timedelta(days=3)
@@ -653,6 +659,8 @@ class Mentorship(commands.Cog):
             todo.append(f"отметить чек-лист ({done}/{total})")
         if not self.exam_ok(guild, row["newbie_id"]):
             todo.append("новичку — сдать экзамен (`/экзамен сдать`)")
+        if not self.quest_ok(guild, row["newbie_id"]):
+            todo.append("новичку — заполнить анкету новичка")
         head = "⏳ Завтра конец испытательного срока" if stage == 2 else "🕐 Половина испытательного срока позади"
         who = f"<@{row['mentor_id']}>" if row["mentor_id"] else (getattr(self.bot.role(guild, "hr_head"), "mention", ""))
         try:
@@ -678,7 +686,8 @@ class Mentorship(commands.Cog):
         exam = self.exam_ok(guild, newbie.id)
         idle_days = bot.num(guild, "auto_idle_days")
         idle = bool(idle_days) and is_inactive(bot, guild, newbie, idle_days)
-        if bot.feature(guild, "hr:auto") and exam and not warns and not idle:
+        filled = self.quest_ok(guild, newbie.id)
+        if bot.feature(guild, "hr:auto") and exam and filled and not warns and not idle:
             # авто-перевод: срок вышел, экзамен сдан (или не нужен), выговоров за срок нет
             db.q("UPDATE mentorships SET asked=1 WHERE id=?", row["id"])
             await self.promote(guild, row, newbie, guild.me, auto=True)
@@ -686,6 +695,8 @@ class Mentorship(commands.Cog):
         why = []
         if not exam:
             why.append("📕 экзамен не сдан")
+        if not filled:
+            why.append("📝 анкета новичка не заполнена — до неё не повысить")
         if warns:
             why.append(f"⚖️ выговоров за срок: {warns}")
         if idle:
@@ -784,7 +795,7 @@ class Mentorship(commands.Cog):
                 higher.append(m)
             elif not self.served(guild, m, min_days):
                 fresh.append(m)
-            elif not self.exam_ok(guild, m.id):
+            elif not self.exam_ok(guild, m.id) or not self.quest_ok(guild, m.id):
                 no_exam.append(m)
             elif only_active and is_inactive(self.bot, guild, m, days):
                 idle.append(m)
@@ -820,7 +831,7 @@ class Mentorship(commands.Cog):
         if idle:
             lines.append(f"💤 Пропустил неактивных {days}+ дн. ({len(idle)}): " + ", ".join(m.display_name for m in idle[:20]))
         if no_exam:
-            lines.append(f"📕 Без сданного экзамена ({len(no_exam)}): " + ", ".join(m.display_name for m in no_exam[:20]))
+            lines.append(f"📕 Без экзамена или анкеты новичка ({len(no_exam)}): " + ", ".join(m.display_name for m in no_exam[:20]))
         if higher:
             lines.append(f"⛔ Не по чину ({len(higher)}): " + ", ".join(m.display_name for m in higher[:10]))
         if failed:
@@ -844,7 +855,7 @@ class Mentorship(commands.Cog):
         term = min_days if min_days is not None else self.days(inter.guild)
         text = (f"🎓 Переведу в Члены семьи: **{len(ready)}** — " + (", ".join(m.display_name for m in ready[:20]) or "никого")
                 + (f"\n⏳ Не отбыли срок ({term} дн.): {len(fresh)}" if fresh else "")
-                + (f"\n💤 Неактивны: {len(idle)}" if idle else "") + (f"\n📕 Без экзамена: {len(no_exam)}" if no_exam else ""))
+                + (f"\n💤 Неактивны: {len(idle)}" if idle else "") + (f"\n📕 Без экзамена или анкеты: {len(no_exam)}" if no_exam else ""))
         if not ready:
             return await inter.response.send_message(text, ephemeral=True)
         cog, author = self, inter.user
