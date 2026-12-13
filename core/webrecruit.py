@@ -22,14 +22,14 @@ EXAM_MAX = 200
 GEN_GAP = 15
 TOPICS = ("семья", "проект", "законы")
 STAGES = (("exam", "🧠 Экзамен", "тест с вариантами ответа после анкеты"),
-          ("quest", "📝 Анкета новичка", "задание, без которого новичка не повысить в Члены семьи"),
+          ("quest", "🗄 База данных", "игровые данные каждого члена семьи; новичка без них не повысить"),
           ("auto", "🎓 Авто-перевод", "срок вышел, всё сдано, выговоров нет — бот повышает сам; выключено — спросит"),
           ("remind", "⏰ Напоминания", "наставнику: середина срока и сутки до конца"))
 NUMS = ("about_questions", "exam_questions", "exam_pass", "exam_time", "exam_retry", "probation_days")
 TEXTS = {  # ключ rt:<имя> → (что это, подсказка)
     "apply": ("Панель заявки", "Что написано над кнопкой «Подать заявку». Пусто — стандартный текст с шагами и числами"),
     "accept": ("ЛС принятому", "Что бот пишет человеку, когда его приняли в семью"),
-    "quest": ("Анкета новичка", "Вступление на панели анкеты и в личном сообщении новичку"),
+    "quest": ("База данных", "Вступление в канале «База данных» и в личном сообщении человеку"),
 }
 
 GEN_EXAM = """Ты составляешь вопросы вступительного теста в RP-семью. Верни JSON:
@@ -79,7 +79,7 @@ class RecruitPages:
         rows = exam_rows(db, g.id)
         live = sum(1 for r in rows if r["enabled"])
         path = ["Заявка"] + (["Экзамен"] if on("exam") else []) + ([f"Вопросы о себе ({n})"] if n else []) + \
-            ["Собеседование", "Новичок"] + (["Анкета новичка"] if on("quest") and any(t["need"] for t in items) else []) + \
+            ["Собеседование", "Новичок"] + (["Данные члена семьи"] if on("quest") and any(t["need"] for t in items) else []) + \
             ["Член семьи"]
         road = " <span class=\"muted\">→</span> ".join(f"<b>{esc(p)}</b>" for p in path)
         toggles = "".join(f'<div class="item"><div class="mod-h"><div><b>{t}</b><div class="muted small">{esc(d)}</div></div>'
@@ -160,15 +160,17 @@ class RecruitPages:
             return (f'<div class="item"><input type="hidden" name="id{i}" value="{esc(t.get("id", ""))}"><input type="text" name="q{i}" '
                     f'maxlength="200" value="{esc(t.get("q", ""))}" placeholder="{"Новый вопрос или задание" if not t.get("q") else "Пусто — удалить"}">'
                     f'<input type="text" name="h{i}" maxlength="100" value="{esc(t.get("hint", ""))}" placeholder="Подсказка"><select '
-                    f'name="k{i}">{kinds}</select><div style="margin-top:8px">{box("n", "Обязательно для повышения", t.get("need"))}'
+                    f'name="k{i}">{kinds}</select><div style="margin-top:8px">{box("n", "Обязательно", t.get("need"))}'
                     f'{box("o", "Ответ видит вся семья", t.get("open", True))}</div></div>')
         rows = "".join(row(i, t) for i, t in enumerate(items + [{"open": True}, {"open": True}]))
         where = f'Канал: #{esc(c.name)}. ' if c is not None and on else ("Канал бот создаст сам в течение 20 минут. " if on else
                                                                         "Сейчас этап выключен, включи его вверху страницы. ")
-        edit = form("quest", f'<h2>📝 Анкета новичка: задание для повышения</h2><p class="muted small">{where}Новичок заполняет всё по шагам '
-                             'кнопкой в канале или в личке. Без обязательных пунктов бот не даст повысить его ни кнопкой, ни командой, ни с '
+        edit = form("quest", f'<h2>🗄 База данных: данные члена семьи</h2><p class="muted small">{where}Человек заполняет всё по шагам '
+                             'кнопкой в канале или в личке. Новичка без обязательных пунктов бот не даст повысить ни кнопкой, ни командой, ни с '
                              'сайта. «Задание» засчитывает наставник или кадры. Спрашивать можно только игровые данные: настоящие карты, '
-                             f'телефоны и пароли бот не примет.</p>{rows}')
+                             f'телефоны и пароли бот не примет.</p><label class="f">Кто заполняет</label><select name="who"><option '
+                             f'value="all">Вся семья</option><option value="newbie"{"" if quest.for_all(self.bot.db, g.id) else " selected"}>'
+                             f'Только новички</option></select>{rows}')
         gen = form("gen_quest", '<h3>🤖 Придумать задания с ИИ</h3><textarea name="wish" maxlength="800" style="min-height:60px" '
                                 'placeholder="Например: чтобы новичок познакомился с семьёй и побывал на сборах"></textarea>', "✨ Придумать")
         return edit + gen
@@ -201,7 +203,7 @@ class RecruitPages:
                        f'{"обязательно" if x["need"] else "по желанию"}{" · " + esc(x["hint"]) if x["hint"] else ""}</div>'
             rows.append(f'<label class="item" style="display:flex;gap:10px;align-items:flex-start"><input type="checkbox" name="i" '
                         f'value="{i}" checked style="width:auto;margin-top:4px"><div>{body}</div></label>')
-        what = "вопросы экзамена" if d["kind"] == "exam" else "задания новичка"
+        what = "вопросы экзамена" if d["kind"] == "exam" else "пункты для базы данных"
         return (f'<form class="card" method="post" action="/g/{g.id}/recruit/draft" style="border-color:var(--gold)">{csrf}<h2>✨ ИИ '
                 f'придумал {what}</h2><p class="muted small">Проверь и сними галочки с лишнего. До нажатия «Добавить» ничего не меняется.'
                 f'</p>{"".join(rows)}<div class="btns"><button class="btn" name="do" value="add">➕ Добавить отмеченные</button><button '
@@ -300,12 +302,18 @@ class RecruitPages:
                 return [], f"«{q[:60]}»: нельзя просить настоящие личные данные, только игровые"
             raw.append({"id": data.get(f"id{i}"), "q": q, "hint": data.get(f"h{i}"), "kind": data.get(f"k{i}"),
                         "need": data.get(f"n{i}") == "1", "open": data.get(f"o{i}") == "1"})
-        new = quest.clean_tasks(raw)
+        new, out = quest.clean_tasks(raw), []
+        who = "newbie" if data.get("who") == "newbie" else "all"
+        if (who == "all") != quest.for_all(self.bot.db, g.id):
+            self.bot.db.gset(g.id, "quest:who", who)
+            out.append(f"Данные заполняет: {'вся семья' if who == 'all' else 'только новички'}")
         if new == quest.tasks(self.bot.db, g.id):
-            return [], None
+            if out:
+                self.rec_panels(g)
+            return out, None
         quest.save_tasks(self.bot.db, g.id, new)
         self.rec_panels(g)
-        return [f"Анкета новичка: пунктов {len(new)}, обязательных {sum(t['need'] for t in new)}"], None
+        return out + [f"Данные члена семьи: пунктов {len(new)}, обязательных {sum(t['need'] for t in new)}"], None
 
     async def rs_texts(self, g, data, _):
         out = []
@@ -389,7 +397,7 @@ class RecruitPages:
         old = quest.tasks(db, g.id)
         quest.save_tasks(db, g.id, old + pick)
         self.rec_panels(g)
-        return [f"Добавлено заданий новичка: {len(quest.tasks(db, g.id)) - len(old)}"], None
+        return [f"Добавлено пунктов в базу данных: {len(quest.tasks(db, g.id)) - len(old)}"], None
 
     def rec_panels(self, g):
         """Панели заявки и анкеты показывают шаги и вопросы — перевыложить."""

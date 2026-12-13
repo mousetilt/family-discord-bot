@@ -660,7 +660,7 @@ class Mentorship(commands.Cog):
         if not self.exam_ok(guild, row["newbie_id"]):
             todo.append("новичку — сдать экзамен (`/экзамен сдать`)")
         if not self.quest_ok(guild, row["newbie_id"]):
-            todo.append("новичку — заполнить анкету новичка")
+            todo.append("новичку — заполнить данные члена семьи (канал «База данных»)")
         head = "⏳ Завтра конец испытательного срока" if stage == 2 else "🕐 Половина испытательного срока позади"
         who = f"<@{row['mentor_id']}>" if row["mentor_id"] else (getattr(self.bot.role(guild, "hr_head"), "mention", ""))
         try:
@@ -696,7 +696,7 @@ class Mentorship(commands.Cog):
         if not exam:
             why.append("📕 экзамен не сдан")
         if not filled:
-            why.append("📝 анкета новичка не заполнена — до неё не повысить")
+            why.append("🗄 данные члена семьи не заполнены — до этого не повысить")
         if warns:
             why.append(f"⚖️ выговоров за срок: {warns}")
         if idle:
@@ -831,7 +831,7 @@ class Mentorship(commands.Cog):
         if idle:
             lines.append(f"💤 Пропустил неактивных {days}+ дн. ({len(idle)}): " + ", ".join(m.display_name for m in idle[:20]))
         if no_exam:
-            lines.append(f"📕 Без экзамена или анкеты новичка ({len(no_exam)}): " + ", ".join(m.display_name for m in no_exam[:20]))
+            lines.append(f"📕 Без экзамена или данных члена семьи ({len(no_exam)}): " + ", ".join(m.display_name for m in no_exam[:20]))
         if higher:
             lines.append(f"⛔ Не по чину ({len(higher)}): " + ", ".join(m.display_name for m in higher[:10]))
         if failed:
@@ -855,7 +855,7 @@ class Mentorship(commands.Cog):
         term = min_days if min_days is not None else self.days(inter.guild)
         text = (f"🎓 Переведу в Члены семьи: **{len(ready)}** — " + (", ".join(m.display_name for m in ready[:20]) or "никого")
                 + (f"\n⏳ Не отбыли срок ({term} дн.): {len(fresh)}" if fresh else "")
-                + (f"\n💤 Неактивны: {len(idle)}" if idle else "") + (f"\n📕 Без экзамена или анкеты: {len(no_exam)}" if no_exam else ""))
+                + (f"\n💤 Неактивны: {len(idle)}" if idle else "") + (f"\n📕 Без экзамена или данных: {len(no_exam)}" if no_exam else ""))
         if not ready:
             return await inter.response.send_message(text, ephemeral=True)
         cog, author = self, inter.user

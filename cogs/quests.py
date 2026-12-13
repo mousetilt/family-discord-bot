@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Анкета новичка (core/quest): канал «📝・анкета-новичка» с кнопкой, пошаговые окна, карточки людей, зачёт заданий.
+"""База данных семьи (core/quest): канал «🗄・база-данных» с кнопкой, «Данные члена семьи» по шагам, карточки, поиск, зачёт заданий.
 Без неё новичка не повысить (quest.rank_block). Карточки видит вся семья, вопросы с пометкой «только руководству» — нет.
 Окна и кнопки — по постоянному custom_id с ID сервера: работают после перезапуска бота и из ЛС."""
 import asyncio
@@ -15,7 +15,8 @@ from core import config, quest
 from core.botcore import guarded
 
 log = logging.getLogger("family-bot.quests")
-VERSION = 1
+VERSION = 2
+OLD_NAME, NAME = "📝・анкета-новичка", "🗄・база-данных"  # как назывался канал до 2026.12.14
 STAFF = config.HR + ["mentor", "senior"]  # засчитывают задания и видят скрытые ответы
 TELL_MAX, TELL_GAP = 3, 3 * 86400         # напоминаний новичку и пауза между ними
 FORM = "questf:"                          # questf:<gid>:<шаг>
@@ -25,9 +26,9 @@ def btn(label, cid, style=discord.ButtonStyle.secondary, emoji=None):
     return discord.ui.Button(label=label[:80], custom_id=cid, style=style, emoji=emoji)
 
 
-class QuestButton(discord.ui.DynamicItem[discord.ui.Button], template=r"quest:(?P<a>fill|mine|who|do):(?P<g>\d+)(?::(?P<x>\w+))?"):
-    LOOK = {"fill": ("Заполнить анкету", "📝", discord.ButtonStyle.success), "mine": ("Мои ответы", "👤", None),
-            "who": ("Кто заполнил", "👥", None), "do": ("Выполнил", "✅", discord.ButtonStyle.primary)}
+class QuestButton(discord.ui.DynamicItem[discord.ui.Button], template=r"quest:(?P<a>fill|mine|who|find|do):(?P<g>\d+)(?::(?P<x>\w+))?"):
+    LOOK = {"fill": ("Заполнить свои данные", "📝", discord.ButtonStyle.success), "mine": ("Мои данные", "👤", None),
+            "find": ("Найти человека", "🔎", discord.ButtonStyle.primary), "who": ("Кто заполнил", "👥", None), "do": ("Выполнил", "✅", discord.ButtonStyle.primary)}
 
     def __init__(self, a, gid, x="", label=None):
         text, emoji, style = self.LOOK[a]
@@ -63,7 +64,7 @@ class QuestJudge(discord.ui.DynamicItem[discord.ui.Button], template=r"questj:(?
 
 class StepModal(discord.ui.Modal):
     def __init__(self, gid, step, total, items, have):
-        super().__init__(title=f"Анкета новичка · шаг {step + 1} из {total}"[:45], timeout=6 * 3600, custom_id=f"{FORM}{gid}:{step}")
+        super().__init__(title=f"Данные члена семьи · шаг {step + 1} из {total}"[:45], timeout=6 * 3600, custom_id=f"{FORM}{gid}:{step}")
         for t in items:
             old = have.get(t["id"])
             long = t["kind"] == "long"
@@ -76,9 +77,27 @@ class StepModal(discord.ui.Modal):
         pass  # ответ даёт Quests.on_interaction — окно переживает перезапуск бота
 
 
+class FindView(discord.ui.View):
+    """«Найти человека»: выбор из списка Discord → его данные (только нажавшему)."""
+
+    def __init__(self, cog):
+        super().__init__(timeout=600)
+        self.cog = cog
+        self.pick = discord.ui.UserSelect(placeholder="Начни вводить ник…")
+        self.pick.callback = self.chosen
+        self.add_item(self.pick)
+
+    async def chosen(self, inter: discord.Interaction):
+        g = inter.guild
+        m = g.get_member(self.pick.values[0].id) if g else None
+        me = g.get_member(inter.user.id) if g else None
+        if m is None or me is None or not self.cog.bot.in_family(me):
+            return await inter.response.edit_message(content="Этого человека нет на сервере.", embed=None)
+        await inter.response.edit_message(content=None, embed=self.cog.person(g, m, me), view=self)
+
+
 class Quests(commands.Cog):
-    anketa = app_commands.Group(name="анкета", description="Анкета новичка: задание для повышения в Члены семьи", guild_only=True,
-                                default_permissions=discord.Permissions(manage_messages=True))
+    data = app_commands.Group(name="данные", description="База данных: игровые данные членов семьи", guild_only=True)
 
     def __init__(self, bot):
         self.bot = bot
@@ -96,6 +115,10 @@ class Quests(commands.Cog):
         r = self.bot.role(g, "newbie")
         return [m for m in r.members if not m.bot] if r else []
 
+    def people(self, g):
+        """Кому заполнять: вся семья или только новички (сайт → «Набор»)."""
+        return [m for m in self.bot.family_members(g) if not m.bot] if quest.for_all(self.bot.db, g.id) else self.newbies(g)
+
     def view(self, g, *acts):
         v = discord.ui.View(timeout=None)
         for a in acts:
@@ -108,23 +131,32 @@ class Quests(commands.Cog):
             return
 
         async def make():
-            return {"embed": self.panel(guild), "view": self.view(guild, "fill", "mine", "who")}
+            return {"embed": self.panel(guild), "view": self.view(guild, "fill", "mine", "find", "who")}
         await self.bot.panel_once(guild, "quest", "quest", repost, make, version=VERSION)
 
     def panel(self, g):
-        items, new = quest.tasks(self.bot.db, g.id), self.newbies(g)
-        done = sum(not quest.missing(self.bot.db, g.id, m.id, items) for m in new)
-        e = self.bot.embed("📝 Анкета новичка", quest.intro(self.bot.db, g.id), config.GOLD, g)
-        for need, title in ((True, "Обязательно для повышения"), (False, "По желанию")):
+        items, all_ = quest.tasks(self.bot.db, g.id), self.people(g)
+        no = [m for m in all_ if quest.missing(self.bot.db, g.id, m.id, items)]
+        e = self.bot.embed("🗄 Данные члена семьи", quest.intro(self.bot.db, g.id), config.GOLD, g)
+        for need, title in ((True, "Обязательно"), (False, "По желанию")):
             rows = [f"{'🎯' if t['kind'] == 'task' else '✏️'} {t['q']}" + ("" if t["open"] else " · 🔒 видит руководство")
                     for t in items if t["need"] is need]
             if rows:
                 e.add_field(name=title, value="\n".join(rows)[:1024], inline=False)
-        e.add_field(name="Как заполнить", value="Нажми «📝 Заполнить анкету»: вопросы идут по шагам, ответы сохраняются после каждого. "
+        e.add_field(name="Как заполнить", value="Нажми «📝 Заполнить свои данные»: вопросы идут по шагам, ответы сохраняются после каждого. "
                                                 "Пиши **только игровые данные**: настоящие карты, телефоны и пароли бот не примет.",
                     inline=False)
-        if new:
-            e.add_field(name="Новички", value=f"Заполнили: **{done}** из **{len(new)}**", inline=False)
+        e.add_field(name="Как посмотреть", value="«🔎 Найти человека» покажет данные любого из семьи. Видно всё, кроме пунктов с 🔒.",
+                    inline=False)
+        if all_:
+            ok, n = len(all_) - len(no), len(all_)
+            e.add_field(name=f"Заполнили: {ok} из {n}", value="`" + "▰" * round(12 * ok / n) + "▱" * (12 - round(12 * ok / n)) + "`",
+                        inline=False)
+        if no:
+            names = ", ".join(m.mention for m in no)
+            if len(names) > 1000:
+                names = names[:980].rsplit(",", 1)[0] + "…"
+            e.add_field(name=f"⏳ Ещё не заполнили ({len(no)})", value=names, inline=False)
         return e
 
     async def refresh(self, g, down=False):
@@ -147,11 +179,13 @@ class Quests(commands.Cog):
         g = self.bot.get_guild(gid)
         m = g.get_member(inter.user.id) if g else None
         if not self.on(g) or m is None:
-            return await inter.response.send_message("Анкета сейчас выключена.", ephemeral=True)
+            return await inter.response.send_message("База данных сейчас выключена.", ephemeral=True)
         if not self.bot.in_family(m):
-            return await inter.response.send_message("Анкета — для новичков и членов семьи. Сначала подай заявку.", ephemeral=True)
+            return await inter.response.send_message("База данных — только для семьи. Сначала подай заявку.", ephemeral=True)
         if a == "who":
             return await self.who(inter, g)
+        if a == "find":
+            return await inter.response.send_message("🔎 Чьи данные показать?", view=FindView(self), ephemeral=True)
         if a == "mine":
             return await inter.response.send_message(embed=self.progress(g, m), view=self.next_view(g, m, 0), ephemeral=True)
         if a == "do":
@@ -164,14 +198,15 @@ class Quests(commands.Cog):
 
     async def who(self, inter, g):
         items, yes, no = quest.tasks(self.bot.db, g.id), [], []
-        for m in self.newbies(g):
+        for m in self.people(g):
             left = quest.missing(self.bot.db, g.id, m.id, items)
             (no if left else yes).append(m.mention + (f" — осталось: {len(left)}" if left else ""))
-        others = len({r["user_id"] for r in self.bot.db.all("SELECT DISTINCT user_id FROM quest_answers WHERE guild_id=?", g.id)})
-        e = self.bot.embed("👥 Кто заполнил анкету", f"Всего анкет в семье: **{others}**. Карточки людей — выше в этом канале, "
-                           "найти человека можно поиском Discord по нику.", config.COLOR, g)
-        e.add_field(name=f"✅ Новички, у кого готово ({len(yes)})", value="\n".join(yes)[:1000] or "—", inline=False)
-        e.add_field(name=f"⏳ Ещё не закончили ({len(no)})", value="\n".join(no)[:1000] or "—", inline=False)
+        def short(rows):
+            t = "\n".join(rows)
+            return (t if len(t) <= 1000 else t[:980].rsplit("\n", 1)[0] + "\n…") or "—"
+        e = self.bot.embed("👥 Кто заполнил данные", None, config.COLOR, g)
+        e.add_field(name=f"✅ Готово ({len(yes)})", value=short(yes), inline=False)
+        e.add_field(name=f"⏳ Ещё не закончили ({len(no)})", value=short(no), inline=False)
         await inter.response.send_message(embed=e, ephemeral=True)
 
     def line(self, t, r):
@@ -188,8 +223,28 @@ class Quests(commands.Cog):
         bar = "▰" * (total - len(left)) + "▱" * len(left)
         text = f"`{bar or '▰'}`\n\n" + "\n".join(self.line(t, have.get(t["id"])) for t in items)
         text += "\n\n" + (f"Осталось обязательного: **{len(left)}**." if left else
-                          "🎉 **Всё обязательное сделано.** Анкета повышению больше не мешает.")
-        return self.bot.embed("📝 Твоя анкета", text[:4000], config.GOLD if left else config.GREEN, g)
+                          "🎉 **Всё обязательное заполнено.** Спасибо!")
+        return self.bot.embed("🗄 Твои данные", text[:4000], config.GOLD if left else config.GREEN, g)
+
+    def person(self, g, m, viewer):
+        """Данные человека для того, кто смотрит: скрытые пункты — только кадрам, руководству и ему самому."""
+        full = viewer.id == m.id or bool(self.bot.has(viewer, STAFF))
+        items, have = quest.tasks(self.bot.db, g.id), quest.answers(self.bot.db, g.id, m.id)
+        e = self.bot.embed(f"🗄 {m.display_name}", f"{m.mention} · {self.bot.rank_name(m)}" if self.bot.in_family(m) else
+                           f"{m.mention} — не в семье", config.GOLD, g)
+        hidden = 0
+        for t in items:
+            r = have.get(t["id"])
+            if not t["open"] and not full:
+                hidden += r is not None
+                continue
+            val = "не заполнено" if r is None else ("засчитано" if r["ok"] else "ждёт зачёта") if t["kind"] == "task" else \
+                f"`{r['value']}`" if t["kind"] == "number" else discord.utils.escape_mentions(r["value"])
+            e.add_field(name=t["q"][:250] + ("" if t["open"] else " 🔒"), value=val[:900], inline=t["kind"] == "number")
+        if hidden:
+            e.add_field(name="🔒", value=f"Ещё пунктов, которые видит только руководство: {hidden}", inline=False)
+        e.set_thumbnail(url=m.display_avatar.url)
+        return e
 
     def next_view(self, g, m, step):
         """Дальше: следующий шаг вопросов и кнопки «Выполнил» у несделанных дел."""
@@ -214,7 +269,7 @@ class Quests(commands.Cog):
         try:
             await self.save(inter, int(parts[0]), int(parts[1]), modal_values(inter.data))
         except Exception:
-            log.exception("Анкета новичка: шаг не сохранился")
+            log.exception("База данных: шаг не сохранился")
             if not inter.response.is_done():
                 await inter.response.send_message("⚠️ Не получилось сохранить — нажми ещё раз.", ephemeral=True)
 
@@ -222,7 +277,7 @@ class Quests(commands.Cog):
         g, db = self.bot.get_guild(gid), self.bot.db
         m = g.get_member(inter.user.id) if g else None
         if not self.on(g) or m is None or not self.bot.in_family(m):
-            return await inter.response.send_message("Анкета сейчас недоступна.", ephemeral=True)
+            return await inter.response.send_message("База данных сейчас недоступна.", ephemeral=True)
         errs, was = [], bool(quest.missing(db, gid, m.id))
         for t in quest.tasks(db, gid):
             if t["kind"] == "task" or f"t:{t['id']}" not in vals:
@@ -281,7 +336,7 @@ class Quests(commands.Cog):
                      m.id).rowcount
         role = self.bot.role(g, "newbie")
         if first and was_missing and role and role in m.roles:
-            await self.bot.log(g, f"📝 {m.mention} выполнил задание новичка — анкета повышению больше не мешает.", "hrlog",
+            await self.bot.log(g, f"🗄 {m.mention} заполнил данные члена семьи — повышению они больше не мешают.", "hrlog",
                                config.GREEN)
             # срок уже вышел и ждал только анкету — пусть решение (или автоперевод) сработает снова
             db.q("UPDATE mentorships SET asked=0 WHERE guild_id=? AND newbie_id=? AND status='active' AND asked=1", g.id, m.id)
@@ -345,36 +400,40 @@ class Quests(commands.Cog):
         c = self.bot.ch(g, "quest")
         self.bot.db.q("UPDATE quest_state SET told=?, told_ts=? WHERE guild_id=? AND user_id=?", (st["told"] or 0) + 1, int(time.time()),
                       g.id, m.id)
-        await self.tell(m, "📝 Задание новичка" if first else "📝 Напоминаю про анкету",
-                        (quest.intro(self.bot.db, g.id) if first else "Без неё не получится стать Членом семьи.") + "\n\n**Осталось:**\n"
-                        + "\n".join(f"• {t['q']}" for t in left[:15]) + f"\n\nЖми кнопку или зайди в {c.mention if c else 'канал анкеты'}.",
+        await self.tell(m, "🗄 Заполни данные члена семьи" if first else "🗄 Напоминаю про данные",
+                        (quest.intro(self.bot.db, g.id) if first else "Их должен заполнить каждый в семье, это пара минут.") + "\n\n**Осталось:**\n"
+                        + "\n".join(f"• {t['q']}" for t in left[:15]) + f"\n\nЖми кнопку или зайди в {c.mention if c else 'канал «База данных»'}.",
                         g, "fill")
 
     async def launch(self, g):
-        """Анкету включили: один раз рассказать кадрам и новичкам."""
+        """База данных включена: один раз рассказать кадрам и каждому, кто ещё не заполнил."""
         db = self.bot.db
-        if db.gget(g, "quest:told"):
+        flag = "quest:told_all" if quest.for_all(db, g.id) else "quest:told"
+        if db.gget(g, flag):
             return
-        db.gset(g, "quest:told", int(time.time()))
+        db.gset(g, flag, int(time.time()))
         items = quest.tasks(db, g.id)
         need = "\n".join(f"• {t['q']}" for t in items if t["need"])
         c, hr = self.bot.ch(g, "quest"), self.bot.ch(g, "hrlog") or self.bot.ch(g, "review")
-        new = self.newbies(g)
+        todo = [m for m in self.people(g) if quest.missing(db, g.id, m.id, items)]
         if hr:
             pings = [r.mention for r in (self.bot.role(g, k) for k in ("recruiter", "hr_head")) if r]
             try:
                 await hr.send(content=" ".join(pings) or None, embed=self.bot.embed(
-                    "📝 Новое правило: анкета новичка",
-                    f"Чтобы стать Членом семьи, новичок должен заполнить анкету{f' в {c.mention}' if c else ''}:\n{need}\n\nБез неё бот не повысит — "
-                    f"ни кнопкой, ни командой, ни сайтом. После собеседования говорите об этом каждому новичку. Сейчас новичков: "
-                    f"{len(new)}, всем им я написал в личку.\n\nЗачесть без анкеты может руководство: `/анкета зачесть`. "
+                    "🗄 База данных семьи",
+                    f"{'Каждый в семье' if quest.for_all(db, g.id) else 'Каждый новичок'} должен заполнить данные члена семьи"
+                    f"{f' в {c.mention}' if c else ''}:\n{need}\n\nНовичка без них бот не повысит ни кнопкой, ни командой, ни с сайта. "
+                    f"После собеседования говорите об этом каждому. Не заполнили пока: {len(todo)}, пишу им в личку.\n\n"
+                    "Зачесть без заполнения может руководство: `/данные зачесть`. "
                     "Вопросы меняются на сайте, вкладка «Набор».", config.GOLD, g),
                     allowed_mentions=discord.AllowedMentions(roles=True))
             except discord.HTTPException as e:
                 log.warning("Анкета: кадрам не сообщил — %s", str(e)[:120])
-        for m in new:
+        for m in todo:
+            if time.time() - (quest.state(db, g.id, m.id)["told_ts"] or 0) < 86400:
+                continue  # новичкам писали только что
             await self.invite(g, m)
-            await asyncio.sleep(1.5)
+            await asyncio.sleep(3)  # вся семья — не частим, чтобы Discord не принял за спам
 
     async def make_channel(self, g):
         """Канал анкеты: обычным путём (категория «Обучение»), а у семьи со своими категориями — рядом с каналами новичков.
@@ -393,9 +452,9 @@ class Quests(commands.Cog):
             if r.id in ids:
                 ow[r] = discord.PermissionOverwrite(view_channel=True, read_message_history=True, send_messages=False)
         try:
-            c = await g.create_text_channel("📝・анкета-новичка", category=getattr(near, "category", None), overwrites=ow,
-                                            topic="Задание новичка: заполни игровые данные, чтобы стать Членом семьи",
-                                            reason="Анкета новичка")
+            c = await g.create_text_channel(NAME, category=getattr(near, "category", None), overwrites=ow,
+                                            topic="Данные членов семьи: заполни свои игровые данные и найди чужие",
+                                            reason="База данных семьи")
             db.gset(g, "ch:quest", c.id)
             db.gset(g, "auto:quest", 1)
         except discord.HTTPException as e:
@@ -415,16 +474,28 @@ class Quests(commands.Cog):
                     continue
                 if not self.bot.ch(g, "quest"):
                     await self.make_channel(g)
-                if self.bot.ch(g, "quest") and not db.gget(g, "panel:quest"):
-                    await self.post_panels(g, False)
+                await self.rename(g)
+                if self.bot.ch(g, "quest"):
+                    await self.post_panels(g, False)  # нет или старой версии — поставит, свежая — не тронет
+                    await self.refresh(g)             # состав меняется — счётчик и «не заполнили» догоняют
                 await self.launch(g)
-                for m in self.newbies(g):  # напоминания: редко и не больше TELL_MAX раз
+                for m in self.people(g):  # напоминания: редко и не больше TELL_MAX раз
                     st = quest.state(db, g.id, m.id)
                     if quest.missing(db, g.id, m.id) and (st["told"] or 0) < TELL_MAX and time.time() - (st["told_ts"] or 0) > TELL_GAP:
                         await self.invite(g, m, first=not st["told"])
-                        await asyncio.sleep(1.5)
+                        await asyncio.sleep(3)
             except Exception:
-                log.exception("Анкета новичка: %s", g.name)
+                log.exception("База данных: %s", g.name)
+
+    async def rename(self, g):
+        """Канал, созданный под старым именем, — в «База данных» (своё название семьи не трогаем)."""
+        c = self.bot.ch(g, "quest")
+        if c is None or c.name != OLD_NAME:
+            return
+        try:
+            await c.edit(name=NAME, topic="Данные членов семьи: заполни свои игровые данные и найди чужие", reason="База данных семьи")
+        except discord.HTTPException as e:
+            log.warning("База данных: канал не переименовал — %s", str(e)[:120])
 
     @loop.before_loop
     async def _before(self):
@@ -457,19 +528,18 @@ class Quests(commands.Cog):
                 pass
 
     # ---------- команды ----------
-    @anketa.command(name="посмотреть", description="Анкета человека целиком, со скрытыми от семьи ответами")
+    @data.command(name="посмотреть", description="Данные члена семьи: счёт, телефон, другие персонажи")
     @app_commands.rename(member="кто")
     async def look(self, inter: discord.Interaction, member: discord.Member):
-        if not self.bot.has(inter.user, STAFF):
-            return await inter.response.send_message("⛔ Только кадры, наставники и руководство.", ephemeral=True)
-        e = self.progress(inter.guild, member)
-        e.title = f"📝 Анкета: {member.display_name}"
+        if not self.bot.in_family(inter.user):
+            return await inter.response.send_message("⛔ База данных — только для семьи.", ephemeral=True)
+        e = self.person(inter.guild, member, inter.user)
         st = quest.state(self.bot.db, inter.guild.id, member.id)
         if st["waived_by"]:
-            e.add_field(name="Зачтено без анкеты", value=f"<@{st['waived_by']}>")
+            e.add_field(name="Зачтено без заполнения", value=f"<@{st['waived_by']}>")
         await inter.response.send_message(embed=e, ephemeral=True)
 
-    @anketa.command(name="зачесть", description="Разрешить повышение без анкеты (только руководство)")
+    @data.command(name="зачесть", description="Не требовать данные с человека: повышать можно и без них (руководство)")
     @app_commands.rename(member="кто")
     async def waive(self, inter: discord.Interaction, member: discord.Member):
         g = inter.guild
@@ -478,8 +548,8 @@ class Quests(commands.Cog):
         was = bool(quest.missing(self.bot.db, g.id, member.id))
         quest.state(self.bot.db, g.id, member.id)
         self.bot.db.q("UPDATE quest_state SET waived_by=? WHERE guild_id=? AND user_id=?", inter.user.id, g.id, member.id)
-        await inter.response.send_message(f"✅ {member.mention} можно повышать без анкеты.", ephemeral=True)
-        await self.bot.log(g, f"📝 {member.mention}: анкета новичка зачтена без заполнения — {inter.user.mention}", "hrlog")
+        await inter.response.send_message(f"✅ {member.mention} можно повышать без данных.", ephemeral=True)
+        await self.bot.log(g, f"📝 {member.mention}: данные члена семьи зачтены без заполнения — {inter.user.mention}", "hrlog")
         if self.on(g):
             self.bot.spawn(self.after(g, member, was))
 

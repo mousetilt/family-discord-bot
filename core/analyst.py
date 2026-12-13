@@ -70,7 +70,7 @@ TABLES = {
                    "application": "номер заявки", "date": "когда"}, config.HR + ["treasurer"], None),
     "exams": ("попытки экзамена", {"person": "кто", "score": "верных", "total": "вопросов", "passed": "1 — сдал",
               "training": "1 — тренировка", "date": "когда"}, "own", None),
-    "newbie_form": ("анкета новичка: игровые данные людей (счёт, телефон, статики…)", {"person": "кто", "question": "вопрос",
+    "newbie_form": ("база данных: данные членов семьи — игровой счёт, телефон, статики…", {"person": "кто", "question": "вопрос",
                     "answer": "ответ", "confirmed": "1 — засчитано", "date": "когда"}, "all", "hr"),
     "mentoring": ("испытательный срок и наставники", {"newbie": "новичок", "mentor": "наставник или NULL",
                   "started": "начало", "due": "срок до", "status": "active — идёт", "closed": "закрыт"}, "staff", None),

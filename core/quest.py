@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
-"""Анкета новичка — задание для повышения в Члены семьи (без Discord; экран — cogs/quests.py, настройка — core/webrecruit.py).
+"""Данные члена семьи (канал «База данных»): заполняет ВСЯ семья, новичка без них не повысить в Члены семьи (без Discord; экран —
+cogs/quests.py, настройка — core/webrecruit.py). «Анкета» в коде — это они же. Кому заполнять — `quest:who` (all · newbie).
 
 Задания семьи — `quest:form` (JSON, сайт → «Набор»), пусто — DEFAULT. Виды: number (цифры) · text · long (абзац) · task
 (сделать дело: отмечает новичок, засчитывает наставник/кадры). Ответы — quest_answers, состояние человека — quest_state.
@@ -26,8 +27,8 @@ CREATE TABLE IF NOT EXISTS quest_state(
     guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL, done INTEGER DEFAULT 0, waived_by INTEGER, message_id INTEGER,
     told INTEGER DEFAULT 0, told_ts INTEGER DEFAULT 0, PRIMARY KEY(guild_id, user_id));
 """
-INTRO = ("Чтобы из 🆕 Новичка стать 👥 Членом семьи, заполни свои **игровые** данные: так семья сможет перевести тебе зарплату, "
-         "позвонить в игре и узнать твоих персонажей. Это займёт пару минут.")
+INTRO = ("Здесь игровые данные всей семьи: счёт, телефон, другие персонажи. По ним тебе переведут зарплату, позвонят в игре и узнают "
+         "твоих персонажей.\n\nЗаполнить нужно **каждому**, это пара минут. Новичкам без этого не стать 👥 Членами семьи.")
 DEFAULT = [
     {"id": "bank", "kind": "number", "q": "Игровой банковский счёт", "hint": "Номер счёта из игры, только цифры", "need": True,
      "open": True},
@@ -84,6 +85,11 @@ def save_tasks(db, gid, items):
 
 def intro(db, gid):
     return (db.gget(gid, "rt:quest") or "").strip() or INTRO
+
+
+def for_all(db, gid):
+    """Заполняет вся семья (по умолчанию) или только новички."""
+    return db.gget(gid, "quest:who") != "newbie"
 
 
 def steps(items):
@@ -188,8 +194,8 @@ def rank_block(bot, member, key):
     left = ", ".join(f"«{t['q']}»" for t in missing(bot.db, g.id, member.id)[:6])
     c = bot.ch(g, "quest")
     where = f" в {c.mention}" if c is not None else ""
-    return (f"📝 {member.display_name} ещё не выполнил задание новичка{where}. Осталось: {left}. "
-            "Зачесть без этого может руководство: `/анкета зачесть`.")
+    return (f"🗄 {member.display_name} ещё не заполнил данные члена семьи{where}. Осталось: {left}. "
+            "Зачесть без этого может руководство: `/данные зачесть`.")
 
 
 # ---------- генерация ИИ ----------

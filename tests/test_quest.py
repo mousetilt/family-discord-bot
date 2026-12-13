@@ -103,6 +103,8 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         self.g.get_member.side_effect = lambda u: self.m if u == 7 else MagicMock(id=u, mention=f"<@{u}>")
         bot.get_guild.return_value = self.g
         NEW.members = [self.m]
+        bot.family_members.side_effect = lambda g: self.all
+        self.all = [self.m]
         self.cog = Quests.__new__(Quests)
         self.cog.bot, self.cog.locks = bot, {}
 
@@ -172,6 +174,46 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         self.m.send.assert_awaited_once()
         self.assertIn("quest:fill:5", str([c.item.custom_id for c in self.m.send.await_args.kwargs["view"].children]))
 
+    async def test_whole_family_fills(self):
+        old = MagicMock(id=8, bot=False, mention="<@8>", display_name="Старый", guild=self.g, roles=[], send=AsyncMock())
+        ready = MagicMock(id=9, bot=False, mention="<@9>", display_name="Готов", guild=self.g, roles=[], send=AsyncMock())
+        self.all = [self.m, old, ready]
+        for t in ("bank", "phone"):
+            quest.put(self.bot.db, 5, 9, t, "1")
+        self.bot.db.gset(5, "quest:told", 1)  # новичкам уже писали в прошлой версии
+        quest.state(self.bot.db, 5, 7)
+        self.bot.db.q("UPDATE quest_state SET told=1, told_ts=? WHERE user_id=7", int(time.time()))
+        with patch("cogs.quests.asyncio.sleep", AsyncMock()):
+            await self.cog.launch(self.g)
+        self.assertEqual([m.send.await_count for m in self.all], [0, 1, 0])
+        text = str(self.cog.panel(self.g).to_dict())
+        self.assertIn("Заполнили: 1 из 3", text)
+        self.assertIn("<@8>", text)
+        self.assertNotIn("<@9>", text)
+        self.bot.db.gset(5, "quest:who", "newbie")
+        self.assertEqual(self.cog.people(self.g), [self.m])
+
+    async def test_find_person(self):
+        quest.save_tasks(self.bot.db, 5, [{"id": "a", "q": "Счёт", "kind": "number", "need": True, "open": True},
+                                          {"id": "b", "q": "Тайное", "kind": "text", "open": False}])
+        quest.put(self.bot.db, 5, 7, "a", "777")
+        quest.put(self.bot.db, 5, 7, "b", "СЕКРЕТ")
+        see = lambda uid, staff: (self.bot.has.configure_mock(return_value=staff),  # noqa: E731
+                                  str(self.cog.person(self.g, self.m, MagicMock(id=uid)).to_dict()))[1]
+        self.assertIn("777", see(50, False))
+        self.assertNotIn("СЕКРЕТ", see(50, False))
+        self.assertIn("видит только руководство: 1", see(50, False))
+        self.assertIn("СЕКРЕТ", see(50, True))
+        self.assertIn("СЕКРЕТ", see(7, False))  # свои данные человек видит целиком
+
+    async def test_rename_only_our_old_name(self):
+        from cogs import quests
+        self.ch.edit = AsyncMock()
+        for name, n in (("наша-база", 0), (quests.NAME, 0), (quests.OLD_NAME, 1)):
+            self.ch.name = name
+            await self.cog.rename(self.g)
+            self.assertEqual(self.ch.edit.await_count, n)
+
     async def test_left_family_data_erased(self):
         await self.cog.save(self.inter(), 5, 0, {"t:bank": "777", "t:phone": "555111"})
         await self.drain()
@@ -212,7 +254,7 @@ class Site(unittest.TestCase):
             self.assertEqual(fam.number(x.db, 5, "about_questions"), 0)
             t = await (await x.c.get("/g/5?tab=recruit")).text()
             self.assertNotIn("<b>Экзамен</b>", t)
-            self.assertIn("<b>Анкета новичка</b>", t)
+            self.assertIn("<b>Данные члена семьи</b>", t)
         self.run_as(LEAD, fn)
 
     def test_exam_questions(self):
