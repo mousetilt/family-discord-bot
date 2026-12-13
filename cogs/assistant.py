@@ -43,6 +43,10 @@ ASK = {"law", "profile", "top", "inactive", "people", "warns", "bl_check", "mark
        "treasury_balance", "treasury_debtors", "salary_rates", "fine_list", "forum_check", "law_doc", "brief", "insights"}
 # казна (cogs/treasury.py): запись — после «Выполнить», справки — сразу
 # вопросы по данным, на которые сначала отвечает аналитик (сам собирает ответ), а готовая справка — запасной вариант
+# «напиши ТЕМ, КТО…», «напиши неактивным» — это часть семьи; без понятого признака всей семье не шлём
+PART_RX = re.compile(r"\b(?:тем|тех|всем|всех)\b,?\s+кто\b|"
+                     r"\b(?:напиши|спроси|скажи|разошли|узнай|передай)\w*\W+(?:в\s+лс\W+)?(?:у\W+)?(?:вс\w+\W+)?"
+                     r"(?:неактив|новичк|должник|рекрут|старш|наставник|отпускник)", re.I)
 BY_DATA = (alive.TYPES - {"queue", "bl_check"}) | {"data"}
 TREASURY_ACTS = {"treasury_in", "treasury_out", "treasury_due", "treasury_balance", "treasury_debtors", "dues_set",
                  "salary_rates", "salary_rate_set", "salary_ranks", "salary_role", "salary_pay",
@@ -255,7 +259,7 @@ ACT_MGMT = f"""ДЕЙСТВИЯ УПРАВЛЕНИЯ:
 - protocol: {{"on":true|false}} — вести протокол собрания в войсе автора («веди протокол», «запиши собрание»)
   и закончить его («закончи протокол»): бот предупредит всех вслух, что идёт запись
 - ask_yesno: {{"text":"вопрос целиком, с датой и временем","group":"армия"|"Вести"|"МВД"|"вся семья"|null,
-  "users":[id],"names":["как назвал"]}} — СПРОСИТЬ людей в ЛС с кнопками «Да»/«Нет» («спроси всех, кто идёт в армию,
+  "users":[id],"names":["как назвал"],"filter":{{...}} или null (как у dm)}} — СПРОСИТЬ людей в ЛС с кнопками «Да»/«Нет» («спроси всех, кто идёт в армию,
   готовы ли 1 декабря в 20:00», «узнай у Пети и Васи, будут ли завтра»). group — те, кто выбрал вариант в распределении
   или отметился в «кто где работает». На «нет» бот сам спросит «почему», ответы придут автору. Просто сообщение без
   вопроса «да/нет» — это dm
@@ -269,7 +273,10 @@ ACT_MGMT = f"""ДЕЙСТВИЯ УПРАВЛЕНИЯ:
 - bl_add: {{"user":id или "nick":"...","static":"...","reason":"...","days":0}}; bl_check: {{"user":id или "nick":"...","static":"..."}}
 - raid: {{"on":true|false}}; slowmode: {{"seconds":0..600}}; poll: {{"question":"...","options":[...],"hours":1..168}}
 - dm: написать В ЛС. Конкретному человеку — {{"users":[id],"names":["как назвал"],"text":"..."}} (id ОБЯЗАТЕЛЬНО
-  из списка; «напиши Платону» → id Платона, НЕ автора). Всем — {{"source":"family","text":"..."}}. Кого не нашёл в
+  из списка; «напиши Платону» → id Платона, НЕ автора). ЧАСТИ семьи по признаку — {{"filter":{{...}},"text":"..."}},
+  filter — те же поля, что у people: «напиши тем, кто неактивен больше 3 дней» → {{"filter":{{"inactive_days":3}}}},
+  «новичкам без экзамена» → {{"filter":{{"rank":"newbie","exam":false}}}}; people отдельно НЕ добавляй. source "family" —
+  ТОЛЬКО когда просят написать действительно всем: {{"source":"family","text":"..."}}. Кого не нашёл в
   списке — НЕ шли автору, верни actions:[] и переспроси ник. chronicle: {{"text":"..."}} — запись в летопись
 - people — ЛЮБОЙ вопрос «кто…/покажи…/сколько…» про людей семьи: «кто без экзамена», «кто должен взнос», «кто не
   отбыл срок», «кто сейчас в войсе», «кто с выговорами», «покажи новичков/старших», «кто неактив». НЕ отвечай на
@@ -1060,6 +1067,11 @@ class Assistant(commands.Cog):
 
     async def proceed(self, ctx, request, send, plan, reply):
         """Выполнить план (безопасное — сразу, серьёзное — через «Выполнить»)."""
+        plan, problem = self.link_group(ctx, request, plan)
+        if problem:
+            self.remember(ctx, request, problem, ask=problem.endswith("?"))
+            await send(content=problem)
+            return problem
         if plan and all(a["type"] in BY_DATA for a in plan):
             said = await self.analyse(ctx, request, send, plan)
             if said:
@@ -1112,6 +1124,43 @@ class Assistant(commands.Cog):
         view = Confirm(self, ctx.author.id, plan, ctx)
         view.sent = await send(embed=e, view=view)
         return "Подтверди кнопкой в чате"
+
+    def link_group(self, ctx, request, plan):
+        """«Напиши тем, кто неактивен 3+ дней»: отбор людей → получатели ЛС/вопроса (`_ids`, ещё до «Выполнить»: кого
+        показали, тем и уйдёт). → (план, None) или (план, что сказать человеку) — сомневаемся, кому, — не шлём никому."""
+        from core import people
+        for a in plan:
+            for k in ("_ids", "_group"):
+                a.pop(k, None)  # служебные поля ставит только бот, не ИИ
+        out, used = list(plan), None
+        ask = str(request or "").split(":", 1)[0]
+        for a in plan:
+            if a["type"] not in ("dm", "ask_yesno") or a.get("users") or a.get("names"):
+                continue
+            whole = a.get("source") == "family" if a["type"] == "dm" else norm(a.get("group")) in ("вся семья", "все", "всем")
+            if not whole and (a.get("source") or a.get("group")):
+                continue  # войс, канал, «армия» — своя группа
+            f = a["filter"] if isinstance(a.get("filter"), dict) and a["filter"] else None
+            if f is None:
+                used = next((p for p in plan if p["type"] == "people"), None)
+                f = used
+            if f is None:
+                if whole and PART_RX.search(ask):
+                    return plan, "Не понял, кому именно писать, а всей семье слать не буду. Скажи признак точнее: " \
+                                 "неактивным, новичкам, с выговорами, должникам?"
+                continue
+            res = people.query(self.bot, ctx.guild, {**f, "in_family": True})
+            label = people.criteria(res["filters"])
+            if label == "вся семья" or any("не проверил" in n for n in res["notes"]):
+                return plan, "Не понял, по какому признаку отобрать людей, а всей семье слать не буду. Кому написать?"
+            ids = [m.id for m, _ in res["rows"] if m.id != ctx.author.id]
+            if not ids:
+                return plan, f"Писать некому: {label} — таких нет." + \
+                    (f" ({'; '.join(res['notes'])})" if res["notes"] else "")
+            a["_ids"], a["_group"] = ids, label
+        if used is not None:
+            out = [p for p in plan if p is not used]  # список уже виден в подтверждении
+        return out, None
 
     async def analyse(self, ctx, request, send, plan):
         """Аналитик (core/analyst): ИИ сам собирает ответ из данных. → текст для озвучки или None (не вышло)."""
@@ -1267,12 +1316,20 @@ class Assistant(commands.Cog):
             rep = self.report_target(g, a)
             return (f"{LABEL[t]}: {who or '?'} — «{str(a.get('question', ''))[:200]}» · "
                     f"ответ в ЛС → {rep.display_name if rep else 'автору'}")
+        if a.get("_ids"):
+            ids = a["_ids"]
+            names = ", ".join(self.name(g, i) for i in ids[:40])
+            more = f" Напишу первым 40 из {len(ids)}." if len(ids) > 40 else ""
+            return (f"{LABEL[t]} — {a['_group']}, {len(ids)} чел.: «{str(a.get('text', ''))[:200]}»\n"
+                    f"**Кому:** {names[:1800]}.{more}")
         if t == "ask_yesno":
             whom = who or (str(a.get("group") or "").strip() or "?")
             return f"{LABEL[t]}: {whom} — «{str(a.get('text', ''))[:200]}» (ответы и причины «нет» — тебе в ЛС)"
         if t == "dm":
             n = len(self.bot.family_members(g)) if a.get("source") == "family" else 0
-            return f"{LABEL[t]} {who or (f'всей семье ({min(n, 40)} чел.)' if n else '?')}: «{str(a.get('text', ''))[:200]}»"
+            whom = who or (f"**ВСЕЙ СЕМЬЕ** ({min(n, 40)} чел.)" if n else "всем, кто в войсах" if a.get("source") == "all"
+                           else "?")
+            return f"{LABEL[t]} {whom}: «{str(a.get('text', ''))[:200]}»"
         tail = a.get("text") or a.get("query") or a.get("percent") or a.get("nick") or a.get("reason") or ""
         return f"{LABEL[t]} {who} {str(tail)[:200]}".strip()
 
@@ -1772,7 +1829,9 @@ class Assistant(commands.Cog):
                     # ЛС шлём ТОЛЬКО явному получателю: назван человек (users/names) или group-source.
                     # Без этого НЕ подставляем автора/его войс по умолчанию — иначе пишем не тому.
                     src_ok = str(a.get("source") or "") in ("family", "all") or str(a.get("source") or "").startswith("channel:")
-                    if a.get("users") or a.get("names"):
+                    if a.get("_ids"):
+                        people = [m for m in map(g.get_member, a["_ids"][:40]) if m and not m.bot]
+                    elif a.get("users") or a.get("names"):
                         people = [m for m in self.find_members(g, a) if not m.bot][:40]
                     elif src_ok:
                         people = [m for m in self.targets(message, a) if not m.bot][:40]
@@ -2021,6 +2080,9 @@ class Assistant(commands.Cog):
                     ak = bot.get_cog("Asks")
                     if not ak:
                         out.append("❌ Модуль вопросов не загружен.")
+                    elif a.get("_ids"):
+                        people = [m for m in map(g.get_member, a["_ids"][:40]) if m and not m.bot]
+                        out.append(await ak.send(g, me, a.get("text"), people, a["_group"]))
                     elif a.get("users") or a.get("names"):
                         people = [m for m in self.find_members(g, a) if not m.bot]
                         out.append(await ak.send(g, me, a.get("text"), people,
