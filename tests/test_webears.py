@@ -120,6 +120,27 @@ class Listen(Base):
             self.assertIn("вышел", data.decode("utf-8"))
         self.run_as(OWNER, fn)
 
+    def test_lost_connection_is_restored(self):
+        async def fn(x):
+            self.vc.is_connected.return_value = False
+
+            async def back(g, ch):
+                self.vc.is_connected.return_value = True
+            self.music.go.side_effect = back
+            async with x.c.ws_connect("/admin/console/listen?g=5&c=20") as ws:
+                await ws.send_str(self.key(x))
+                await ws.receive(timeout=3)
+                await ws.receive(timeout=3)
+                self.assertEqual(self.music.go.await_count, 1)  # связи не было — поднял до предупреждения
+                self.vc.is_connected.return_value = False
+                for _ in range(60):
+                    if self.music.go.await_count > 1:
+                        break
+                    await asyncio.sleep(0.1)
+                self.assertEqual(self.music.go.await_count, 2)
+                self.assertNotIn(5, self.music.hold)  # канал тот же: настройку «сидеть» не трогаем
+        self.run_as(OWNER, fn)
+
     def test_newcomer_is_warned_aloud_without_status(self):
         ear = webears.Ear(20)
         ear.speak, ear.said = True, 0

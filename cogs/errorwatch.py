@@ -27,7 +27,7 @@ log = logging.getLogger("family-bot.errors")
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_REPO = "mousetilt/family-discord-bot"
 NOISE = ("Attempting a reconnect", "Disconnected from voice", "Shard ID None", "WebSocket closed",
-         "Can't keep up", "heartbeat blocked",
+         "Can't keep up", "heartbeat blocked", "Failed to connect to voice... Retrying",
          "eeu.discord.media", ".discord.media'")  # незакрытое соединение после переезда голосового сервера — безвредно
 def transient(exc_info):
     """Кратковременный обрыв сети хостинга (не достучались, соединение сброшено, 5xx Discord) — не баг кода.
@@ -41,6 +41,8 @@ def transient(exc_info):
         if isinstance(exc, (aiohttp.ClientConnectorError, aiohttp.ServerDisconnectedError, aiohttp.ClientOSError,
                             asyncio.TimeoutError, ConnectionResetError, discord.DiscordServerError)):
             return True
+        if isinstance(exc, discord.NotFound) and exc.code == 10062:
+            return True  # кнопку нажали, а Discord не дождался ответа за 3 с: человек просто нажмёт ещё раз
         exc, seen = exc.__cause__ or exc.__context__, seen + 1
     return False
 

@@ -447,18 +447,17 @@ class ConsolePages(DmLog, EarPages):
         return False
 
     async def con_join(self, g, ch, music):
-        if self.con_here(g, ch, music):
+        here = self.con_here(g, ch, music)
+        if here and music.vc(g).is_connected():
             return
-        vc, dch = music.vc(g), music.dn.get_channel(ch.id)
         try:
-            if vc:
-                await vc.move_to(dch)
-            else:
-                await dch.connect()
+            async with music.locks.setdefault(g.id, asyncio.Lock()):  # не дёргаем соединение посреди фразы
+                await music.go(g, music.dn.get_channel(ch.id))
         except Exception as e:  # noqa: BLE001 — голосовой сервер Discord
             log.warning("Пульт: не зашёл в войс — %s", str(e)[:150])
             raise Bad("Не получилось зайти в войс, попробуй ещё раз") from None
-        music.hold[g.id] = ch.id  # сидим, пока не выгонят с пульта (или все не выйдут)
+        if not here:
+            music.hold[g.id] = ch.id  # сидим, пока не выгонят с пульта (или все не выйдут)
 
     async def api_post_voice(self, request, uid):
         data = await request.post()

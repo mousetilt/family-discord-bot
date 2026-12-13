@@ -174,6 +174,9 @@ def norm_title(title):
     return re.sub(r"\W+", "", t)
 
 
+GO_SETTLE, GO_WAIT = 0.6, 12   # переход между войсами: пауза до смены сервера и сколько ждём новую связь
+
+
 class Player:
     def __init__(self):
         self.queue = deque()
@@ -262,9 +265,43 @@ class Music(commands.Cog):
         g = self.dn.get_guild(guild.id) if self.dn and self.dn.is_ready() else None
         return g.voice_client if g else None
 
+    async def go(self, guild, ch):
+        """Оказаться в войсе ch (канал disnake) с живой связью → голосовое соединение.
+        При переходе Discord меняет голосовой сервер: disnake рвёт соединение и поднимает новое, иногда с 2–3 попытки
+        (4006/4003). Говорить или переходить дальше до этого нельзя — сбивали переподключение. Не поднялось — заходим
+        заново."""
+        vc = self.vc(guild)
+        if vc:
+            if not vc.channel or vc.channel.id != ch.id:
+                await vc.move_to(ch)
+                await asyncio.sleep(GO_SETTLE)  # смена сервера приходит не сразу: до неё связь выглядит живой
+            end = time.monotonic() + GO_WAIT
+            while True:
+                vc = self.vc(guild)
+                if vc and vc.channel and vc.channel.id == ch.id and vc.is_connected():
+                    return vc
+                if vc is None or time.monotonic() >= end:
+                    break
+                await asyncio.sleep(0.2)
+            if vc:
+                log.warning("Голосовая связь не поднялась — захожу в войс заново")
+                try:
+                    await vc.disconnect(force=True)
+                except Exception:  # noqa: BLE001
+                    pass
+                await asyncio.sleep(0.5)
+        return await asyncio.wait_for(ch.connect(), timeout=30)
+
     def humans(self, guild, channel_id):
         ch = guild.get_channel(channel_id)
         return [m for m in ch.members if not m.bot] if ch else []
+
+    async def back(self, guild, ch):
+        """Вернуться туда, где бот сидел до объявления; не вышло — объявление всё равно уже прозвучало."""
+        try:
+            await self.go(guild, ch)
+        except Exception as e:  # noqa: BLE001
+            log.warning("Не вернулся в войс: %s", str(e)[:150] or type(e).__name__)
 
     def player(self, guild):
         return self.players.setdefault(guild.id, Player())
@@ -866,11 +903,7 @@ class Music(commands.Cog):
                 if not ch:
                     continue
                 try:
-                    vc = self.vc(guild)
-                    if vc and vc.channel.id != cid:
-                        await vc.move_to(ch)
-                    elif not vc:
-                        vc = await ch.connect()
+                    await self.go(guild, ch)
                     await asyncio.sleep(0.8)
                     for f in files:
                         await self._play_file(self.vc(guild), f)
@@ -880,10 +913,10 @@ class Music(commands.Cog):
             hold = self.hold.get(guild.id)
             if hold and vc:
                 if vc.channel.id != hold and self.dn.get_channel(hold):
-                    await vc.move_to(self.dn.get_channel(hold))  # вернуться туда, где слушаем
+                    await self.back(guild, self.dn.get_channel(hold))  # вернуться туда, где слушаем
             elif vc and music_ch and (p.current or p.queue or p.starting):
                 if vc.channel.id != music_ch and self.dn.get_channel(music_ch):
-                    await vc.move_to(self.dn.get_channel(music_ch))  # музыка ждёт — назад к слушателям
+                    await self.back(guild, self.dn.get_channel(music_ch))  # музыка ждёт — назад к слушателям
             elif vc and not p.current and not p.queue and not p.starting:
                 await vc.disconnect()
             return True

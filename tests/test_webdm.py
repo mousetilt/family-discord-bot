@@ -51,7 +51,7 @@ class Base(unittest.TestCase):
         bot.user.id = BOT
         bot.presences_on = False
         bot.get_cog.side_effect = lambda n: self.music if n == "Music" else None
-        self.music = MagicMock(hold={}, announce=AsyncMock(return_value=True))
+        self.music = MagicMock(hold={}, announce=AsyncMock(return_value=True), go=AsyncMock(), locks={})
         self.music.vc.return_value = None
         self.music.player.return_value = MagicMock(current=None, queue=[], starting=False)
         self.petya, self.owner = who(PETYA, "Петя"), who(OWNER, "Владелец")
@@ -237,10 +237,9 @@ class Chat(Base):
 class Voice(Base):
     def test_join_say_leave(self):
         async def fn(x):
-            dch = MagicMock(connect=AsyncMock())
-            self.music.dn.get_channel.return_value = dch
+            dch = self.music.dn.get_channel.return_value
             self.assertEqual((await x.post("voice", g="5", c="20", do="join"))[0], 200)
-            dch.connect.assert_awaited_once()
+            self.music.go.assert_awaited_once_with(self.g, dch)
             self.assertEqual(self.music.hold[5], 20)
             vc = MagicMock(disconnect=AsyncMock())
             vc.channel.id, vc.channel.name = 20, "войс"

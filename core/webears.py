@@ -123,13 +123,17 @@ class EarPages:
                 self.ear_notes[ch.id] = (note, status)
             ear.speak, ear.said = not self.ear_notes[ch.id][1], time.time()
             log.info("Пульт: владелец бота %s слушает войс %s", uid, ch.id)
-            check = 0.0
+            check, lost = 0.0, 0
             while ear.on and not self.bot.is_closed():
                 if time.monotonic() - check > 1:
                     check = time.monotonic()
                     vc = music.vc(g)
                     if not vc or not vc.channel or vc.channel.id != ch.id:
                         raise Bad("Бот вышел из войса")
+                    lost = 0 if vc.is_connected() else lost + 1
+                    if lost >= 3:  # связь с войсом оборвалась и сама не вернулась — поднимаем
+                        lost = 0
+                        await self.con_join(g, ch, music)
                     jv.tap(g, ch.id, ear.put)
                 try:
                     await emit(await asyncio.wait_for(ear.q.get(), 1))
