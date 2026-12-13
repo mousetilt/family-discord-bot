@@ -44,6 +44,7 @@ from core.webbilling import BillingPages
 from core.webpersona import PersonaPages
 from core.webhelp import HelpPages
 from core.webmanage import ManagePages
+from core.webdm import DmPages, ensure as dm_ensure
 from core.family import (FIELDS, MODULES, NUMBER_GROUPS, NUMBERS, TEXTS, action_on, module_on, set_action,
                          set_module)
 
@@ -411,7 +412,7 @@ class SecretView(discord.ui.View):
 
 
 class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, SetupPages, PeoplePages, BillingPages,
-          PersonaPages, HelpPages, ManagePages):
+          PersonaPages, HelpPages, ManagePages, DmPages):
     def __init__(self, bot):
         self.bot = bot
         self.runner = None
@@ -421,7 +422,9 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         self.used = {}
         self.q = {}
         self.ticket_ts = {}
+        self.dm_human = {}  # uid → когда владелец бота писал ему с сайта (ИИ в этой личке молчит)
         if getattr(bot, "db", None) is not None:
+            dm_ensure(bot.db)
             from core import stats
             stats.ensure(bot.db)  # одноразовые ссылки входа, уже использованные: nonce → срок
             from core import billing
@@ -481,6 +484,10 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         r.add_get("/health", self.h_health)
         r.add_get("/admin", self.h_admin)
         r.add_get("/admin/billing", self.h_billing)
+        r.add_get("/admin/dm", self.h_dm)
+        r.add_get("/admin/dm/{uid}", self.h_dm_user)
+        r.add_get("/admin/dm/{uid}/new.json", self.h_dm_new)
+        r.add_post("/admin/dm/{uid}/send", self.h_dm_send)
         r.add_post("/admin/billing/{act}", self.h_billing_post)
         r.add_post("/g/{gid}/redeem", self.h_redeem)
         r.add_post("/g/{gid}/pay", self.h_pay)
@@ -2304,7 +2311,9 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
                      f"{time.strftime('%d.%m %H:%M', time.gmtime((r['last_ts'] or 0) + 3 * 3600))}</td></tr>"
                      for r in errs) or "<tr><td colspan=3 class='muted'>Ошибок нет 🎉</td></tr>"
         body = (f'<h1>🛠 Бот</h1><p class="muted">Видно только владельцу бота.</p><div class="stats">{st}</div>'
-                f'<div class="btns"><a class="btn" href="/admin/billing">💎 Подписки и промокоды</a></div>'
+                f'<div class="btns"><a class="btn" href="/admin/billing">💎 Подписки и промокоды</a>'
+                f'<a class="btn" href="/admin/dm">✉️ Личка бота{f" · новых: {self.dm_unread()}" if self.dm_unread() else ""}'
+                f'</a></div>'
                 f'<h2 class="section">Серверы</h2><div class="grid">{"".join(cards)}</div>'
                 f'<div class="card" style="margin-top:16px"><h2>Последние ошибки</h2><table><tr>'
                 f'<th>Ошибка</th><th>Раз</th><th>Когда (МСК)</th></tr>{er}</table></div>'

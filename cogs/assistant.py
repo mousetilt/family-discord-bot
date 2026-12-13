@@ -782,6 +782,9 @@ class Assistant(commands.Cog):
         nick = self.bot.get_cog("NickCheck")
         if text and nick and nick.waiting(message.author.id) and len(text) <= 40 and "\n" not in text:
             return  # это ответ ником на просьбу контроля ника — его разбирает cogs/nickcheck.py
+        site = self.bot.get_cog("Web")
+        if site and not getattr(message, "reference", None) and site.dm_paused(message.author.id) is True:
+            return  # разговор ведёт владелец бота с сайта (core/webdm) — не влезаем
         if text and await self.relay_answer(message, text):
             return  # это ответ на сообщение «от руководства» — переслали отправителю
         member = self.dm_home(message.author)
