@@ -146,6 +146,7 @@ class Access(unittest.TestCase):
         from cogs import choices, forumwatch, garage, jobs, journal
         from core import quest
         quest.ensure(db)
+        fill_game(db)
         for mod in (choices, forumwatch, garage, jobs, journal):
             db.c.executescript(next(getattr(mod, n) for n in ("SCHEMA",) if hasattr(mod, n)))
         for sql in (
@@ -180,6 +181,44 @@ class Access(unittest.TestCase):
         self.assertEqual(q(s, "SELECT text FROM journal"), [("снял Петя",)])
         self.assertEqual(q(s, "SELECT person FROM event_people WHERE came=0 AND answer='иду'"), [("Петя",)])
         self.assertEqual(q(s, "SELECT person FROM applications"), [("Ник (ушёл)",)])
+
+
+def fill_game(db, gid=5):
+    """Данные из игры — так, как их пишет настоящий сбор (core/gameapi)."""
+    from core import gameapi as ga
+    ga.ensure(db)
+    iso = "2026-12-13T17:%02d:00.000Z"
+    ga.save_market(db, gid, "vehicles", {"vehicleStatistics": [{"model": "sultan", "modelName": "Sultan", "soldCount": 5, "averagePrice": 250}]})
+    for p in ga.PERIODS:
+        ga.save_rating(db, gid, p, {"organizations": [{"rank": 1, "familyId": 7, "name": "Ульяновы", "tag": "УЛН", "influence": "900"},
+                                                      {"rank": 2, "familyId": 8, "name": "Соседи", "influence": "500"}]})
+    for owner in (8, 7):
+        ga.save_zones(db, gid, "captures", {"zones": [{"zoneId": 3, "familyId": owner, "familyName": "Ульяновы" if owner == 7 else "Соседи",
+                                                       "controlStartTime": 1765000000000}]})
+    ga.save_arena(db, gid, {"matches": [{"id": 1, "creatorLogin": "gamer", "gamemode": "deathmatch", "bank": 50000, "bankTax": 5000,
+                                         "status": "finished", "createDate": iso % 0, "startDate": iso % 5, "endDate": iso % 35}]})
+    ga.save_wars(db, gid, {"captures": [{"id": 9, "attackersId": 7, "attackersName": "Ульяновы", "defendersId": 8, "defendersName": "Соседи",
+                                         "winner": 7, "selectedMapName": "Стройка", "startAt": iso % 0, "endAt": iso % 45, "uniqueAttackers": 12,
+                                         "uniqueDefenders": 9, "players": {"7": [{"id": 1, "name": "gamer", "familyId": 7,
+                                                                                  "familyName": "Ульяновы", "damage": 4200, "kills": 3}]}}]})
+
+
+class GameData(unittest.TestCase):
+    def test_questions_about_the_server(self):
+        bot, g, me = family()
+        fill_game(bot.db)
+        fill_game(bot.db, 6)
+        s = analyst.Space(bot, g, me)
+        self.assertEqual(q(s, "SELECT org, ours, zones FROM game_orgs ORDER BY season_place"), [("Ульяновы", 1, 1), ("Соседи", 0, 0)])
+        self.assertEqual(q(s, "SELECT to_org, COUNT(*) FROM game_point_changes GROUP BY to_org"), [("Ульяновы", 1)])
+        self.assertEqual(q(s, "SELECT winner, minutes FROM game_wars"), [("Ульяновы", 45)])
+        self.assertIn("majestic-rp.ru", analyst.basis(s, {"game_orgs"}))
+        self.assertNotIn("majestic-rp.ru", analyst.basis(s, {"people"}))
+
+    def test_module_off(self):
+        bot, g, me = family()
+        bot.feature.side_effect = lambda _g, k: not k.startswith("game")
+        self.assertFalse([t for t in analyst.Space(bot, g, me).allowed if t.startswith("game_")])
 
 
 class Honest(unittest.TestCase):

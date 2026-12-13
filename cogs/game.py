@@ -3,7 +3,8 @@
 включается сам, когда владелец сервера вводит СВОЙ ключ на сайте (вкладка «Игра», core/webgame.py).
 
 Цикл (5 мин): точки — раз в 10 мин, рейтинг — раз в час, цены — раз в 12 ч; люди читают только базу.
-Канал «🎮・события-игры» (досоздаётся сам): кто забрал точку, место семьи в рейтинге. Речь: game_price · game_rating · game_zones."""
+Канал «🎮・события-игры» (досоздаётся сам): кто забрал точку, место семьи в рейтинге. Речь: game_price · game_market · game_rating · game_orgs · game_zones ·
+game_changes · game_wars · game_arena; любой другой вопрос по этим данным — аналитик (core/analyst, таблицы game_*)."""
 import io
 import logging
 import time
@@ -14,15 +15,28 @@ from discord.ext import commands, tasks
 
 from core import config, gameapi as ga, plots
 from core.botcore import guarded, safe_dm
+from core.parse import parse_amount
 
 log = logging.getLogger("family-bot.game")
-EVERY = {"captures": 600, "multipurpose": 600, "rating:week": 3600, "rating:season": 3600, "rating:period": 3600,
+EVERY = {"captures": 600, "multipurpose": 600, "arena": 900, "family-wars": 1800, "mansions": 1800, "rating:week": 3600, "rating:season": 3600, "rating:period": 3600,
          **{k: 12 * 3600 for k in ga.MARKET}}
 RETRY = 15 * 60          # после ошибки — не раньше
 BAD_MAX, BAD_WAIT = 3, 6 * 3600  # столько отказов ключа подряд → говорим владельцу и пробуем раз в 6 ч
 PLACE_GAP = 6 * 3600     # о месте в рейтинге — не чаще
 PERIOD_CHOICES = [app_commands.Choice(name=v, value=k) for k, v in ga.PERIODS.items()]
+VIEW_CHOICES = [app_commands.Choice(name=v[:1].upper() + v[1:], value=k) for k, v in ga.VIEWS.items()]
 KIND_CHOICES = [app_commands.Choice(name=v[3], value=k) for k, v in ga.MARKET.items()]
+
+
+
+def amount(v):
+    """Граница цены из речи: 500000, «500к», «1.5кк» → число или None."""
+    if v in (None, ""):
+        return None
+    try:
+        return int(v) if isinstance(v, (int, float)) else parse_amount(str(v))
+    except (TypeError, ValueError):
+        return None
 
 
 class Game(commands.Cog):
@@ -30,7 +44,7 @@ class Game(commands.Cog):
 
     def __init__(self, bot):
         self.bot = bot
-        self.busy = set()
+        self.busy, self.fresh = set(), set()
         ga.ensure(bot.db)
         self.loop.start()
 
@@ -50,6 +64,10 @@ class Game(commands.Cog):
         for g in list(self.bot.home_guilds):
             if self.ready(g) and g.id not in self.busy:
                 self.bot.spawn(self.sync(g), name=f"game-{g.id}")
+                hub = self.bot.get_cog("Hub")
+                if hub and g.id not in self.fresh:  # после обновления бота — новые кнопки на уже стоящей панели канала
+                    self.fresh.add(g.id)
+                    self.bot.spawn(hub.refresh_channel(g, "game"), name="game-panel")
 
     @loop.before_loop
     async def _before(self):
@@ -59,7 +77,8 @@ class Game(commands.Cog):
         t, have = int(time.time()), {r["what"]: r for r in self.bot.db.all("SELECT * FROM game_sync WHERE guild_id=?", g.id)}
         out = []
         for what, gap in EVERY.items():
-            part = "prices" if what in ga.MARKET else "rating" if what.startswith("rating") else "zones"
+            part = ("prices" if what in ga.MARKET else "rating" if what.startswith("rating") else
+                    "arena" if what == "arena" else "zones")
             if not self.bot.feature(g, f"game:{part}"):
                 continue
             r = have.get(what)
@@ -94,7 +113,9 @@ class Game(commands.Cog):
                     await self.apply(g, what, body)
                     db.gset(g.id, "game:bad", 0)
                 except ga.KeyRefused:
-                    return await self.refused(g)
+                    if what not in ga.OPTIONAL:
+                        return await self.refused(g)
+                    err = "-раздел закрыт для этого ключа"
                 except ga.ApiError as e:  # раздела у проекта может не быть — пометка «-»: пробуем в обычный срок, не через 15 мин
                     err = ("-" if isinstance(e, ga.NotFound) else "") + str(e)
                     log.info("Игра «%s», %s: %s", g.name, what, err)
@@ -121,6 +142,10 @@ class Game(commands.Cog):
             ga.save_rating(db, g.id, what.split(":")[1], body)
             if what == "rating:week":
                 await self.place(g)
+        elif what == "arena":
+            ga.save_arena(db, g.id, body)
+        elif what == "family-wars":
+            ga.save_wars(db, g.id, body)
         else:
             changes = ga.save_zones(db, g.id, what, body)
             if changes:
@@ -152,8 +177,9 @@ class Game(commands.Cog):
 
     async def tell_zones(self, g, kind, changes):
         db = self.bot.db
-        lines = ga.change_lines(kind, changes, ga.our(db, g.id), db.gget(g.id, "game:zones") == "ours")
-        await self.post(g, "⚔️ Капты" if kind == "captures" else "🏢 ПСН", lines)
+        titles = {r["zone"]: r["title"] for r in db.all("SELECT zone, title FROM game_zones WHERE guild_id=? AND kind=?", g.id, kind)}
+        lines = ga.change_lines(kind, changes, ga.our(db, g.id), db.gget(g.id, "game:zones") == "ours", titles)
+        await self.post(g, {"captures": "⚔️ Капты", "mansions": "🏛 Особняки"}.get(kind, "🏢 ПСН"), lines)
 
     async def place(self, g):
         """Место семьи в недельном рейтинге поменялось — в канал, не чаще раза в 6 часов."""
@@ -189,30 +215,61 @@ class Game(commands.Cog):
         return f"🏆 В рейтинге организаций: {s} (данные с majestic-rp.ru)" if s else None
 
     def answer(self, g, t, a):
-        """Справка для речи и команд → (текст, файл-график или None)."""
+        """Справка для речи и команд → (текст, [картинки и файлы])."""
         why = self.off(g)
         if why:
-            return why, None
-        db, part = self.bot.db, {"game_price": "prices", "game_rating": "rating"}.get(t, "zones")
+            return why, []
+        db, part = self.bot.db, {"game_price": "prices", "game_market": "prices", "game_rating": "rating", "game_orgs": "rating",
+                                 "game_arena": "arena"}.get(t, "zones")
         if not self.bot.feature(g, f"game:{part}"):
-            return "Этот раздел данных из игры выключен (сайт → «Модули»).", None
+            return "Этот раздел данных из игры выключен (сайт → «Модули»).", []
         if t == "game_price":
             q = str(a.get("query") or "").strip()[:80]
             if not q:
-                return "Цену чего посмотреть?", None
+                return "Цену чего посмотреть?", []
             text, chart = ga.price_text(db, g.id, q, a.get("kind"))
-            pic = plots.chart("line", *chart) if chart else None
-            return text, discord.File(io.BytesIO(pic), "price.png") if pic else None
+            return text, self.files(chart=chart)
+        name = str(a.get("name") or "").strip()[:80] or None
+        try:
+            days = int(a.get("days") or 7)
+        except (TypeError, ValueError):
+            days = 7
+        if t == "game_market":
+            text, table = ga.market_text(db, g.id, str(a.get("view") or "top"), a.get("kind"), amount(a.get("min")), amount(a.get("max")))
+            return text, self.files(table=table)
+        if t == "game_orgs":
+            if name:
+                text, chart = ga.org_text(db, g.id, name)
+                return text, self.files(chart=chart)
+            text, table = ga.orgs_text(db, g.id)
+            return text, self.files(table=table)
+        if t == "game_arena":
+            text, table = ga.arena_text(db, g.id, days)
+            return text, self.files(table=table)
+        if t == "game_wars":
+            return ga.wars_text(db, g.id, days, name), []
+        if t == "game_changes":
+            return ga.changes_text(db, g.id, days, a.get("kind"), name), []
         if t == "game_rating":
-            return ga.rating_text(db, g.id, str(a.get("period") or "week")), None
-        return ga.zones_text(db, g.id, a.get("kind")), None
+            return ga.rating_text(db, g.id, str(a.get("period") or "week"), 20), []
+        return ga.zones_text(db, g.id, a.get("kind")), []
+
+    @staticmethod
+    def files(table=None, chart=None):
+        """Таблица картинкой (длинная — ещё и файлом) и график. Не нарисовалось — ответ уйдёт словами."""
+        try:
+            res = {"table": table if table and len(table[1]) > 5 else None, "chart": ("line", *chart) if chart else None}
+            return [discord.File(io.BytesIO(b), n) for n, b in plots.files(res)]
+        except Exception:  # noqa: BLE001
+            log.exception("Игра: картинка не нарисована")
+            return []
 
     async def reply(self, inter, t, a):
         if not self.bot.has(inter.user, config.FAMILY_PLUS):
             return await inter.response.send_message("⛔ Только для семьи.", ephemeral=True)
         await inter.response.defer(ephemeral=True)
         text, pic = self.answer(inter.guild, t, a)
-        await inter.followup.send(text[:1990], ephemeral=True, **({"file": pic} if pic else {}))
+        await inter.followup.send(text[:1990], ephemeral=True, **({"files": pic} if pic else {}))
 
     @group.command(name="цена", description="Почём это продают на маркетплейсе: средняя, от и до, динамика")
     @app_commands.describe(что="Название, как в игре: Sultan, чёрная куртка…", вид="Где искать")
@@ -224,6 +281,27 @@ class Game(commands.Cog):
     @app_commands.choices(период=PERIOD_CHOICES)
     async def rating_cmd(self, inter: discord.Interaction, период: str = "week"):
         await self.reply(inter, "game_rating", {"period": период})
+
+    @group.command(name="маркет", description="Весь маркетплейс: что продают, дорогое, дешёвое, что подорожало, обороты")
+    @app_commands.describe(показать="Что показать", вид="Раздел", от="Цена от: 100к", до="Цена до: 1.5кк")
+    @app_commands.choices(показать=VIEW_CHOICES, вид=KIND_CHOICES)
+    async def market_cmd(self, inter: discord.Interaction, показать: str = "top", вид: str = None, от: str = None, до: str = None):
+        await self.reply(inter, "game_market", {"view": показать, "kind": вид, "min": от, "max": до})
+
+    @group.command(name="организации", description="Все организации сервера или карточка одной")
+    @app_commands.describe(название="Пусто — весь список")
+    async def orgs_cmd(self, inter: discord.Interaction, название: str = None):
+        await self.reply(inter, "game_orgs", {"name": название})
+
+    @group.command(name="арена", description="Матчи арены: режимы, банки, кто чаще создаёт")
+    @app_commands.describe(дней="За сколько дней")
+    async def arena_cmd(self, inter: discord.Interaction, дней: app_commands.Range[int, 1, 90] = 7):
+        await self.reply(inter, "game_arena", {"days": дней})
+
+    @group.command(name="история", description="Кто какие точки забирал и терял")
+    @app_commands.describe(дней="За сколько дней", организация="Только про одну семью")
+    async def changes_cmd(self, inter: discord.Interaction, дней: app_commands.Range[int, 1, 180] = 7, организация: str = None):
+        await self.reply(inter, "game_changes", {"days": дней, "name": организация})
 
     @group.command(name="точки", description="Кто держит ПСН и зоны каптов")
     async def zones_cmd(self, inter: discord.Interaction):

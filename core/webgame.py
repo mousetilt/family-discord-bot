@@ -28,7 +28,7 @@ class GamePages:
         proj = ga.project(db, g.id)
         head = ('<div class="card"><h2>🎮 Данные из игры</h2><p class="muted">Цены маркетплейса, рейтинг организаций, ПСН и '
                 'зоны каптов по официальному API игры. Спроси Швейцара: «почём Sultan?», «какое у нас место в рейтинге?», «кто '
-                'держит ПСН?». О смене владельцев точек бот сам пишет в канал «События игры».</p></div>')
+                'держит ПСН?», «какие есть организации?», «что подорожало?», «кто чаще забирал капты?». О смене владельцев точек бот сам пишет в канал «События игры».</p></div>')
         if not proj:
             return head + ('<div class="card"><p class="muted">У проекта вашей семьи такого API нет. Проект задаётся во вкладке '
                            f'<a href="/g/{g.id}?tab=profile">«Профиль семьи»</a>.</p></div>')
@@ -90,7 +90,8 @@ class GamePages:
     def game_state(self, g):
         from cogs.web import esc
         names = {"captures": "Капты", "multipurpose": "ПСН", "rating:week": "Рейтинг за неделю", "rating:season": "Рейтинг за сезон",
-                 "rating:period": "Рейтинг за период", **{k: f"Цены: {v[3]}" for k, v in ga.MARKET.items()}}
+                 "rating:period": "Рейтинг за период", "arena": "Арена", "family-wars": "Войны семей",
+                 "mansions": "Особняки", **{k: f"Цены: {v[3]}" for k, v in ga.MARKET.items()}}
         rows = {r["what"]: r for r in self.bot.db.all("SELECT * FROM game_sync WHERE guild_id=?", g.id)}
         out = []
         for k, n in names.items():
@@ -103,7 +104,7 @@ class GamePages:
                 s = (f"⚠️ {esc(r['err'].lstrip('-'))}" + (f" · последние данные {ago}" if ago else "")) if r["err"] else f"✅ {ago}"
             out.append(f"<tr><td>{esc(n)}</td><td>{s}</td></tr>")
         return ('<div class="card"><h2>🔄 Загрузка</h2><p class="muted small">Лимит API — 5 запросов в минуту, поэтому первая загрузка '
-                f'занимает 2–3 минуты.</p><div style="overflow-x:auto"><table>{"".join(out)}</table></div></div>')
+                f'занимает 3–4 минуты. Войны и особняки есть в документации, но игра может их не отдавать.</p><div style="overflow-x:auto"><table>{"".join(out)}</table></div></div>')
 
     def game_prices(self, g):
         from cogs.web import esc
@@ -125,8 +126,22 @@ class GamePages:
         b = lambda i, s: f"<b>👉 {s}</b>" if i == fid else s  # noqa: E731
         r = "".join(f'<tr><td>{x["place"]}</td><td>{b(x["family_id"], esc(x["name"]))}</td><td>{x["influence"] if x["influence"] is not None else "—"}'
                     f'</td></tr>' for x in rate)
-        out = (f'<div class="card"><h2>🏆 Рейтинг за неделю</h2><div style="overflow-x:auto"><table><tr><th>Место</th><th>Семья</th><th>Влияние</th>'
-               f'</tr>{r}</table></div></div>') if r else ""
+        def cell(v):
+            return esc("—" if v is None else f"{v:,}".replace(",", " ") if isinstance(v, int) else v)
+
+        def tab(head, data):
+            h = "".join(f"<th>{esc(x)}</th>" for x in head)
+            d = "".join("<tr>" + "".join(f"<td>{cell(v)}</td>" for v in row) + "</tr>" for row in data)
+            return f'<div style="overflow:auto;max-height:420px"><table><tr>{h}</tr>{d}</table></div>'
+        cols, rows = ga.orgs_table(db, g.id)
+        more = f'<div class="card"><h2>🏛 Организации сервера: {len(rows)}</h2>{tab(cols, rows)}</div>' if rows else ""
+        for title, (_, t) in (("🛒 Маркетплейс: обороты за 7 дней", ga.market_text(db, g.id, "total")),
+                              ("🔥 Чаще всего продают", ga.market_text(db, g.id, "top", top=25)),
+                              ("🥊 Арена: последние матчи", ga.arena_text(db, g.id, 7))):
+            if t:
+                more += f'<div class="card"><h2>{title}</h2>{tab(t[0], t[1][:40])}</div>'
+        out = more + (f'<div class="card"><h2>🏆 Рейтинг за неделю</h2><div style="overflow-x:auto"><table><tr><th>Место</th><th>Семья</th><th>Влияние</th>'
+               f'</tr>{r}</table></div></div>') if r else more
         for kind, (_, icon, title) in ga.ZONES.items():
             held = db.all("SELECT family_id, family, COUNT(*) n FROM game_zones WHERE guild_id=? AND kind=? AND family_id IS NOT NULL "
                           "GROUP BY family_id ORDER BY n DESC LIMIT 15", g.id, kind)

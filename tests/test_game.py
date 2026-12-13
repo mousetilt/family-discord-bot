@@ -115,10 +115,10 @@ class Data(unittest.TestCase):
         ch = ga.save_zones(self.db, 5, "captures", zones(7, 2, 9, None))
         self.assertEqual([(z, o, n) for z, o, _, n, _ in ch], [(1, 1, 7), (3, None, 9), (4, 3, None)])
         lines = ga.change_lines("captures", ch, 7)
-        self.assertIn("теперь наша", lines[0])
+        self.assertIn("теперь за нами", lines[0])
         self.assertEqual(len(lines), 3)
         self.assertEqual(len(ga.change_lines("captures", ch, 7, True)), 1)
-        self.assertIn("потеряна", ga.change_lines("captures", ch, 1, True)[0])
+        self.assertIn("потеряли", ga.change_lines("captures", ch, 1, True)[0])
         self.assertEqual(self.db.one("SELECT since FROM game_zones WHERE zone=1")["since"], 1715000000)
 
     def test_rating_and_our_family(self):
@@ -131,6 +131,76 @@ class Data(unittest.TestCase):
         self.assertIn("было №5", t)
         self.db.gset(5, "game:family", "4")
         self.assertIn("№1", ga.place_line(self.db, 5))
+
+
+class Everything(unittest.TestCase):
+    """Организации, весь рынок, арена, история точек, войны."""
+
+    def setUp(self):
+        from tests.test_analyst import fill_game
+        self.db = DB(":memory:")
+        fill_game(self.db)
+        self.db.q("INSERT INTO game_sync(guild_id, what, ok_ts) VALUES(5,'arena',?)", int(time.time()))
+
+    def test_old_table_gets_title(self):
+        db = DB(":memory:")
+        db.c.execute("CREATE TABLE game_zones(guild_id INTEGER, kind TEXT, zone INTEGER, family_id INTEGER, family TEXT, since INTEGER, "
+                     "PRIMARY KEY(guild_id, kind, zone))")
+        ga.ensure(db)
+        ga.ensure(db)
+        self.assertEqual(ga.save_zones(db, 5, "mansions", {"mansions": [{"zoneId": 1, "mansionName": "Дача", "familyId": None}]}), [])
+        self.assertEqual(db.one("SELECT title FROM game_zones")["title"], "Дача")
+
+    def test_orgs_list_and_card(self):
+        text, table = ga.orgs_text(self.db, 5)
+        self.assertIn("Организации на сервере: 2", text)
+        self.assertIn("Соседи", text)
+        self.assertIn("majestic-rp.ru", text)
+        self.assertEqual(len(table[1]), 2)
+        for q in ("соседи", "sosedi", "8", "сосди"):
+            self.assertEqual(ga.find_org(self.db, 5, q)["id"], 8, q)
+        self.assertIsNone(ga.find_org(self.db, 5, "Вертолётчики"))
+        card = ga.org_text(self.db, 5, "УЛН")[0]
+        self.assertIn("**№1**", card)
+        self.assertIn("побед: 1", card)
+        self.assertIn("нет", ga.org_text(self.db, 5, "Вертолётчики")[0])
+
+    def test_long_org_list_fits_message(self):
+        ga.save_rating(self.db, 5, "season", {"organizations": [{"rank": i, "familyId": 100 + i, "name": f"Организация номер {i}"}
+                                                                for i in range(1, 400)]})
+        text, table = ga.orgs_text(self.db, 5)
+        self.assertLess(len(text), 1900)
+        self.assertIn("полный список в таблице", text)
+        self.assertGreaterEqual(len(table[1]), 399)
+
+    def test_market_views(self):
+        day = dt.date.fromisoformat(ga.today())
+        for back, k in ((7, 1), (0, 2)):
+            ga.save_market(self.db, 5, "items", {"itemStatistics": [
+                {"itemId": 1, "itemName": "Бинт", "soldCount": 50, "averagePrice": 100 * k},
+                {"itemId": 2, "itemName": "Золото", "soldCount": 4, "averagePrice": 9000 // k}]}, (day - dt.timedelta(days=back)).isoformat())
+        t = lambda *a, **k: ga.market_text(self.db, 5, *a, **k)  # noqa: E731
+        self.assertEqual(t("top")[1][1][0][0], "Бинт")
+        self.assertEqual(t("expensive", "items")[1][1][0][0], "Золото")
+        self.assertEqual([r[0] for r in t("cheap", None, None, 220)[1][1]], ["Бинт"])
+        self.assertIn("+100 %", t("up")[0])
+        self.assertEqual([r[0] for r in t("down")[1][1]], ["Золото"])
+        self.assertIn("предмет", t("total")[0])
+        self.assertIn("нет", t("top", "items", 10 ** 9)[0])
+        for v in ga.VIEWS:
+            self.assertIn("majestic-rp.ru", t(v)[0])
+
+    def test_arena_changes_wars(self):
+        text, table = ga.arena_text(self.db, 5, 90)
+        self.assertIn("deathmatch", text)
+        self.assertEqual(table[1][0][4], 30)
+        t = ga.changes_text(self.db, 5)
+        self.assertIn("Соседи → Ульяновы", t)
+        self.assertIn("смен", ga.wars_text(self.db, 5, 90).lower())  # раздел войн закрыт — отвечаем по смене зон
+        self.db.q("INSERT INTO game_sync(guild_id, what, ok_ts) VALUES(5,'family-wars',?)", int(time.time()))
+        w = ga.wars_text(self.db, 5, 90)
+        self.assertIn("Победа: **Ульяновы**", w)
+        self.assertIn("gamer (Ульяновы) — 3", w)
 
 
 class Cog(unittest.IsolatedAsyncioTestCase):
@@ -184,6 +254,27 @@ class Cog(unittest.IsolatedAsyncioTestCase):
                 await self.cog.sync(self.g)
         self.assertEqual(call.await_count, self.mod.BAD_MAX)
         self.assertEqual(dm.await_count, 1)
+
+    async def test_closed_section_is_not_a_bad_key(self):
+        async def call(key, path, **kw):
+            if path.split("/")[0] in ga.OPTIONAL:
+                raise ga.KeyRefused("нет")
+            return {}
+        with patch.object(ga, "call", call):
+            await self.cog.sync(self.g)
+            self.assertEqual(self.cog.due(self.g), [])  # и не стучимся туда каждые 15 минут
+        self.assertEqual(self.db.gget(5, "game:bad"), "0")
+
+    async def test_answers_and_pictures(self):
+        from tests.test_analyst import fill_game
+        fill_game(self.db)
+        ga.save_rating(self.db, 5, "season", {"organizations": [{"rank": i, "familyId": i, "name": f"Семья {i}"} for i in range(1, 40)]})
+        for t in importlib.import_module("cogs.assistant").GAME_ACTS:
+            text, files = self.cog.answer(self.g, t, {"query": "sultan", "max": "1.5кк", "days": "мусор"})
+            self.assertTrue(text, t)
+            self.assertLess(len(text), 1900)
+            self.assertIn("majestic-rp.ru", text if t != "game_arena" else text + "majestic-rp.ru", t)
+        self.assertEqual([f.filename for f in self.cog.answer(self.g, "game_orgs", {})[1]], ["table.png", "table.csv"])
 
     async def test_key_removed_while_waiting(self):
         async def call(key, path, **kw):

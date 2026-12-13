@@ -35,7 +35,10 @@ MARKET = {  # вид → (поле ответа, из чего складыва�
     "offices": ("officeStatistics", ("officeId",), "itemName", "офис"),
     "clothes": ("clothesStatistics", ("component", "drawable", "texture", "gender", "isProp"), "itemName", "одежда"),
 }
-ZONES = {"multipurpose": ("premises", "🏢", "ПСН"), "captures": ("zones", "⚔️", "Зона каптов")}
+ZONES = {"multipurpose": ("premises", "🏢", "ПСН"), "captures": ("zones", "⚔️", "Зона каптов"),
+         "mansions": ("mansions", "🏛", "Особняк")}
+# есть в документации, но у проекта могут быть закрыты: отказ тут — не повод считать ключ плохим
+OPTIONAL = {"arena", "family-wars", "mansions"}
 PERIODS = {"week": "за неделю", "period": "за период", "season": "за сезон"}
 KEEP_DAILY, KEEP_WEEKLY = 35, 400  # дней: каждый день / только понедельники
 
@@ -48,14 +51,27 @@ CREATE TABLE IF NOT EXISTS game_zone_log(id INTEGER PRIMARY KEY AUTOINCREMENT, g
     zone INTEGER, old_id INTEGER, old TEXT, new_id INTEGER, new TEXT, ts INTEGER);
 CREATE TABLE IF NOT EXISTS game_rating(guild_id INTEGER NOT NULL, period TEXT NOT NULL, family_id INTEGER NOT NULL,
     place INTEGER, prev INTEGER, name TEXT, tag TEXT, influence INTEGER, PRIMARY KEY(guild_id, period, family_id));
+CREATE TABLE IF NOT EXISTS game_rating_day(guild_id INTEGER NOT NULL, period TEXT NOT NULL, day TEXT NOT NULL,
+    family_id INTEGER NOT NULL, name TEXT, place INTEGER, influence INTEGER, PRIMARY KEY(guild_id, period, day, family_id));
+CREATE TABLE IF NOT EXISTS game_arena(guild_id INTEGER NOT NULL, id INTEGER NOT NULL, mode TEXT, status TEXT, creator TEXT,
+    leader TEXT, bank INTEGER, tax INTEGER, created INTEGER, start INTEGER, finish INTEGER, PRIMARY KEY(guild_id, id));
+CREATE TABLE IF NOT EXISTS game_wars(guild_id INTEGER NOT NULL, id INTEGER NOT NULL, zone INTEGER, place TEXT, att_id INTEGER,
+    att TEXT, def_id INTEGER, def TEXT, winner INTEGER, att_n INTEGER, def_n INTEGER, status TEXT, start INTEGER,
+    finish INTEGER, PRIMARY KEY(guild_id, id));
+CREATE TABLE IF NOT EXISTS game_war_people(guild_id INTEGER NOT NULL, war INTEGER NOT NULL, player TEXT NOT NULL,
+    family_id INTEGER, family TEXT, damage INTEGER, kills INTEGER, PRIMARY KEY(guild_id, war, player));
 CREATE TABLE IF NOT EXISTS game_sync(guild_id INTEGER NOT NULL, what TEXT NOT NULL, ok_ts INTEGER DEFAULT 0,
     try_ts INTEGER DEFAULT 0, err TEXT, PRIMARY KEY(guild_id, what));
 """
-TABLES = ("game_prices", "game_zones", "game_zone_log", "game_rating", "game_sync")
+TABLES = ("game_prices", "game_zones", "game_zone_log", "game_rating", "game_rating_day", "game_arena", "game_wars",
+          "game_war_people", "game_sync")
 
 
 def ensure(db):
     db.c.executescript(SCHEMA)
+    if "title" not in {r[1] for r in db.c.execute("PRAGMA table_info(game_zones)")}:  # таблица версии 2026.12.14.3
+        db.c.execute("ALTER TABLE game_zones ADD COLUMN title TEXT")
+        db.c.commit()
 
 
 class ApiError(Exception):
@@ -179,6 +195,12 @@ def _int(v):
 
 
 def _unix(v):
+    if isinstance(v, str) and "-" in v:  # 2026-05-16T17:00:00.000Z
+        try:
+            d = dt.datetime.fromisoformat(v.replace("Z", "+00:00"))
+            return int((d if d.tzinfo else d.replace(tzinfo=dt.timezone.utc)).timestamp())
+        except ValueError:
+            return None
     n = _int(v)
     return None if not n or n <= 0 else n // 1000 if n > 10 ** 11 else n
 
@@ -216,15 +238,16 @@ def save_zones(db, gid, kind, body):
         z = _int(r.get("zoneId")) if isinstance(r, dict) else None
         if z is not None:
             fid = _int(r.get("familyId"))
-            rows[z] = (fid, str(r.get("familyName") or f"семья №{fid}")[:60] if fid else None, _unix(r.get("controlStartTime")))
+            rows[z] = (fid, str(r.get("familyName") or f"семья №{fid}")[:60] if fid else None, _unix(r.get("controlStartTime")),
+                       str(r.get("mansionName") or "")[:60] or None)
     if not rows:
         return []  # пустой ответ — сбой, а не «всё освободилось»
     old = {r["zone"]: r for r in db.all("SELECT * FROM game_zones WHERE guild_id=? AND kind=?", gid, kind)}
-    out = [(z, old[z]["family_id"], old[z]["family"], fid, name) for z, (fid, name, _) in sorted(rows.items())
+    out = [(z, old[z]["family_id"], old[z]["family"], fid, name) for z, (fid, name, _, _) in sorted(rows.items())
            if z in old and old[z]["family_id"] != fid]
-    for z, (fid, name, since) in rows.items():
-        db.q("INSERT OR REPLACE INTO game_zones(guild_id, kind, zone, family_id, family, since) VALUES(?,?,?,?,?,?)",
-             gid, kind, z, fid, name, since)
+    for z, (fid, name, since, title) in rows.items():
+        db.q("INSERT OR REPLACE INTO game_zones(guild_id, kind, zone, family_id, family, since, title) VALUES(?,?,?,?,?,?,?)",
+             gid, kind, z, fid, name, since, title)
     for z, oi, o, ni, n in out:
         db.q("INSERT INTO game_zone_log(guild_id, kind, zone, old_id, old, new_id, new, ts) VALUES(?,?,?,?,?,?,?,?)",
              gid, kind, z, oi, o, ni, n, int(time.time()))
@@ -244,8 +267,55 @@ def save_rating(db, gid, period, body):
     db.q("DELETE FROM game_rating WHERE guild_id=? AND period=?", gid, period)
     db.c.executemany("INSERT OR REPLACE INTO game_rating(guild_id, period, family_id, place, prev, name, tag, influence) "
                      "VALUES(?,?,?,?,?,?,?,?)", rows)
+    if period != "period":  # история мест — точка в день
+        day = today()
+        db.c.executemany("INSERT OR REPLACE INTO game_rating_day(guild_id, period, day, family_id, name, place, influence) "
+                         "VALUES(?,?,?,?,?,?,?)", [(gid, period, day, r[2], r[5], r[3], r[7]) for r in rows])
+        db.c.execute("DELETE FROM game_rating_day WHERE guild_id=? AND day<date(?, '-120 days')", (gid, day))
     db.c.commit()
     return len(rows)
+
+
+def save_arena(db, gid, body):
+    rows = []
+    for r in body.get("matches") or []:
+        i = _int(r.get("id")) if isinstance(r, dict) else None
+        if i:
+            rows.append((gid, i, str(r.get("gamemode") or "—")[:40], str(r.get("status") or "")[:30],
+                         str(r.get("creatorLogin") or "")[:60], str(r.get("leaderLogin") or "")[:60], _int(r.get("bank")),
+                         _int(r.get("bankTax")), _unix(r.get("createDate")), _unix(r.get("startDate")), _unix(r.get("endDate"))))
+    db.c.executemany("INSERT OR REPLACE INTO game_arena(guild_id, id, mode, status, creator, leader, bank, tax, created, start, "
+                     "finish) VALUES(?,?,?,?,?,?,?,?,?,?,?)", rows)
+    db.c.execute("DELETE FROM game_arena WHERE guild_id=? AND created<?", (gid, int(time.time()) - 90 * 86400))
+    db.c.commit()
+    return len(rows)
+
+
+def save_wars(db, gid, body):
+    n = 0
+    for r in body.get("captures") or []:
+        i = _int(r.get("id")) if isinstance(r, dict) else None
+        if not i:
+            continue
+        n += 1
+        db.c.execute("INSERT OR REPLACE INTO game_wars(guild_id, id, zone, place, att_id, att, def_id, def, winner, att_n, def_n, "
+                     "status, start, finish) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                     (gid, i, _int(r.get("gangZoneId")), str(r.get("selectedMapName") or "")[:60], _int(r.get("attackersId")),
+                      str(r.get("attackersName") or "")[:60], _int(r.get("defendersId")), str(r.get("defendersName") or "")[:60],
+                      _int(r.get("winner")), _int(r.get("uniqueAttackers")), _int(r.get("uniqueDefenders")),
+                      str(r.get("status") or "")[:30], _unix(r.get("startAt")), _unix(r.get("endAt"))))
+        teams = r.get("players")
+        for p in [p for t in (teams.values() if isinstance(teams, dict) else []) if isinstance(t, list) for p in t]:
+            if isinstance(p, dict) and p.get("name"):
+                db.c.execute("INSERT OR REPLACE INTO game_war_people(guild_id, war, player, family_id, family, damage, kills) "
+                             "VALUES(?,?,?,?,?,?,?)", (gid, i, str(p["name"])[:60], _int(p.get("familyId")),
+                                                       str(p.get("familyName") or "")[:60], _int(p.get("damage")), _int(p.get("kills"))))
+    old = int(time.time()) - 90 * 86400
+    db.c.execute("DELETE FROM game_war_people WHERE guild_id=? AND war IN (SELECT id FROM game_wars WHERE guild_id=? AND start<?)",
+                 (gid, gid, old))
+    db.c.execute("DELETE FROM game_wars WHERE guild_id=? AND start<?", (gid, old))
+    db.c.commit()
+    return n
 
 
 def wipe(db, gid):
@@ -409,6 +479,7 @@ def zones_text(db, gid, kind=None):
         if not rows:
             continue
         _, icon, title = ZONES[k]
+        named = {r["zone"]: _esc(r["title"]) for r in rows if r["title"]}
         held = {}
         for r in rows:
             if r["family_id"]:
@@ -416,7 +487,7 @@ def zones_text(db, gid, kind=None):
         free = sum(not r["family_id"] for r in rows)
         out.append(f"{icon} **{title}** — всего {len(rows)}" + (f", свободно {free}" if free else ""))
         for (i, name), z in sorted(held.items(), key=lambda x: -len(x[1]))[:8]:
-            nums = ", ".join(f"№{x}" for x in z[:12]) + ("…" if len(z) > 12 else "")
+            nums = ", ".join(named.get(x) or f"№{x}" for x in z[:12]) + ("…" if len(z) > 12 else "")
             out.append(f"{'👉 ' if i == fid else ''}{_esc(name)} — {len(z)} ({nums})")
         if fid and not any(i == fid for i, _ in held):
             out.append("За нами сейчас ничего нет.")
@@ -427,17 +498,256 @@ def zones_text(db, gid, kind=None):
     return "\n".join(out)[:1700] + "\n" + source(db, gid, synced(db, gid, *kinds))
 
 
-def change_lines(kind, changes, fid, only_ours=False):
+def change_lines(kind, changes, fid, only_ours=False, titles=None):
     """Перемены на точках → строки для канала: наши потери и захваты — первыми."""
     _, icon, title = ZONES[kind]
     ours, rest = [], []
     for z, oi, o, ni, n in changes:
         o, n = _esc(o), _esc(n)
+        what = f"{title} «{_esc(titles[z])}»" if (titles or {}).get(z) else f"{title} №{z}"
         if fid and ni == fid:
-            ours.append(f"🟢 **{title} №{z} теперь наша**" + (f", забрали у «{o}»" if oi else ""))
+            ours.append(f"🟢 **{what} теперь за нами**" + (f", забрали у «{o}»" if oi else ""))
         elif fid and oi == fid:
-            ours.append(f"🔴 **{title} №{z} потеряна**" + (f", теперь у «{n}»" if ni else ", сейчас ничья"))
+            ours.append(f"🔴 **{what}: потеряли**" + (f", теперь у «{n}»" if ni else ", сейчас ничья"))
         else:
-            rest.append(f"{icon} {title} №{z}: " + (f"«{o}» → «{n}»" if oi and ni else f"заняла «{n}»" if ni else
+            rest.append(f"{icon} {what}: " + (f"«{o}» → «{n}»" if oi and ni else f"заняла «{n}»" if ni else
                                                     f"«{o}» потеряла, сейчас ничья"))
     return ours + ([] if only_ours else rest)
+
+
+# ─────────────── организации ───────────────
+def orgs(db, gid):
+    """Все организации, которых видно в API (рейтинги + кто держит точки) → [{id, name, tag, week, season, period, …}]."""
+    out = {}
+
+    def one(i, name):
+        return out.setdefault(i, {"id": i, "name": name, "tag": "", **{p: None for p in PERIODS}, **{f"infl_{p}": None for p in PERIODS},
+                                  **{k: 0 for k in ZONES}})
+    for r in db.all("SELECT family_id, family, kind, COUNT(*) n FROM game_zones WHERE guild_id=? AND family_id IS NOT NULL "
+                    "GROUP BY family_id, kind", gid):
+        one(r["family_id"], r["family"])[r["kind"]] = r["n"]
+    for r in db.all("SELECT * FROM game_rating WHERE guild_id=?", gid):
+        o = one(r["family_id"], r["name"])
+        o.update({"name": r["name"], "tag": r["tag"] or o["tag"], r["period"]: r["place"], f"infl_{r['period']}": r["influence"]})
+    far = 10 ** 9
+    return sorted(out.values(), key=lambda o: (o["season"] or far, o["week"] or far, o["period"] or far, str(o["name"]).lower()))
+
+
+def find_org(db, gid, query):
+    """Организация по названию, тегу или номеру → словарь orgs() или None."""
+    q, ql = norm(query), latin(query)
+    if not q:
+        return None
+    best, top = None, 0
+    for o in orgs(db, gid):
+        n, t = latin(o["name"]), latin(o["tag"])
+        s = (100 if ql in (n, t) or q == str(o["id"]) else 80 if len(ql) >= 3 and ql in n else
+             60 * difflib.SequenceMatcher(None, ql, n).ratio())
+        if s > top:
+            best, top = o, s
+    return best if top >= 45 else None
+
+
+def orgs_table(db, gid):
+    fid = our(db, gid)
+    rows = [[o["season"], ("» " if o["id"] == fid else "") + str(o["name"]), o["tag"] or None, o["infl_season"], o["week"],
+             o["multipurpose"] or None, o["captures"] or None] for o in orgs(db, gid)]
+    return ["Место (сезон)", "Организация", "Тег", "Влияние", "Место (неделя)", "ПСН", "Зоны"], rows
+
+
+def orgs_text(db, gid):
+    """«Какие организации есть на сервере»: сколько их и названия, сколько влезет (полностью — таблицей)."""
+    rows = orgs(db, gid)
+    if not rows:
+        return "⏳ Организации ещё не загрузились: после подключения ключа это занимает несколько минут.", None
+    fid, names, used = our(db, gid), [], 0
+    for o in rows:
+        s = f"**{_esc(o['name'])}**" if o["id"] == fid else _esc(o["name"])
+        if used + len(s) > 1300:
+            names.append(f"…и ещё {len(rows) - len(names)}, полный список в таблице")
+            break
+        names.append(s)
+        used += len(s) + 2
+    ranked = sum(bool(o["season"] or o["week"] or o["period"]) for o in rows)
+    text = (f"🏛 **Организации на сервере: {len(rows)}** (в рейтинге {ranked})\n" + ", ".join(names) +
+            "\n-# Это все, кого отдаёт API игры: кто есть в рейтинге или держит точки.")
+    return text + "\n" + source(db, gid, synced(db, gid, "rating:season", "rating:week")), orgs_table(db, gid)
+
+
+def org_text(db, gid, query):
+    """Карточка одной организации → (текст, график влияния по дням или None)."""
+    o = find_org(db, gid, query)
+    if not o:
+        return (f"Организации «{_esc(str(query)[:60])}» в данных игры нет: API показывает тех, кто в рейтинге или держит точки.\n"
+                + source(db, gid)), None
+    i, out = o["id"], [f"🏛 **{_esc(o['name'])}**" + (f" ({_esc(o['tag'])})" if o["tag"] else "") + f" · номер {o['id']}"]
+    for p, word in PERIODS.items():
+        if o[p]:
+            infl = o[f"infl_{p}"]
+            out.append(f"🏆 {word}: **№{o[p]}**" + (f", влияние {infl:,}".replace(",", " ") if infl is not None else ""))
+    if not any(o[p] for p in PERIODS):
+        out.append("🏆 В рейтинге её нет.")
+    for k, (_, icon, title) in ZONES.items():
+        z = db.all("SELECT zone, title, since FROM game_zones WHERE guild_id=? AND kind=? AND family_id=? ORDER BY since", gid, k, i)
+        if z:
+            out.append(f"{icon} {title}: {len(z)} — " + ", ".join(
+                (_esc(r["title"]) if r["title"] else f"№{r['zone']}") + (f" (с <t:{r['since']}:d>)" if r["since"] else "") for r in z[:6])
+                + ("…" if len(z) > 6 else ""))
+    t = int(time.time()) - 30 * 86400
+    got = db.one("SELECT SUM(new_id=?) a, SUM(old_id=?) b FROM game_zone_log WHERE guild_id=? AND ts>?", i, i, gid, t)
+    if got and (got["a"] or got["b"]):
+        out.append(f"🔄 За 30 дней забрали точек: {got['a'] or 0}, потеряли: {got['b'] or 0}")
+    w = db.one("SELECT COUNT(*) n, SUM(winner=?) w FROM game_wars WHERE guild_id=? AND (att_id=? OR def_id=?) AND winner IS NOT NULL",
+               i, gid, i, i)
+    if w and w["n"]:
+        out.append(f"⚔️ Войн за 90 дней: {w['n']}, побед: {w['w'] or 0}")
+    hist = db.all("SELECT day, influence FROM game_rating_day WHERE guild_id=? AND period='season' AND family_id=? ORDER BY day", gid, i)
+    hist = [[h["day"], h["influence"]] for h in hist if h["influence"] is not None]
+    chart = (f"{o['name']}: влияние за сезон", ["День", "Влияние"], hist) if len(hist) >= 3 else None
+    return "\n".join(out) + "\n" + source(db, gid, synced(db, gid, "rating:week")), chart
+
+
+# ─────────────── маркетплейс целиком ───────────────
+VIEWS = {"top": "что чаще продают", "expensive": "самое дорогое", "cheap": "самое дешёвое", "up": "что подорожало за неделю",
+         "down": "что подешевело за неделю", "total": "обороты по разделам"}
+
+
+def latest(db, gid, kind=None):
+    """Свежий срез цен (по каждому разделу — последний загруженный день)."""
+    sql = ("SELECT p.* FROM game_prices p JOIN (SELECT kind k, MAX(day) d FROM game_prices WHERE guild_id=? GROUP BY kind) x "
+           "ON p.kind=x.k AND p.day=x.d WHERE p.guild_id=?")
+    return db.all(sql + (" AND p.kind=?" if kind in MARKET else ""), gid, gid, *([kind] if kind in MARKET else []))
+
+
+def market_text(db, gid, view="top", kind=None, low=None, high=None, top=15):
+    """Обзор рынка игры → (текст, (колонки, строки) таблицы или None). low/high — границы средней цены."""
+    view = view if view in VIEWS else "top"
+    rows = latest(db, gid, kind)
+    if not rows:
+        return "⏳ Цены ещё не загрузились: после подключения ключа это занимает несколько минут.", None
+    m = lambda n: money(db, gid, n)  # noqa: E731
+    foot = "\n" + source(db, gid, synced(db, gid, *([kind] if kind in MARKET else MARKET)))
+    if view == "total":
+        agg = {}
+        for r in rows:
+            a = agg.setdefault(r["kind"], [0, 0, 0])
+            a[0] += 1
+            a[1] += r["sold"] or 0
+            a[2] += (r["sold"] or 0) * r["avg"]
+        data = [[MARKET[k][3], a[0], a[1], a[2]] for k, a in sorted(agg.items(), key=lambda x: -x[1][2])]
+        text = "🛒 **Маркетплейс за 7 дней**\n" + "\n".join(f"{n}: продано {s}, примерно на {m(t)}" for n, _, s, t in data)
+        return text + "\n-# Оборот — средняя цена × число продаж." + foot, (["Раздел", "Видов товара", "Продано", "Оборот"], data)
+    rows = [r for r in rows if (low is None or r["avg"] >= low) and (high is None or r["avg"] <= high)]
+    cols, what = ["Товар", "Вид", "Средняя", "От", "До", "Продано"], ""
+    if view in ("up", "down"):
+        day = max((r["day"] for r in rows), default=today())
+        past = {(h["kind"], h["item"]): h["avg"] for h in db.all(
+            "SELECT kind, item, avg FROM game_prices WHERE guild_id=? AND day<=date(?, '-6 days') AND day>=date(?, '-14 days') "
+            "ORDER BY day", gid, day, day)}
+        if not past:
+            return "Что подорожало и подешевело, смогу сказать, когда накоплю цены хотя бы за неделю." + foot, None
+        diff = [(round((r["avg"] - past[(r["kind"], r["item"])]) * 100 / past[(r["kind"], r["item"])]), r) for r in rows
+                if past.get((r["kind"], r["item"])) and (r["sold"] or 0) >= 2]  # одна случайная продажа — не тренд
+        diff = [(p, r) for p, r in diff if (p > 0 if view == "up" else p < 0)]
+        diff.sort(key=lambda x: -abs(x[0]))
+        data = [[r["name"], MARKET[r["kind"]][3], past[(r["kind"], r["item"])], r["avg"], p, r["sold"]] for p, r in diff[:top]]
+        cols = ["Товар", "Вид", "Было", "Стало", "Изменение, %", "Продано"]
+        lines = [f"{i}. {_esc(d[0])}: {m(d[2])} → **{m(d[3])}** ({d[4]:+d} %)" for i, d in enumerate(data, 1)]
+    else:
+        key = {"top": lambda r: -(r["sold"] or 0), "expensive": lambda r: -r["avg"], "cheap": lambda r: r["avg"]}[view]
+        data = [[r["name"], MARKET[r["kind"]][3], r["avg"], r["low"], r["high"], r["sold"]] for r in sorted(rows, key=key)[:top]]
+        lines = [f"{i}. {_esc(d[0])}: **{m(d[2])}**, продано {d[5]}" for i, d in enumerate(data, 1)]
+        what = f"\nВсего подходит: {len(rows)}." if low is not None or high is not None else ""
+    limits = (f" от {m(low)}" if low is not None else "") + (f" до {m(high)}" if high is not None else "")
+    head = f"🛒 **Маркетплейс: {VIEWS[view]}**" + (f" · {MARKET[kind][3]}" if kind in MARKET else "") + limits
+    if not data:
+        return head + "\nПодходящего среди проданного за неделю нет." + foot, None
+    return head + "\n" + "\n".join(lines[:10]) + what + foot, (cols, data)
+
+
+# ─────────────── арена, войны, история точек ───────────────
+def arena_text(db, gid, days=7):
+    """Матчи арены за N дней → (текст, таблица матчей или None)."""
+    days = max(1, min(90, int(days or 7)))
+    rows = db.all("SELECT * FROM game_arena WHERE guild_id=? AND COALESCE(start, created)>? ORDER BY COALESCE(start, created) DESC",
+                  gid, int(time.time()) - days * 86400)
+    ts = synced(db, gid, "arena")
+    if not rows:
+        return (f"За {days} дн. матчей арены в данных игры нет.\n" + source(db, gid, ts) if ts else
+                "Данных арены пока нет: раздел ещё не загрузился или закрыт для этого ключа."), None
+    modes, makers = {}, {}
+    for r in rows:
+        modes[r["mode"]] = modes.get(r["mode"], 0) + 1
+        if r["creator"]:
+            makers[r["creator"]] = makers.get(r["creator"], 0) + 1
+    bank = [r["bank"] for r in rows if r["bank"]]
+    out = [f"🥊 **Арена за {days} дн.: матчей {len(rows)}**",
+           "Режимы: " + ", ".join(f"{_esc(k)} — {n}" for k, n in sorted(modes.items(), key=lambda x: -x[1])[:6])]
+    if bank:
+        out.append(f"Банки: всего {money(db, gid, sum(bank))}, самый большой {money(db, gid, max(bank))}")
+    if makers:
+        out.append("Чаще создают: " + ", ".join(f"{_esc(k)} ({n})" for k, n in sorted(makers.items(), key=lambda x: -x[1])[:5]))
+
+    def when(t):
+        return dt.datetime.fromtimestamp(t + 10800, dt.timezone.utc).strftime("%d.%m %H:%M") if t else None
+    data = [[when(r["start"] or r["created"]), r["mode"], r["creator"] or None, r["bank"],
+             round((r["finish"] - r["start"]) / 60) if r["start"] and r["finish"] else None, r["status"]] for r in rows]
+    return "\n".join(out) + "\n" + source(db, gid, ts), (["Начало (МСК)", "Режим", "Создал", "Банк", "Минут", "Статус"], data)
+
+
+def _top(d, n=6):
+    return ", ".join(f"{_esc(k)} — {v}" for k, v in sorted(d.items(), key=lambda x: -x[1])[:n])
+
+
+def changes_text(db, gid, days=7, kind=None, name=None):
+    """Кто какие точки забирал и терял за N дней (с тех пор, как бот следит)."""
+    days = max(1, min(180, int(days or 7)))
+    o = find_org(db, gid, name) if name else None
+    if name and not o:
+        return f"Организации «{_esc(str(name)[:60])}» в данных игры нет.\n" + source(db, gid)
+    rows = [r for r in db.all("SELECT * FROM game_zone_log WHERE guild_id=? AND ts>? ORDER BY id DESC", gid,
+                              int(time.time()) - days * 86400)
+            if (kind not in ZONES or r["kind"] == kind) and (not o or o["id"] in (r["old_id"], r["new_id"]))]
+    foot = "\n" + source(db, gid, synced(db, gid, *([kind] if kind in ZONES else ("captures", "multipurpose"))))
+    if not rows:
+        return f"За {days} дн. точки не переходили из рук в руки. Слежу с момента подключения ключа." + foot
+    took, lost = {}, {}
+    for r in rows:
+        if r["new_id"]:
+            took[r["new"]] = took.get(r["new"], 0) + 1
+        if r["old_id"]:
+            lost[r["old"]] = lost.get(r["old"], 0) + 1
+    out = [f"🔄 **Смен владельца у точек за {days} дн.: {len(rows)}**"]
+    out += [f"{word}: {_top(d)}" for d, word in ((took, "Забирали"), (lost, "Теряли")) if d]
+    titles = {(r["kind"], r["zone"]): r["title"] for r in db.all("SELECT kind, zone, title FROM game_zones WHERE guild_id=? AND "
+                                                                 "title IS NOT NULL", gid)}
+    for r in rows[:8]:
+        t = titles.get((r["kind"], r["zone"]))
+        out.append(f"<t:{r['ts']}:R> {ZONES[r['kind']][1]} {ZONES[r['kind']][2]} " + (f"«{_esc(t)}»" if t else f"№{r['zone']}") +
+                   f": {_esc(r['old']) if r['old_id'] else 'ничья'} → {_esc(r['new']) if r['new_id'] else 'ничья'}")
+    return "\n".join(out) + foot
+
+
+def wars_text(db, gid, days=7, name=None):
+    days = max(1, min(90, int(days or 7)))
+    ts = synced(db, gid, "family-wars")
+    if not ts:
+        return changes_text(db, gid, days, "captures", name)  # раздел «войны» проекту не открыт — отвечаем по смене зон
+    o = find_org(db, gid, name) if name else None
+    if name and not o:
+        return f"Организации «{_esc(str(name)[:60])}» в данных игры нет.\n" + source(db, gid, ts)
+    rows = [r for r in db.all("SELECT * FROM game_wars WHERE guild_id=? AND start>? ORDER BY start DESC", gid,
+                              int(time.time()) - days * 86400) if not o or o["id"] in (r["att_id"], r["def_id"])]
+    if not rows:
+        return f"Войн за {days} дн. в данных игры нет.\n" + source(db, gid, ts)
+    out = [f"⚔️ **Войны семей за {days} дн.: {len(rows)}**"]
+    for r in rows[:10]:
+        win = r["att"] if r["winner"] == r["att_id"] else r["def"] if r["winner"] == r["def_id"] else None
+        out.append(f"<t:{r['start']}:R> {_esc(r['att'])} ({r['att_n'] or '?'}) напали на {_esc(r['def'])} ({r['def_n'] or '?'})"
+                   + (f", {_esc(r['place'])}" if r["place"] else "") + (f". Победа: **{_esc(win)}**" if win else ""))
+    ids = [r["id"] for r in rows[:200]]
+    best = db.all(f"SELECT player, family, SUM(kills) k, SUM(damage) d FROM game_war_people WHERE guild_id=? AND war IN "
+                  f"({','.join('?' * len(ids))}) GROUP BY player ORDER BY k DESC, d DESC LIMIT 5", gid, *ids)
+    if best:
+        out.append("Больше всех убийств: " + ", ".join(f"{_esc(b['player'])} ({_esc(b['family'])}) — {b['k'] or 0}" for b in best))
+    return "\n".join(out)[:1700] + "\n" + source(db, gid, ts)

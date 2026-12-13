@@ -37,8 +37,10 @@ USERS = config.ORGANIZERS + config.HR + ["senior", "treasurer"]
 MOD = config.LEAD + ["hr_head"]
 INFO = "\u200b"   # пометка «это ответ-справка»: показываем целиком и зачитываем в голосе
 # справки — только чтение, выполняются сразу
+GAME_ACTS = ("game_price", "game_market", "game_rating", "game_orgs", "game_zones", "game_changes", "game_wars",
+             "game_arena")  # данные из игры — cogs/game.py
 ASK = {"law", "profile", "top", "inactive", "people", "warns", "bl_check", "market", "digest", "queue", "roll", "recruit_stats",
-       "car_list", "events", "jobs", "data", "game_price", "game_rating", "game_zones",
+       "car_list", "events", "jobs", "data", *GAME_ACTS,
        "web_search", "missed", "draft", "chat_find",
        "treasury_balance", "treasury_debtors", "salary_rates", "fine_list", "forum_check", "law_doc", "brief", "insights"}
 # казна (cogs/treasury.py): запись — после «Выполнить», справки — сразу
@@ -59,7 +61,7 @@ GARAGE_BY = config.LEAD + ["senior", "treasurer"]  # ведут автопарк
 CHANNEL_ONLY = {"purge", "slowmode", "poll"}  # работают с текущим каналом — в ЛС их не выполняем
 # болтать со Швейцаром может вся семья и друзья; им доступны только безобидные вещи
 EVERYONE = config.FAMILY_PLUS
-FOR_ALL = {"game_price", "game_rating", "game_zones", "image", "image_edit", "chat_find", "jobs", "events", "forum_check", "law_doc", "paid_claim", "vacation", "vacation_end", "room", "car_list", "web_search", "missed", "law", "roll", "queue", "top", "profile", "remind", "market", "music_play", "music_skip", "music_stop",
+FOR_ALL = {*GAME_ACTS, "image", "image_edit", "chat_find", "jobs", "events", "forum_check", "law_doc", "paid_claim", "vacation", "vacation_end", "room", "car_list", "web_search", "missed", "law", "roll", "queue", "top", "profile", "remind", "market", "music_play", "music_skip", "music_stop",
            "music_pause", "music_resume", "music_volume", "listen", "listen_stop", "leave", "invite", "forget"}
 INVITE_GAP = 10 * 60  # один человек зовёт кого-то в войс через бота не чаще раза в 10 минут
 # живые отговорки вместо казённых фраз
@@ -78,7 +80,7 @@ RELAY_SEC = 24 * 3600  # ответ на ЛС «от руководства» п
 RELAY_SCHEMA = """CREATE TABLE IF NOT EXISTS dm_relay(
     msg_id INTEGER PRIMARY KEY, guild_id INTEGER NOT NULL, recipient_id INTEGER NOT NULL, sender_id INTEGER NOT NULL,
     question TEXT, ts INTEGER, answered INTEGER DEFAULT 0);"""
-PERMS = {**{t: config.FAMILY_PLUS for t in ("game_price", "game_rating", "game_zones")}, "image": config.FAMILY_PLUS, "image_edit": config.FAMILY_PLUS, "data": config.FAMILY_RANKS, "law": USERS, "profile": USERS, "top": USERS, "inactive": USERS, "people": USERS, "warns": USERS, "bl_check": USERS,
+PERMS = {**{t: config.FAMILY_PLUS for t in GAME_ACTS}, "image": config.FAMILY_PLUS, "image_edit": config.FAMILY_PLUS, "data": config.FAMILY_RANKS, "law": USERS, "profile": USERS, "top": USERS, "inactive": USERS, "people": USERS, "warns": USERS, "bl_check": USERS,
          "market": USERS, "queue": USERS, "roll": USERS, "digest": config.LEAD, "music_pause": USERS,
          "music_resume": USERS, "voice_mute": USERS, "voice_unmute": USERS, "remind": USERS,
          "post": config.POST_GIVERS, "unwarn": MOD, "expel": LEADS, "bl_add": MOD, "kick": config.LEAD, "ban": LEADS,
@@ -98,7 +100,9 @@ PERMS = {**{t: config.FAMILY_PLUS for t in ("game_price", "game_rating", "game_z
          "relation_set": config.DIPLO, "protocol": config.LEAD, "bot_request": ["leader", "deputy"], "ask_yesno": config.LEAD,
          "law_doc": USERS, "brief": USERS, "insights": USERS, "case_add": config.LEAD + ["senior"],
          "forum_check": config.FAMILY_RANKS}  # себя — любой из семьи; другого — руководство и старший состав (проверка внутри)
-LABEL = {"game_price": "💵 Цена в игре", "game_rating": "🏆 Рейтинг семей", "game_zones": "⚔️ ПСН и капты", "image": "🎨 Картинка", "image_edit": "🎨 Правка фото", "data": "📊 Ответ по данным", "law": "⚖️ Юрист", "profile": "🪪 Профиль", "top": "🏆 Топ активности", "inactive": "💤 Неактив", "people": "👥 Кто в семье",
+LABEL = {"game_price": "💵 Цена в игре", "game_rating": "🏆 Рейтинг семей", "game_zones": "⚔️ ПСН и капты",
+         "game_market": "🛒 Маркетплейс", "game_orgs": "🏛 Организации", "game_changes": "🔄 История точек",
+         "game_wars": "⚔️ Войны семей", "game_arena": "🥊 Арена", "image": "🎨 Картинка", "image_edit": "🎨 Правка фото", "data": "📊 Ответ по данным", "law": "⚖️ Юрист", "profile": "🪪 Профиль", "top": "🏆 Топ активности", "inactive": "💤 Неактив", "people": "👥 Кто в семье",
          "warns": "⚖️ Выговоры", "bl_check": "⛔ Проверка ЧС", "market": "🛒 Рынок", "queue": "🎶 Очередь",
          "roll": "🎲 Кубик", "digest": "🗞 Сводка", "music_pause": "⏸ Пауза", "music_resume": "▶️ Продолжить",
          "voice_mute": "🎙 Выключить микрофоны", "voice_unmute": "🎙 Включить микрофоны", "remind": "⏰ Напоминание",
@@ -316,6 +320,15 @@ ACT_GAME = """ДАННЫЕ ИЗ ИГРЫ (официальное API, живые
 - game_price: {"query":"название товара, как в игре","kind":"vehicles"|"items"|"houses"|"apartments"|"warehouses"|"offices"|
   "clothes" или null} — почём это ПРОДАЮТ на маркетплейсе игры («почём Sultan», «сколько стоит бронежилет», «цена на дом 12»,
   «подорожала ли…»). Рынок семьи (объявления наших) — это market
+- game_market: {"view":"top"|"expensive"|"cheap"|"up"|"down"|"total","kind":как в game_price или null,"min":"100к" или null,
+  "max":"1.5кк" или null} — обзор маркетплейса: что чаще продают, самое дорогое/дешёвое, что подорожало/подешевело за
+  неделю, обороты («какие машины можно взять до 500к» → view expensive, kind vehicles, max 500к)
+- game_orgs: {"name":"название" или null} — КАКИЕ ОРГАНИЗАЦИИ/СЕМЬИ ЕСТЬ НА СЕРВЕРЕ ИГРЫ (name null — полный список); с name —
+  карточка одной: места, влияние, точки («что за семья X», «что держит X»)
+- game_changes: {"days":1..180,"kind":"multipurpose"|"captures"|null,"name":"организация" или null} — кто забирал и терял точки
+- game_wars: {"days":1..90,"name":"организация" или null} — войны семей: кто на кого, кто победил
+- game_arena: {"days":1..90} — матчи арены
+- любой ДРУГОЙ вопрос об этих данных (сравни, посчитай, кто чаще, динамика, график) — data: там есть все игровые таблицы
 - game_rating: {"period":"week"|"period"|"season"} — рейтинг семей в игре, какое место у нас («мы какие в рейтинге?»)
 - game_zones: {"kind":"multipurpose" (ПСН) | "captures" (капты) | null} — кто держит ПСН и зоны, что наше
 """
@@ -1644,13 +1657,13 @@ class Assistant(commands.Cog):
                 return "Модуль «кто где работает» не загружен."
             who = self.one(g, a) if (a.get("user") or a.get("names")) else None
             return jb.speech(g, str(a.get("place") or "").strip() or None, who)
-        if t in ("game_price", "game_rating", "game_zones"):
+        if t in GAME_ACTS:
             game = bot.get_cog("Game")
             if not game:
                 return "Данные из игры не загружены."
             text, pic = game.answer(g, t, a)
-            if pic is not None:
-                extra.append({"file": pic})
+            if pic:
+                extra.append({"files": pic})
             return text
         if t == "car_list":
             gar = bot.get_cog("Garage")
