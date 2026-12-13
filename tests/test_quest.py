@@ -30,10 +30,10 @@ class Rules(unittest.TestCase):
         num, txt = quest.DEFAULT[0], quest.DEFAULT[3]
         self.assertEqual(quest.check(num, " 12 34-56 "), ("123456", None))
         self.assertEqual(quest.check(quest.DEFAULT[2], "137700, 104589")[0], "137700, 104589")
-        for t, v in ((num, "4111 1111 1111 1111"), (num, "89161234567"), (txt, "звони +7 916 123-45-67"), (txt, "мой ящик a@b.ru"),
-                     (txt, "пароль: qwerty")):
-            self.assertIn("игровые", quest.check(t, v)[1] or "", v)
-        self.assertIn("цифры", quest.check(num, "абв")[1])
+        for v, want in (("89161234567", "89161234567"), ("8 916 123-45-67", "89161234567"), ("+7 (916) 123-45-67",) * 2,
+                        ("4111 1111 1111 1111", "4111111111111111")):  # номера в игре как реальные — принимаем любые
+            self.assertEqual(quest.check(num, v), (want, None))
+            self.assertEqual(quest.check(txt, v), (v, None))
         self.assertIn("обязательное", quest.check(num, " ")[1])
         self.assertEqual(quest.check(txt, ""), (None, None))
 
@@ -126,8 +126,8 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([c.custom_id for c in modal.children], ["t:bank", "t:phone", "t:alts", "t:extra"])
         self.assertEqual([c.required for c in modal.children], [True, True, False, False])
         i = self.inter()
-        await self.cog.save(i, 5, 0, {"t:bank": "абв", "t:phone": "555111", "t:alts": "", "t:extra": "Люблю гонки"})
-        self.assertIn("только цифры", i.response.send_message.await_args.kwargs["embed"].description)
+        await self.cog.save(i, 5, 0, {"t:bank": " ", "t:phone": "555111", "t:alts": "", "t:extra": "Люблю гонки"})
+        self.assertIn("обязательное", i.response.send_message.await_args.kwargs["embed"].description)
         self.assertEqual([t["id"] for t in quest.missing(self.bot.db, 5, 7)], ["bank"])  # остальное сохранилось
         await self.drain()
         self.bot.log.assert_not_awaited()

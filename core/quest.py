@@ -4,7 +4,7 @@ cogs/quests.py, настройка — core/webrecruit.py). «Анкета» в 
 
 Задания семьи — `quest:form` (JSON, сайт → «Набор»), пусто — DEFAULT. Виды: number (цифры) · text · long (абзац) · task
 (сделать дело: отмечает новичок, засчитывает наставник/кадры). Ответы — quest_answers, состояние человека — quest_state.
-Данные только ИГРОВЫЕ: настоящие карты, телефоны, почты и пароли отсеивает `real_data`.
+Ответы НЕ проверяем на «настоящий номер»: номера в игре выглядят как реальные (решение владельца, 2026.12.14).
 Правило: `ready()` — все обязательные выполнены (или зачтено руководством); `rank_block()` — проверка перед любым повышением
 из новичков. Тумблер — `hr:quest` (по умолчанию выключен, у главного сервера включается сам один раз)."""
 import json
@@ -99,45 +99,14 @@ def steps(items):
 
 
 # ---------- проверка ответа ----------
-def _luhn(digits):
-    s = 0
-    for i, ch in enumerate(reversed(digits)):
-        n = int(ch)
-        if i % 2:
-            n = n * 2 - 9 if n > 4 else n * 2
-        s += n
-    return s % 10 == 0
-
-
-def real_data(text):
-    """Похоже на настоящие личные данные → что именно, иначе None."""
-    t = str(text or "")
-    for m in re.findall(r"(?<!\d)\d(?:[ \-]?\d){12,18}(?!\d)", t):
-        d = re.sub(r"\D", "", m)
-        if len(d) >= 15 and _luhn(d):
-            return "номер настоящей банковской карты"
-    if re.search(r"(?<!\d)(?:\+7|8)[ \-(]*9\d{2}[ \-)]*\d{3}[ \-]*\d{2}[ \-]*\d{2}(?!\d)", t) or re.search(r"\+\d{10,14}\b", t):
-        return "настоящий номер телефона"
-    if re.search(r"[\w.+-]+@[\w-]+\.[a-z]{2,}", t, re.I):
-        return "адрес почты"
-    if re.search(r"парол[ья]\s*[:=—-]\s*\S+|password\s*[:=]\s*\S+", t, re.I):
-        return "пароль"
-    return None
-
-
 def check(task, value):
     """→ (чистое значение или None, ошибка или None). Пустое необязательное — (None, None)."""
     v = str(value or "").strip()
     if not v or v in ("-", "—"):
         return None, f"«{task['q']}» — обязательное поле" if task["need"] else None
-    bad = real_data(v)
-    if bad:
-        return None, f"«{task['q']}»: похоже на {bad}. Пиши только игровые данные персонажа"
     if task["kind"] == "number":
         d = re.sub(r"[\s\-№#]", "", v)
-        if not d.isdigit() or not 1 <= len(d) <= 20:
-            return None, f"«{task['q']}» — нужны только цифры"
-        return d, None
+        return (d if d.isdigit() else v.replace("`", "'"))[:300], None  # цифры — без пробелов, остальное — как написали
     return v[:900 if task["kind"] == "long" else 300], None
 
 

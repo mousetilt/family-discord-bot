@@ -167,8 +167,8 @@ class RecruitPages:
                                                                         "Сейчас этап выключен, включи его вверху страницы. ")
         edit = form("quest", f'<h2>🗄 База данных: данные члена семьи</h2><p class="muted small">{where}Человек заполняет всё по шагам '
                              'кнопкой в канале или в личке. Новичка без обязательных пунктов бот не даст повысить ни кнопкой, ни командой, ни с '
-                             'сайта. «Задание» засчитывает наставник или кадры. Спрашивать можно только игровые данные: настоящие карты, '
-                             f'телефоны и пароли бот не примет.</p><label class="f">Кто заполняет</label><select name="who"><option '
+                             'сайта. «Задание» засчитывает наставник или кадры. Спрашивай только игровые данные.'
+                             f'</p><label class="f">Кто заполняет</label><select name="who"><option '
                              f'value="all">Вся семья</option><option value="newbie"{"" if quest.for_all(self.bot.db, g.id) else " selected"}>'
                              f'Только новички</option></select>{rows}')
         gen = form("gen_quest", '<h3>🤖 Придумать задания с ИИ</h3><textarea name="wish" maxlength="800" style="min-height:60px" '
