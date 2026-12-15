@@ -7,7 +7,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from core import config, quest
+from core import config, quest, warnlist
 from core.botcore import answer_after, attach_image, guarded, image_error, now, now_iso, safe_dm, staff_only
 
 
@@ -280,9 +280,14 @@ class Staff(commands.Cog):
         await inter.followup.send(f"✅ Выговор выдан ({n}/{self.bot.num(inter.guild, 'warn_limit')}).{extra}", ephemeral=True)
 
     @app_commands.default_permissions(manage_messages=True)  # участникам — кнопкой (панель) или речью
-    @app_commands.command(name="выговоры", description="Посмотреть выговоры")
-    @app_commands.rename(member="участник")
-    async def warns(self, inter: discord.Interaction, member: discord.Member = None):
+    @app_commands.command(name="выговоры", description="Все, у кого есть выговоры, или выговоры одного человека")
+    @app_commands.rename(member="участник", everyone="все")
+    async def warns(self, inter: discord.Interaction, member: discord.Member = None, everyone: bool = None):
+        boss = self.bot.has(inter.user, warnlist.VIEW)
+        if boss and (member or everyone is not False) and member != inter.user:
+            return await self.warns_window(inter, member.id if member else None)
+        if everyone and not member:
+            return await inter.response.send_message("⛔ Чужие выговоры видит только руководство.", ephemeral=True)
         member = member or inter.user
         if member != inter.user and not self.bot.has(inter.user, config.LEAD + ["hr_head"]):
             return await inter.response.send_message("⛔ Чужие выговоры видит только руководство.", ephemeral=True)
@@ -292,11 +297,17 @@ class Staff(commands.Cog):
         await inter.response.send_message(embed=self.bot.embed(f"Выговоры — {member.display_name}", text or "Чисто ✨",
                                                                config.COLOR, inter.guild), ephemeral=True)
 
+    async def warns_window(self, inter, uid=None):
+        v = warnlist.WarnsView(self.bot, inter.guild, inter.user, uid)
+        await inter.response.send_message(embed=v.embed, view=v, ephemeral=True)
+
     @app_commands.default_permissions(manage_messages=True)
-    @app_commands.command(name="снять-выговор", description="Снять выговор по номеру")
+    @app_commands.command(name="снять-выговор", description="Снять выговор: выбери человека из списка, номер не нужен")
     @app_commands.rename(warn_id="номер")
     @staff_only(config.LEAD)
-    async def unwarn(self, inter: discord.Interaction, warn_id: int):
+    async def unwarn(self, inter: discord.Interaction, warn_id: int = None):
+        if warn_id is None:
+            return await self.warns_window(inter)
         r = self.bot.db.one("SELECT * FROM warns WHERE guild_id=? AND id=?", inter.guild.id, warn_id)
         if not r:
             return await inter.response.send_message("Не найден.", ephemeral=True)

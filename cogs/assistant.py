@@ -18,7 +18,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from core import addressing, agent, alive, analyst, character, config, imagine, plots, quest, vision
+from core import addressing, agent, alive, analyst, character, config, imagine, listed, plots, quest, vision
 from core.forum import forum_intent
 
 # «дай ссылку на сайт», «скинь мой кабинет» — без ИИ: личная ссылка в ЛС (форум — не сюда)
@@ -253,7 +253,8 @@ ACT_MGMT = f"""ДЕЙСТВИЯ УПРАВЛЕНИЯ:
 - announce: {{"title":"...","text":"...","voice":true|false,"at":"когда, если просят позже: «в 20:00», «завтра 18:00», «в пятницу 20:00», «через 2 часа»; иначе null"}};
 - draft: {{"kind":"announce"|"event"|"pr"|"recruit"|"congrats","topic":"о чём"}} — написать черновик текста (не публикуя); alarm: {{"text":"..."}} — тревога во всех войсах
 - mute: {{"users":[...],"minutes":1..1440,"reason":"..."}}; unmute: {{"users":[...]}}; purge: {{"count":1..100}}
-- warn: {{"user":id,"reason":"...","fine":"30к" или null — если просят ещё и штраф}}; unwarn: {{"user":id}}; warns: {{"user":id}} — показать выговоры
+- warn: {{"users":[id...],"reason":"...","fine":"30к" или null — если просят ещё и штраф}} — перечислили нескольких: ОДНО
+  действие, в users ВСЕ до единого; unwarn: {{"users":[id...]}}; warns: {{"user":id}} — показать выговоры
 - rank: {{"user":id,"rank":"newbie"|"member"|"senior"}}; post: {{"user":id,"post":{"|".join(config.STAFF_POSTS)},"add":true|false}}
 - promote_newbies: {{"only_active":true,"min_days":7 или null}} — перевести ВСЕХ новичков разом в Члены семьи:
   «переведи/повысь (всех активных) новичков в члены», «новичков в мемберы», «кто прошёл испытательный — в члены».
@@ -355,10 +356,11 @@ SYSTEM_LITE = CORE + ACT_ALL + TAIL              # для рядовых: вдв
 class WhoView(discord.ui.View):
     """«Дима — это кто?» Кнопка на каждого подходящего; выбор подставляется в действие, и помощник продолжает."""
 
-    def __init__(self, cog, ctx, request, send, plan, reply, action, cands):
+    def __init__(self, cog, ctx, request, send, plan, reply, action, cands, raw=None):
         super().__init__(timeout=180)
         self.cog, self.ctx, self.request, self.send, self.plan, self.reply, self.action = \
             cog, ctx, request, send, plan, reply, action
+        self.raw = raw
         for m in cands:
             b = discord.ui.Button(label=m.display_name[:80], style=discord.ButtonStyle.secondary)
             b.callback = self.make(m)
@@ -370,8 +372,10 @@ class WhoView(discord.ui.View):
                 return await inter.response.send_message("Выбирает тот, кто просил.", ephemeral=True)
             self.stop()
             await inter.response.edit_message(content=f"👌 {m.display_name}.", view=None)
-            self.action.pop("names", None)
-            self.action["users"] = [m.id]
+            names = self.action.pop("names", None)
+            rest = [n for n in names if str(n) != self.raw] if isinstance(names, list) and self.raw else []
+            others = self.cog.find_members(self.ctx.guild, {"names": rest}) if rest else []  # остальные из перечня
+            self.action["users"] = [m.id] + [x.id for x in others if x.id != m.id]
             self.action["user"] = m.id
             await self.cog.proceed(self.ctx, self.request, self.send, self.plan, self.reply)
         return pick
@@ -582,6 +586,13 @@ class Assistant(commands.Cog):
         qs = {lat(f) for w in norm(raw).split() for f in forms(w)} | {lat(raw)}
         qs = {q for q in qs if len(q) >= 3}
         out = {}
+        num = listed.static_of(raw)  # «Максим Ульянов [140841]» — статик однозначен
+        if num and (hit := [m for m in pool if listed.static_of(m.display_name) == num]):
+            return {m.id: float(m in hit) for m in pool}
+        surname = self.common_words(pool)  # в семье все «Ульяновы»: по фамилии человека не отличить
+        if rare := {q for w in norm(raw).split() if not ({lat(f) for f in forms(w)} & surname)
+                    for q in (lat(f) for f in forms(w)) if len(q) >= 3}:
+            qs = rare | ({lat(raw)} if len(lat(raw)) >= 3 else set())
         for m in pool:
             labels = [m.display_name.split("[")[0], m.name] + (self.bot.db.gget(g, f"alias:{m.id}") or "").split(",")
             best = 0.0
@@ -592,19 +603,29 @@ class Assistant(commands.Cog):
             out[m.id] = best
         return out
 
+    @staticmethod
+    def common_words(pool):
+        """Слова, которые есть в никах у трёх и более человек (фамилия семьи)."""
+        seen = {}
+        for m in pool:
+            for w in set(lat(m.display_name.split("[")[0]).split()):
+                seen[w] = seen.get(w, 0) + 1
+        return {w for w, n in seen.items() if n >= 3}
+
     def find_members(self, g, a):
         """Люди по id от ИИ; кого ИИ не нашёл — ищем сами по прозвищам и именам."""
         ids = self.ids(a.get("users") or ([a["user"]] if a.get("user") else []))
         found = [m for m in (g.get_member(i) for i in ids) if m]
-        if found or not a.get("names"):
+        names = a.get("names") if isinstance(a.get("names"), list) else [a["names"]] if a.get("names") else []
+        if not names or len(found) >= len(names):
             return found
         pool = list({m.id: m for m in [m for c in g.voice_channels for m in c.members if not m.bot]
                      + self.bot.family_members(g)}.values())  # в войсе автора — первыми при равенстве
-        out = []
-        for raw in a.get("names") if isinstance(a.get("names"), list) else [a.get("names")]:
+        out = list(found)
+        for raw in names:
             scores = self.name_scores(g, raw, pool)  # с падежами: «Пете» → «Петя»
-            if not scores:
-                continue
+            if not scores or any(scores.get(m.id, 0) >= 0.8 for m in found):
+                continue  # этот уже есть по id
             mid = max(scores, key=scores.get)
             best = g.get_member(mid)
             if best and scores[mid] >= 0.8 and best not in out:
@@ -1010,7 +1031,7 @@ class Assistant(commands.Cog):
             amb = next(((a, raw, cands) for a in plan for raw, cands in self.ambiguous(ctx.guild, a)), None)
             if amb:  # «Дима» — а Дим двое: спросить кнопками, потом продолжить с выбранным
                 a, raw, cands = amb
-                view = WhoView(self, ctx, request, send, plan, reply, a, cands)
+                view = WhoView(self, ctx, request, send, plan, reply, a, cands, raw)
                 await send(content=f"🤔 «{raw}» — это кто из них?", view=view)
                 return "Уточни кнопкой, кого ты имел в виду"
         return await self.proceed(ctx, request, send, plan, reply)
@@ -1094,6 +1115,8 @@ class Assistant(commands.Cog):
 
     async def proceed(self, ctx, request, send, plan, reply):
         """Выполнить план (безопасное — сразу, серьёзное — через «Выполнить»)."""
+        plan = listed.expand(plan, request, ctx.guild, self.bot.family_members(ctx.guild),
+                             lambda a: self.find_members(ctx.guild, a))  # «@А @Б @В» — на каждого своё действие
         plan, problem = self.link_group(ctx, request, plan)
         if problem:
             self.remember(ctx, request, problem, ask=problem.endswith("?"))
@@ -1141,7 +1164,7 @@ class Assistant(commands.Cog):
             return ("Не вышло. " + " ".join(r.lstrip("❌⛔⚠️ ") for r in acts if r.startswith(("❌", "⛔", "⚠️"))))[:200] \
                 if failed else (reply or "Готово")
         e = discord.Embed(title="🎩 Подтверди", description=(reply + "\n\n" if reply else "") +
-                          "\n".join(f"• {self.describe(ctx.guild, {**a, '_author': ctx.author})}" for a in plan),
+                          "\n".join(f"• {self.describe(ctx.guild, {**a, '_author': ctx.author})}" for a in plan)[:3900],
                           color=config.COLOR)
         self.remember(ctx, request, "Попросил подтвердить: " + (reply or "действие"))
         if getattr(ctx, "voice", False):
@@ -1234,7 +1257,7 @@ class Assistant(commands.Cog):
         """Запомнить, как откатить только что сделанное (fn — async без аргументов). Живёт 10 минут, в памяти."""
         st = self.undo.setdefault((g.id, me.id), [])
         st.append((time.monotonic(), what, fn))
-        del st[:-10]
+        del st[:-listed.MAX]
 
     async def undo_last(self, g, me):
         st = self.undo.get((g.id, me.id)) or []
@@ -1684,7 +1707,15 @@ class Assistant(commands.Cog):
         g, me, bot = message.guild, message.author, self.bot
         music = bot.get_cog("Music")
         out = []
-        for a in plan[:8]:
+        other, todo, cut = 0, [], 0
+        for a in plan:  # по людям из перечня — до listed.MAX, прочих действий — до 8 за раз
+            one = a["type"] in listed.SINGLE
+            other += not one
+            if (len(todo) < listed.MAX) if one else (other <= 8):
+                todo.append(a)
+            else:
+                cut += 1
+        for a in todo:
             t = a["type"]
             try:
                 if t in TREASURY_ACTS and t not in ASK:
@@ -2213,6 +2244,8 @@ class Assistant(commands.Cog):
             except Exception as e:
                 log.warning("Помощник: %s — %s", t, e)
                 out.append(f"⚠️ {LABEL.get(t, t)}: не получилось ({str(e)[:100]})")
+        if cut:
+            out.append(f"⚠️ Слишком много за раз: ещё {cut} не сделал — повтори для остальных.")
         acts = [o for o in out if not o.startswith(INFO)]
         if acts:  # справки в журнал не пишем — только то, что бот реально сделал
             await bot.log(g, f"🎩 Помощник по просьбе {me.mention}: «{(message.content or '')[:200]}»\n" + "\n".join(acts))

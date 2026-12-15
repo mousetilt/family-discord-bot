@@ -613,9 +613,13 @@ class Lawyer(commands.Cog):
                 where = None
 
         async def send(**kw):
-            if where is None or where is message.channel:
-                return await message.reply(mention_author=False, **kw)
-            return await where.send(**kw)
+            try:
+                if where is None or where is message.channel:
+                    return await message.reply(mention_author=False, **kw)
+                return await where.send(**kw)
+            except discord.NotFound as e:  # пока юрист думал, ветку или вопрос удалили — отвечать некуда
+                log.info("Юрист: ответ некуда отправить — %s", e)
+                return None
         async with (where or message.channel).typing():
             res = await self.safe_full(message.guild.id, question, mode, member=message.author, clarify=True,
                                        images=images or None, history=history)
