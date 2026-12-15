@@ -338,3 +338,11 @@ class CoverQuality(unittest.TestCase):
             asyncio.run(newsart.ai_background(bot, g, "Тема", "текст", "fun", None, info))
         self.assertEqual(draws.await_count, 2)
         self.assertEqual(info["score"], 8)
+        # все три попытки плохие (4/10) — картинку не ставим, будет обложка без рисунка
+        draws = AsyncMock(return_value=(self.pic(), "P"))
+        bot.ai_for.return_value.ask_json = AsyncMock(return_value={"score": 4, "why": "мыло"})
+        with patch.object(imagine, "compose", AsyncMock(return_value={"prompt": "a cat", "shape": "wide", "title": "x"})), \
+                patch.object(imagine, "draw", draws):
+            self.assertIsNone(asyncio.run(newsart.ai_background(bot, g, "Тема", "текст", "fun", None, info)))
+        self.assertEqual(draws.await_count, newsart.TRIES)
+        self.assertIn("без рисунка", info["notes"][-1])
