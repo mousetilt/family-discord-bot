@@ -136,7 +136,7 @@ TABLES = {
 # рядовым в people — только то, что и так видно на сервере
 PUBLIC_PEOPLE = ("person", "in_family", "rank", "posts", "joined", "on_vacation", "in_voice", "job", "job_post",
                  "voice_hours_total", "messages_total")
-APP_STATUS = {"exam": "на тесте", "exam_failed": "не сдал тест", "new": "ждёт решения", "taken": "в работе",
+APP_STATUS = {"exam": "на тесте", "verify": "подтверждает Discord", "exam_failed": "не сдал тест", "new": "ждёт решения", "taken": "в работе",
               "interview": "собеседование", "accepted": "принят", "denied": "отказ", "abandoned": "брошена"}
 DATED = {"voice": "start", "messages": "day", "applications": "created", "recruiting": "date", "treasury": "date",
          "events": "starts", "warns": "date", "journal": "date", "exams": "date", "fines": "date",

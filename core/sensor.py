@@ -18,6 +18,7 @@ HOME = "https://discord-sensor.com"
 UA = {"User-Agent": "ShveicarBot/1.0", "Accept": "application/json"}
 BAD_KEY = "sensor:bad"
 FEATURE = "hr:sensor"
+MUST_KEY = "sensor:must"  # 1 — заявка уходит рекрутёрам только после «Подтвердить Discord»
 CACHE_SEC, CLOSED_SEC, GAP = 3600, 600, 5
 MAX_BAD = 200
 ROLE_KEYS = (("owner", "👑 владелец"), ("admin_roles", "админ"), ("staff_roles", "стафф"), ("ban_roles", "наказание"), ("roles", "роли"))
@@ -273,6 +274,8 @@ def verdict(raw):
         d = json.loads(raw or "{}")
     except ValueError:
         return None
+    if d.get("skip"):
+        return f"⏭ без проверки — пропустил <@{d['skip']}>"
     if "n" not in d:
         return None
     if d["hits"]:

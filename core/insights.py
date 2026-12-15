@@ -62,7 +62,7 @@ def collect(bot, guild, days=7, topic="all"):
     return out
 
 
-APP_RU = {"exam": "на экзамене", "pending": "ждут решения", "accepted": "приняты", "denied": "отклонены",
+APP_RU = {"exam": "на экзамене", "verify": "подтверждают Discord", "pending": "ждут решения", "accepted": "приняты", "denied": "отклонены",
           "interview": "на собеседовании"}
 
 

@@ -20,6 +20,7 @@ log = logging.getLogger("family-bot.apps")
 LETTERS = ["🇦", "🇧", "🇨", "🇩"]
 STATUS = {
     "exam": ("⏳ Проходит тест", 0x9E9E9E), "exam_failed": ("📕 Тест не сдан", 0x757575),
+    "verify": ("🛡 Ждёт подтверждения Discord", 0x9E9E9E),
     "new": ("🟡 Новая", 0xFDD835), "taken": ("🔵 На рассмотрении", 0x1E88E5),
     "interview": ("🟣 Собеседование", 0x8E24AA), "accepted": ("🟢 Принята", 0x43A047),
     "denied": ("🔴 Отклонена", 0xE53935), "blacklisted": ("⛔ Чёрный список", 0x212121),
@@ -98,6 +99,8 @@ class ExamSession:
 
 VERIFY_TEXT = ("🛡 Можешь подтвердить свой Discord — **по желанию**, отказ ничего не испортит. Бот сверит твои серверы со списком "
                "нежелательных (читы, враждебные семьи); остальные серверы семья не увидит.")
+MUST_TEXT = ("Остался последний шаг — **🛡 Подтвердить Discord** (кнопка ниже): после него заявка сама уйдёт рекрутёрам. Бот сверит твои серверы "
+             "со списком нежелательных (читы, враждебные семьи); остальные семья не увидит. Не получается — напиши руководству, могут пропустить.")
 
 
 # ─────────────────────────────── карточка заявки ───────────────────────────────
@@ -150,7 +153,8 @@ ACTIONS = {
 # кнопки не на карточке заявки: «Принять вручную» — под записью «не сдал тест» в кадровом журнале
 # «Пробить» — на карточке, только если семья включила hr:sensor
 EXTRA_ACTIONS = {"manual": ("Принять вручную", "🛂", discord.ButtonStyle.success),
-                 "probe": ("Пробить", "🔎", discord.ButtonStyle.secondary)}
+                 "probe": ("Пробить", "🔎", discord.ButtonStyle.secondary),
+                 "pass": ("Пропустить без проверки", "⏭", discord.ButtonStyle.secondary)}
 
 
 def app_view(app_id, closed=False, probe=False):
@@ -174,8 +178,10 @@ class ApplyPanel(discord.ui.View):
 
     @discord.ui.button(label="Где моя заявка?", emoji="📄", style=discord.ButtonStyle.secondary, custom_id="apply:status")
     async def status(self, inter: discord.Interaction, _):
-        await inter.response.send_message(inter.client.get_cog("Applications").status_text(inter.guild, inter.user),
-                                          ephemeral=True)
+        cog = inter.client.get_cog("Applications")
+        a = cog.waiting_verify(inter.guild.id, inter.user.id)
+        await inter.response.send_message(cog.status_text(inter.guild, inter.user), ephemeral=True,
+                                          view=(cog.verify_view(inter.guild, a) if a else None) or discord.utils.MISSING)
 
 
 FORM_KEY = "apply:form"   # вопросы анкеты семьи: {поле: [вопрос, подсказка]}, пустой вопрос — не спрашивать
@@ -456,6 +462,8 @@ class Applications(commands.Cog):
                            "заявку» — продолжишь с этого места.")
         if st == "exam":
             return head + "Ты начал анкету, но тест не закончил. Жми «📨 Подать заявку» и пройди заново."
+        if st == "verify":
+            return head + f"⚠️ Заявка ещё НЕ отправлена. {MUST_TEXT}"
         if st == "exam_failed":
             retry = self.conf(g)["retry"]
             return head + (f"Тест не сдан {when(a['created_at'])}. Пересдать можно через {retry} мин после попытки — "
@@ -497,6 +505,7 @@ class Applications(commands.Cog):
                     await self.ping_hr(g, a, hours)
             day = (now() - dt.timedelta(days=1)).isoformat()
             old = (now() - dt.timedelta(days=3)).isoformat()
+            await self.verify_watch(g, day, old)
             for a in db.all("SELECT * FROM applications WHERE guild_id=? AND status='exam' AND created_at<?", g.id, day):
                 if (g.id, a["user_id"]) in self.sessions:
                     continue  # прямо сейчас проходит тест
@@ -600,6 +609,13 @@ class Applications(commands.Cog):
                                 "Анкета сохранена" + (" и тест сдан" if half["exam_total"] else "") +
                                 f". {self.last_step(gid)}",
                                 config.GREEN, inter.guild), view=step3_view(half["id"]), ephemeral=True)
+        wait = self.waiting_verify(gid, u.id)
+        if wait:
+            v = self.verify_view(inter.guild, wait)
+            if v:
+                return await inter.response.send_message(f"📄 Заявка №{wait['id']} почти готова. {MUST_TEXT}", view=v, ephemeral=True)
+            await inter.response.send_message(f"✅ Заявка №{wait['id']} отправлена! Ответ придёт в личные сообщения.", ephemeral=True)
+            return await self.deliver(inter.guild, wait["id"])  # проверку успели выключить
         pending = db.one(f"SELECT id FROM applications WHERE guild_id=? AND user_id=? AND status IN {OPEN}", gid, u.id)
         if pending:
             return await inter.response.send_message(f"⏳ Твоя заявка №{pending['id']} уже на рассмотрении.",
@@ -854,20 +870,37 @@ class Applications(commands.Cog):
         review = bot.ch(g, "review")
         if not review:
             return await inter.response.send_message("Канал заявок не настроен — сообщи руководству.", ephemeral=True)
-        db.q("UPDATE applications SET situational=?, status='new' WHERE id=?",
-             json.dumps(answers, ensure_ascii=False), app_id)
         v = self.verify_view(g, a)
+        must = bool(v) and db.gget(g, sensor.MUST_KEY) == "1"
+        db.q("UPDATE applications SET situational=?, status='verify' WHERE id=?", json.dumps(answers, ensure_ascii=False), app_id)
+        if must:
+            await inter.response.send_message(f"📄 Заявка №{app_id} почти готова. {MUST_TEXT}", view=v, ephemeral=True)
+            return await self.verify_note(g, app_id, inter.user)
         await inter.response.send_message(f"✅ Заявка №{app_id} отправлена! Ответ придёт в личные сообщения."
                                           + (f"\n\n{VERIFY_TEXT}" if v else ""), view=v or discord.utils.MISSING, ephemeral=True)
+        await self.deliver(g, app_id, inter.user)
+
+    async def deliver(self, g, app_id, user=None):
+        """Заявка готова → карточка рекрутёрам. Ровно один раз: забирает статус verify."""
+        bot, db = self.bot, self.bot.db
+        review = bot.ch(g, "review")
+        if not review:
+            log.error("Заявка №%s: нет канала заявок", app_id)
+            return False
+        if not db.q("UPDATE applications SET status='new', created_at=? WHERE id=? AND guild_id=? AND status='verify'", now_iso(), app_id,
+                    g.id).rowcount:
+            return False
         a = db.one("SELECT * FROM applications WHERE id=?", app_id)
+        user = user or g.get_member(a["user_id"])
         ping = bot.role(g, "recruiter")
-        msg = await review.send(content=ping.mention if ping else None, embed=app_embed(bot, a, inter.user, g),
+        msg = await review.send(content=ping.mention if ping else None, embed=app_embed(bot, a, user, g),
                                 view=app_view(app_id, probe=bool(bot.feature(g, sensor.FEATURE))),
                                 allowed_mentions=discord.AllowedMentions(roles=True))
         db.q("UPDATE applications SET message_id=? WHERE id=?", msg.id, app_id)
         self.refresh_panel(g)
         if bot.ai_for(g).on:
-            self.bot.spawn(self.ai_review(g, app_id, msg, g.get_member(inter.user.id) or inter.user))
+            self.bot.spawn(self.ai_review(g, app_id, msg, g.get_member(a["user_id"]) or user))
+        return True
 
     # ---------- «Подтвердить Discord» (core/webverify) ----------
     def verify_view(self, g, a):
@@ -879,6 +912,59 @@ class Applications(commands.Cog):
         v = discord.ui.View()
         v.add_item(discord.ui.Button(label="Подтвердить Discord", emoji="🛡", url=url))
         return v
+
+    def waiting_verify(self, gid, uid):
+        """Заявка, которая ждёт обязательного подтверждения Discord."""
+        return self.bot.db.one("SELECT * FROM applications WHERE guild_id=? AND user_id=? AND status='verify' ORDER BY id DESC LIMIT 1",
+                               gid, uid)
+
+    async def verify_note(self, g, app_id, user):
+        """В кадровый журнал: заявка ждёт проверки — с кнопкой пропуска, если у человека не получается."""
+        c = self.bot.ch(g, "hrlog")
+        if c:
+            v = discord.ui.View(timeout=None)
+            v.add_item(AppAction("pass", app_id))
+            try:
+                await c.send(embed=discord.Embed(description=f"🛡 {user.mention} заполнил заявку №{app_id}, осталось подтвердить Discord. Как "
+                                                             "подтвердит — она сама придёт в канал заявок.", color=0x607D8B,
+                                                 timestamp=now()), view=v)
+            except discord.HTTPException:
+                pass
+
+    async def pass_verify(self, inter, app_id):
+        db, g = self.bot.db, inter.guild
+        a = db.one("SELECT * FROM applications WHERE id=? AND guild_id=?", app_id, g.id)
+        if not a or a["status"] != "verify":
+            return await inter.response.send_message("Уже не нужно: заявка отправлена или закрыта.", ephemeral=True)
+        await inter.response.defer(ephemeral=True)
+        db.q("UPDATE applications SET sensor=? WHERE id=?", json.dumps({"skip": inter.user.id}), app_id)
+        ok = await self.deliver(g, app_id)
+        if ok:
+            try:
+                await inter.message.edit(view=None)
+            except discord.HTTPException:
+                pass
+        await inter.followup.send("✅ Заявка ушла рекрутёрам без проверки." if ok else "Не вышло: нет канала заявок или её уже отправили.",
+                                  ephemeral=True)
+
+    async def verify_watch(self, g, day, old):
+        """Ждут подтверждения: проверку выключили — отправить, сутки — напомнить, 3 дня — «брошена»."""
+        db = self.bot.db
+        for a in db.all("SELECT * FROM applications WHERE guild_id=? AND status='verify'", g.id):
+            v, key = self.verify_view(g, a), f"app:nudged:{a['id']}"
+            if not v or db.gget(g, sensor.MUST_KEY) != "1":
+                await self.deliver(g, a["id"])
+            elif a["created_at"] < old:
+                db.q("UPDATE applications SET status='abandoned' WHERE id=?", a["id"])
+                db.gdel(g, key)
+            elif a["created_at"] < day and not db.gget(g, key):
+                db.gset(g, key, 1)
+                m = g.get_member(a["user_id"])
+                if m:
+                    try:
+                        await m.send(f"📨 Заявка №{a['id']} в **{g.name}** ещё не отправлена. {MUST_TEXT}", view=v)
+                    except discord.HTTPException:
+                        pass
 
     async def ask_verify(self, g, app_id):
         """Рекрутёр просит кандидата подтвердить Discord — ЛС со ссылкой, не чаще раза в 12 часов."""
@@ -993,6 +1079,8 @@ class Applications(commands.Cog):
         a = db.one("SELECT * FROM applications WHERE id=?", app_id)
         if action == "manual":
             return await self.manual_button(inter, a)
+        if action == "pass":
+            return await self.pass_verify(inter, app_id)
         if action == "probe":
             if not a or a["guild_id"] != inter.guild.id:
                 return await inter.response.send_message("Заявка не найдена.", ephemeral=True)
@@ -1138,7 +1226,7 @@ class Applications(commands.Cog):
                            "Сначала убери из ЧС.")
         # незакрытую заявку (в т.ч. «тест не сдан») закрываем приёмом, иначе заводим новую запись
         a = db.one("SELECT * FROM applications WHERE guild_id=? AND user_id=? AND status IN "
-                   "('exam','exam_failed','new','taken','interview') ORDER BY id DESC LIMIT 1", g.id, member.id)
+                   "('exam','exam_failed','verify','new','taken','interview') ORDER BY id DESC LIMIT 1", g.id, member.id)
         if a:
             db.q("UPDATE applications SET status='accepted', manual=1, reviewer_id=?, decided_at=?, "
                  "nick=COALESCE(?, nick), static_id=COALESCE(?, static_id) WHERE id=?",

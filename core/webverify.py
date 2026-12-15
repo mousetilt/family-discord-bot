@@ -20,7 +20,7 @@ log = logging.getLogger("family-bot.webverify")
 DAYS = 7
 COOKIE_V = "shv_verify"
 PREFIX = "v."  # state, начинающийся так, — проверка заявки, а не вход на сайт
-OPEN = ("new", "taken", "interview")
+OPEN = ("verify", "new", "taken", "interview")  # verify — заявка ждёт этого шага (sensor:must)
 
 
 class VerifyPages:
@@ -58,8 +58,10 @@ class VerifyPages:
         if not hit:
             return self.verify_stale()
         g, a = hit
+        why = ('Это последний шаг: без него заявка не уйдёт рекрутёрам. Не хочешь или не получается — напиши руководству семьи, могут '
+               'пропустить.' if a["status"] == "verify" else 'Это <b>по желанию</b>: можно закрыть страницу, заявку рассмотрят и так.')
         return self.verify_page("🛡 Подтвердить Discord", (
-            f'<p>Заявка №{a["id"]} в <b>{esc(g.name)}</b>. Это <b>по желанию</b>: можно закрыть страницу, заявку рассмотрят и так.</p>'
+            f'<p>Заявка №{a["id"]} в <b>{esc(g.name)}</b>. {why}</p>'
             '<p>Discord спросит, можно ли показать боту список твоих серверов. Бот сверит его со списком нежелательных серверов '
             'семьи (читы, враждебные семьи).</p><p><b>Что увидит семья:</b> сколько серверов проверено и какие из них совпали со списком. '
             'Остальные серверы бот не показывает и не сохраняет. Пароль, переписка и друзья боту не видны.</p>'
@@ -85,7 +87,9 @@ class VerifyPages:
         if not hit:
             return self.verify_stale()
         if not request.query.get("code"):
-            return self.verify_page("Хорошо, без проверки", '<p class="muted">Ничего не передано. Заявку рассмотрят и так.</p>')
+            return self.verify_page("Хорошо, без проверки", '<p class="muted">Ничего не передано. ' + (
+                'Но заявка пока не отправлена: открой ссылку ещё раз или напиши руководству семьи.' if hit[1]["status"] == "verify"
+                else 'Заявку рассмотрят и так.') + '</p>')
         g, a = hit
         try:
             user, guilds = await self.oauth_user(request.query["code"])
@@ -107,8 +111,8 @@ class VerifyPages:
                       json.dumps({"t": int(time.time()), "n": len(guilds), "hits": hits[:20], "bad": len(bad)}, ensure_ascii=False), a["id"])
         ap = self.bot.get_cog("Applications")
         if ap:
-            self.bot.spawn(ap.redraw(g, a["id"]), name="app-verify")
-        resp = self.verify_page("✅ Готово", '<p class="muted">Итог передан в заявку. Страницу можно закрыть, ответ придёт в личные '
+            self.bot.spawn(ap.deliver(g, a["id"]) if a["status"] == "verify" else ap.redraw(g, a["id"]), name="app-verify")
+        resp = self.verify_page("✅ Готово", '<p class="muted">Итог передан, заявка у рекрутёров. Страницу можно закрыть, ответ придёт в личные '
                                             'сообщения.</p>')
         resp.del_cookie(COOKIE_V)
         return resp

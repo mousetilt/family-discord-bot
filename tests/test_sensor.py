@@ -191,6 +191,21 @@ class Verify(unittest.TestCase):
             self.assertNotIn("shv_s=", str(r.cookies))
         self.run_site(fn)
 
+    def test_must_delivers_after_verify(self):
+        async def fn(x):
+            x.db.q("UPDATE applications SET status='verify'")
+            self.assertIn("без него заявка не уйдёт", await (await x.c.get(x.path)).text())
+            apps = MagicMock()
+            x.bot.get_cog.side_effect = lambda n: apps if n == "Applications" else None
+            _, t = await x.back({"id": "77"}, [], error="access_denied")
+            self.assertIn("пока не отправлена", t)
+            apps.deliver.assert_not_called()
+            await x.back({"id": "77"}, [])
+            apps.deliver.assert_called_once()
+            self.assertIn("saved", await x.post("sensor", on="1", must="1", bad="чит"))
+            self.assertEqual(x.db.gget(5, sensor.MUST_KEY), "1")
+        self.run_site(fn)
+
     def test_refusals(self):
         async def fn(x):
             r, _ = await x.back({"id": "78"}, [])  # чужой аккаунт
@@ -225,6 +240,96 @@ class Verify(unittest.TestCase):
             m.send.assert_awaited_once()
             self.assertIn("закрыта", await ap.Applications.ask_verify(cog, types.SimpleNamespace(id=6), 3))
         asyncio.run(go())
+
+
+class Must(unittest.TestCase):
+    """Обязательное подтверждение: заявка уходит рекрутёрам только после него — и ровно один раз."""
+
+    def setUp(self):
+        self.db = db = DB(":memory:")
+        db.gset(5, sensor.MUST_KEY, "1")
+        self.new_app()
+        self.review, self.hrlog, self.m = MagicMock(), MagicMock(), MagicMock(id=77, mention="<@77>")
+        self.review.send, self.hrlog.send = AsyncMock(return_value=MagicMock(id=900)), AsyncMock()
+        self.m.send = AsyncMock()
+        self.g = types.SimpleNamespace(id=5, guild_id=5, name="С", get_member=lambda i: self.m)
+        bot = MagicMock(db=db)
+        bot.ch.side_effect = lambda g, k: {"review": self.review, "hrlog": self.hrlog}.get(k)
+        bot.role.return_value = None
+        bot.feature.return_value = True
+        bot.ai_for.return_value.on = False
+        bot.get_cog.side_effect = lambda n: self.site if n == "Web" else None
+        self.site = MagicMock()
+        self.site.verify_link.return_value = "https://x/verify/t"
+        self.cog = ap.Applications.__new__(ap.Applications)
+        self.cog.bot, self.cog.sessions, self.cog.refresh_panel = bot, {}, MagicMock()
+        p = patch.object(ap, "app_embed", MagicMock())
+        p.start()
+        self.addCleanup(p.stop)
+
+    def new_app(self):
+        self.db.q("INSERT INTO applications(id, guild_id, user_id, nick, status, created_at) VALUES(3,5,77,'А','exam',?)", ap.now_iso())
+
+    def status(self):
+        return self.db.one("SELECT status FROM applications WHERE id=3")["status"]
+
+    def inter(self):
+        i = MagicMock()
+        i.user, i.guild = self.m, self.g
+        i.response.send_message, i.response.defer, i.followup.send, i.message.edit = (AsyncMock() for _ in range(4))
+        return i
+
+    def submit(self):
+        i = self.inter()
+        asyncio.run(self.cog.submit(i, 3, []))
+        return i
+
+    def test_waits_then_delivers_once(self):
+        i = self.submit()
+        self.assertEqual(self.status(), "verify")
+        self.review.send.assert_not_called()
+        self.hrlog.send.assert_awaited_once()
+        self.assertIn("последний шаг", i.response.send_message.call_args.args[0])
+        self.assertIn("НЕ отправлена", self.cog.status_text(self.g, self.m))
+        self.assertTrue(asyncio.run(self.cog.deliver(self.g, 3)))
+        self.assertFalse(asyncio.run(self.cog.deliver(self.g, 3)))
+        self.review.send.assert_awaited_once()
+        self.assertEqual(self.status(), "new")
+
+    def test_optional_or_no_login_goes_at_once(self):
+        self.site.verify_link.return_value = None  # вход через Discord у бота не настроен
+        self.submit()
+        self.assertEqual(self.status(), "new")
+        self.review.send.assert_awaited_once()
+
+    def test_recruiter_can_pass(self):
+        self.submit()
+        i = self.inter()
+        asyncio.run(self.cog.pass_verify(i, 3))
+        self.assertEqual(self.status(), "new")
+        self.assertIn("пропустил", sensor.verdict(self.db.one("SELECT sensor FROM applications")["sensor"]))
+        asyncio.run(self.cog.pass_verify(i, 3))
+        self.review.send.assert_awaited_once()
+
+    def test_watch(self):
+        self.submit()
+
+        def watch():
+            asyncio.run(self.cog.verify_watch(self.g, day, old))
+        day, old = "2000", "1999"
+        watch()
+        self.m.send.assert_not_called()
+        day = "2999"
+        watch()
+        watch()
+        self.m.send.assert_awaited_once()  # напоминание одно
+        old = "2999"
+        watch()
+        self.assertEqual(self.status(), "abandoned")
+        self.db.q("UPDATE applications SET status='verify'")
+        self.db.gset(5, sensor.MUST_KEY, "0")  # проверку выключили — заявка не застряла
+        watch()
+        self.assertEqual(self.status(), "new")
 
 
 if __name__ == "__main__":

@@ -180,11 +180,15 @@ class RecruitPages:
         from cogs.web import esc, switch
         db = self.bot.db
         foes = len(sensor.bad_list(db, g.id)) - len(sensor.parse_bad(db.gget(g.id, sensor.BAD_KEY)))
+        warn = "" if self.client_secret() else ('<div class="flash bad">Вход через Discord у бота не настроен (<code>/бот сайт</code>): '
+                                                'подтверждать пока нечем, заявки идут как обычно.</div>')
         return form("sensor", '<h2>🔎 Пробить <span class="pill">тест</span></h2><p class="muted small"><b>Сам:</b> после заявки бот предлагает человеку «Подтвердить Discord» (по '
                               'желанию), сверяет его серверы со списком ниже и пишет итог в карточку.</p><p class="muted small"><b>Кнопка «Пробить»</b> в заявке и в «👤 Карточке»: '
                               'публичные серверы и роли человека с сайта discord-sensor.com. Видят только кадры и руководство. Сайт может не '
                               'пускать бота — тогда открой страницу сам и вставь текст: бот сверит его со списком.</p><div class="item"><div class="mod-h"><div><b>Кнопка «Пробить»</b>'
-                              f'</div>{switch("on", bool(self.bot.feature(g, sensor.FEATURE)))}</div></div><label class="f">Плохие серверы'
+                              f'</div>{switch("on", bool(self.bot.feature(g, sensor.FEATURE)))}</div></div><div class="item"><div class="mod-h"><div><b>Обязательно подтвердить Discord</b><div class="muted small">Заявка '
+                              'уйдёт рекрутёрам только после проверки. Не получается у человека — пропустите кнопкой в кадровом журнале.</div>'
+                              f'</div>{switch("must", db.gget(g.id, sensor.MUST_KEY) == "1")}</div></div>{warn}<label class="f">Плохие серверы'
                               '</label><div class="muted small">По одному в строке: «название или ID сервера | пометка». Название ищется целыми '
                               f'словами. Семьи, с которыми война в «Дипломатии», добавляются сами (сейчас {foes}).</div><textarea name="bad" '
                               'maxlength="12000" placeholder="читы | сервер с читами">'
@@ -199,6 +203,10 @@ class RecruitPages:
                 return out, "Модуль «Кадры» выключен — включи его во вкладке «Модули»"
             set_action(db, g.id, "hr", "sensor", want)
             out.append(f"Пробив в заявках: {'включён' if want else 'выключен'}")
+        must = "1" if data.get("must") == "1" else "0"
+        if must != (db.gget(g.id, sensor.MUST_KEY) or "0"):
+            db.gset(g.id, sensor.MUST_KEY, must)
+            out.append(f"Подтверждение Discord в заявке: {'обязательно' if must == '1' else 'по желанию'}")
         bad = "\n".join(w + (f" | {n}" if n else "") for w, n in sensor.parse_bad(data.get("bad")))
         if bad != (db.gget(g.id, sensor.BAD_KEY) or ""):
             db.gset(g.id, sensor.BAD_KEY, bad)
