@@ -94,6 +94,7 @@ class RecruitPages:
         out.append(self.rec_exam(g, form, rows, live, on("exam"), num))
         out.append(self.rec_quest(g, form, items, on("quest")))
         out.append(self.rec_sensor(g, form))
+        out.append(self.rec_sensor_who(g, sess, form))
         out.append(self.rec_texts(g, form))
         return "".join(out)
 
@@ -184,16 +185,60 @@ class RecruitPages:
                                                 'подтверждать пока нечем, заявки идут как обычно.</div>')
         return form("sensor", '<h2>🔎 Пробить <span class="pill">тест</span></h2><p class="muted small"><b>Сам:</b> после заявки бот предлагает человеку «Подтвердить Discord» (по '
                               'желанию), сверяет его серверы со списком ниже и пишет итог в карточку.</p><p class="muted small"><b>Кнопка «Пробить»</b> в заявке и в «👤 Карточке»: '
-                              'публичные серверы и роли человека с сайта discord-sensor.com. Видят только кадры и руководство. Сайт может не '
+                              'публичные серверы и роли человека с сайта discord-sensor.com. Ещё — команда <code>/пробить</code> для любого участника, заявка не нужна. Сайт может не '
                               'пускать бота — тогда открой страницу сам и вставь текст: бот сверит его со списком.</p><div class="item"><div class="mod-h"><div><b>Кнопка «Пробить»</b>'
                               f'</div>{switch("on", bool(self.bot.feature(g, sensor.FEATURE)))}</div></div><div class="item"><div class="mod-h"><div><b>Обязательно подтвердить Discord</b><div class="muted small">Заявка '
                               'уйдёт рекрутёрам только после проверки. Не получается у человека — пропустите кнопкой в кадровом журнале.</div>'
                               f'</div>{switch("must", db.gget(g.id, sensor.MUST_KEY) == "1")}</div></div>{warn}<label class="f">Плохие серверы'
-                              '</label><div class="muted small">По одному в строке: «название или ID сервера | пометка». Название ищется целыми '
+                              '</label><div class="muted small">По одному в строке: «приглашение, ID или название сервера | пометка». Вставь <code>discord.gg/…</code> — бот сам узнает ID, на сервер он не заходит. Название ищется целыми '
                               f'словами. Семьи, с которыми война в «Дипломатии», добавляются сами (сейчас {foes}).</div><textarea name="bad" '
                               'maxlength="12000" placeholder="читы | сервер с читами">'
                               f'{esc(db.gget(g.id, sensor.BAD_KEY) or "")}</textarea>',
                     extra='<button class="btn ghost" name="do" value="test">📡 Сохранить и проверить связь</button>')
+
+    def rec_sensor_who(self, g, sess, form):
+        """Кому доступен пробив: меняет только владелец сервера."""
+        from cogs.web import esc
+        w = sensor.who(self.bot.db, g.id)
+        roles = [r for r in sorted(g.roles, key=lambda x: -x.position) if not r.is_default() and not r.managed]
+        people = {m.id: m for m in self.bot.family_members(g)}
+        for uid in (w or {}).get("users", []):
+            if (m := g.get_member(uid)) is not None:
+                people[uid] = m
+        people = sorted(people.values(), key=lambda m: m.display_name.lower())
+        if sess["u"] != g.owner_id:
+            names = "кадры и руководство" if w is None else ", ".join(
+                [r.name for r in roles if r.id in w["roles"]] + [m.display_name for m in people if m.id in w["users"]]) or "только владелец сервера"
+            return (f'<div class="card"><h2>🔐 Кому доступен пробив</h2><p>{esc(names)}</p><p class="muted small">Меняет только владелец '
+                    'сервера.</p></div>')
+
+        def boxes(name, items, on):
+            return ('<div class="chks" style="max-height:240px;overflow:auto">' + "".join(
+                f'<label class="chk"><input type="checkbox" name="{name}" value="{i}"{" checked" if i in on else ""}> {esc(t)}</label>'
+                for i, t in items) + "</div>")
+        cur = w or {"roles": [], "users": []}
+        opt = "".join(f'<label class="chk"><input type="radio" name="mode" value="{k}"{" checked" if (w is not None) == (k == "only") else ""}> '
+                      f'{t}</label>' for k, t in (("hr", "Кадры и руководство"), ("only", "Только отмеченные ниже (и ты)")))
+        return form("sensor_who", '<h2>🔐 Кому доступен пробив</h2><p class="muted small">Команда <code>/пробить</code>, кнопка в заявке и пункт '
+                                  'в «👤 Карточке». Тебе, владельцу сервера, доступно всегда. Итог проверки в самой карточке заявки видят все, кто '
+                                  f'видит канал заявок.</p>{opt}<label class="f">Роли</label>{boxes("role", [(r.id, r.name) for r in roles], cur["roles"])}'
+                                  f'<label class="f">Люди</label>{boxes("user", [(m.id, m.display_name) for m in people], cur["users"])}')
+
+    async def rs_sensor_who(self, g, data, request):
+        if self.need(request)["u"] != g.owner_id:
+            return [], "Кому доступен пробив, решает только владелец сервера"
+        new = None
+        if data.get("mode") == "only":
+            good = {str(r.id) for r in g.roles if not r.is_default()}
+            new = {"roles": [int(x) for x in data.getall("role", []) if x in good],
+                   "users": [int(x) for x in data.getall("user", []) if x.isdigit() and g.get_member(int(x))]}
+        if new == sensor.who(self.bot.db, g.id):
+            return [], None
+        if new is None:
+            self.bot.db.gdel(g.id, sensor.WHO_KEY)
+            return ["Пробив доступен кадрам и руководству"], None
+        self.bot.db.gset(g.id, sensor.WHO_KEY, json.dumps(new))
+        return [f"Пробив доступен только выбранным: ролей {len(new['roles'])}, людей {len(new['users'])}"], None
 
     async def rs_sensor(self, g, data, request):
         db, out = self.bot.db, []
@@ -207,10 +252,13 @@ class RecruitPages:
         if must != (db.gget(g.id, sensor.MUST_KEY) or "0"):
             db.gset(g.id, sensor.MUST_KEY, must)
             out.append(f"Подтверждение Discord в заявке: {'обязательно' if must == '1' else 'по желанию'}")
-        bad = "\n".join(w + (f" | {n}" if n else "") for w, n in sensor.parse_bad(data.get("bad")))
+        items, lost = await sensor.resolve_invites(self.bot, sensor.parse_bad(data.get("bad")))
+        bad = "\n".join(w + (f" | {n}" if n else "") for w, n in items)
         if bad != (db.gget(g.id, sensor.BAD_KEY) or ""):
             db.gset(g.id, sensor.BAD_KEY, bad)
             out.append("Список плохих серверов обновлён")
+        if lost:
+            return out, "Приглашения не открылись (истекли или с ошибкой): " + ", ".join(lost)
         if data.get("do") == "test":
             try:
                 res = await sensor.lookup(self.need(request)["u"], force=True)
@@ -267,7 +315,7 @@ class RecruitPages:
             raise web.HTTPFound(f"/g/{g.id}?tab=recruit&{key}=" + urllib.parse.quote(text[:300]))
         if not hmac.compare_digest(str(data.get("csrf", "")).encode(), csrf_of(sess).encode()):
             go("err", "Форма устарела — обнови страницу")
-        fn = {"stages": self.rs_stages, "form": self.rs_form, "q_save": self.rs_question, "quest": self.rs_quest, "texts": self.rs_texts, "sensor": self.rs_sensor,
+        fn = {"stages": self.rs_stages, "form": self.rs_form, "q_save": self.rs_question, "quest": self.rs_quest, "texts": self.rs_texts, "sensor": self.rs_sensor, "sensor_who": self.rs_sensor_who,
               "gen_exam": self.rs_gen, "gen_quest": self.rs_gen, "draft": self.rs_draft}.get(request.match_info["what"])
         if fn is None:
             raise web.HTTPNotFound()

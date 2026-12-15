@@ -10,6 +10,7 @@ from urllib.parse import parse_qs, urlsplit
 os.environ.setdefault("DISCORD_TOKEN", "test-token")
 
 import aiohttp  # noqa: E402
+import discord  # noqa: E402
 from aiohttp import web  # noqa: E402
 from aiohttp.test_utils import TestServer  # noqa: E402
 
@@ -18,7 +19,7 @@ from core import sensor  # noqa: E402
 from core.db import DB  # noqa: E402
 from core.webverify import COOKIE_V  # noqa: E402
 from tests import test_quest  # noqa: E402
-from tests.test_web import OWNER  # noqa: E402
+from tests.test_web import LEAD, OWNER  # noqa: E402
 
 INFO = {"username": "x", "role_guilds": [{"id": "1", "name": "Семья Орловых", "staff_roles": ["Рекрутёр"], "admin_roles": []}],
         "owner_guilds": [{"id": "2", "name": "Мой"}], "friends": [{"id": "9", "name": "Друг"}]}
@@ -91,6 +92,17 @@ class Sensor(unittest.TestCase):
         self.assertIn("не значит", sensor.report({"now": [], "past": []}, bad)[1])
         self.assertIn("пуст", sensor.report({"now": [g], "past": []}, [])[1])
 
+    def test_invites_become_ids(self):
+        async def fetch(code, **_):
+            if code == "dead":
+                raise discord.NotFound(MagicMock(status=404), "нет")
+            return types.SimpleNamespace(guild=types.SimpleNamespace(id=123456789012345678, name="Чит | Хаб"))
+        bot = types.SimpleNamespace(fetch_invite=fetch)
+        items = sensor.parse_bad("https://discord.gg/abc | читы\ndiscord.com/invite/abc\ndiscord.gg/dead\nвирты | продажа")
+        out, lost = asyncio.run(sensor.resolve_invites(bot, items))
+        self.assertEqual(out, [("123456789012345678", "Чит Хаб — читы"), ("discord.gg/dead", ""), ("вирты", "продажа")])
+        self.assertEqual(lost, ["discord.gg/dead"])
+
     def test_button(self):
         async def go():
             self.assertEqual(len(ap.app_view(1).children), 4)
@@ -116,6 +128,7 @@ class Sensor(unittest.TestCase):
         async def go():
             i = MagicMock()
             i.response.defer, i.followup.send = AsyncMock(), AsyncMock()
+            i.client.db, i.guild.id, i.user.guild = DB(":memory:"), 5, i.guild
             with patch.object(sensor, "lookup", AsyncMock(side_effect=sensor.Closed("не пускает"))):
                 await sensor.show(i, 777, "А")
             self.assertIn("777", i.followup.send.call_args.args[0])
@@ -205,6 +218,37 @@ class Verify(unittest.TestCase):
             self.assertIn("saved", await x.post("sensor", on="1", must="1", bad="чит"))
             self.assertEqual(x.db.gget(5, sensor.MUST_KEY), "1")
         self.run_site(fn)
+
+    def test_without_application(self):
+        async def fn(x):
+            link = x.cog.verify_link({"id": 0, "guild_id": 5, "user_id": 77})
+            x.path = "/verify/" + link.rsplit("/", 1)[1]
+            self.assertEqual((await x.c.get(x.path)).status, 400)  # никто не просил — ссылка не работает
+            sensor.start_probe(x.db, 5, 77, OWNER)
+            self.assertIn("можно просто закрыть", await (await x.c.get(x.path)).text())
+            with patch.object(sensor, "tell_result", MagicMock()) as tell:
+                x.bot.spawn.side_effect = None
+                r, _ = await x.back({"id": "77"}, [{"id": "1", "name": "Чит Хаб"}])
+            self.assertEqual(r.status, 200)
+            tell.assert_called_once()
+            self.assertIn("Совпадений", sensor.verdict(sensor.probe_row(x.db, 5, 77)["sensor"]))
+            self.assertIsNone(x.app()["sensor"])
+        self.run_site(fn)
+
+    def test_access_is_owners_choice(self):
+        async def fn(x):
+            self.assertIn("Только отмеченные", await (await x.c.get("/g/5?tab=recruit")).text())
+            self.assertIn("saved", await x.post("sensor_who", mode="only", role="300", user=str(LEAD)))
+            self.assertEqual(sensor.who(x.db, 5), {"roles": [300], "users": [LEAD]})
+            self.assertIn("saved", await x.post("sensor_who", mode="hr"))
+            self.assertIsNone(sensor.who(x.db, 5))
+        self.run_site(fn)
+
+        async def other(x):
+            self.assertNotIn("Только отмеченные", await (await x.c.get("/g/5?tab=recruit")).text())
+            self.assertIn("err=", await x.post("sensor_who", mode="only"))
+            self.assertIsNone(sensor.who(x.db, 5))
+        test_quest.Site("test_page_and_stages").run_as(LEAD, other)
 
     def test_refusals(self):
         async def fn(x):
@@ -330,6 +374,67 @@ class Must(unittest.TestCase):
         self.db.gset(5, sensor.MUST_KEY, "0")  # проверку выключили — заявка не застряла
         watch()
         self.assertEqual(self.status(), "new")
+
+
+class NoApp(unittest.TestCase):
+    """/пробить: доступ, проверка себя, просьба участнику."""
+
+    def setUp(self):
+        sensor.reset()
+        self.bot = MagicMock(db=DB(":memory:"))
+        self.bot.feature.return_value = True
+        self.bot.get_cog.return_value.verify_link.return_value = "https://x/verify/t"
+        self.g = MagicMock(id=5, owner_id=1)
+        self.g.name = "С"
+
+    def man(self, uid, *roles):
+        m = MagicMock(id=uid, guild=self.g, roles=[types.SimpleNamespace(id=r) for r in roles], bot=False)
+        m.send = AsyncMock()
+        return m
+
+    def test_allowed(self):
+        self.bot.has.side_effect = lambda m, k: m.id == 2
+        self.assertEqual([sensor.allowed(self.bot, self.man(i)) for i in (1, 2, 3)], [True, True, False])
+        self.bot.db.gset(5, sensor.WHO_KEY, '{"roles": [10], "users": [3]}')
+        self.assertEqual([sensor.allowed(self.bot, self.man(i)) for i in (1, 2, 3)], [True, False, True])
+        self.assertTrue(sensor.allowed(self.bot, self.man(4, 10)))
+
+    def show(self, user, uid):
+        async def go():
+            i = MagicMock(client=self.bot, guild=self.g, user=user)
+            i.response.defer, i.followup.send, i.response.send_message = AsyncMock(), AsyncMock(), AsyncMock()
+            with patch.object(sensor, "lookup", AsyncMock(side_effect=sensor.Closed("не пускает"))):
+                await sensor.show(i, uid, "А")
+            return i
+        return asyncio.run(go())
+
+    def test_show(self):
+        i = self.show(self.man(1), 1)  # себя — сразу ссылка, без ЛС
+        labels = [c.label for c in i.followup.send.call_args.kwargs["view"].children]
+        self.assertIn("Подтвердить Discord", labels)
+        self.assertEqual(sensor.probe_row(self.bot.db, 5, 1)["asked_by"], 1)
+        i = self.show(self.man(1), 2)
+        self.assertIn("Попросить подтвердить Discord", [c.label for c in i.followup.send.call_args.kwargs["view"].children])
+        self.assertIsNone(sensor.probe_row(self.bot.db, 5, 2))  # без нажатия ничего не уходит
+        self.bot.has.return_value = False
+        i = self.show(self.man(3), 2)
+        self.assertIn("⛔", i.response.send_message.call_args.args[0])
+        i.followup.send.assert_not_called()
+
+    def test_ask_and_result(self):
+        async def go():
+            by, m = self.man(1), self.man(2)
+            self.g.get_member.side_effect = {1: by, 2: m}.get
+            self.assertIn("✅", await sensor.ask_member(self.bot, self.g, m, by))
+            self.assertIn("недавно", await sensor.ask_member(self.bot, self.g, m, by))
+            m.send.assert_awaited_once()
+            self.bot.db.q("UPDATE probes SET sensor=?", '{"n": 3, "hits": [], "bad": 1}')
+            self.assertTrue(await sensor.tell_result(self.bot, self.g, 2))
+            self.assertIn("совпадений нет", by.send.call_args.args[0])
+            self.bot.db.q("UPDATE probes SET ts=1")
+            sensor.prune(self.bot.db)
+            self.assertIsNone(sensor.probe_row(self.bot.db, 5, 2))
+        asyncio.run(go())
 
 
 if __name__ == "__main__":

@@ -13,12 +13,16 @@ import time
 import aiohttp
 import discord
 
+from . import config
+
 BASE = "https://discord-sensor.com/api"
 HOME = "https://discord-sensor.com"
 UA = {"User-Agent": "ShveicarBot/1.0", "Accept": "application/json"}
 BAD_KEY = "sensor:bad"
 FEATURE = "hr:sensor"
 MUST_KEY = "sensor:must"  # 1 — заявка уходит рекрутёрам только после «Подтвердить Discord»
+WHO_KEY = "sensor:who"  # кому доступен пробив: {roles, users}; нет — кадры и руководство
+PROBE_DAYS = 30  # итог проверки без заявки
 CACHE_SEC, CLOSED_SEC, GAP = 3600, 600, 5
 MAX_BAD = 200
 ROLE_KEYS = (("owner", "👑 владелец"), ("admin_roles", "админ"), ("staff_roles", "стафф"), ("ban_roles", "наказание"), ("roles", "роли"))
@@ -172,6 +176,28 @@ def parse_bad(text):
     return out[:MAX_BAD]
 
 
+INVITE = re.compile(r"(?:https?://)?(?:www\.)?(?:discord\.gg|discord(?:app)?\.com/invite)/([\w-]{2,40})/?$", re.I)
+
+
+async def resolve_invites(bot, items):
+    """Приглашения в списке → ID сервера (название — в пометку). Бот на сервер не заходит. → (список, [что не открылось])."""
+    out, lost = [], []
+    for what, note in items:
+        m = INVITE.match(what)
+        if m and len(lost) < 10:
+            try:
+                g = (await bot.fetch_invite(m[1], with_counts=False)).guild
+            except (discord.HTTPException, ValueError):
+                g = None
+            if g is None:
+                lost.append(what)
+            else:
+                what, note = str(g.id), " — ".join(x for x in (_text(str(g.name).replace("|", " ")), note) if x)
+        if what.lower() not in {w.lower() for w, _ in out}:
+            out.append((what, note))
+    return out, lost
+
+
 def bad_list(db, gid):
     out = parse_bad(db.gget(gid, BAD_KEY))
     for r in db.all("SELECT family FROM relations WHERE guild_id=? AND status='war'", gid):
@@ -287,33 +313,123 @@ def verdict(raw):
     return f"✅ Подтвердил: совпадений нет (серверов проверено: {d['n']})"
 
 
+# ---------- кому доступен пробив ----------
+def who(db, gid):
+    """None — по умолчанию (кадры и руководство), иначе {"roles": [id], "users": [id]} — выбор владельца сервера."""
+    try:
+        d = json.loads(db.gget(gid, WHO_KEY) or "null")
+    except ValueError:
+        return None
+    return {k: [int(x) for x in d.get(k, [])] for k in ("roles", "users")} if isinstance(d, dict) else None
+
+
+def allowed(bot, member):
+    g = member.guild
+    if member.id == g.owner_id:
+        return True
+    w = who(bot.db, g.id)
+    if w is None:
+        return bool(bot.has(member, config.HR))
+    return member.id in w["users"] or any(r.id in w["roles"] for r in member.roles)  # права админа доступа не дают
+
+
+# ---------- проверка без заявки ----------
+def probe_row(db, gid, uid):
+    return db.one("SELECT * FROM probes WHERE guild_id=? AND user_id=?", gid, uid)
+
+
+def start_probe(db, gid, uid, by):
+    """Ссылка «Подтвердить Discord» живёт, пока есть запись; прошлый итог остаётся до нового."""
+    db.q("INSERT INTO probes(guild_id, user_id, asked_by, ts) VALUES(?,?,?,?) ON CONFLICT(guild_id, user_id) DO UPDATE SET "
+         "asked_by=excluded.asked_by, ts=excluded.ts", gid, uid, by, int(time.time()))
+
+
+def prune(db):
+    db.q("DELETE FROM probes WHERE ts<?", int(time.time()) - PROBE_DAYS * 86400)
+
+
+def link_view(bot, g, uid):
+    """Кнопка-ссылка человеку или None, если вход через Discord у бота не настроен."""
+    site = bot.get_cog("Web")
+    url = site.verify_link({"id": 0, "user_id": uid, "guild_id": g.id}) if site else None
+    if not url:
+        return None
+    v = discord.ui.View()
+    v.add_item(discord.ui.Button(label="Подтвердить Discord", emoji="🛡", url=url))
+    return v
+
+
+async def ask_member(bot, g, member, by):
+    """ЛС участнику сервера с просьбой подтвердить Discord — не чаще раза в 12 часов."""
+    old, v = probe_row(bot.db, g.id, member.id), link_view(bot, g, member.id)
+    if member.bot:
+        return "Это бот."
+    if old and time.time() - old["ts"] < 12 * 3600:
+        return "Уже просили недавно — подожди ответа."
+    if not v:
+        return "Не настроен вход через Discord на сайте бота — это делает владелец бота: `/бот сайт`."
+    start_probe(bot.db, g.id, member.id, by.id)
+    try:
+        await member.send(f"🛡 Руководство **{g.name}** просит подтвердить Discord — **по желанию**. Бот сверит твои серверы со списком "
+                          "нежелательных (читы, враждебные семьи). Семья увидит только совпадения и число серверов.", view=v)
+    except discord.HTTPException:
+        bot.db.q("UPDATE probes SET ts=0 WHERE guild_id=? AND user_id=?", g.id, member.id)
+        return "❌ Личка у человека закрыта."
+    return "✅ Попросил в личке. Подтвердит — пришлю итог тебе в ЛС."
+
+
+async def tell_result(bot, g, uid):
+    """Человек подтвердил Discord без заявки → итог тому, кто просил (если доступ у него ещё есть)."""
+    r = probe_row(bot.db, g.id, uid)
+    by = g.get_member(r["asked_by"]) if r else None
+    if not by or not allowed(bot, by):
+        return False
+    try:
+        await by.send(f"🔎 <@{uid}> в **{g.name}**\n{verdict(r['sensor'])}", allowed_mentions=discord.AllowedMentions.none())
+    except discord.HTTPException:
+        return False
+    return True
+
+
 async def show(inter, uid, name, app=None):
-    """Ответ на кнопку «Пробить» — видит только нажавший."""
-    bot, g = inter.client, inter.guild
+    """Ответ на «Пробить» (заявка, карточка, /пробить) — видит только нажавший."""
+    bot, g, db = inter.client, inter.guild, inter.client.db
     if not bot.feature(g, FEATURE):
         return await inter.response.send_message("🔎 Пробив выключен. Включить: сайт → «Набор» → «🔎 Пробить».", ephemeral=True)
+    if not allowed(bot, inter.user):
+        return await inter.response.send_message("⛔ Пробив тебе не открыт. Кому можно, решает владелец сервера.", ephemeral=True)
     await inter.response.defer(ephemeral=True, thinking=True)
-    v, note = PasteView(name), ""
-    if app is not None:
-        done = verdict(app["sensor"])
-        note = f"🛡 **Discord:** {done or 'ещё не подтвердил'}\n"
-        if not done:
-            ask = discord.ui.Button(label="Попросить подтвердить Discord", emoji="🛡", style=discord.ButtonStyle.success)
+    v, me = PasteView(name), uid == inter.user.id
+    row = app if app is not None else probe_row(db, g.id, uid)
+    done = verdict(row["sensor"]) if row else None
+    member = g.get_member(uid)
+    note = f"🛡 **Discord:** {done or 'ещё не подтвердил'}\n"
+    if app is None and me:
+        link = link_view(bot, g, uid)
+        if link:
+            start_probe(db, g.id, uid, uid)
+            for b in link.children:
+                v.add_item(b)
+            note += "Проверь себя кнопкой «🛡 Подтвердить Discord» — итог пришлю в личку.\n"
+        else:
+            note += "Вход через Discord у бота не настроен: `/бот сайт`.\n"
+    elif (app is not None and not done) or (app is None and member):
+        ask = discord.ui.Button(label="Попросить подтвердить Discord", emoji="🛡", style=discord.ButtonStyle.success)
 
-            async def asked(i):
-                await i.response.defer(ephemeral=True)
-                await i.followup.send(await bot.get_cog("Applications").ask_verify(g, app["id"]), ephemeral=True)
-            ask.callback = asked
-            v.add_item(ask)
+        async def asked(i):
+            await i.response.defer(ephemeral=True)
+            await i.followup.send(await (bot.get_cog("Applications").ask_verify(g, app["id"]) if app is not None else
+                                         ask_member(bot, g, member, i.user)), ephemeral=True)
+        ask.callback = asked
+        v.add_item(ask)
     try:
         res = await lookup(uid)
     except SensorError as e:
-        return await inter.followup.send(f"{note}🔎 Роли и прошлые серверы: {e}.\n**Если нужны они:**\n1. Открой discord-sensor и найди "
-                                         f"человека по ID: `{uid}`\n2. Скопируй со страницы его серверы и роли\n3. Нажми «📋 Вставить текст» — "
-                                         "сверю со списком плохих серверов", view=v, ephemeral=True)
-    hit, head, fields = report(res, bad_list(bot.db, g.id))
-    head = note + head
-    e = bot.embed(f"🔎 {name}"[:250], head, 0xC62828 if hit else 0x2E7D32, g)
+        return await inter.followup.send(f"🔎 **{discord.utils.escape_markdown(name)}**\n{note}\nРоли и прошлые серверы: {e}. Если нужны они — "
+                                         f"открой discord-sensor, найди человека по ID `{uid}`, скопируй его серверы и нажми «📋 Вставить "
+                                         "текст»: сверю со списком.", view=v, ephemeral=True)
+    hit, head, fields = report(res, bad_list(db, g.id))
+    e = bot.embed(f"🔎 {name}"[:250], note + head, 0xC62828 if hit else 0x2E7D32, g)
     for t, x in fields:
         e.add_field(name=t, value=x[:1024], inline=False)
     e.set_footer(text="Данные discord-sensor.com: только публичные серверы, могут быть неполными")

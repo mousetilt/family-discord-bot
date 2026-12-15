@@ -173,8 +173,9 @@ class ContextMenus(commands.Cog):
         """Меню действий под карточкой (или None, если прав ни на что нет / это бот / это сам человек)."""
         if member.bot or member.id == inter.user.id:  # себе — ничего: ни ранг, ни мут, ни штраф
             return None
-        allowed = [(k, label, emoji) for k, label, emoji, who in ACTIONS if self.bot.has(inter.user, who)
-                   and (k != "probe" or self.bot.feature(inter.guild, sensor.FEATURE))]
+        allowed = [(k, label, emoji) for k, label, emoji, who in ACTIONS if (
+            self.bot.feature(inter.guild, sensor.FEATURE) and sensor.allowed(self.bot, inter.user) if k == "probe"
+            else self.bot.has(inter.user, who))]
         if not allowed:
             return None
         opts = [discord.SelectOption(label=label, value=k, emoji=emoji) for k, label, emoji in allowed][:25]
@@ -186,7 +187,7 @@ class ContextMenus(commands.Cog):
         bot, g = self.bot, inter.guild
         kind, _, arg = key.partition(":")
         rule = next((who for k, _, _, who in ACTIONS if k == key), None)
-        if rule is None or not bot.has(inter.user, rule):
+        if rule is None or (kind != "probe" and not bot.has(inter.user, rule)):  # «Пробить» — свой список доступа
             return await inter.response.send_message("⛔ Нет прав.", ephemeral=True)
         if kind == "probe":  # только посмотреть — старшинство ни при чём
             return await sensor.show(inter, target.id, target.display_name)

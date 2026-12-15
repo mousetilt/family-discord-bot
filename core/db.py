@@ -35,6 +35,9 @@ CREATE TABLE IF NOT EXISTS mentorships(
     asked INTEGER DEFAULT 0, voice_start INTEGER DEFAULT 0, closed_at TEXT);
 CREATE TABLE IF NOT EXISTS temp_voice(
     channel_id INTEGER PRIMARY KEY, guild_id INTEGER NOT NULL DEFAULT 0, owner_id INTEGER);
+CREATE TABLE IF NOT EXISTS probes(
+    guild_id INTEGER NOT NULL DEFAULT 0, user_id INTEGER, asked_by INTEGER, ts INTEGER DEFAULT 0, sensor TEXT,
+    PRIMARY KEY(guild_id, user_id));
 CREATE TABLE IF NOT EXISTS warns(
     id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL DEFAULT 0, user_id INTEGER, moderator_id INTEGER,
     reason TEXT, created_at TEXT, active INTEGER DEFAULT 1);

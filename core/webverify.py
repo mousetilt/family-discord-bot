@@ -38,8 +38,13 @@ class VerifyPages:
         d = unsign(token)
         if not d or d.get("k") != "v":
             return None
-        a = self.bot.db.one("SELECT * FROM applications WHERE id=? AND guild_id=? AND user_id=?", d["i"], d["g"], d["u"])
         g = next((x for x in self.bot.home_guilds if x.id == d["g"]), None)
+        if not d["i"]:  # проверка без заявки (/пробить)
+            r = sensor.probe_row(self.bot.db, d["g"], d["u"])
+            if not g or not r or r["ts"] < time.time() - DAYS * 86400 or not self.bot.feature(g, sensor.FEATURE):
+                return None
+            return g, {"id": 0, "guild_id": g.id, "user_id": d["u"], "status": "probe"}
+        a = self.bot.db.one("SELECT * FROM applications WHERE id=? AND guild_id=? AND user_id=?", d["i"], d["g"], d["u"])
         if not a or not g or a["status"] not in OPEN or not self.bot.feature(g, sensor.FEATURE):
             return None
         return g, a
@@ -49,7 +54,7 @@ class VerifyPages:
         return self.html(page(title, f'<div class="card"><h2>{title}</h2>{inner}</div>', bot_name=self.bot_name()), status)
 
     def verify_stale(self):
-        return self.verify_page("Ссылка устарела", '<p class="muted">Заявка уже рассмотрена или прошло больше недели. Ничего делать не '
+        return self.verify_page("Ссылка устарела", '<p class="muted">Заявка уже рассмотрена, или ссылке больше недели. Ничего делать не '
                                                    'нужно.</p>', 400)
 
     async def h_verify(self, request):
@@ -59,9 +64,10 @@ class VerifyPages:
             return self.verify_stale()
         g, a = hit
         why = ('Это последний шаг: без него заявка не уйдёт рекрутёрам. Не хочешь или не получается — напиши руководству семьи, могут '
-               'пропустить.' if a["status"] == "verify" else 'Это <b>по желанию</b>: можно закрыть страницу, заявку рассмотрят и так.')
+               'пропустить.' if a["status"] == "verify" else 'Это <b>по желанию</b>: можно просто закрыть страницу.')
+        what = f'Заявка №{a["id"]} в' if a["id"] else 'Проверка для'
         return self.verify_page("🛡 Подтвердить Discord", (
-            f'<p>Заявка №{a["id"]} в <b>{esc(g.name)}</b>. {why}</p>'
+            f'<p>{what} <b>{esc(g.name)}</b>. {why}</p>'
             '<p>Discord спросит, можно ли показать боту список твоих серверов. Бот сверит его со списком нежелательных серверов '
             'семьи (читы, враждебные семьи).</p><p><b>Что увидит семья:</b> сколько серверов проверено и какие из них совпали со списком. '
             'Остальные серверы бот не показывает и не сохраняет. Пароль, переписка и друзья боту не видны.</p>'
@@ -89,7 +95,7 @@ class VerifyPages:
         if not request.query.get("code"):
             return self.verify_page("Хорошо, без проверки", '<p class="muted">Ничего не передано. ' + (
                 'Но заявка пока не отправлена: открой ссылку ещё раз или напиши руководству семьи.' if hit[1]["status"] == "verify"
-                else 'Заявку рассмотрят и так.') + '</p>')
+                else 'Это было по желанию, страницу можно закрыть.') + '</p>')
         g, a = hit
         try:
             user, guilds = await self.oauth_user(request.query["code"])
@@ -107,12 +113,16 @@ class VerifyPages:
             s = {"id": str(d.get("id") or ""), "name": str(d.get("name") or "")[:100]}
             if why := sensor.match(s, bad):
                 hits.append([s["name"], why])
-        self.bot.db.q("UPDATE applications SET sensor=? WHERE id=?",
-                      json.dumps({"t": int(time.time()), "n": len(guilds), "hits": hits[:20], "bad": len(bad)}, ensure_ascii=False), a["id"])
+        res = json.dumps({"t": int(time.time()), "n": len(guilds), "hits": hits[:20], "bad": len(bad)}, ensure_ascii=False)
+        if a["id"]:
+            self.bot.db.q("UPDATE applications SET sensor=? WHERE id=?", res, a["id"])
+        else:
+            self.bot.db.q("UPDATE probes SET sensor=? WHERE guild_id=? AND user_id=?", res, g.id, a["user_id"])
+            self.bot.spawn(sensor.tell_result(self.bot, g, a["user_id"]), name="probe-result")
         ap = self.bot.get_cog("Applications")
-        if ap:
+        if ap and a["id"]:
             self.bot.spawn(ap.deliver(g, a["id"]) if a["status"] == "verify" else ap.redraw(g, a["id"]), name="app-verify")
-        resp = self.verify_page("✅ Готово", '<p class="muted">Итог передан, заявка у рекрутёров. Страницу можно закрыть, ответ придёт в личные '
-                                            'сообщения.</p>')
+        resp = self.verify_page("✅ Готово", '<p class="muted">Итог передан' + (', заявка у рекрутёров: ответ придёт в личные сообщения' if a["id"] else '') +
+                                '. Страницу можно закрыть.</p>')
         resp.del_cookie(COOKIE_V)
         return resp

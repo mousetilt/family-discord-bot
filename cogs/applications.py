@@ -493,6 +493,7 @@ class Applications(commands.Cog):
         """Невзятая заявка дольше app_ping_hours — пинг отделу кадров (один раз); брошенный тест — напоминание
         кандидату через сутки, через 3 дня — заявка «брошена»."""
         db = self.bot.db
+        sensor.prune(db)
         for g in list(self.bot.home_guilds):
             hours = self.bot.num(g, "app_ping_hours")
             if hours:
@@ -903,6 +904,15 @@ class Applications(commands.Cog):
         return True
 
     # ---------- «Подтвердить Discord» (core/webverify) ----------
+    @app_commands.command(name="пробить", description="Нет ли человека на серверах из вашего списка: читы, враги")
+    @app_commands.rename(member="участник")
+    @app_commands.describe(member="Кого проверить; себя — чтобы посмотреть, как это работает")
+    @app_commands.guild_only()
+    async def probe_cmd(self, inter: discord.Interaction, member: discord.Member):
+        a = self.bot.db.one(f"SELECT * FROM applications WHERE guild_id=? AND user_id=? AND status IN {OPEN} ORDER BY id DESC LIMIT 1",
+                            inter.guild.id, member.id)
+        await sensor.show(inter, member.id, member.display_name, a)
+
     def verify_view(self, g, a):
         """Кнопка-ссылка кандидату; None — проверка выключена или вход через Discord не настроен."""
         site = self.bot.get_cog("Web") if self.bot.feature(g, sensor.FEATURE) is True else None
@@ -1074,7 +1084,7 @@ class Applications(commands.Cog):
     # ---------- решения отдела кадров ----------
     async def act(self, inter: discord.Interaction, action, app_id):
         bot, db = self.bot, self.bot.db
-        if not bot.has(inter.user, config.HR):
+        if action != "probe" and not bot.has(inter.user, config.HR):  # «Пробить» — свой список доступа, проверяет sensor.show
             return await inter.response.send_message("⛔ Только отдел кадров.", ephemeral=True)
         a = db.one("SELECT * FROM applications WHERE id=?", app_id)
         if action == "manual":
