@@ -551,6 +551,16 @@ flags — состояние при входе; снимки `snap`+`here` ра�
   желанию. ЛС о событиях (`presence.KINDS`: online · voice · message · edit · delete · member, колонка `events`) — пачкой
   раз в 20 с (`flush`), только с серверов, где следящий есть сам, и из каналов, которые он видит (`sees`). Таблицы вырезаются из копий базы семьям (`strip_foreign`), в аналитика НЕ добавлять. На сайте — `/admin/watch` (`core/webwatch.py`, `WatchPages`: только
   `owner_ids`, список — вошедшего; кнопка в `/admin`). Тесты — `tests/test_presence.py`, `test_web.test_watch_owner_only`.
+- **Обложки новостей** (`core/newsart.py`, тумблер `auto:covers`): `poster` — Pillow 1280×720 (фон: фото/ИИ/градиент,
+  плашка «семья · вид», заголовок Montserrat, дата); `cover(bot, g, title, text, mode)` — ai · photo · plain, не вышло — градиент.
+  Ретранслятор: фото источника (`message_image`, RSS `feed_image`) → `relay_posts.image`, обложка — файл `relay_posts.cover`
+  (uploads/<семья>/posts), видна в черновике руководству. `/черновик картинка:` + меню картинки в `DraftView`; сайт «Сообщения» — `cover`.
+- **Объявления через Claude** (`core/webapi.py`, `ApiPages`): ключ — `/admin` → «🤖 Ключ для Claude» (файл
+  `shveicar_api_key.txt` скачивается один раз, в базе `web:api_hash` + `web:api_user`), Bearer-API `/api/v1/me|drafts…`
+  (только `owner_ids` и только где `can_manage`), таблица `api_drafts`, превью в ЛС с кнопками `apid:pub|del:<id>`.
+  На ПК — `python tools/announce.py me|draft|show|image|edit|redraw|publish|cancel` (ключ из `.local/bot_api.txt` или
+  «Загрузок», не печатать). Порядок: черновик → показать владельцу текст и картинку → публиковать ТОЛЬКО после его «да».
+  Тесты — `tests/test_news.py`.
 - **Фоновые задачи** — только `bot.spawn(coro)` (ссылка хранится, падение → журнал ошибок), не голый `create_task`.
   Разбор HTML/PDF — `asyncio.to_thread`.
 

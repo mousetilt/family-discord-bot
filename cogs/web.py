@@ -43,6 +43,8 @@ from core.websetup import SetupPages
 from core.webpeople import PeoplePages
 from core.webbilling import BillingPages
 from core.webwatch import WatchPages
+from core.webapi import ApiPages, DraftButton
+from core import webapi
 from core.webpersona import PersonaPages
 from core.webhelp import HelpPages
 from core.webmanage import ManagePages
@@ -417,7 +419,7 @@ class SecretView(discord.ui.View):
 
 
 class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, SetupPages, PeoplePages, BillingPages,
-          PersonaPages, HelpPages, ManagePages, RecruitPages, ConsolePages, GamePages, WatchPages):
+          PersonaPages, HelpPages, ManagePages, RecruitPages, ConsolePages, GamePages, WatchPages, ApiPages):
     def __init__(self, bot):
         self.bot = bot
         self.runner = None
@@ -435,6 +437,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         self.scan = {"on": False, "done": 0, "total": 0, "found": 0}  # поиск старых переписок
         if getattr(bot, "db", None) is not None:
             dm_ensure(bot.db)
+            webapi.ensure(bot.db)
             from core import stats
             stats.ensure(bot.db)  # одноразовые ссылки входа, уже использованные: nonce → срок
             from core import billing
@@ -495,6 +498,10 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         r.add_get("/admin", self.h_admin)
         r.add_get("/admin/billing", self.h_billing)
         r.add_get("/admin/watch", self.h_watch)
+        r.add_post("/admin/apikey", self.h_apikey)
+        for pat in ("/api/v1/{what}", "/api/v1/{what}/{did:\\d+}", "/api/v1/{what}/{did:\\d+}/{act}"):
+            r.add_get(pat, self.h_api)
+            r.add_post(pat, self.h_api)
         r.add_post("/admin/watch/{act}", self.h_watch_post)
         r.add_post("/g/{gid}/recruit/{what}", self.h_recruit)
         r.add_post("/g/{gid}/game/{what}", self.h_game)
@@ -1508,7 +1515,11 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
                 f'<input type="file" name="imagefile" accept="image/png,image/jpeg,image/gif,image/webp" id="pf" '
                 f'onchange="pv()"><input type="text" name="image" maxlength="500" id="pi" oninput="pv()" '
                 f'placeholder="…или ссылка https://" style="margin-top:6px"><div class="muted small">PNG, JPG, GIF, '
-                f'WEBP до 8 МБ</div></div>'
+                f'WEBP до 8 МБ</div><label class="f">…или обложка от бота</label><select name="cover">'
+                f'<option value="">— нет (своя картинка или без неё)</option><option value="ai">🎨 Обложка от ИИ: '
+                f'картинка + заголовок</option><option value="plain">🟨 Обложка без рисунка: фон семьи + заголовок'
+                f'</option></select><div class="muted small">Обложку бот нарисует при отправке (ИИ — до минуты). '
+                f'Своя картинка главнее.</div></div>'
                 f'<div class="colw"><label class="f">Цвет</label><input type="color" name="color" value="#d9b25f" '
                 f'id="pc" oninput="pv()"></div></div><label class="f">Пинг</label><select name="ping">{popts}</select>'
                 f'<label class="f">Когда</label><select name="when_kind" onchange="document.getElementById(\'pw\')'
@@ -1560,6 +1571,11 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
             ext, err = uploads.check(raw)
             if err:
                 raise web.HTTPFound(back + "&err=" + urllib.parse.quote(f"Картинка: {err}"))
+        elif str(data.get("cover")) in ("ai", "plain") and not str(data.get("image") or "").strip():
+            from core import newsart
+            png = await newsart.cover(self.bot, g, title or text[:120], text, str(data.get("cover")), kind="ОБЪЯВЛЕНИЕ")
+            if png:
+                raw, ext = png, ".png"
         if str(data.get("when_kind")) == "later":
             import datetime as dt
             try:
@@ -2391,7 +2407,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
                 f'<h2 class="section">Серверы</h2><div class="grid">{"".join(cards)}</div>'
                 f'<div class="card" style="margin-top:16px"><h2>Последние ошибки</h2><table><tr>'
                 f'<th>Ошибка</th><th>Раз</th><th>Когда (МСК)</th></tr>{er}</table></div>'
-                + self.pending_block(sess) + self.famauto_block(sess) + self.tickets_block(sess)
+                + self.api_block(sess) + self.pending_block(sess) + self.famauto_block(sess) + self.tickets_block(sess)
                 + '<a class="btn ghost" href="/">↩️ Назад</a>')
         return self.html(page("Бот", body, sess, self.bot_name(), self.invite()))
 
@@ -2451,3 +2467,4 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
 
 async def setup(bot):
     await bot.add_cog(Web(bot))
+    bot.add_dynamic_items(DraftButton)

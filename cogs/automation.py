@@ -14,6 +14,7 @@ import io
 import json
 import logging
 import time
+from typing import Optional
 
 import aiohttp
 import discord
@@ -91,14 +92,15 @@ class WhenModal(discord.ui.Modal, title="Когда опубликовать?"):
     when = discord.ui.TextInput(label="Когда (по Москве)", placeholder="20:00 · завтра 18:30 · через 2 часа · 25.11 19:00",
                                 max_length=40)
 
-    def __init__(self, cog, title_, text, ping_all=False, voice=False):
+    def __init__(self, cog, title_, text, ping_all=False, voice=False, image=None):
         super().__init__()
         self.cog, self.title_, self.text, self.ping_all, self.voice = cog, title_, text, ping_all, voice
+        self.image = image
 
     async def on_submit(self, inter: discord.Interaction):
         await inter.response.send_message(
             self.cog.schedule(inter.guild, inter.user, self.title_, self.text, self.when.value, self.ping_all,
-                              self.voice), ephemeral=True)
+                              self.voice, image=self.image), ephemeral=True)
 
 
 class AnnounceLaterModal(discord.ui.Modal, title="Отложенное объявление"):
@@ -115,10 +117,50 @@ class AnnounceLaterModal(discord.ui.Modal, title="Отложенное объя�
                               self.voice), ephemeral=True)
 
 
+COVER_OPTS = [("ai", "🎨", "Обложка от ИИ", "Картинка нейросети + заголовок"),
+              ("plain", "🟨", "Обложка без рисунка", "Фон семьи + заголовок, быстро"),
+              ("own", "🖼", "Своя картинка", "Та, что приложил к /черновик"),
+              ("none", "🚫", "Без картинки", "Только текст")]
+
+
 class DraftView(discord.ui.View):
-    def __init__(self, cog, author_id, kind, topic, title_, text):
+    def __init__(self, cog, author_id, kind, topic, title_, text, own=None):
         super().__init__(timeout=900)
         self.cog, self.author_id, self.kind, self.topic, self.title_, self.text = cog, author_id, kind, topic, title_, text
+        self.own = own        # (имя, байты) — картинка, приложенная к команде
+        self.image = own      # что уйдёт с объявлением
+        self.mode = "own" if own else "none"
+        self.pic = discord.ui.Select(placeholder="🖼 Картинка к объявлению…", row=1, options=[
+            discord.SelectOption(label=label, value=k, emoji=em, description=desc, default=k == self.mode)
+            for k, em, label, desc in COVER_OPTS if k != "own" or own])
+        self.pic.callback = self.pick_image
+        self.add_item(self.pic)
+
+    async def show(self, inter):
+        e = self.cog.draft_embed(inter.guild, self.title_, self.text)
+        files = []
+        if self.image:
+            files = [discord.File(io.BytesIO(self.image[1]), filename=self.image[0])]
+            e.set_image(url=f"attachment://{self.image[0]}")
+        for o in self.pic.options:
+            o.default = o.value == self.mode
+        await inter.edit_original_response(embed=e, attachments=files, view=self)
+
+    async def pick_image(self, inter: discord.Interaction):
+        self.mode = self.pic.values[0]
+        await inter.response.defer()
+        if self.mode == "own":
+            self.image = self.own
+        elif self.mode == "none":
+            self.image = None
+        else:
+            await inter.followup.send("🎨 Рисую обложку… до минуты." if self.mode == "ai" else "Делаю обложку…",
+                                      ephemeral=True)
+            png = await self.cog.cover_png(inter.guild, self.title_, self.text, self.mode)
+            self.image = ("cover.png", png) if png else None
+            if not png:
+                self.mode = "none"
+        await self.show(inter)
 
     async def interaction_check(self, inter):
         if inter.user.id != self.author_id:
@@ -130,7 +172,7 @@ class DraftView(discord.ui.View):
     async def pub(self, inter: discord.Interaction, _):
         if not inter.client.has(inter.user, POSTERS):
             return await inter.response.send_message("⛔ Публикуют Глава, зам, совет и организаторы.", ephemeral=True)
-        c = await self.cog.post_announce(inter.guild, inter.user, self.title_, self.text)
+        c = await self.cog.post_announce(inter.guild, inter.user, self.title_, self.text, image=self.image)
         self.stop()
         await inter.response.edit_message(content=f"📢 Опубликовано в {c.mention}." if c else "❌ Нет канала объявлений.",
                                           view=None)
@@ -142,13 +184,16 @@ class DraftView(discord.ui.View):
         if not text:
             return await inter.followup.send(title_ or "ИИ не ответил.", ephemeral=True)
         self.title_, self.text = title_, text
-        await inter.edit_original_response(embed=self.cog.draft_embed(inter.guild, title_, text), view=self)
+        if self.mode in ("ai", "plain"):  # обложка с заголовком — под новый текст
+            png = await self.cog.cover_png(inter.guild, title_, text, self.mode)
+            self.image = ("cover.png", png) if png else self.image
+        await self.show(inter)
 
     @discord.ui.button(label="Запланировать", emoji="⏰", style=discord.ButtonStyle.primary)
     async def later(self, inter: discord.Interaction, _):
         if not inter.client.has(inter.user, POSTERS):
             return await inter.response.send_message("⛔ Публикуют Глава, зам, совет и организаторы.", ephemeral=True)
-        await inter.response.send_modal(WhenModal(self.cog, self.title_, self.text))
+        await inter.response.send_modal(WhenModal(self.cog, self.title_, self.text, image=self.image))
 
 
 def parse_feed(xml_text):
@@ -173,8 +218,38 @@ def parse_feed(xml_text):
         body = next((strip(get[k].text) for k in ("description", "summary", "content") if k in get and get[k].text), "")
         guid = (get["guid"].text if "guid" in get else None) or (get["id"].text if "id" in get else None) or href or title
         if guid:
-            out.append((guid.strip(), title, body))
+            out.append((guid.strip(), title, body, feed_image(it)))
     return out
+
+
+def feed_image(item):
+    """Картинка записи RSS: enclosure/media:content/media:thumbnail или первый <img> в тексте → https-ссылка или None."""
+    import re as _re
+    for c in item.iter():
+        tag = c.tag.rsplit("}", 1)[-1]
+        url = c.get("url") or ""
+        if tag in ("enclosure", "content", "thumbnail") and url.startswith("https://") and (
+                tag != "enclosure" or str(c.get("type", "")).startswith("image/")) and (
+                tag != "content" or str(c.get("medium", "image")) == "image"):
+            return url
+        if tag in ("description", "summary", "content", "encoded") and c.text:
+            m = _re.search(r"<img[^>]+src=[\"'](https://[^\"']+)", c.text)
+            if m:
+                return m.group(1)
+    return None
+
+
+def message_image(message):
+    """Фото из сообщения-источника: вложение-картинка или картинка/превью эмбеда → https-ссылка или None."""
+    for a in getattr(message, "attachments", ()) or ():
+        if str(getattr(a, "content_type", "") or "").startswith("image/"):
+            return a.url
+    for e in getattr(message, "embeds", ()) or ():
+        for part in (getattr(e, "image", None), getattr(e, "thumbnail", None)):
+            url = getattr(part, "url", None) if part else None
+            if isinstance(url, str) and url.startswith("https://"):
+                return url
+    return None
 
 
 def feed_id(guid):
@@ -229,6 +304,9 @@ class Automation(commands.Cog):
         bot.db.c.executescript(SCHEMA)
         if "image" not in bot.db._cols("scheduled"):  # картинка объявления с сайта (файл в uploads/)
             bot.db.c.execute("ALTER TABLE scheduled ADD COLUMN image TEXT")
+        for col in ("image", "cover"):  # фото исходной новости (ссылка) и готовая обложка (файл в uploads/…/posts)
+            if col not in bot.db._cols("relay_posts"):
+                bot.db.c.execute(f"ALTER TABLE relay_posts ADD COLUMN {col} TEXT")
         bot.db.c.commit()
         self._search_last = {}
         self.sched_loop.start()
@@ -396,16 +474,18 @@ class Automation(commands.Cog):
         return c
 
     # ---------- отложенные объявления ----------
-    def schedule(self, guild, author, title_, text, when, ping_all=False, voice=False):
+    def schedule(self, guild, author, title_, text, when, ping_all=False, voice=False, image=None):
         if not self.on(guild, "schedule"):
             return "Отложенные объявления у семьи выключены (`/настройки` → «Автоматизация»)."
         ts = parse_when(when)
         if not ts:
             return ("❌ Не понял время. Примеры (по Москве): `20:00`, `завтра 18:30`, `через 2 часа`, `25.11 19:00`. "
                     "Не дальше 60 дней.")
-        cur = self.bot.db.q("INSERT INTO scheduled(guild_id, author_id, title, text, ping_all, voice, run_at, created) "
-                            "VALUES(?,?,?,?,?,?,?,?)", guild.id, author.id, str(title_)[:200], str(text)[:3500],
-                            int(bool(ping_all)), int(bool(voice)), ts, int(time.time()))
+        from core import uploads
+        pic = uploads.save_post(guild.id, image[1])[0] if image else None
+        cur = self.bot.db.q("INSERT INTO scheduled(guild_id, author_id, title, text, ping_all, voice, run_at, created, "
+                            "image) VALUES(?,?,?,?,?,?,?,?,?)", guild.id, author.id, str(title_)[:200], str(text)[:3500],
+                            int(bool(ping_all)), int(bool(voice)), ts, int(time.time()), pic)
         return f"⏰ Объявление №{cur.lastrowid} «{str(title_)[:60]}» выйдет <t:{ts}:f> (<t:{ts}:R>). Список: `/запланированные`."
 
     # ---------- напоминания и голосовые призывы (переживают перезапуск) ----------
@@ -486,9 +566,31 @@ class Automation(commands.Cog):
         text = message.content or ""
         for e in message.embeds:
             text += f"\n{e.title or ''}\n{e.description or ''}"
-        await self.relay_process(g, message.id, text.strip(), f"#{message.channel.name}")
+        await self.relay_process(g, message.id, text.strip(), f"#{message.channel.name}", message_image(message))
 
-    async def relay_process(self, g, mid, text, source):
+    async def cover_png(self, g, title_, text, mode="ai", kind="ОБЪЯВЛЕНИЕ"):
+        """Обложка своего объявления (ai · plain) → PNG или None."""
+        from core import newsart
+        try:
+            return await newsart.cover(self.bot, g, title_, text, mode, kind=kind)
+        except Exception:  # noqa: BLE001
+            log.exception("Обложка объявления")
+            return None
+
+    async def make_cover(self, g, title_, text, photo_url=None, kind="НОВОСТИ"):
+        """Обложка новости → имя файла в uploads/<семья>/posts или None. Фото источника есть — фон из него, нет — ИИ."""
+        if not self.on(g, "covers"):
+            return None
+        from core import newsart, uploads
+        photo = await newsart.fetch_image(photo_url) if photo_url else None
+        try:
+            png = await newsart.cover(self.bot, g, title_, text, "photo" if photo else "ai", photo, kind)
+        except Exception:  # noqa: BLE001 — без обложки новость всё равно выйдет
+            log.exception("Обложка новости")
+            return None
+        return uploads.save_post(g.id, png)[0] if png else None
+
+    async def relay_process(self, g, mid, text, source, image_url=None):
         """Общий путь ретранслятора (канал-источник и RSS): фильтр, дедуп, ИИ-выжимка, черновик или публикация.
         mid — уникальный номер записи (id сообщения; у RSS — отрицательный хэш ссылки)."""
         if len(text) < 40:
@@ -518,19 +620,27 @@ class Automation(commands.Cog):
             db.q("UPDATE relay_posts SET status='skip' WHERE guild_id=? AND message_id=?", g.id, mid)
             return
         title_, body = str(data.get("title") or "Новости")[:200], str(data["text"])[:3500]
-        db.q("UPDATE relay_posts SET title=?, text=? WHERE guild_id=? AND message_id=?", title_, body, g.id, mid)
+        cover = await self.make_cover(g, title_, body, image_url)
+        db.q("UPDATE relay_posts SET title=?, text=?, image=?, cover=? WHERE guild_id=? AND message_id=?",
+             title_, body, image_url, cover, g.id, mid)
         if (db.gget(g, "relay:mode") or "draft") == "auto":
             await self.relay_publish(g, mid)
             return
         c = self.bot.ch(g, "botcmd")
         if c:
+            from core import uploads
             v = discord.ui.View(timeout=None)
             v.add_item(RelayButton("pub", mid))
             v.add_item(RelayButton("skip", mid))
             e = self.bot.embed(f"📰 Черновик новости · {title_}", body, config.COLOR, g)
             e.set_footer(text=f"Из {source} · опубликовать в новости?")
+            pic = uploads.take_post(g.id, cover, keep=True)
+            extra = {}
+            if pic:
+                extra["file"] = discord.File(io.BytesIO(pic[1]), filename="cover.png")
+                e.set_image(url="attachment://cover.png")
             try:
-                await c.send(embed=e, view=v)
+                await c.send(embed=e, view=v, **extra)
             except discord.HTTPException:
                 pass
 
@@ -540,10 +650,16 @@ class Automation(commands.Cog):
         c = g.get_channel(int(dst)) if dst else self.bot.ch(g, "news")
         if not r or not r["text"] or not c:
             return None
+        from core import uploads
         e = self.bot.embed(f"📰 {r['title']}"[:256], r["text"], config.GOLD, g)
         e.set_footer(text="Коротко из официальных анонсов · " + self.bot.brand(g, config.FOOTER))
-        await c.send(embed=e)
-        self.bot.db.q("UPDATE relay_posts SET status='posted' WHERE guild_id=? AND message_id=?", g.id, mid)
+        pic = uploads.take_post(g.id, r["cover"]) if r["cover"] else None
+        extra = {}
+        if pic:
+            extra["file"] = discord.File(io.BytesIO(pic[1]), filename="cover.png")
+            e.set_image(url="attachment://cover.png")
+        await c.send(embed=e, **extra)
+        self.bot.db.q("UPDATE relay_posts SET status='posted', cover=NULL WHERE guild_id=? AND message_id=?", g.id, mid)
         return c
 
     async def relay_decide(self, inter, a, mid):
@@ -553,7 +669,11 @@ class Automation(commands.Cog):
         if not r or r["status"] in ("posted", "skip"):
             return await inter.response.send_message("Уже решено.", ephemeral=True)
         if a == "skip":
-            self.bot.db.q("UPDATE relay_posts SET status='skip' WHERE guild_id=? AND message_id=?", inter.guild.id, mid)
+            from core import uploads
+            cov = self.bot.db.one("SELECT cover FROM relay_posts WHERE guild_id=? AND message_id=?", inter.guild.id, mid)
+            uploads.drop_post(inter.guild.id, cov["cover"] if cov else None)
+            self.bot.db.q("UPDATE relay_posts SET status='skip', cover=NULL WHERE guild_id=? AND message_id=?",
+                          inter.guild.id, mid)
             return await inter.response.edit_message(content=f"✖️ Пропущено ({inter.user.mention}).", view=None)
         c = await self.relay_publish(inter.guild, mid)
         await inter.response.edit_message(content=f"📰 Опубликовано в {c.mention} ({inter.user.mention})." if c else
@@ -634,8 +754,8 @@ class Automation(commands.Cog):
             if not url or not self.on(g, "relay"):
                 continue
             items = await self.fetch_feed(url) or []
-            for guid, title, body in items[:10]:
-                await self.relay_process(g, feed_id(guid), f"{title}\n{body}".strip(), "RSS-ленты")
+            for guid, title, body, img in items[:10]:
+                await self.relay_process(g, feed_id(guid), f"{title}\n{body}".strip(), "RSS-ленты", img)
 
     @rss_loop.before_loop
     async def _rss_before(self):
@@ -668,19 +788,34 @@ class Automation(commands.Cog):
         await inter.followup.send((await self.search_answer(inter.guild, inter.user.id, query))[:1990], ephemeral=True)
 
     @app_commands.command(name="черновик", description="ИИ напишет объявление, анонс ивента, пиар-пост или поздравление")
-    @app_commands.rename(kind="что", topic="тема")
+    @app_commands.rename(kind="что", topic="тема", picture="картинка")
     @app_commands.choices(kind=[app_commands.Choice(name=v.split(" (")[0], value=k) for k, v in DRAFT_KINDS.items()])
     @app_commands.default_permissions(manage_messages=True)
     @staff_only(config.LEAD + ["events", "hr_head", "recruiter", "diplomat"])
-    async def c_draft(self, inter: discord.Interaction, kind: app_commands.Choice[str], topic: str):
+    @app_commands.describe(picture="Своя картинка к объявлению (или выберешь обложку ИИ в черновике)")
+    async def c_draft(self, inter: discord.Interaction, kind: app_commands.Choice[str], topic: str,
+                      picture: Optional[discord.Attachment] = None):
         if not await self.gate(inter, "drafts"):
             return
+        own = None
+        if picture:
+            from core import uploads
+            raw = await picture.read() if (picture.size or 0) <= uploads.MAX_BYTES else b""
+            ext, err = uploads.check(raw) if raw else (None, "файл больше 8 МБ")
+            if err:
+                return await inter.response.send_message(f"❌ Картинка: {err}", ephemeral=True)
+            own = (f"image{ext}", raw)
         await inter.response.defer(ephemeral=True, thinking=True)
         title_, text = await self.draft(inter.guild, kind.value, topic)
         if not text:
             return await inter.followup.send(title_, ephemeral=True)
-        await inter.followup.send(embed=self.draft_embed(inter.guild, title_, text),
-                                  view=DraftView(self, inter.user.id, kind.value, topic, title_, text), ephemeral=True)
+        e = self.draft_embed(inter.guild, title_, text)
+        extra = {}
+        if own:
+            extra["file"] = discord.File(io.BytesIO(own[1]), filename=own[0])
+            e.set_image(url=f"attachment://{own[0]}")
+        await inter.followup.send(embed=e, view=DraftView(self, inter.user.id, kind.value, topic, title_, text, own),
+                                  ephemeral=True, **extra)
 
     @app_commands.command(name="запланировать", description="Отложенное объявление: бот опубликует сам в нужное время")
     @app_commands.rename(when="когда", ping_all="пинг_всех", voice="зачитать_в_войсах")
