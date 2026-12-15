@@ -149,7 +149,8 @@ class ApiPages:
         return {"id": d["id"], "guild": g.name if g else None, "guild_id": d["guild_id"],
                 "channel": f"#{ch.name}" if ch else None, "channel_id": d["channel_id"], "title": d["title"],
                 "text": d["text"], "ping": d["ping"], "image": d["image_mode"], "has_image": bool(d["image_file"]),
-                "status": d["status"], "url": d.get("message_url")}
+                "status": d["status"], "url": d.get("message_url"),
+                **({"image_check": d["_info"]} if d.get("_info") else {})}
 
     async def api_make_image(self, g, d, mode, url=None):
         """Обложка/картинка черновика → имя файла или None."""
@@ -162,8 +163,10 @@ class ApiPages:
                 return uploads.save_post(g.id, raw)[0]
             mode = "ai"
         if mode in ("ai", "plain"):
+            info = d.setdefault("_info", {})
             png = await newsart.cover(self.bot, g, d["title"] or d["text"][:120], d["text"] or "", mode,
-                                      kind=(d.get("kind") or "ОБЪЯВЛЕНИЕ")[:20].upper(), style=d.get("style"))
+                                      kind=(d.get("kind") or "ОБЪЯВЛЕНИЕ")[:20].upper(), style=d.get("style"),
+                                      art=d.get("art"), info=info)
         return uploads.save_post(g.id, png)[0] if png else None
 
     def api_embed(self, g, d, author=None, preview=False):
@@ -286,7 +289,9 @@ class ApiPages:
                              "news_channel_id": news.id if news else None,
                              "channels": [{"id": c.id, "name": c.name} for c in g.text_channels
                                           if me and c.permissions_for(me).send_messages][:80]})
-            return jok(user=uid, families=fams, image_modes=list(IMAGE_MODES), pings=list(PINGS))
+            from core import newsart
+            return jok(user=uid, families=fams, image_modes=list(IMAGE_MODES), pings=list(PINGS),
+                       arts={k: v[0] for k, v in newsart.ART.items()})
         if what != "drafts":
             return jerr("Нет такого адреса", 404)
         if not did:
@@ -326,6 +331,8 @@ class ApiPages:
             mode = str(body.get("image") or "ai")
             if body.get("style") in ("fun", "serious"):
                 d["style"] = body["style"]
+            if body.get("art"):
+                d["art"] = str(body["art"])
             if mode not in IMAGE_MODES:
                 return jerr(f"image: одно из {', '.join(IMAGE_MODES)}")
             d["image_mode"], d["image_url"] = mode, str(body.get("image_url") or "")[:500] or None
@@ -374,6 +381,8 @@ class ApiPages:
             d["channel_id"] = ch.id
         if body.get("style") in ("fun", "serious"):
             d["style"] = body["style"]
+        if body.get("art"):
+            d["art"] = str(body["art"])
         if "kind" in body:
             d["kind"] = re.sub(r"[^\wА-Яа-яЁё ]", "", str(body.get("kind") or ""))[:20] or "ОБЪЯВЛЕНИЕ"
         return None

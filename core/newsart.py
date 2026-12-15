@@ -27,10 +27,38 @@ MAX_BYTES = 8 * 1024 * 1024
 AI_ASK = ("Иллюстрация-обложка к новости RP-семьи в игре про современную Россию: {title}. {text}. "
           "Кинематографичный кадр, атмосферно, без текста, без надписей, без логотипов, без букв.")
 AI_FUN = ("Весёлая креативная иллюстрация-обложка к объявлению RP-семьи (игра про современную Россию): {title}. {text}. "
-          "Придумай смешную визуальную метафору или забавную сценку с гиперболой, сочные яркие цвета, стиль "
-          "мультяшного комикса или 3D-мультфильма, выразительные эмоции персонажей. Без текста, без надписей, "
-          "без букв, без логотипов.")
+          "Придумай смешную визуальную метафору или забавную сценку с гиперболой, выразительные эмоции персонажей. "
+          "СТИЛЬ (перенеси в prompt дословно, по-английски): {art}. Чёткая детализированная картинка, крупный главный "
+          "объект, высокое качество. Без текста, без надписей, без букв, без логотипов.")
 STYLES = ("fun", "serious")
+# художественные стили весёлых обложек — чередуются, подряд не повторяются (covers:recent)
+ART = {
+    "comic": ("комикс поп-арт", "bold pop-art comic book illustration, thick clean ink outlines, halftone dots, "
+                                "dynamic angle, saturated colors, sharp details"),
+    "toon3d": ("3D-мультфильм", "high quality 3D animated movie still, expressive cartoon characters, soft studio "
+                                "lighting, vibrant colors, crisp detail"),
+    "flat": ("плоская векторная графика", "clean flat vector illustration, bold geometric shapes, limited vivid "
+                                          "palette, crisp edges, minimal shading"),
+    "retro": ("ретро-плакат", "vintage retro poster illustration, bold simple shapes, warm limited palette, screen "
+                              "print texture, strong silhouette"),
+    "clay": ("пластилин", "claymation stop-motion scene, plasticine characters, miniature handmade set, soft "
+                          "lighting, sharp focus"),
+    "neon": ("неон-синтвейв", "synthwave neon night scene, glowing magenta and cyan lights, retro-futuristic, sharp "
+                              "silhouettes, high contrast"),
+    "anime": ("аниме", "anime key visual illustration, vibrant colors, cinematic lighting, detailed background, "
+                       "clean line art"),
+    "paper": ("бумажная аппликация", "layered paper-cut collage art, craft paper textures, playful depth, bright "
+                                     "colors, crisp edges"),
+}
+SERIOUS_ART = "cinematic photorealistic shot, dramatic lighting, sharp focus, high detail"
+TRIES = 3            # сколько раз рисовать, пока картинка не пройдёт проверку
+PASS_SCORE = 7       # оценка ИИ-проверяющего (1–10), с которой картинку берём сразу
+CHECK_SYSTEM = """Ты строгий арт-директор. Тебе дают картинку-обложку для объявления в Discord и тему.
+Оцени качество. Верни JSON: {"score":1-10,"sharp":true,"faces_ok":true,"text":false,"fits":true,"why":"коротко"}.
+score — общее качество как обложки: чёткость, композиция, нет ли каши и артефактов. sharp — картинка резкая, не мутная.
+faces_ok — нет уродливых лиц, лишних пальцев, сломанной анатомии (нет людей — true). text — есть ли на картинке буквы,
+надписи, водяные знаки (кроме мелкого значка сервиса в углу). fits — подходит ли к теме. Будь строг: мутное, кривое,
+со слипшимися лицами — не выше 5."""
 
 
 def _font(name, size):
@@ -223,20 +251,125 @@ async def fetch_image(url, session=None):
             await s.close()
 
 
-async def ai_background(bot, guild, title, text, style="serious"):
-    """Картинка ИИ под новость → байты или None (нет ИИ, отказ, сервис занят)."""
+def pick_art(db, gid, art=None):
+    """Стиль весёлой обложки: заданный или случайный из тех, что не были в последних 3 обложках семьи."""
+    import random
+    if art in ART:
+        return art
+    recent = [x for x in str((db.gget(gid, "covers:recent") if gid else "") or "").split(",") if x]
+    pool = [k for k in ART if k not in recent[-3:]] or list(ART)
+    return random.choice(pool)
+
+
+def remember_art(db, gid, art):
+    if not gid or art not in ART:
+        return
+    recent = [x for x in str(db.gget(gid, "covers:recent") or "").split(",") if x in ART]
+    db.gset(gid, "covers:recent", ",".join((recent + [art])[-5:]))
+
+
+def tech_check(data):
+    """Техническая проверка картинки без ИИ → (оценка 0–10, причина или ''). Мутное, пустое, мелкое — низко."""
+    from PIL import Image, ImageFilter, ImageStat
+    try:
+        im = Image.open(io.BytesIO(data))
+        im.load()
+    except Exception:  # noqa: BLE001
+        return 0, "битый файл"
+    if im.width < 512 or im.height < 288:
+        return 2, "слишком маленькая"
+    g = im.convert("L")
+    g.thumbnail((1024, 1024))
+    spread = ImageStat.Stat(g).stddev[0]
+    if spread < 18:
+        return 2, "почти однотонная"
+    # резкость: сколько деталей теряется, если картинку чуть размыть. Резкая теряет много (отношение ~0.7),
+    # мутная почти ничего (~0.9+) — замерено на обложках Pollinations
+    edges = ImageStat.Stat(g.filter(ImageFilter.FIND_EDGES)).mean[0] or 0.001
+    soft = ImageStat.Stat(g.filter(ImageFilter.GaussianBlur(2)).filter(ImageFilter.FIND_EDGES)).mean[0]
+    ratio = soft / edges
+    score = max(0.0, min(10.0, (0.95 - ratio) / 0.025))
+    return round(score, 1), ("мутная" if score < 4 else "")
+
+
+async def ai_check(ai, data, title):
+    """Оценка ИИ со зрением → dict или None (зрения нет / не ответил)."""
+    if not getattr(ai, "vision", False):
+        return None
     from core import imagine
     try:
-        ask = AI_FUN if style == "fun" else AI_ASK
-        spec = await imagine.compose(bot.ai_for(guild), ask.format(title=clean_title(title),
-                                                                   text=" ".join(str(text or "").split())[:300]))
-        pics = bot.get_cog("Pictures")
-        cf = pics.creds(guild)[0] if pics else imagine.creds(bot.db, guild.id)
-        data, _ = await imagine.draw(spec["prompt"], "wide", cf)
-        return data
+        jpg = (await asyncio.to_thread(imagine.prepare, data))[0]
+        d = await ai.ask_json(CHECK_SYSTEM, f"Тема обложки: {clean_title(title)}", max_tokens=200, light=True,
+                              images=[("image/jpeg", jpg)])
     except Exception as e:  # noqa: BLE001
-        log.info("Обложка: картинка ИИ не вышла — %s", str(e)[:150] or type(e).__name__)
+        log.info("Обложка: проверка ИИ не вышла — %s", str(e)[:120])
         return None
+    if not isinstance(d, dict):
+        return None
+    try:
+        score = float(d.get("score") or 0)
+    except (TypeError, ValueError):
+        score = 0
+    if d.get("sharp") is False or d.get("faces_ok") is False:
+        score = min(score, 5)
+    if d.get("text") is True:
+        score = min(score, 6)
+    if d.get("fits") is False:
+        score = min(score, 5)
+    return {"score": max(0.0, min(10.0, score)), "why": str(d.get("why") or "")[:120]}
+
+
+async def ai_background(bot, guild, title, text, style="serious", art=None, info=None):
+    """Картинка ИИ под новость → байты или None. До TRIES попыток: каждую проверяем (техника + ИИ со зрением),
+    берём первую хорошую, иначе лучшую из прошедших техническую проверку. info (dict) — что вышло: стиль, попытки, оценка."""
+    from core import imagine
+    info = info if info is not None else {}
+    ai = bot.ai_for(guild)
+    gid = getattr(guild, "id", None)
+    if style == "fun":
+        art = pick_art(bot.db, gid, art)
+        ask = AI_FUN.format(title=clean_title(title), text=" ".join(str(text or "").split())[:300], art=ART[art][1])
+    else:
+        art = None
+        ask = AI_ASK.format(title=clean_title(title), text=" ".join(str(text or "").split())[:300]) + " " + SERIOUS_ART
+    info.update(art=art, art_name=ART[art][0] if art else "кино-кадр", tries=0, score=None, notes=[])
+    try:
+        spec = await imagine.compose(ai, ask)
+    except Exception as e:  # noqa: BLE001
+        log.info("Обложка: описание не составлено — %s", str(e)[:150] or type(e).__name__)
+        info["notes"].append("ИИ не составил описание")
+        return None
+    prompt = spec["prompt"]
+    if art and ART[art][1].split(",")[0] not in prompt:
+        prompt = (prompt + ", " + ART[art][1])[:imagine.PROMPT_MAX]
+    pics = bot.get_cog("Pictures")
+    cf = pics.creds(guild)[0] if pics else imagine.creds(bot.db, gid)
+    best = None
+    for n in range(1, TRIES + 1):
+        info["tries"] = n
+        try:
+            data, _ = await imagine.draw(prompt, "wide", cf)
+        except Exception as e:  # noqa: BLE001 — сервис занят/отказ: дальше пробовать бессмысленно
+            log.info("Обложка: картинка ИИ не вышла — %s", str(e)[:150] or type(e).__name__)
+            info["notes"].append("сервис картинок не ответил")
+            break
+        tech, why = await asyncio.to_thread(tech_check, data)
+        if why:
+            info["notes"].append(f"попытка {n}: {why}")
+            continue
+        judge = await ai_check(ai, data, title)
+        score = judge["score"] if judge else tech
+        if judge and judge["why"]:
+            info["notes"].append(f"попытка {n}: {judge['score']:.0f}/10 — {judge['why']}")
+        if not best or score > best[0]:
+            best = (score, data)
+        if score >= (PASS_SCORE if judge else 6):
+            break
+    if not best:
+        return None
+    info["score"] = round(best[0], 1)
+    remember_art(bot.db, gid, art)
+    return best[1]
 
 
 def family_look(bot, guild):
@@ -249,7 +382,7 @@ def family_look(bot, guild):
     return name, _rgb(color) if color else GOLD
 
 
-async def cover(bot, guild, title, text="", mode="ai", photo=None, kind="НОВОСТИ", style=None):
+async def cover(bot, guild, title, text="", mode="ai", photo=None, kind="НОВОСТИ", style=None, art=None, info=None):
     """PNG обложки или None (mode none/own — обложку не делаем)."""
     if mode not in ("ai", "photo", "plain"):
         return None
@@ -258,6 +391,6 @@ async def cover(bot, guild, title, text="", mode="ai", photo=None, kind="НОВ�
         style = style if style in STYLES else "fun"
     bg = photo if mode == "photo" and photo else None
     if mode in ("ai", "photo") and not bg:
-        bg = await ai_background(bot, guild, title, text, style)
+        bg = await ai_background(bot, guild, title, text, style, art, info)
     name, accent = family_look(bot, guild)
     return await asyncio.to_thread(poster, title, name, kind, bg, accent, None, style)

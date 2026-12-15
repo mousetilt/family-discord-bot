@@ -272,3 +272,69 @@ class Recount(unittest.TestCase):
         self.assertIn("нечего", asyncio.run(self.tr.recount_undo(self.g, self.actor)))
         asyncio.run(self.tr.recount(self.g, self.actor, 0))  # «в казне пусто»
         self.assertEqual(self.tr.balance(5), 0)
+
+
+class CoverQuality(unittest.TestCase):
+    """Обложки: стили чередуются, мутные картинки отбраковываются и перерисовываются."""
+
+    @staticmethod
+    def pic(blur=0):
+        from PIL import Image, ImageDraw, ImageFilter
+        im = Image.new("RGB", (1024, 576), (30, 40, 60))
+        d = ImageDraw.Draw(im)
+        for i in range(0, 1024, 24):
+            d.rectangle((i, 100 + (i * 7) % 300, i + 12, 576), fill=(200, (i * 3) % 255, 90))
+            d.line((0, i // 2, 1024, 576 - i // 2), fill=(240, 240, 240), width=2)
+        if blur:
+            im = im.filter(ImageFilter.GaussianBlur(blur))
+        out = io.BytesIO()
+        im.save(out, "PNG")
+        return out.getvalue()
+
+    def test_tech_check(self):
+        sharp, why = newsart.tech_check(self.pic())
+        self.assertGreaterEqual(sharp, 6)
+        self.assertEqual(why, "")
+        self.assertEqual(newsart.tech_check(self.pic(blur=4))[1], "мутная")
+        self.assertEqual(newsart.tech_check(b"xx")[1], "битый файл")
+
+    def test_art_rotation(self):
+        from core.db import DB
+        db = DB(":memory:")
+        seen = []
+        for _ in range(6):
+            a = newsart.pick_art(db, 5)
+            self.assertNotIn(a, seen[-3:])
+            newsart.remember_art(db, 5, a)
+            seen.append(a)
+        self.assertEqual(newsart.pick_art(db, 5, "clay"), "clay")
+
+    def test_retry_until_good(self):
+        from core import imagine
+        from core.db import DB
+        bot = MagicMock()
+        bot.db = DB(":memory:")
+        bot.get_cog.return_value = None
+        bot.ai_for.return_value = types.SimpleNamespace(on=True, vision=False)
+        g = types.SimpleNamespace(id=5)
+        draws = AsyncMock(side_effect=[(self.pic(blur=4), "P"), (self.pic(), "P")])
+        info = {}
+        with patch.object(imagine, "compose", AsyncMock(return_value={"prompt": "a cat", "shape": "wide", "title": "x"})), \
+                patch.object(imagine, "draw", draws):
+            data = asyncio.run(newsart.ai_background(bot, g, "Тема", "текст", "fun", "comic", info))
+        self.assertEqual(draws.await_count, 2)  # мутную отбраковали, вторую взяли
+        self.assertEqual(data, self.pic())
+        self.assertEqual((info["art"], info["tries"]), ("comic", 2))
+        self.assertIn("мутная", info["notes"][0])
+        self.assertIn("comic book", draws.await_args.args[0])  # стиль попал в описание
+        # ИИ-проверяющий сказал «уродливые лица» — рисуем ещё раз
+        bot.ai_for.return_value = types.SimpleNamespace(on=True, vision=True)
+        draws = AsyncMock(return_value=(self.pic(), "P"))
+        judge = AsyncMock(side_effect=[{"score": 9, "faces_ok": False, "why": "кривые лица"},
+                                       {"score": 8, "sharp": True, "why": "ок"}])
+        bot.ai_for.return_value.ask_json = judge
+        with patch.object(imagine, "compose", AsyncMock(return_value={"prompt": "a cat", "shape": "wide", "title": "x"})), \
+                patch.object(imagine, "draw", draws):
+            asyncio.run(newsart.ai_background(bot, g, "Тема", "текст", "fun", None, info))
+        self.assertEqual(draws.await_count, 2)
+        self.assertEqual(info["score"], 8)
