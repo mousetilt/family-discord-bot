@@ -166,3 +166,63 @@ class Api(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TreasuryCards(unittest.TestCase):
+    """Казна картинками: табло на панели и чек к операции."""
+
+    def setUp(self):
+        from core.db import DB
+        from cogs.treasury import Treasury
+        self.db = DB(":memory:")
+        self.bot = MagicMock()
+        self.bot.db = self.db
+        self.bot.feature.return_value = True
+        self.bot.family.return_value = {"name": "Ульяновы"}
+        self.bot.family_members.return_value = []
+        self.bot.role.return_value = None
+        self.g = types.SimpleNamespace(id=5, guild_id=5, name="Тест", get_member=lambda uid: None)
+        self.tr = Treasury.__new__(Treasury)
+        self.tr.bot = self.bot
+
+    def test_board_and_receipt(self):
+        from PIL import Image
+        from core import treasuryart as ta
+        t = int(time.time())
+        for kind, amount, reason, ago in (("in", 5_000_000, "продажа 🚗", 20), ("out", 250_000, "ремонт после ДТП", 3),
+                                          ("due", 100_000, "взнос", 1), ("out", 1_200_000, "зарплата: неделя", 0)):
+            self.db.q("INSERT INTO treasury_tx(guild_id,user_id,actor_id,amount,kind,reason,ts) VALUES(5,NULL,2,?,?,?,?)",
+                      amount, kind, reason, t - ago * 86400)
+        self.db.q("INSERT INTO treasury_tx(guild_id,user_id,actor_id,amount,kind,reason,ts) VALUES(6,NULL,2,999,'in','чужое',?)", t)
+        self.db.q("INSERT INTO fines(guild_id,user_id,actor_id,amount,reason,ts) VALUES(5,7,2,50000,'опоздание',?)", t)
+        d = self.tr.board_data(self.g)
+        self.assertEqual(d["balance"], 5_000_000 - 250_000 + 100_000 - 1_200_000)  # чужая семья не считается
+        self.assertEqual((d["week_in"], d["week_out"], d["week_due"]), (0, 1_450_000, 100_000))
+        self.assertEqual((d["fines_people"], d["fines_sum"]), (1, 50_000))
+        self.assertEqual(len(d["points"]), 31)
+        self.assertEqual(d["points"][-1][1], d["balance"])
+        self.assertEqual(d["recent"][0][0], "salary")
+        png = asyncio.run(self.tr.board_png(self.g))
+        self.assertEqual(Image.open(io.BytesIO(png)).size, (1280, 720))
+        for kind in ta.KINDS:
+            img = ta.receipt(kind, 123456, "Петя 🦊", "за **что-то** <@1>", "Глава", -5, "Ульяновы")
+            self.assertEqual(Image.open(io.BytesIO(img)).size, (1200, 400))
+        self.assertEqual(ta.short(3_450_000), "3,45 млн")
+        self.assertEqual(ta.short(-900_000), "−900 тыс")
+        self.assertEqual(ta.plain("Петя 🦊 **жирный** <@1>"), "Петя жирный")
+        self.bot.feature.return_value = False  # картинки выключены — табло нет
+        self.assertIsNone(asyncio.run(self.tr.board_png(self.g)))
+
+    def test_journal_sends_card(self):
+        ch = MagicMock()
+        ch.send = AsyncMock()
+        self.bot.ch.side_effect = lambda g, key: ch if key == "treasury_log" else None
+        self.bot.get_cog.return_value = None
+        self.bot.log = AsyncMock()
+        asyncio.run(self.tr.journal(self.g, "➖ Расход", card=dict(kind="out", amount=5, reason="ДТП", actor="Глава",
+                                                                     balance=10)))
+        self.assertIn("file", ch.send.await_args.kwargs)
+        self.bot.log.assert_not_awaited()
+        self.bot.feature.return_value = False
+        asyncio.run(self.tr.journal(self.g, "➖ Расход", card=dict(kind="out", amount=5)))
+        self.bot.log.assert_awaited()  # без картинок — обычная запись

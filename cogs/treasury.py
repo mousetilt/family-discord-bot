@@ -183,15 +183,41 @@ class Treasury(commands.Cog):
             return cur.lastrowid
         sign = {"in": "➕ Приход", "out": "➖ Расход", "due": "✅ Взнос"}[kind]
         who = f" от <@{user_id}>" if user_id and kind != "out" else ""
+        bal = self.balance(guild.id)
         text = (f"{sign} **{fmt(amount)}**{who}" + (f" — {reason}" if reason else "")
-                + f"\nПровёл: {actor.mention} · баланс: **{fmt(self.balance(guild.id))}**")
-        await self.journal(guild, text, config.GREEN if kind != "out" else 0xFB8C00)
+                + f"\nПровёл: {actor.mention} · баланс: **{fmt(bal)}**")
+        m = guild.get_member(user_id) if user_id else None
+        await self.journal(guild, text, config.GREEN if kind != "out" else 0xFB8C00,
+                           card=dict(kind=kind, amount=amount, who=m.display_name if m and kind != "out" else "",
+                                     reason=reason, actor=actor.display_name, balance=bal))
         log.info("Казна «%s»: %s %s (%s)", guild.name, kind, amount, actor)
         return cur.lastrowid
 
-    async def journal(self, guild, text, color=config.GOLD):
+    def cards_on(self, guild):
+        return self.bot.feature(guild, "treasury:cards")
+
+    async def journal(self, guild, text, color=config.GOLD, card=None):
+        """Запись в журнал казны; card — данные для картинки-чека (core/treasuryart.receipt)."""
         key = "treasury_log" if self.bot.ch(guild, "treasury_log") else "hrlog"
-        await self.bot.log(guild, text, key, color)
+        png = None
+        if card and self.cards_on(guild):
+            from core import newsart, treasuryart
+            try:
+                fam, accent = newsart.family_look(self.bot, guild)
+                png = await asyncio.to_thread(treasuryart.receipt, family=fam, accent=accent,
+                                              when=int(now().timestamp()), **card)
+            except Exception:  # noqa: BLE001 — без картинки запись всё равно уйдёт
+                log.exception("Чек казны")
+        c = self.bot.ch(guild, key) if png else None
+        if c:
+            e = discord.Embed(description=text, color=color, timestamp=now())
+            e.set_image(url="attachment://chek.png")
+            try:
+                await c.send(embed=e, file=discord.File(io.BytesIO(png), filename="chek.png"))
+            except discord.HTTPException:
+                await self.bot.log(guild, text, key, color)
+        else:
+            await self.bot.log(guild, text, key, color)
         hub = self.bot.get_cog("Hub")
         if hub:  # баланс и должники на закреплённой панели казны
             await hub.refresh_channel(guild, "treasury_log")
@@ -296,6 +322,52 @@ class Treasury(commands.Cog):
         if self.dues(guild)[0] and self.bot.feature(guild, "treasury:dues"):
             lines.append(f"📋 Должников по взносу сейчас: {len(self.debtors(guild))}")
         return "\n".join(lines)
+
+    def board_data(self, guild):
+        """Данные для табло казны (core/treasuryart.board)."""
+        from core import newsart
+        db, gid, t = self.bot.db, guild.id, int(now().timestamp())
+        week = {r["kind"]: int(r["s"]) for r in db.all(
+            "SELECT kind, SUM(amount) s FROM treasury_tx WHERE guild_id=? AND ts>=? GROUP BY kind", gid, t - 7 * 86400)}
+        need, period = self.dues(guild)
+        dues_on = bool(need) and self.bot.feature(guild, "treasury:dues")
+        fines = self.unpaid(guild) if self.bot.feature(guild, "treasury:fines") else []
+        start = t - 30 * 86400
+        bal = int(db.one("SELECT COALESCE(SUM(CASE WHEN kind='out' THEN -amount ELSE amount END), 0) b FROM treasury_tx "
+                         "WHERE guild_id=? AND ts<?", gid, start)["b"] or 0)
+        rows = db.all("SELECT ts, CASE WHEN kind='out' THEN -amount ELSE amount END v FROM treasury_tx "
+                      "WHERE guild_id=? AND ts>=? ORDER BY ts", gid, start)
+        points, i = [], 0
+        msk = dt.timezone(dt.timedelta(hours=3))
+        for d in range(31):
+            edge = start + (d + 1) * 86400
+            while i < len(rows) and rows[i]["ts"] < edge:
+                bal += rows[i]["v"]
+                i += 1
+            points.append((dt.datetime.fromtimestamp(min(edge, t), msk).strftime("%d.%m"), bal))
+        recent = []
+        for r in db.all("SELECT * FROM treasury_tx WHERE guild_id=? ORDER BY id DESC LIMIT 5", gid):
+            m = guild.get_member(r["user_id"]) if r["user_id"] else None
+            kind = "salary" if r["kind"] == "out" and str(r["reason"] or "").startswith("зарплата") else r["kind"]
+            recent.append((kind, r["amount"], m.display_name if m else "", r["reason"] or "",
+                           dt.datetime.fromtimestamp(r["ts"], msk).strftime("%d.%m")))
+        fam, accent = newsart.family_look(self.bot, guild)
+        return {"family": fam, "accent": accent, "balance": self.balance(gid), "week_in": week.get("in", 0),
+                "week_out": week.get("out", 0), "week_due": week.get("due", 0),
+                "dues": f"взнос {fmt(need)} в {PERIODS[period]}" if dues_on else None,
+                "debtors": len(self.debtors(guild)) if dues_on else None,
+                "fines_people": len({r["user_id"] for r in fines}), "fines_sum": sum(int(r["amount"]) for r in fines),
+                "points": points, "recent": recent, "updated": t}
+
+    async def board_png(self, guild):
+        if not self.cards_on(guild):
+            return None
+        from core import treasuryart
+        try:
+            return await asyncio.to_thread(treasuryart.board, self.board_data(guild))
+        except Exception:  # noqa: BLE001
+            log.exception("Табло казны")
+            return None
 
     def digest_line(self, guild):
         """Строка для сводки (или None, если казна выключена)."""
@@ -565,7 +637,10 @@ class Treasury(commands.Cog):
         bal = self.balance(guild.id)
         await self.journal(guild, f"💸 Выплата «{reason}»: {len(pairs)} чел. на **{fmt(total)}**\n"
                                   + ", ".join(f"{m.mention} {fmt(a)}" for m, a in pairs[:30])
-                                  + f"\nПровёл: {actor.mention} · баланс: **{fmt(bal)}**", 0xFB8C00)
+                                  + f"\nПровёл: {actor.mention} · баланс: **{fmt(bal)}**", 0xFB8C00,
+                           card=dict(kind="salary", amount=total, who=f"{len(pairs)} чел.", reason=reason,
+                                     actor=actor.display_name, balance=bal,
+                                     extra=", ".join(m.display_name for m, _ in pairs[:8])))
         log.info("Казна «%s»: выплата %s × %d = %s (%s)", guild.name, reason, len(pairs), total, actor)
         return (f"💸 Выплачено {len(pairs)} чел. на **{fmt(total)}** — {reason}. Баланс: **{fmt(bal)}**"
                 + (" ⚠️ казна в минусе!" if bal < 0 else "."))
@@ -586,7 +661,9 @@ class Treasury(commands.Cog):
         await safe_dm(member, f"💸 Тебе штраф в семье {self.bot.family(guild)['name']}: **{fmt(amount)}** — {reason} "
                               f"(№{fid}).\nВсего неоплачено: {fmt(total)}. Сдай казначею или руководству.")
         await self.journal(guild, f"🧾 Штраф №{fid}: {member.mention} — **{fmt(amount)}** · {reason}\n"
-                                  f"Выписал: {actor.mention} · всего на нём: {fmt(total)}", 0xE53935)
+                                  f"Выписал: {actor.mention} · всего на нём: {fmt(total)}", 0xE53935,
+                           card=dict(kind="fine", amount=amount, who=member.display_name, reason=f"№{fid} · {reason}",
+                                     actor=actor.display_name, extra=f"Всего неоплачено у него: {fmt(total)}"))
         log.info("Казна «%s»: штраф %s %s (%s)", guild.name, member, amount, actor)
         return f"🧾 Штраф №{fid} {member.display_name}: **{fmt(amount)}** — {reason}. Неоплачено у него: {fmt(total)}."
 
@@ -606,8 +683,11 @@ class Treasury(commands.Cog):
             await self.tx(guild, "in", r["amount"], actor, member.id, f"штраф №{r['id']}: {r['reason']}", quiet=True)
         total = sum(int(r["amount"]) for r in rows)
         nums = ", ".join(f"№{r['id']}" for r in rows)
+        bal = self.balance(guild.id)
         await self.journal(guild, f"✅ Оплачены штрафы {member.mention} ({nums}): **{fmt(total)}** → в казну\n"
-                                  f"Отметил: {actor.mention} · баланс: **{fmt(self.balance(guild.id))}**", config.GREEN)
+                                  f"Отметил: {actor.mention} · баланс: **{fmt(bal)}**", config.GREEN,
+                           card=dict(kind="fine_paid", amount=total, who=member.display_name, reason=nums,
+                                     actor=actor.display_name, balance=bal))
         return f"✅ {member.display_name} оплатил {nums} — **{fmt(total)}** ушло в казну."
 
     async def fine_cancel(self, guild, actor, fid, confirmed=False):
@@ -618,8 +698,11 @@ class Treasury(commands.Cog):
             return await self.second_confirm(guild, actor, "fine_cancel", {"fid": int(fid)},
                                              f"отменить свой штраф №{fid} на {fmt(r['amount'])} — {r['reason']}")
         self.bot.db.q("UPDATE fines SET paid=-1, paid_ts=? WHERE id=?", int(now().timestamp()), r["id"])
+        m = guild.get_member(r["user_id"])
         await self.journal(guild, f"↩️ Штраф №{r['id']} (<@{r['user_id']}>, {fmt(r['amount'])}) отменён — "
-                                  f"{actor.mention}")
+                                  f"{actor.mention}",
+                           card=dict(kind="fine_cancel", amount=r["amount"], who=m.display_name if m else "",
+                                     reason=f"№{r['id']} · {r['reason']}", actor=actor.display_name))
         return f"↩️ Штраф №{r['id']} отменён."
 
     def fines_text(self, guild):

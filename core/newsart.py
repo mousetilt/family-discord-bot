@@ -101,6 +101,8 @@ def _shade(img):
 def _wrap(draw, text, font, width):
     # короткие предлоги/союзы не оставляем в конце строки: «в\u00a0субботу»
     text = re.sub(r"(?<![\w])([А-Яа-яЁёA-Za-z]{1,2}) ", "\\1\u00a0", " ".join(text.split()))
+    text = text.replace(" — ", "\u00a0— ").replace(" – ", "\u00a0– ")  # тире не уходит в начало строки
+    text = re.sub(r"(\d) (?=[а-яё])", "\\1\u00a0", text)  # «23 декабря» — вместе
     words, lines, cur = text.split(" "), [], ""
     for w in words:
         t = (cur + " " + w).strip()

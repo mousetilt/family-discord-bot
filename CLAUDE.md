@@ -555,6 +555,10 @@ flags — состояние при входе; снимки `snap`+`here` ра�
   плашка «семья · вид», заголовок Montserrat, дата); `cover(bot, g, title, text, mode)` — ai · photo · plain, не вышло — градиент.
   Ретранслятор: фото источника (`message_image`, RSS `feed_image`) → `relay_posts.image`, обложка — файл `relay_posts.cover`
   (uploads/<семья>/posts), видна в черновике руководству. `/черновик картинка:` + меню картинки в `DraftView`; сайт «Сообщения» — `cover`.
+- **Казна картинками** (`core/treasuryart.py`, тумблер `treasury:cards`): `board` — табло 1280×720 на закреплённой панели
+  канала казны (баланс, ▲/▼ за 7 дней, приход/расход/взносы, должники, штрафы, график 30 дн., последние операции;
+  данные — `Treasury.board_data`, картинка — `board_png`, ставит `Hub.channel_kwargs`, панель казны v3); `receipt` — чек к
+  операции (`Treasury.journal(..., card=…)`: in · out · due · salary · fine · fine_paid · fine_cancel). Тесты — `test_news`.
 - **Объявления через Claude** (`core/webapi.py`, `ApiPages`): ключ — `/admin` → «🤖 Ключ для Claude» (файл
   `shveicar_api_key.txt` скачивается один раз, в базе `web:api_hash` + `web:api_user`), Bearer-API `/api/v1/me|drafts…`
   (только `owner_ids` и только где `can_manage`), таблица `api_drafts`, превью в ЛС с кнопками `apid:pub|del:<id>`.

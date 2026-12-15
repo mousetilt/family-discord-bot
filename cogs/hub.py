@@ -981,7 +981,8 @@ class Hub(commands.Cog):
                 continue
             old = bot.db.gget(guild, f"panel:ch_{key}")
             msg = await bot.panel_once(guild, f"ch_{key}", key, repost,
-                                       lambda k=key: _wrap(channel_panel(bot, guild, k)), version=2)  # v2: свои эмодзи
+                                       lambda k=key: self.channel_kwargs(guild, k),
+                                       version=3 if key == "treasury_log" else 2)  # v2: свои эмодзи, казна v3: табло
             if msg and str(msg.id) != str(old or ""):
                 try:
                     await msg.pin(reason="Панель модуля")
@@ -994,9 +995,24 @@ class Hub(commands.Cog):
         if not mid or not c or key not in CHANNEL_PANELS:
             return
         try:
-            await c.get_partial_message(int(mid)).edit(**channel_panel(self.bot, guild, key))
+            await c.get_partial_message(int(mid)).edit(**await self.channel_kwargs(guild, key, edit=True))
         except discord.HTTPException:
             pass
+
+    async def channel_kwargs(self, guild, key, edit=False):
+        """Панель канала; у казны — с картинкой-табло (если включены картинки казны)."""
+        kw = channel_panel(self.bot, guild, key)
+        if key == "treasury_log":
+            tr = self.bot.get_cog("Treasury")
+            png = await tr.board_png(guild) if tr else None
+            if png:
+                import io
+                f = discord.File(io.BytesIO(png), filename="kazna.png")
+                kw["embed"].set_image(url="attachment://kazna.png")
+                kw.update({"attachments": [f]} if edit else {"file": f})
+            elif edit:
+                kw["attachments"] = []
+        return kw
 
 
 async def _wrap(x):
