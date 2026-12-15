@@ -18,7 +18,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from core import addressing, agent, alive, analyst, character, config, imagine, listed, plots, quest, vision
+from core import addressing, agent, alive, analyst, character, config, imagine, listed, plots, pricechat, quest, vision
 from core.forum import forum_intent
 
 # «дай ссылку на сайт», «скинь мой кабинет» — без ИИ: личная ссылка в ЛС (форум — не сюда)
@@ -1115,6 +1115,14 @@ class Assistant(commands.Cog):
 
     async def proceed(self, ctx, request, send, plan, reply):
         """Выполнить план (безопасное — сразу, серьёзное — через «Выполнить»)."""
+        go = None if getattr(ctx, "dm", False) else pricechat.redirect(self.bot, ctx.guild, getattr(ctx, "channel", None))
+        if go and any(pricechat.is_price(a, request) for a in plan):  # о ценах — только в каналах рынка
+            plan = [a for a in plan if not pricechat.is_price(a, request)]
+            if not plan:
+                self.remember(ctx, request, go)
+            await send(content=go)
+            if not plan:
+                return "Про цены спроси в канале рынка"
         plan = listed.expand(plan, request, ctx.guild, self.bot.family_members(ctx.guild),
                              lambda a: self.find_members(ctx.guild, a))  # «@А @Б @В» — на каждого своё действие
         plan, problem = self.link_group(ctx, request, plan)
@@ -1514,6 +1522,9 @@ class Assistant(commands.Cog):
     async def info(self, message, a, extra):
         """Справки: возвращает готовый текст ответа."""
         g, me, bot, db, t = message.guild, message.author, self.bot, self.bot.db, a["type"]
+        if pricechat.is_price(a) and not getattr(message, "dm", False) and \
+                (go := pricechat.redirect(bot, g, getattr(message, "channel", None))):
+            return go  # в цепочке Claude справки идут мимо proceed
         if t == "forum_check":
             return await self.forum_check(message, g, me, a)
         if t == "data":  # внутри цепочки Claude: ответ и таблица текстом

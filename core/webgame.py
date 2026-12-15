@@ -9,7 +9,7 @@ import urllib.parse
 
 from aiohttp import web
 
-from . import gameapi as ga
+from . import gameapi as ga, pricechat
 from .family import set_module
 
 
@@ -62,11 +62,36 @@ class GamePages:
                 out.append(f'<form method="post" action="/g/{g.id}/game/del">{csrf}<button class="btn ghost sm" type="submit">🗑 Удалить '
                            'ключ и загруженные данные</button></form>')
             out.append("</div>")
+        out.append(self.price_where(g, sess, csrf))
         if not has:
             return "".join(out)
         out += [self.game_settings(g, csrf), self.game_state(g), self.game_prices(g), self.game_tables(g)]
         out.append(f'<p class="muted small">Данные получены с <a href="https://{proj[1]}" target="_blank" rel="noopener">{proj[1]}</a></p>')
         return "".join(out)
+
+    def price_where(self, g, sess, csrf):
+        from cogs.web import esc
+        only, chans = pricechat.on(self.bot.db, g.id), pricechat.channels(self.bot, g)
+        names = ", ".join("#" + esc(c.name) for c in chans)
+        out = ('<div class="card"><h2>💬 Где Швейцар говорит о ценах</h2><p class="muted small">Про маркетплейс и рынок семьи. В других '
+               'каналах он одной строкой скажет, куда идти. В личке отвечает всегда.</p>')
+        link = f'<a href="/g/{g.id}?tab=channels">«Каналы»</a>'
+        out += (f'<p class="small">Каналы рынка: <b>{names}</b>. Поменять: вкладка {link}.</p>' if chans else
+                f'<p class="small">⚠️ Каналы рынка не назначены, поэтому отвечает везде. Назначь «Рынок» во вкладке {link}.</p>')
+        if sess["u"] != g.owner_id:
+            return out + f'<p>Сейчас: <b>{"только в каналах рынка" if only else "везде"}</b>. Меняет владелец сервера.</p></div>'
+        return out + (f'<form method="post" action="/g/{g.id}/game/where">{csrf}<select name="where"><option value="all">Везде, где спросят'
+                      f'</option><option value="trade"{" selected" if only else ""}>Только в каналах рынка</option></select>'
+                      '<div class="btns"><button class="btn" type="submit">💾 Сохранить</button></div></form></div>')
+
+    async def game_where(self, g, data):
+        want = data.get("where") == "trade"
+        if want == pricechat.on(self.bot.db, g.id):
+            return None, None
+        if want and not pricechat.channels(self.bot, g):
+            return None, "Сначала назначь каналы рынка во вкладке «Каналы»"
+        self.bot.db.gset(g.id, pricechat.KEY, "trade") if want else self.bot.db.gdel(g.id, pricechat.KEY)
+        return "о ценах Швейцар говорит " + ("только в каналах рынка" if want else "везде"), None
 
     def game_settings(self, g, csrf):
         from cogs.web import esc
@@ -163,7 +188,9 @@ class GamePages:
             raise back("err", "Форма устарела — обнови страницу")
         if what in ("key", "del") and sess["u"] != g.owner_id:
             raise back("err", "Ключ вводит и удаляет только владелец сервера")
-        fn = {"key": self.game_key, "del": self.game_del, "set": self.game_set}.get(what)
+        if what == "where" and sess["u"] != g.owner_id:
+            raise back("err", "Где говорить о ценах, решает только владелец сервера")
+        fn = {"key": self.game_key, "del": self.game_del, "set": self.game_set, "where": self.game_where}.get(what)
         if not fn:
             raise back("err", "Неизвестное действие")
         text, err = await fn(g, data)

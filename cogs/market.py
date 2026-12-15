@@ -9,7 +9,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from core import config
+from core import config, pricechat
 from core.botcore import family_only, guarded, now, now_iso, parse_dt
 from core.parse import find_amount
 
@@ -325,7 +325,8 @@ class Market(commands.Cog):
                         value=f"от {fmt_price(min(ap))} до {fmt_price(max(ap))}", inline=False)
         if not e.fields:
             e.description = "Пока нет данных. Статистика копится, когда продавцы жмут «✅ Продано» и указывают цену."
-        await inter.response.send_message(embed=e)
+        # о ценах — только в каналах рынка (если так решил владелец): в других ответ увидит лишь спросивший
+        await inter.response.send_message(embed=e, ephemeral=bool(pricechat.redirect(self.bot, inter.guild, inter.channel)))
 
     @tasks.loop(hours=6)
     @guarded
