@@ -42,6 +42,7 @@ from core.weblayout import LayoutPages
 from core.websetup import SetupPages
 from core.webpeople import PeoplePages
 from core.webbilling import BillingPages
+from core.webwatch import WatchPages
 from core.webpersona import PersonaPages
 from core.webhelp import HelpPages
 from core.webmanage import ManagePages
@@ -416,7 +417,7 @@ class SecretView(discord.ui.View):
 
 
 class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, SetupPages, PeoplePages, BillingPages,
-          PersonaPages, HelpPages, ManagePages, RecruitPages, ConsolePages, GamePages):
+          PersonaPages, HelpPages, ManagePages, RecruitPages, ConsolePages, GamePages, WatchPages):
     def __init__(self, bot):
         self.bot = bot
         self.runner = None
@@ -493,6 +494,8 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         r.add_get("/health", self.h_health)
         r.add_get("/admin", self.h_admin)
         r.add_get("/admin/billing", self.h_billing)
+        r.add_get("/admin/watch", self.h_watch)
+        r.add_post("/admin/watch/{act}", self.h_watch_post)
         r.add_post("/g/{gid}/recruit/{what}", self.h_recruit)
         r.add_post("/g/{gid}/game/{what}", self.h_game)
         r.add_get("/admin/update", self.h_update)
@@ -2384,7 +2387,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
                 f'<div class="stats">{st}</div>'
                 f'<div class="btns"><a class="btn" href="/admin/billing">💎 Подписки и промокоды</a>'
                 f'<a class="btn" href="/admin/console">🎮 Пульт бота: личка, каналы, войс{f" · новых: {self.dm_unread()}" if self.dm_unread() else ""}'
-                f'</a></div>'
+                f'</a><a class="btn" href="/admin/watch">👁 Слежка за онлайном</a></div>'
                 f'<h2 class="section">Серверы</h2><div class="grid">{"".join(cards)}</div>'
                 f'<div class="card" style="margin-top:16px"><h2>Последние ошибки</h2><table><tr>'
                 f'<th>Ошибка</th><th>Раз</th><th>Когда (МСК)</th></tr>{er}</table></div>'

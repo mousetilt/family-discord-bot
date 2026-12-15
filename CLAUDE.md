@@ -549,7 +549,8 @@ flags — состояние при входе; снимки `snap`+`here` ра�
   `dev:user`), всё ephemeral, списки у каждого свои (`watch_targets`). Пишется только смена статуса Discord у отслеживаемых
   (`presence_log`: статус, устройство, игра; 90 дней), простой бота — `unknown` (метка `presence:alive`), ЛС «зашёл в сеть» по
   желанию. ЛС о событиях (`presence.KINDS`: online · voice · message · edit · delete · member, колонка `events`) — пачкой
-  раз в 20 с (`flush`), только с серверов, где следящий есть сам, и из каналов, которые он видит (`sees`). Таблицы вырезаются из копий базы семьям (`strip_foreign`), в аналитика НЕ добавлять. Тесты — `tests/test_presence.py`.
+  раз в 20 с (`flush`), только с серверов, где следящий есть сам, и из каналов, которые он видит (`sees`). Таблицы вырезаются из копий базы семьям (`strip_foreign`), в аналитика НЕ добавлять. На сайте — `/admin/watch` (`core/webwatch.py`, `WatchPages`: только
+  `owner_ids`, список — вошедшего; кнопка в `/admin`). Тесты — `tests/test_presence.py`, `test_web.test_watch_owner_only`.
 - **Фоновые задачи** — только `bot.spawn(coro)` (ссылка хранится, падение → журнал ошибок), не голый `create_task`.
   Разбор HTML/PDF — `asyncio.to_thread`.
 
