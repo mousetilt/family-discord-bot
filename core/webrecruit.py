@@ -12,7 +12,7 @@ import urllib.parse
 
 from aiohttp import web
 
-from . import quest
+from . import quest, sensor
 from .family import NUMBERS, set_action
 
 log = logging.getLogger("family-bot.webrecruit")
@@ -93,6 +93,7 @@ class RecruitPages:
         out.append(self.rec_form(g, form))
         out.append(self.rec_exam(g, form, rows, live, on("exam"), num))
         out.append(self.rec_quest(g, form, items, on("quest")))
+        out.append(self.rec_sensor(g, form))
         out.append(self.rec_texts(g, form))
         return "".join(out)
 
@@ -175,6 +176,43 @@ class RecruitPages:
                                 'placeholder="Например: чтобы новичок познакомился с семьёй и побывал на сборах"></textarea>', "✨ Придумать")
         return edit + gen
 
+    def rec_sensor(self, g, form):
+        from cogs.web import esc, switch
+        db = self.bot.db
+        foes = len(sensor.bad_list(db, g.id)) - len(sensor.parse_bad(db.gget(g.id, sensor.BAD_KEY)))
+        return form("sensor", '<h2>🔎 Пробить <span class="pill">тест</span></h2><p class="muted small">Кнопка в заявке и в «👤 Карточке»: '
+                              'публичные серверы и роли человека с сайта discord-sensor.com. Видят только кадры и руководство. Сайт может не '
+                              'пускать бота — тогда смотри руками по ID.</p><div class="item"><div class="mod-h"><div><b>Кнопка «Пробить»</b>'
+                              f'</div>{switch("on", bool(self.bot.feature(g, sensor.FEATURE)))}</div></div><label class="f">Плохие серверы'
+                              '</label><div class="muted small">По одному в строке: «название или ID сервера | пометка». Название ищется целыми '
+                              f'словами. Семьи, с которыми война в «Дипломатии», добавляются сами (сейчас {foes}).</div><textarea name="bad" '
+                              'maxlength="12000" placeholder="читы | сервер с читами">'
+                              f'{esc(db.gget(g.id, sensor.BAD_KEY) or "")}</textarea>',
+                    extra='<button class="btn ghost" name="do" value="test">📡 Сохранить и проверить связь</button>')
+
+    async def rs_sensor(self, g, data, request):
+        db, out = self.bot.db, []
+        want = data.get("on") == "1"
+        if want != bool(self.bot.feature(g, sensor.FEATURE)):
+            if want and not self.bot.feature(g, "hr"):
+                return out, "Модуль «Кадры» выключен — включи его во вкладке «Модули»"
+            set_action(db, g.id, "hr", "sensor", want)
+            out.append(f"Пробив в заявках: {'включён' if want else 'выключен'}")
+        bad = "\n".join(w + (f" | {n}" if n else "") for w, n in sensor.parse_bad(data.get("bad")))
+        if bad != (db.gget(g.id, sensor.BAD_KEY) or ""):
+            db.gset(g.id, sensor.BAD_KEY, bad)
+            out.append("Список плохих серверов обновлён")
+        if data.get("do") == "test":
+            try:
+                res = await sensor.lookup(self.need(request)["u"], force=True)
+            except sensor.SensorError as e:
+                return out, f"Связи нет: {e}"
+            if out:
+                self.bot.spawn(self.announce(g, self.need(request), out), name="web-announce")
+            raise web.HTTPFound(f"/g/{g.id}?tab=recruit&saved=" + urllib.parse.quote(
+                f"Связь есть: по твоему аккаунту сайт показал серверов: {len(res['now'])}"))
+        return out, None
+
     def rec_texts(self, g, form):
         from cogs.applications import ACCEPT_DM
         from cogs.web import esc
@@ -220,7 +258,7 @@ class RecruitPages:
             raise web.HTTPFound(f"/g/{g.id}?tab=recruit&{key}=" + urllib.parse.quote(text[:300]))
         if not hmac.compare_digest(str(data.get("csrf", "")).encode(), csrf_of(sess).encode()):
             go("err", "Форма устарела — обнови страницу")
-        fn = {"stages": self.rs_stages, "form": self.rs_form, "q_save": self.rs_question, "quest": self.rs_quest, "texts": self.rs_texts,
+        fn = {"stages": self.rs_stages, "form": self.rs_form, "q_save": self.rs_question, "quest": self.rs_quest, "texts": self.rs_texts, "sensor": self.rs_sensor,
               "gen_exam": self.rs_gen, "gen_quest": self.rs_gen, "draft": self.rs_draft}.get(request.match_info["what"])
         if fn is None:
             raise web.HTTPNotFound()

@@ -12,7 +12,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from core import config, images, uploads
+from core import config, images, sensor, uploads
 from core.botcore import guarded, now, now_iso, parse_dt, safe_dm, staff_only
 
 log = logging.getLogger("family-bot.apps")
@@ -141,14 +141,18 @@ ACTIONS = {
     "deny": ("Отклонить", "❌", discord.ButtonStyle.danger),
 }
 # кнопки не на карточке заявки: «Принять вручную» — под записью «не сдал тест» в кадровом журнале
-EXTRA_ACTIONS = {"manual": ("Принять вручную", "🛂", discord.ButtonStyle.success)}
+# «Пробить» — на карточке, только если семья включила hr:sensor
+EXTRA_ACTIONS = {"manual": ("Принять вручную", "🛂", discord.ButtonStyle.success),
+                 "probe": ("Пробить", "🔎", discord.ButtonStyle.secondary)}
 
 
-def app_view(app_id, closed=False):
+def app_view(app_id, closed=False, probe=False):
     v = discord.ui.View(timeout=None)
     if not closed:
         for a in ACTIONS:
             v.add_item(AppAction(a, app_id))
+        if probe:
+            v.add_item(AppAction("probe", app_id))
     return v
 
 
@@ -850,7 +854,8 @@ class Applications(commands.Cog):
         a = db.one("SELECT * FROM applications WHERE id=?", app_id)
         ping = bot.role(g, "recruiter")
         msg = await review.send(content=ping.mention if ping else None, embed=app_embed(bot, a, inter.user, g),
-                                view=app_view(app_id), allowed_mentions=discord.AllowedMentions(roles=True))
+                                view=app_view(app_id, probe=bool(bot.feature(g, sensor.FEATURE))),
+                                allowed_mentions=discord.AllowedMentions(roles=True))
         db.q("UPDATE applications SET message_id=? WHERE id=?", msg.id, app_id)
         self.refresh_panel(g)
         if bot.ai_for(g).on:
@@ -939,6 +944,10 @@ class Applications(commands.Cog):
         a = db.one("SELECT * FROM applications WHERE id=?", app_id)
         if action == "manual":
             return await self.manual_button(inter, a)
+        if action == "probe":
+            if not a or a["guild_id"] != inter.guild.id:
+                return await inter.response.send_message("Заявка не найдена.", ephemeral=True)
+            return await sensor.show(inter, a["user_id"], a["nick"] or f"Заявка №{app_id}")
         if not a or a["status"] not in OPEN:
             return await inter.response.send_message("Заявка уже закрыта.", ephemeral=True)
         member = inter.guild.get_member(a["user_id"])
@@ -963,7 +972,8 @@ class Applications(commands.Cog):
             return self.to_archive(inter.guild, app_id)
         a = db.one("SELECT * FROM applications WHERE id=?", app_id)
         try:  # сначала ответить на нажатие (у Discord на это 3 секунды), ЛС — потом
-            await inter.response.edit_message(embed=app_embed(bot, a, member, inter.guild), view=app_view(app_id))
+            await inter.response.edit_message(embed=app_embed(bot, a, member, inter.guild),
+                                              view=app_view(app_id, probe=bool(bot.feature(inter.guild, sensor.FEATURE))))
         except discord.NotFound:
             pass  # кнопку нажали со старого сообщения — взаимодействие уже протухло
         if action == "interview" and member:

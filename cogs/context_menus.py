@@ -9,7 +9,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from core import config, quest
+from core import config, quest, sensor
 from core.botcore import fmt_hours, now, now_iso, parse_dt, safe_dm
 
 STAFF = config.LEAD + ["hr_head"]
@@ -51,6 +51,7 @@ class ReportModal(discord.ui.Modal, title="Жалоба на сообщение"
 # ─────────────────────────────── меню управления ───────────────────────────────
 ACTIONS = [
     # ключ, подпись, эмодзи, кто может
+    ("probe", "Пробить: серверы и роли (тест)", "🔎", config.HR),
     ("rank:newbie", "Ранг: Новичок", "🆕", STAFF),
     ("rank:member", "Ранг: Член семьи", "👥", STAFF),
     ("rank:senior", "Ранг: Старший состав", "🛡", STAFF),
@@ -172,7 +173,8 @@ class ContextMenus(commands.Cog):
         """Меню действий под карточкой (или None, если прав ни на что нет / это бот / это сам человек)."""
         if member.bot or member.id == inter.user.id:  # себе — ничего: ни ранг, ни мут, ни штраф
             return None
-        allowed = [(k, label, emoji) for k, label, emoji, who in ACTIONS if self.bot.has(inter.user, who)]
+        allowed = [(k, label, emoji) for k, label, emoji, who in ACTIONS if self.bot.has(inter.user, who)
+                   and (k != "probe" or self.bot.feature(inter.guild, sensor.FEATURE))]
         if not allowed:
             return None
         opts = [discord.SelectOption(label=label, value=k, emoji=emoji) for k, label, emoji in allowed][:25]
@@ -186,6 +188,8 @@ class ContextMenus(commands.Cog):
         rule = next((who for k, _, _, who in ACTIONS if k == key), None)
         if rule is None or not bot.has(inter.user, rule):
             return await inter.response.send_message("⛔ Нет прав.", ephemeral=True)
+        if kind == "probe":  # только посмотреть — старшинство ни при чём
+            return await sensor.show(inter, target.id, target.display_name)
         if kind == "post":
             ok, why = bot.can_post(inter.user, target, arg)
             if not ok:
