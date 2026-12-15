@@ -182,7 +182,7 @@ class RecruitPages:
         foes = len(sensor.bad_list(db, g.id)) - len(sensor.parse_bad(db.gget(g.id, sensor.BAD_KEY)))
         return form("sensor", '<h2>🔎 Пробить <span class="pill">тест</span></h2><p class="muted small">Кнопка в заявке и в «👤 Карточке»: '
                               'публичные серверы и роли человека с сайта discord-sensor.com. Видят только кадры и руководство. Сайт может не '
-                              'пускать бота — тогда смотри руками по ID.</p><div class="item"><div class="mod-h"><div><b>Кнопка «Пробить»</b>'
+                              'пускать бота — тогда открой страницу сам и вставь текст: бот сверит его со списком.</p><div class="item"><div class="mod-h"><div><b>Кнопка «Пробить»</b>'
                               f'</div>{switch("on", bool(self.bot.feature(g, sensor.FEATURE)))}</div></div><label class="f">Плохие серверы'
                               '</label><div class="muted small">По одному в строке: «название или ID сервера | пометка». Название ищется целыми '
                               f'словами. Семьи, с которыми война в «Дипломатии», добавляются сами (сейчас {foes}).</div><textarea name="bad" '

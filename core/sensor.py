@@ -11,6 +11,7 @@ import re
 import time
 
 import aiohttp
+import discord
 
 BASE = "https://discord-sensor.com/api"
 HOME = "https://discord-sensor.com"
@@ -190,7 +191,7 @@ def match(server, bad):
 
 
 def _line(g, why=None):
-    from discord.utils import escape_markdown as esc
+    esc = discord.utils.escape_markdown
     bits = [label + (": " + ", ".join(esc(r) for r in g["marks"][k][:4]) if g["marks"][k] else "") for k, label in ROLE_KEYS if k in g["marks"]]
     return f"{'⚠️ ' if why else '• '}**{esc(g['name'])}**" + (f" — {esc(why)}" if why else "") + (f"\n  ↳ {'; '.join(bits)}" if bits else "")
 
@@ -227,19 +228,58 @@ def report(res, bad):
     return bool(hits), head, f
 
 
+def check_text(text, bad):
+    """Текст, который человек сам скопировал со страницы → (строк, [(строка, пометка)])."""
+    lines = list(dict.fromkeys(t for x in str(text or "").splitlines() if (t := " ".join(x.split())[:120])))
+    return len(lines), [(x, w) for x in lines if (w := match({"id": x if x.isdigit() else "", "name": x}, bad))]
+
+
+class PasteModal(discord.ui.Modal, title="Сверить со списком"):
+    text = discord.ui.TextInput(label="Текст со страницы человека", style=discord.TextStyle.paragraph, max_length=4000,
+                                placeholder="Открой серверы человека на discord-sensor, выдели, Ctrl+C — и вставь сюда")
+
+    def __init__(self, name):
+        super().__init__()
+        self.name = name
+
+    async def on_submit(self, inter: discord.Interaction):
+        bad = bad_list(inter.client.db, inter.guild.id)
+        n, hits = check_text(self.text.value, bad)
+        if not bad:
+            msg = "Список плохих серверов пуст — сверять не с чем. Заполни его на сайте: «Набор» → «🔎 Пробить»."
+        elif hits:
+            msg = f"⚠️ **Совпадений: {len(hits)}.** Это повод спросить, а не приговор.\n" + _cut(
+                [f"• **{discord.utils.escape_markdown(x)}** — {discord.utils.escape_markdown(w)}" for x, w in hits], 1500)
+        else:
+            msg = f"✅ В этом тексте совпадений нет (строк: {n}). Не всё влезло — вставь остальное ещё раз."
+        await inter.response.send_message(f"🔎 {discord.utils.escape_markdown(self.name)[:100]}\n{msg}", ephemeral=True,
+                                          allowed_mentions=discord.AllowedMentions.none())
+
+
+class PasteView(discord.ui.View):
+    def __init__(self, name):
+        super().__init__(timeout=840)
+        self.name = name
+        self.add_item(discord.ui.Button(label="Открыть discord-sensor", url=HOME))
+
+    @discord.ui.button(label="Вставить текст со страницы", emoji="📋", style=discord.ButtonStyle.primary)
+    async def paste(self, inter: discord.Interaction, _):
+        await inter.response.send_modal(PasteModal(self.name))
+
+
 async def show(inter, uid, name):
     """Ответ на кнопку «Пробить» — видит только нажавший."""
-    import discord
     bot, g = inter.client, inter.guild
     if not bot.feature(g, FEATURE):
         return await inter.response.send_message("🔎 Пробив выключен. Включить: сайт → «Набор» → «🔎 Пробить».", ephemeral=True)
     await inter.response.defer(ephemeral=True, thinking=True)
-    v = discord.ui.View()
-    v.add_item(discord.ui.Button(label="Открыть discord-sensor", url=HOME))
+    v = PasteView(name)
     try:
         res = await lookup(uid)
     except SensorError as e:
-        return await inter.followup.send(f"🔎 Не вышло: {e}.\nПосмотреть можно руками — вставь на сайте ID: `{uid}`", view=v, ephemeral=True)
+        return await inter.followup.send(f"🔎 Не вышло: {e}.\n**Можно через тебя:**\n1. Открой discord-sensor и найди "
+                                         f"человека по ID: `{uid}`\n2. Скопируй со страницы его серверы и роли\n3. Нажми «📋 Вставить текст» — "
+                                         "сверю со списком плохих серверов", view=v, ephemeral=True)
     hit, head, fields = report(res, bad_list(bot.db, g.id))
     e = bot.embed(f"🔎 {name}"[:250], head, 0xC62828 if hit else 0x2E7D32, g)
     for t, x in fields:

@@ -120,6 +120,24 @@ class Sensor(unittest.TestCase):
             self.assertTrue(i.followup.send.call_args.kwargs["ephemeral"])
         asyncio.run(go())
 
+    def test_paste(self):
+        bad = [("чит", "читы"), ("123456789012345678", "враги")]
+        n, hits = sensor.check_text("Чит Хаб\n\n  Читальня \nЧит Хаб\n123456789012345678", bad)
+        self.assertEqual((n, hits), (3, [("Чит Хаб", "читы"), ("123456789012345678", "враги")]))
+
+        async def go():
+            db = DB(":memory:")
+            db.gset(5, sensor.BAD_KEY, "чит | читы")
+            for text, want in (("Чит Хаб\n" * 3, "Совпадений: 1"), ("Орлы", "совпадений нет")):
+                i = MagicMock()
+                i.client.db, i.guild.id, i.response.send_message = db, 5, AsyncMock()
+                m = sensor.PasteModal("А")
+                m.text._value = text
+                await m.on_submit(i)
+                self.assertIn(want, i.response.send_message.call_args.args[0])
+                self.assertTrue(i.response.send_message.call_args.kwargs["ephemeral"])
+        asyncio.run(go())
+
 
 class Site(unittest.TestCase):
     def test_save_and_test(self):
