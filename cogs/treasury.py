@@ -34,6 +34,16 @@ CREATE TABLE IF NOT EXISTS treasury_pending(
     id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, actor_id INTEGER NOT NULL, kind TEXT NOT NULL,
     payload TEXT, summary TEXT, ts INTEGER NOT NULL, status TEXT DEFAULT 'wait');
 """
+RECOUNT_SCHEMA = """
+CREATE TABLE IF NOT EXISTS treasury_recounts(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, actor_id INTEGER, before INTEGER, actual INTEGER,
+    moved INTEGER DEFAULT 0, tx_id INTEGER, ts INTEGER NOT NULL, undone INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS treasury_archive(
+    id INTEGER, guild_id INTEGER NOT NULL, user_id INTEGER, actor_id INTEGER, amount INTEGER NOT NULL, kind TEXT NOT NULL,
+    reason TEXT, ts INTEGER NOT NULL, recount_id INTEGER NOT NULL, archived_ts INTEGER);
+CREATE INDEX IF NOT EXISTS ix_treasury_archive ON treasury_archive(guild_id, recount_id);
+"""
+RECOUNT_REASON = "перерасчёт: остаток в казне"
 PENDING_TTL = 48 * 3600  # операция «себе» ждёт второго подтверждения не дольше двух суток
 
 
@@ -96,6 +106,32 @@ class OverdraftView(discord.ui.View):
         await inter.response.edit_message(content="Отменено. Казна не тронута.", view=None)
 
 
+class RecountView(discord.ui.View):
+    """Подтверждение перерасчёта: старые операции уходят в архив, казна начинается с реального остатка."""
+
+    def __init__(self, cog, author_id, actual):
+        super().__init__(timeout=300)
+        self.cog, self.author_id, self.actual = cog, author_id, actual
+
+    async def interaction_check(self, inter):
+        if inter.user.id != self.author_id:
+            await inter.response.send_message("Подтвердить может только тот, кто делает перерасчёт.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="Да, пересчитать казну", style=discord.ButtonStyle.danger, emoji="🔄")
+    async def yes(self, inter, _):
+        self.stop()
+        await inter.response.edit_message(content="🔄 Пересчитываю…", view=None)
+        text = await self.cog.recount(inter.guild, inter.user, self.actual)
+        await inter.edit_original_response(content=text)
+
+    @discord.ui.button(label="Отмена", style=discord.ButtonStyle.secondary)
+    async def no(self, inter, _):
+        self.stop()
+        await inter.response.edit_message(content="Отменено. Казна не тронута.", view=None)
+
+
 class PayView(discord.ui.View):
     """Подтверждение выплаты зарплат (показывает список и сумму)."""
 
@@ -136,6 +172,7 @@ class Treasury(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         bot.db.c.executescript(PENDING_SCHEMA)
+        bot.db.c.executescript(RECOUNT_SCHEMA)
         bot.db.c.commit()
         self.remind_loop.start()
 
@@ -323,6 +360,79 @@ class Treasury(commands.Cog):
             lines.append(f"📋 Должников по взносу сейчас: {len(self.debtors(guild))}")
         return "\n".join(lines)
 
+    # ---------- перерасчёт ----------
+    def recount_keep(self, guild):
+        """С какого момента оставить взносы (текущий период — чтобы никто не стал должником), их сумма."""
+        need, period = self.dues(guild)
+        since = period_start(period) if need else int(now().timestamp()) + 1
+        r = self.bot.db.one("SELECT COALESCE(SUM(amount), 0) s, COUNT(*) n FROM treasury_tx WHERE guild_id=? "
+                            "AND kind='due' AND ts>=?", guild.id, since)
+        return since, int(r["s"] or 0), int(r["n"] or 0)
+
+    def recount_preview(self, guild, actual):
+        before = self.balance(guild.id)
+        n = self.bot.db.one("SELECT COUNT(*) n FROM treasury_tx WHERE guild_id=?", guild.id)["n"]
+        _, kept, kn = self.recount_keep(guild)
+        diff = actual - before
+        lines = ["🔄 **Перерасчёт казны**",
+                 f"По боту сейчас: **{fmt(before)}** · на самом деле: **{fmt(actual)}** · разница: "
+                 f"**{'+' if diff >= 0 else '−'}{fmt(abs(diff))}**",
+                 f"• все операции ({n - kn} шт.) уйдут в архив — казна начнётся с чистого листа с остатком "
+                 f"**{fmt(actual)}**;",
+                 "• неоплаченные штрафы и настройки взноса остаются как есть;"]
+        if kn:
+            lines.append(f"• взносы текущего периода ({kn} шт., {fmt(kept)}) остаются — никто не станет должником;")
+        lines.append("• передумали — `/казна отменить-перерасчёт` вернёт всё как было.")
+        return "\n".join(lines)
+
+    async def recount(self, guild, actor, actual):
+        """Обнулить и пересчитать казну: история → архив, остаток = реальная сумма. → текст."""
+        db, gid, t = self.bot.db, guild.id, int(now().timestamp())
+        before = self.balance(gid)
+        since, kept, _ = self.recount_keep(guild)
+        rid = db.q("INSERT INTO treasury_recounts(guild_id, actor_id, before, actual, ts) VALUES(?,?,?,?,?)",
+                   gid, actor.id, before, int(actual), t).lastrowid
+        cond = "guild_id=? AND NOT (kind='due' AND ts>=?)"
+        db.q(f"INSERT INTO treasury_archive(id, guild_id, user_id, actor_id, amount, kind, reason, ts, recount_id, "
+             f"archived_ts) SELECT id, guild_id, user_id, actor_id, amount, kind, reason, ts, ?, ? FROM treasury_tx "
+             f"WHERE {cond}", rid, t, gid, since)
+        moved = db.q(f"DELETE FROM treasury_tx WHERE {cond}", gid, since).rowcount
+        start = int(actual) - kept
+        tx_id = None
+        if start:
+            tx_id = db.q("INSERT INTO treasury_tx(guild_id, user_id, actor_id, amount, kind, reason, ts) "
+                         "VALUES(?,?,?,?,?,?,?)", gid, None, actor.id, abs(start), "in" if start > 0 else "out",
+                         RECOUNT_REASON, t).lastrowid
+        db.q("UPDATE treasury_recounts SET moved=?, tx_id=? WHERE id=?", moved, tx_id, rid)
+        bal = self.balance(gid)
+        diff = bal - before
+        await self.journal(guild, f"🔄 **Перерасчёт казны** №{rid}: было по боту **{fmt(before)}** → стало **{fmt(bal)}** "
+                                  f"({'+' if diff >= 0 else '−'}{fmt(abs(diff))}). Операций в архиве: {moved}.\n"
+                                  f"Провёл: {actor.mention}", config.GOLD,
+                           card=dict(kind="recount", amount=bal, who="", reason=f"было {fmt(before)}",
+                                     actor=actor.display_name, balance=bal,
+                                     extra=f"Разница {'+' if diff >= 0 else '−'}{fmt(abs(diff))} · операций в архиве: {moved}"))
+        log.info("Казна «%s»: перерасчёт %s → %s (%s)", guild.name, before, bal, actor)
+        return (f"🔄 Казна пересчитана: **{fmt(bal)}** (было по боту {fmt(before)}). {moved} старых операций — в архиве. "
+                f"Отменить — `/казна отменить-перерасчёт`.")
+
+    async def recount_undo(self, guild, actor):
+        db, gid = self.bot.db, guild.id
+        r = db.one("SELECT * FROM treasury_recounts WHERE guild_id=? ORDER BY id DESC LIMIT 1", gid)
+        if not r or r["undone"]:
+            return "Отменять нечего: последнего перерасчёта нет или он уже отменён."
+        if r["tx_id"]:
+            db.q("DELETE FROM treasury_tx WHERE id=? AND guild_id=?", r["tx_id"], gid)
+        db.q("INSERT INTO treasury_tx(id, guild_id, user_id, actor_id, amount, kind, reason, ts) SELECT id, guild_id, "
+             "user_id, actor_id, amount, kind, reason, ts FROM treasury_archive WHERE guild_id=? AND recount_id=?",
+             gid, r["id"])
+        db.q("DELETE FROM treasury_archive WHERE guild_id=? AND recount_id=?", gid, r["id"])
+        db.q("UPDATE treasury_recounts SET undone=1 WHERE id=?", r["id"])
+        bal = self.balance(gid)
+        await self.journal(guild, f"↩️ Перерасчёт №{r['id']} отменён — история вернулась, баланс **{fmt(bal)}**.\n"
+                                  f"Отменил: {actor.mention}")
+        return f"↩️ Перерасчёт отменён: все операции вернулись, в казне **{fmt(bal)}**."
+
     def board_data(self, guild):
         """Данные для табло казны (core/treasuryart.board)."""
         from core import newsart
@@ -348,7 +458,9 @@ class Treasury(commands.Cog):
         recent = []
         for r in db.all("SELECT * FROM treasury_tx WHERE guild_id=? ORDER BY id DESC LIMIT 5", gid):
             m = guild.get_member(r["user_id"]) if r["user_id"] else None
-            kind = "salary" if r["kind"] == "out" and str(r["reason"] or "").startswith("зарплата") else r["kind"]
+            reason = str(r["reason"] or "")
+            kind = ("salary" if r["kind"] == "out" and reason.startswith("зарплата") else
+                    "recount" if reason == RECOUNT_REASON else r["kind"])
             recent.append((kind, r["amount"], m.display_name if m else "", r["reason"] or "",
                            dt.datetime.fromtimestamp(r["ts"], msk).strftime("%d.%m")))
         fam, accent = newsart.family_look(self.bot, guild)
@@ -1026,6 +1138,29 @@ class Treasury(commands.Cog):
             text = self.set_dues(inter.guild, n, period.value)
             await inter.response.send_message(text, ephemeral=True)
             await self.journal(inter.guild, f"{text}\nНастроил: {inter.user.mention}")
+
+    @group.command(name="перерасчёт", description="Обнулить и пересчитать казну: старт с реального остатка (Глава/зам)")
+    @app_commands.rename(amount="сколько_на_самом_деле")
+    @app_commands.describe(amount="Сколько денег в казне по факту, как в игре: 12кк, 500к, 0")
+    @treasury_only()
+    async def c_recount(self, inter: discord.Interaction, amount: str):
+        if not await self.gate(inter, None, DUES_SETTERS):
+            return
+        raw = str(amount).strip()
+        n = 0 if raw in ("0", "ноль", "пусто") else parse_amount(raw)
+        if n is None or (not n and raw not in ("0", "ноль", "пусто")):
+            return await inter.response.send_message("❌ Сумма непонятная. Пиши как в игре: `12кк`, `500к`, `0`.",
+                                                     ephemeral=True)
+        await inter.response.send_message(self.recount_preview(inter.guild, int(n)),
+                                          view=RecountView(self, inter.user.id, int(n)), ephemeral=True)
+
+    @group.command(name="отменить-перерасчёт", description="Вернуть казну как было до последнего перерасчёта (Глава/зам)")
+    @treasury_only()
+    async def c_recount_undo(self, inter: discord.Interaction):
+        if not await self.gate(inter, None, DUES_SETTERS):
+            return
+        await inter.response.defer(ephemeral=True)
+        await inter.followup.send(await self.recount_undo(inter.guild, inter.user), ephemeral=True)
 
     # ---------- штрафы ----------
     @group.command(name="штраф", description="Выписать штраф участнику (в ЛС придёт уведомление)")

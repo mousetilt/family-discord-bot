@@ -163,7 +163,7 @@ class ApiPages:
             mode = "ai"
         if mode in ("ai", "plain"):
             png = await newsart.cover(self.bot, g, d["title"] or d["text"][:120], d["text"] or "", mode,
-                                      kind=(d.get("kind") or "ОБЪЯВЛЕНИЕ")[:20].upper())
+                                      kind=(d.get("kind") or "ОБЪЯВЛЕНИЕ")[:20].upper(), style=d.get("style"))
         return uploads.save_post(g.id, png)[0] if png else None
 
     def api_embed(self, g, d, author=None, preview=False):
@@ -324,6 +324,8 @@ class ApiPages:
             return jok(draft=self.api_out(d))
         if act == "image":
             mode = str(body.get("image") or "ai")
+            if body.get("style") in ("fun", "serious"):
+                d["style"] = body["style"]
             if mode not in IMAGE_MODES:
                 return jerr(f"image: одно из {', '.join(IMAGE_MODES)}")
             d["image_mode"], d["image_url"] = mode, str(body.get("image_url") or "")[:500] or None
@@ -370,6 +372,8 @@ class ApiPages:
             if not ch or not isinstance(ch, discord.TextChannel) or not me or not ch.permissions_for(me).send_messages:
                 return "Канал не найден или тебе туда нельзя писать"
             d["channel_id"] = ch.id
+        if body.get("style") in ("fun", "serious"):
+            d["style"] = body["style"]
         if "kind" in body:
             d["kind"] = re.sub(r"[^\wА-Яа-яЁё ]", "", str(body.get("kind") or ""))[:20] or "ОБЪЯВЛЕНИЕ"
         return None

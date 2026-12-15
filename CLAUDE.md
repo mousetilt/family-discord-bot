@@ -559,6 +559,10 @@ flags — состояние при входе; снимки `snap`+`here` ра�
   канала казны (баланс, ▲/▼ за 7 дней, приход/расход/взносы, должники, штрафы, график 30 дн., последние операции;
   данные — `Treasury.board_data`, картинка — `board_png`, ставит `Hub.channel_kwargs`, панель казны v3); `receipt` — чек к
   операции (`Treasury.journal(..., card=…)`: in · out · due · salary · fine · fine_paid · fine_cancel). Тесты — `test_news`.
+  **Перерасчёт** (`/казна перерасчёт сколько_на_самом_деле`, Глава/зам, `RecountView`): операции → `treasury_archive`
+  (`recount_id`), кроме взносов текущего периода; остаток — одна запись `RECOUNT_REASON`; журнал `treasury_recounts`;
+  `/казна отменить-перерасчёт` возвращает последний. Обложки: стиль `fun` (по умолчанию, `covers:style`) — ИИ-картинка
+  мультяшно (`AI_FUN`), плашка-стикер, заголовок маркером; `serious` — прежний.
 - **Объявления через Claude** (`core/webapi.py`, `ApiPages`): ключ — `/admin` → «🤖 Ключ для Claude» (файл
   `shveicar_api_key.txt` скачивается один раз, в базе `web:api_hash` + `web:api_user`), Bearer-API `/api/v1/me|drafts…`
   (только `owner_ids` и только где `can_manage`), таблица `api_drafts`, превью в ЛС с кнопками `apid:pub|del:<id>`.

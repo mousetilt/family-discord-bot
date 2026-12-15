@@ -88,6 +88,7 @@ def main():
         s.add_argument("--ping")
         s.add_argument("--channel")
         s.add_argument("--kind")
+        s.add_argument("--style", choices=["fun", "serious"], help="обложка: весёлая (по умолчанию) или строгая")
         if name == "edit":
             s.add_argument("--redraw", action="store_true", help="перерисовать обложку ИИ под новый заголовок")
     for name in ("show", "publish", "cancel"):
@@ -99,6 +100,7 @@ def main():
     s.add_argument("id", type=int)
     s.add_argument("--image", default="ai")
     s.add_argument("--url")
+    s.add_argument("--style", choices=["fun", "serious"])
     a = p.parse_args()
     if a.cmd == "me":
         res = call("/api/v1/me")
@@ -106,7 +108,7 @@ def main():
         res = call("/api/v1/drafts")
     elif a.cmd in ("draft", "edit"):
         body = {k: v for k, v in {"title": a.title, "text": text_arg(a), "ping": a.ping, "channel_id": a.channel,
-                                  "kind": a.kind}.items() if v is not None}
+                                  "kind": a.kind, "style": a.style}.items() if v is not None}
         if a.cmd == "draft":
             body.update(guild_id=a.guild, image=a.image, image_url=a.url)
             res = call("/api/v1/drafts", body)
@@ -121,7 +123,7 @@ def main():
             f.write(call(f"/api/v1/drafts/{a.id}/image", raw=True))
         res = {"ok": True, "saved": a.out}
     elif a.cmd == "redraw":
-        res = call(f"/api/v1/drafts/{a.id}/image", {"image": a.image, "image_url": a.url})
+        res = call(f"/api/v1/drafts/{a.id}/image", {"image": a.image, "image_url": a.url, "style": a.style})
     else:
         res = call(f"/api/v1/drafts/{a.id}/{a.cmd}", {})
     print(json.dumps(res, ensure_ascii=False, indent=2))

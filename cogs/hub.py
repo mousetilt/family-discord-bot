@@ -245,6 +245,7 @@ ACTIONS = {
     "tr_history": ("🧾", "История", "казна история", {}),
     "tr_report": ("📊", "Отчёт", "казна отчёт", {}),
     "tr_dues": ("⚙️", "Настроить взнос", "казна настроить-взнос", {}),
+    "tr_recount": ("🔄", "Перерасчёт", "казна перерасчёт", {}),
     # штрафы
     "fine_add": ("🧾", "Выписать штраф", "казна штраф", {}),
     "fine_list": ("📋", "Кто не оплатил", "казна штрафы", {}),
@@ -312,7 +313,7 @@ LEAD_SECTIONS = {
     "diplo": ("🤝", "Дипломатия", config.DIPLO, ["treaties", "nego", "rel_set", "treaty_add"]),
     "meeting": ("📋", "Собрание", config.LEAD, ["meet_give", "meet_take", "meet_quiet", "meet_who", "meet_rec", "meet_rep"]),
     "treasury": ("💰", "Казна", config.TREASURY, ["tr_balance", "tr_in", "tr_out", "tr_due", "tr_debtors",
-                                               "tr_history", "tr_report", "tr_dues"]),
+                                               "tr_history", "tr_report", "tr_dues", "tr_recount"]),
     "salary": ("💸", "Зарплаты", config.TREASURY, ["sal_rates", "sal_rate", "sal_all", "sal_pay", "sal_role",
                                                          "rec_pay"]),
     "fines": ("🧾", "Штрафы", config.TREASURY + ["hr_head"], ["fine_add", "fine_list", "fine_paid", "fine_cancel"]),

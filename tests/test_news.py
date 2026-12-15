@@ -226,3 +226,49 @@ class TreasuryCards(unittest.TestCase):
         self.bot.feature.return_value = False
         asyncio.run(self.tr.journal(self.g, "➖ Расход", card=dict(kind="out", amount=5)))
         self.bot.log.assert_awaited()  # без картинок — обычная запись
+
+
+class Recount(unittest.TestCase):
+    """Перерасчёт казны: старт с реального остатка, история в архиве, взносы периода целы, отмена."""
+
+    def setUp(self):
+        from core.db import DB
+        from cogs.treasury import RECOUNT_SCHEMA, Treasury
+        self.db = DB(":memory:")
+        self.db.c.executescript(RECOUNT_SCHEMA)
+        self.bot = MagicMock()
+        self.bot.db = self.db
+        self.bot.feature.side_effect = lambda g, k: k != "treasury:cards"
+        self.bot.family_members.return_value = []
+        self.bot.log = AsyncMock()
+        self.bot.get_cog.return_value = None
+        self.g = types.SimpleNamespace(id=5, guild_id=5, name="Тест", get_member=lambda uid: None)
+        self.tr = Treasury.__new__(Treasury)
+        self.tr.bot = self.bot
+        self.actor = types.SimpleNamespace(id=2, mention="<@2>", display_name="Глава")
+
+    def add(self, kind, amount, ago_days=0, gid=5):
+        self.db.q("INSERT INTO treasury_tx(guild_id,user_id,actor_id,amount,kind,reason,ts) VALUES(?,7,2,?,?,?,?)",
+                  gid, amount, kind, "x", int(time.time()) - ago_days * 86400)
+
+    def test_recount_and_undo(self):
+        self.db.gset(5, "dues:amount", 100_000)
+        self.db.gset(5, "dues:period", "month")
+        self.add("in", 5_000_000, 60)
+        self.add("out", 1_000_000, 40)
+        self.add("due", 100_000, 0)       # взнос текущего месяца — остаётся
+        self.add("in", 777, 0, gid=6)     # чужая семья — не трогаем
+        self.assertIn("4 100 000", self.tr.recount_preview(self.g, 3_000_000))
+        text = asyncio.run(self.tr.recount(self.g, self.actor, 3_000_000))
+        self.assertIn("3 000 000", text)
+        self.assertEqual(self.tr.balance(5), 3_000_000)
+        self.assertEqual(self.tr.balance(6), 777)
+        self.assertEqual(self.db.one("SELECT COUNT(*) n FROM treasury_archive")["n"], 2)
+        self.assertEqual(self.db.one("SELECT COUNT(*) n FROM treasury_tx WHERE guild_id=5 AND kind='due'")["n"], 1)
+        self.assertEqual(self.tr.board_data(self.g)["recent"][0][0], "recount")
+        asyncio.run(self.tr.recount_undo(self.g, self.actor))
+        self.assertEqual(self.tr.balance(5), 4_100_000)
+        self.assertEqual(self.db.one("SELECT COUNT(*) n FROM treasury_archive")["n"], 0)
+        self.assertIn("нечего", asyncio.run(self.tr.recount_undo(self.g, self.actor)))
+        asyncio.run(self.tr.recount(self.g, self.actor, 0))  # «в казне пусто»
+        self.assertEqual(self.tr.balance(5), 0)

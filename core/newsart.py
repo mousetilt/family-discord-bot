@@ -26,6 +26,11 @@ MODES = {"ai": "🎨 Обложка от ИИ", "plain": "🟨 Обложка б
 MAX_BYTES = 8 * 1024 * 1024
 AI_ASK = ("Иллюстрация-обложка к новости RP-семьи в игре про современную Россию: {title}. {text}. "
           "Кинематографичный кадр, атмосферно, без текста, без надписей, без логотипов, без букв.")
+AI_FUN = ("Весёлая креативная иллюстрация-обложка к объявлению RP-семьи (игра про современную Россию): {title}. {text}. "
+          "Придумай смешную визуальную метафору или забавную сценку с гиперболой, сочные яркие цвета, стиль "
+          "мультяшного комикса или 3D-мультфильма, выразительные эмоции персонажей. Без текста, без надписей, "
+          "без букв, без логотипов.")
+STYLES = ("fun", "serious")
 
 
 def _font(name, size):
@@ -134,8 +139,23 @@ def clean_title(title):
     return " ".join(t.split())[:140] or "Новости"
 
 
-def poster(title, family="", kind="НОВОСТИ", background=None, accent=None, when=None):
-    """PNG-байты обложки 1280×720. background — байты картинки (или None)."""
+def _sticker(img, text, accent, xy, angle=-4):
+    """Плашка-стикер: заливка цветом семьи, тёмный текст, лёгкий наклон."""
+    from PIL import Image, ImageDraw
+    f = _font("Montserrat-ExtraBold.ttf", 26)
+    probe = ImageDraw.Draw(Image.new("RGB", (1, 1)))
+    w = int(probe.textlength(text, font=f)) + 44
+    tile = Image.new("RGBA", (w + 20, 70), (0, 0, 0, 0))
+    td = ImageDraw.Draw(tile)
+    td.rounded_rectangle((14, 14, w + 14, 64), radius=14, fill=(0, 0, 0, 120))  # тень
+    td.rounded_rectangle((6, 6, w + 6, 56), radius=14, fill=accent + (255,), outline=(255, 255, 255, 230), width=3)
+    td.text((28, 15), text, font=f, fill=(18, 16, 22))
+    tile = tile.rotate(angle, resample=Image.BICUBIC, expand=True)
+    img.paste(tile, xy, tile)
+
+
+def poster(title, family="", kind="НОВОСТИ", background=None, accent=None, when=None, style="serious"):
+    """PNG-байты обложки 1280×720. background — байты картинки (или None). style: serious · fun (стикер, маркер)."""
     from PIL import Image, ImageDraw
     accent = _rgb(accent)
     img = None
@@ -148,20 +168,32 @@ def poster(title, family="", kind="НОВОСТИ", background=None, accent=None
         img = _gradient(accent)
     d = ImageDraw.Draw(img)
     pad = 64
-    # плашка «семья · вид»
-    small = _font("Montserrat-Bold.ttf", 24)
+    fun = style == "fun"
     tag = " · ".join(x for x in (str(family or "").strip()[:40], kind) if x).upper()
-    tw = d.textlength(tag, font=small)
-    d.rounded_rectangle((pad, pad, pad + tw + 36, pad + 46), radius=23, fill=(8, 9, 14), outline=accent, width=2)
-    d.text((pad + 18, pad + 9), tag, font=small, fill=accent)
+    if fun:
+        _sticker(img, tag, accent, (pad - 14, pad - 18))
+        d = ImageDraw.Draw(img)
+    else:  # плашка «семья · вид»
+        small = _font("Montserrat-Bold.ttf", 24)
+        tw = d.textlength(tag, font=small)
+        d.rounded_rectangle((pad, pad, pad + tw + 36, pad + 46), radius=23, fill=(8, 9, 14), outline=accent, width=2)
+        d.text((pad + 18, pad + 9), tag, font=small, fill=accent)
     # заголовок снизу
-    f, lines, size = _fit_title(d, clean_title(title), W - pad * 2)
-    gap = int(size * 1.12)
+    f, lines, size = _fit_title(d, clean_title(title), W - pad * 2 - (16 if fun else 0))
+    gap = int(size * (1.22 if fun else 1.12))
     date_f = _font("Montserrat-Medium.ttf", 26)
     y = H - pad - 30 - 34 - gap * len(lines)
-    for ln in lines:
-        d.text((pad + 2, y + 3), ln, font=f, fill=(0, 0, 0))
-        d.text((pad, y), ln, font=f, fill=(245, 242, 235))
+    for i, ln in enumerate(lines):
+        if fun:  # маркер под строкой: последняя — цветом семьи, остальные — тёмные
+            lw = d.textlength(ln, font=f)
+            top = y + int(size * 0.18)
+            col = accent if i == len(lines) - 1 else (14, 14, 20)
+            d.rounded_rectangle((pad - 12, top, pad + lw + 12, top + int(size * 0.98)), radius=10, fill=col)
+            ink = (18, 16, 22) if i == len(lines) - 1 else (250, 248, 240)
+            d.text((pad, y), ln, font=f, fill=ink)
+        else:
+            d.text((pad + 2, y + 3), ln, font=f, fill=(0, 0, 0))
+            d.text((pad, y), ln, font=f, fill=(245, 242, 235))
         y += gap
     y += 26
     d.rectangle((pad, y + 12, pad + 90, y + 17), fill=accent)
@@ -191,12 +223,13 @@ async def fetch_image(url, session=None):
             await s.close()
 
 
-async def ai_background(bot, guild, title, text):
+async def ai_background(bot, guild, title, text, style="serious"):
     """Картинка ИИ под новость → байты или None (нет ИИ, отказ, сервис занят)."""
     from core import imagine
     try:
-        spec = await imagine.compose(bot.ai_for(guild), AI_ASK.format(title=clean_title(title),
-                                                                      text=" ".join(str(text or "").split())[:300]))
+        ask = AI_FUN if style == "fun" else AI_ASK
+        spec = await imagine.compose(bot.ai_for(guild), ask.format(title=clean_title(title),
+                                                                   text=" ".join(str(text or "").split())[:300]))
         pics = bot.get_cog("Pictures")
         cf = pics.creds(guild)[0] if pics else imagine.creds(bot.db, guild.id)
         data, _ = await imagine.draw(spec["prompt"], "wide", cf)
@@ -216,12 +249,15 @@ def family_look(bot, guild):
     return name, _rgb(color) if color else GOLD
 
 
-async def cover(bot, guild, title, text="", mode="ai", photo=None, kind="НОВОСТИ"):
+async def cover(bot, guild, title, text="", mode="ai", photo=None, kind="НОВОСТИ", style=None):
     """PNG обложки или None (mode none/own — обложку не делаем)."""
     if mode not in ("ai", "photo", "plain"):
         return None
+    if style not in STYLES:  # по умолчанию — весело (решение владельца 2026-12-15); своё — guild_settings covers:style
+        style = (bot.db.gget(guild.id, "covers:style") if guild else None) or "fun"
+        style = style if style in STYLES else "fun"
     bg = photo if mode == "photo" and photo else None
     if mode in ("ai", "photo") and not bg:
-        bg = await ai_background(bot, guild, title, text)
+        bg = await ai_background(bot, guild, title, text, style)
     name, accent = family_look(bot, guild)
-    return await asyncio.to_thread(poster, title, name, kind, bg, accent)
+    return await asyncio.to_thread(poster, title, name, kind, bg, accent, None, style)
