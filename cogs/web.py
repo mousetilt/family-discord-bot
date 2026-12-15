@@ -49,6 +49,7 @@ from core.webpersona import PersonaPages
 from core.webhelp import HelpPages
 from core.webmanage import ManagePages
 from core.webrecruit import RecruitPages
+from core.webverify import PREFIX as VERIFY, VerifyPages
 from core.webconsole import ConsolePages
 from core.webgame import GamePages
 from core.webdm import ensure as dm_ensure
@@ -419,7 +420,7 @@ class SecretView(discord.ui.View):
 
 
 class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, SetupPages, PeoplePages, BillingPages,
-          PersonaPages, HelpPages, ManagePages, RecruitPages, ConsolePages, GamePages, WatchPages, ApiPages):
+          PersonaPages, HelpPages, ManagePages, RecruitPages, VerifyPages, ConsolePages, GamePages, WatchPages, ApiPages):
     def __init__(self, bot):
         self.bot = bot
         self.runner = None
@@ -476,6 +477,8 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         r.add_get("/", self.h_index)
         r.add_get("/login", self.h_login)
         r.add_get("/callback", self.h_callback)
+        r.add_get("/verify/{token}", self.h_verify)
+        r.add_post("/verify/{token}", self.h_verify_go)
         r.add_get("/logout", self.h_logout)
         r.add_get("/magic", self.h_magic)
         r.add_get("/g/{gid}/export", self.h_export)
@@ -775,6 +778,8 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
 
     async def h_callback(self, request):
         state, code = request.query.get("state", ""), request.query.get("code", "")
+        if state.startswith(VERIFY):  # кандидат подтверждает Discord для заявки — это не вход на сайт
+            return await self.verify_callback(request)
         if not code or not state or not hmac.compare_digest(state.encode(), request.cookies.get(STATE_COOKIE, "").encode()):
             return self.html(page("Вход", '<div class="card"><h2>Вход не удался</h2><p class="muted">Ссылка '
                                   'устарела или открыта в другом браузере. Попробуй ещё раз.</p>'
@@ -798,6 +803,13 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         raise resp
 
     async def exchange(self, code):
+        user, guilds = await self.oauth_user(code)
+        if isinstance(guilds, list):
+            self.uguilds[int(user["id"])] = {"t": time.time(), "list": manageable(guilds)}
+        return user
+
+    async def oauth_user(self, code):
+        """Код Discord → (пользователь, его серверы или None). Токен нигде не храним."""
         data = {"client_id": str(self.bot.application_id), "client_secret": self.client_secret(),
                 "grant_type": "authorization_code", "code": code, "redirect_uri": self.redirect_uri()}
         timeout = aiohttp.ClientTimeout(total=15)
@@ -816,9 +828,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
                     guilds = await r.json() if r.status == 200 else None
             except Exception:  # noqa: BLE001 — без списка серверов вход всё равно работает
                 guilds = None
-        if isinstance(guilds, list):
-            self.uguilds[int(user["id"])] = {"t": time.time(), "list": manageable(guilds)}
-        return user
+        return user, guilds
 
     async def h_logout(self, request):
         sess = self.session(request)

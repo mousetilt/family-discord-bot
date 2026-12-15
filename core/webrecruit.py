@@ -180,7 +180,8 @@ class RecruitPages:
         from cogs.web import esc, switch
         db = self.bot.db
         foes = len(sensor.bad_list(db, g.id)) - len(sensor.parse_bad(db.gget(g.id, sensor.BAD_KEY)))
-        return form("sensor", '<h2>🔎 Пробить <span class="pill">тест</span></h2><p class="muted small">Кнопка в заявке и в «👤 Карточке»: '
+        return form("sensor", '<h2>🔎 Пробить <span class="pill">тест</span></h2><p class="muted small"><b>Сам:</b> после заявки бот предлагает человеку «Подтвердить Discord» (по '
+                              'желанию), сверяет его серверы со списком ниже и пишет итог в карточку.</p><p class="muted small"><b>Кнопка «Пробить»</b> в заявке и в «👤 Карточке»: '
                               'публичные серверы и роли человека с сайта discord-sensor.com. Видят только кадры и руководство. Сайт может не '
                               'пускать бота — тогда открой страницу сам и вставь текст: бот сверит его со списком.</p><div class="item"><div class="mod-h"><div><b>Кнопка «Пробить»</b>'
                               f'</div>{switch("on", bool(self.bot.feature(g, sensor.FEATURE)))}</div></div><label class="f">Плохие серверы'

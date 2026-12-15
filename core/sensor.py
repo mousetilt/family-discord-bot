@@ -267,20 +267,49 @@ class PasteView(discord.ui.View):
         await inter.response.send_modal(PasteModal(self.name))
 
 
-async def show(inter, uid, name):
+def verdict(raw):
+    """Итог «Подтвердить Discord» (applications.sensor) → строка для карточки; None — человек ещё не подтверждал."""
+    try:
+        d = json.loads(raw or "{}")
+    except ValueError:
+        return None
+    if "n" not in d:
+        return None
+    if d["hits"]:
+        esc = discord.utils.escape_markdown
+        return _cut([f"⚠️ **Совпадений со списком: {len(d['hits'])}** (серверов проверено: {d['n']})"] +
+                    [f"• **{esc(n)}** — {esc(w)}" for n, w in d["hits"]])
+    if not d.get("bad"):
+        return f"Подтвердил (серверов: {d['n']}), но список плохих серверов пуст — сверять не с чем"
+    return f"✅ Подтвердил: совпадений нет (серверов проверено: {d['n']})"
+
+
+async def show(inter, uid, name, app=None):
     """Ответ на кнопку «Пробить» — видит только нажавший."""
     bot, g = inter.client, inter.guild
     if not bot.feature(g, FEATURE):
         return await inter.response.send_message("🔎 Пробив выключен. Включить: сайт → «Набор» → «🔎 Пробить».", ephemeral=True)
     await inter.response.defer(ephemeral=True, thinking=True)
-    v = PasteView(name)
+    v, note = PasteView(name), ""
+    if app is not None:
+        done = verdict(app["sensor"])
+        note = f"🛡 **Discord:** {done or 'ещё не подтвердил'}\n"
+        if not done:
+            ask = discord.ui.Button(label="Попросить подтвердить Discord", emoji="🛡", style=discord.ButtonStyle.success)
+
+            async def asked(i):
+                await i.response.defer(ephemeral=True)
+                await i.followup.send(await bot.get_cog("Applications").ask_verify(g, app["id"]), ephemeral=True)
+            ask.callback = asked
+            v.add_item(ask)
     try:
         res = await lookup(uid)
     except SensorError as e:
-        return await inter.followup.send(f"🔎 Не вышло: {e}.\n**Можно через тебя:**\n1. Открой discord-sensor и найди "
+        return await inter.followup.send(f"{note}🔎 Роли и прошлые серверы: {e}.\n**Если нужны они:**\n1. Открой discord-sensor и найди "
                                          f"человека по ID: `{uid}`\n2. Скопируй со страницы его серверы и роли\n3. Нажми «📋 Вставить текст» — "
                                          "сверю со списком плохих серверов", view=v, ephemeral=True)
     hit, head, fields = report(res, bad_list(bot.db, g.id))
+    head = note + head
     e = bot.embed(f"🔎 {name}"[:250], head, 0xC62828 if hit else 0x2E7D32, g)
     for t, x in fields:
         e.add_field(name=t, value=x[:1024], inline=False)

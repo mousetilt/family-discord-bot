@@ -6,6 +6,7 @@ import json
 import logging
 import math
 import random
+import time
 import types
 
 import discord
@@ -95,6 +96,10 @@ class ExamSession:
         return math.ceil(p * total / max(n, 1))
 
 
+VERIFY_TEXT = ("🛡 Можешь подтвердить свой Discord — **по желанию**, отказ ничего не испортит. Бот сверит твои серверы со списком "
+               "нежелательных (читы, враждебные семьи); остальные серверы семья не увидит.")
+
+
 # ─────────────────────────────── карточка заявки ───────────────────────────────
 def app_embed(bot, a, user, guild):
     label, color = STATUS.get(a["status"], ("?", 0x9E9E9E))
@@ -124,6 +129,8 @@ def app_embed(bot, a, user, guild):
     if a["ai_review"]:
         e.add_field(name="🤖 ИИ-оценка", value=a["ai_review"][:1024], inline=False)
     e.add_field(name="⛔ Чёрный список", value="чисто", inline=True)
+    if bot.feature(guild, sensor.FEATURE) or col(a, "sensor"):
+        e.add_field(name="🛡 Серверы Discord", value=sensor.verdict(col(a, "sensor")) or "не подтвердил (это по желанию)", inline=False)
     if a["reviewer_id"]:
         e.add_field(name="Рассматривает", value=f"<@{a['reviewer_id']}>", inline=True)
     if a["deny_reason"]:
@@ -849,8 +856,9 @@ class Applications(commands.Cog):
             return await inter.response.send_message("Канал заявок не настроен — сообщи руководству.", ephemeral=True)
         db.q("UPDATE applications SET situational=?, status='new' WHERE id=?",
              json.dumps(answers, ensure_ascii=False), app_id)
-        await inter.response.send_message(f"✅ Заявка №{app_id} отправлена! Ответ придёт в личные сообщения.",
-                                          ephemeral=True)
+        v = self.verify_view(g, a)
+        await inter.response.send_message(f"✅ Заявка №{app_id} отправлена! Ответ придёт в личные сообщения."
+                                          + (f"\n\n{VERIFY_TEXT}" if v else ""), view=v or discord.utils.MISSING, ephemeral=True)
         a = db.one("SELECT * FROM applications WHERE id=?", app_id)
         ping = bot.role(g, "recruiter")
         msg = await review.send(content=ping.mention if ping else None, embed=app_embed(bot, a, inter.user, g),
@@ -860,6 +868,47 @@ class Applications(commands.Cog):
         self.refresh_panel(g)
         if bot.ai_for(g).on:
             self.bot.spawn(self.ai_review(g, app_id, msg, g.get_member(inter.user.id) or inter.user))
+
+    # ---------- «Подтвердить Discord» (core/webverify) ----------
+    def verify_view(self, g, a):
+        """Кнопка-ссылка кандидату; None — проверка выключена или вход через Discord не настроен."""
+        site = self.bot.get_cog("Web") if self.bot.feature(g, sensor.FEATURE) is True else None
+        url = site.verify_link(a) if site else None
+        if not url:
+            return None
+        v = discord.ui.View()
+        v.add_item(discord.ui.Button(label="Подтвердить Discord", emoji="🛡", url=url))
+        return v
+
+    async def ask_verify(self, g, app_id):
+        """Рекрутёр просит кандидата подтвердить Discord — ЛС со ссылкой, не чаще раза в 12 часов."""
+        db = self.bot.db
+        a = db.one("SELECT * FROM applications WHERE id=? AND guild_id=?", app_id, g.id)
+        if not a or a["status"] not in OPEN:
+            return "Заявка уже закрыта."
+        old = json.loads(a["sensor"] or "{}")
+        if "n" in old:
+            return "Уже подтвердил — итог в карточке заявки."
+        if time.time() - old.get("asked", 0) < 12 * 3600:
+            return "Уже просили недавно — подожди ответа."
+        v, member = self.verify_view(g, a), g.get_member(a["user_id"])
+        if not v:
+            return "Не настроен вход через Discord на сайте бота — это делает владелец бота: `/бот сайт`."
+        try:
+            await member.send(f"По заявке №{app_id} в **{g.name}**. {VERIFY_TEXT}", view=v)
+        except (discord.HTTPException, AttributeError):
+            return "❌ Личка у человека закрыта или он вышел с сервера."
+        db.q("UPDATE applications SET sensor=? WHERE id=?", json.dumps({"asked": int(time.time())}), app_id)
+        return "✅ Попросил в личке. Подтвердит — итог сам появится в карточке заявки."
+
+    async def redraw(self, g, app_id):
+        """Обновить карточку открытой заявки (человек подтвердил Discord)."""
+        a, review = self.bot.db.one("SELECT * FROM applications WHERE id=? AND guild_id=?", app_id, g.id), self.bot.ch(g, "review")
+        if a and review and a["message_id"] and a["status"] in OPEN:
+            try:
+                await review.get_partial_message(a["message_id"]).edit(embed=app_embed(self.bot, a, g.get_member(a["user_id"]), g))
+            except discord.HTTPException:
+                pass
 
     def history_facts(self, guild, a, user):
         """Проверенные факты о кандидате из НАШЕЙ базы (только этот сервер): прошлые заявки, отказы и причины, был ли
@@ -947,7 +996,7 @@ class Applications(commands.Cog):
         if action == "probe":
             if not a or a["guild_id"] != inter.guild.id:
                 return await inter.response.send_message("Заявка не найдена.", ephemeral=True)
-            return await sensor.show(inter, a["user_id"], a["nick"] or f"Заявка №{app_id}")
+            return await sensor.show(inter, a["user_id"], a["nick"] or f"Заявка №{app_id}", a)
         if not a or a["status"] not in OPEN:
             return await inter.response.send_message("Заявка уже закрыта.", ephemeral=True)
         member = inter.guild.get_member(a["user_id"])
