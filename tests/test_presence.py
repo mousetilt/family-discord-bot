@@ -90,6 +90,58 @@ class Presence(unittest.TestCase):
             self.assertEqual(conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0], 0)
         conn.close()
 
+    def test_event_kinds(self):
+        pr.add(self.db, 1, 5)
+        pr.set_events(self.db, 1, 5, ["voice", "delete", "мусор"])
+        self.assertEqual(pr.notify_whom(self.db, 5, "voice"), [1])
+        self.assertEqual(pr.notify_whom(self.db, 5, "online"), [])
+        pr.set_notify(self.db, 1, 5, True)
+        row = dict(self.db.one("SELECT * FROM watch_targets"))
+        self.assertEqual(pr.events_of(row), ["online", "voice", "delete"])
+        pr.set_events(self.db, 1, 5, [])
+        self.assertEqual(pr.notify_whom(self.db, 5, "voice"), [])
+
+    def test_old_bell_migrates(self):
+        db = DB(os.path.join(self.tmp, "old.db"), home_gid=1)
+        db.c.executescript("CREATE TABLE watch_targets(watcher_id INTEGER NOT NULL, user_id INTEGER NOT NULL, "
+                           "added_ts INTEGER NOT NULL, notify INTEGER DEFAULT 0, PRIMARY KEY(watcher_id, user_id));"
+                           "INSERT INTO watch_targets VALUES(1, 5, 0, 1);")
+        pr.ensure(db)
+        pr.ensure(db)  # повторно — без ошибок
+        self.assertEqual(pr.notify_whom(db, 5, "online"), [1])
+
+    def test_only_visible_channels(self):
+        import asyncio
+        from cogs.onlinewatch import OnlineWatch
+
+        class Perm:
+            def __init__(self, ok):
+                self.view_channel = ok
+
+        class Chan:
+            def __init__(self, ok):
+                self.ok, self.mention, self.name = ok, "#к", "к"
+
+            def permissions_for(self, m):
+                return Perm(self.ok)
+
+        guild = types.SimpleNamespace(name="Сервер", get_member=lambda uid: object() if uid == 1 else None)
+        other = types.SimpleNamespace(name="Чужой", get_member=lambda uid: None)
+        cog = OnlineWatch.__new__(OnlineWatch)
+        cog.bot, cog.queue, cog.ids = types.SimpleNamespace(db=self.db), {}, {5}
+        pr.add(self.db, 1, 5)
+        pr.set_events(self.db, 1, 5, ["message"])
+        author = types.SimpleNamespace(id=5, bot=False, display_name="Петя")
+
+        def msg(g, ch):
+            return types.SimpleNamespace(author=author, guild=g, channel=ch, content="привет", attachments=[],
+                                         jump_url="https://discord.com/x")
+        asyncio.run(cog.on_message(msg(guild, Chan(True))))
+        asyncio.run(cog.on_message(msg(guild, Chan(False))))   # скрытый от следящего канал
+        asyncio.run(cog.on_message(msg(other, Chan(True))))    # сервер, где следящего нет
+        self.assertEqual(len(cog.queue.get(1, [])), 1)
+        self.assertIn("привет", cog.queue[1][0])
+
     def test_peak_hours(self):
         h = [0] * 24
         h[20] = h[21] = h[22] = 3000

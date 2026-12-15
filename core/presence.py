@@ -28,8 +28,19 @@ CREATE INDEX IF NOT EXISTS ix_presence_u ON presence_log(user_id, ts);
 TABLES = ("watch_targets", "presence_log")  # личное владельца — в копии базы семьям не уходит (daily.strip_foreign)
 
 
+# о чём писать в ЛС следящему (watch_targets.events, через запятую)
+KINDS = {"online": ("🟢", "Зашёл в сеть"), "voice": ("🎙", "Войс: зашёл, вышел, перешёл, стрим"),
+         "message": ("💬", "Написал сообщение"), "edit": ("✏️", "Изменил сообщение"),
+         "delete": ("🗑", "Удалил сообщение"), "member": ("🏷", "Сменил ник, вышел с сервера")}
+
+
 def ensure(db):
     db.c.executescript(SCHEMA)
+    cols = {r[1] for r in db.c.execute("PRAGMA table_info(watch_targets)")}
+    if "events" not in cols:
+        db.c.execute("ALTER TABLE watch_targets ADD COLUMN events TEXT DEFAULT ''")
+        db.c.execute("UPDATE watch_targets SET events='online' WHERE notify=1")
+        db.c.commit()
 
 
 # ---------- кто за кем ----------
@@ -53,12 +64,26 @@ def remove(db, watcher, uid):
         db.q("DELETE FROM presence_log WHERE user_id=?", uid)
 
 
+def events_of(row):
+    return [k for k in str((row or {}).get("events") or "").split(",") if k in KINDS]
+
+
+def set_events(db, watcher, uid, kinds):
+    kinds = [k for k in KINDS if k in set(kinds)]
+    db.q("UPDATE watch_targets SET events=?, notify=? WHERE watcher_id=? AND user_id=?",
+         ",".join(kinds), 1 if kinds else 0, watcher, uid)
+
+
 def set_notify(db, watcher, uid, on):
-    db.q("UPDATE watch_targets SET notify=? WHERE watcher_id=? AND user_id=?", 1 if on else 0, watcher, uid)
+    """Старое «писать, когда заходит» — только событие online."""
+    row = db.one("SELECT * FROM watch_targets WHERE watcher_id=? AND user_id=?", watcher, uid)
+    kinds = [k for k in events_of(dict(row) if row else None) if k != "online"] + (["online"] if on else [])
+    set_events(db, watcher, uid, kinds)
 
 
-def notify_whom(db, uid):
-    return [r["watcher_id"] for r in db.all("SELECT watcher_id FROM watch_targets WHERE user_id=? AND notify=1", uid)]
+def notify_whom(db, uid, kind="online"):
+    return [r["watcher_id"] for r in db.all("SELECT watcher_id, events FROM watch_targets WHERE user_id=?", uid)
+            if kind in events_of(dict(r))]
 
 
 # ---------- запись ----------

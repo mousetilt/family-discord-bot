@@ -2,7 +2,10 @@
 """Слежка за онлайном выбранных людей — только для владельца бота (владелец главного сервера + dev:user).
 
 `/бот онлайн` → личная панель (видит только он): добавить людей, отчёт по человеку (сколько в сети по дням, когда
-обычно заходит, с чего, во что играет, войс и сообщения из статистики), ЛС «зашёл в сеть», убрать. Данные —
+обычно заходит, с чего, во что играет, войс и сообщения из статистики), что присылать в ЛС (presence.KINDS: зашёл в
+сеть, войс, сообщения, правки, удаления, ник/выход), убрать. О событиях на сервере пишем, только если следящий САМ
+есть на этом сервере и видит этот канал (как пульт: чужие семьи и скрытые каналы не открываем). ЛС — пачкой раз в
+FLUSH_SEC, чтобы не спамить. Данные —
 core/presence.py; пишется только смена статуса тех, за кем следят. Нужен Presence Intent (как для анонсов стримов)."""
 import logging
 import time
@@ -21,6 +24,13 @@ DOWN_GAP = 600               # дольше — время простоя пиш
 PING_GAP = 600               # ЛС «зашёл в сеть» — не чаще раза в 10 мин на человека
 MAX_TARGETS = 25
 PERIODS = (1, 7, 30)
+FLUSH_SEC = 20
+SNIP = 300               # столько знаков сообщения в ЛС
+
+
+def snip(text):
+    text = " ".join(str(text or "").split())
+    return (text[:SNIP] + "…") if len(text) > SNIP else text
 
 
 class OnlineWatch(commands.Cog):
@@ -29,11 +39,14 @@ class OnlineWatch(commands.Cog):
         pr.ensure(bot.db)
         self.ids = pr.watched(bot.db)
         self.pinged = {}
+        self.queue = {}          # watcher_id → [строки]
         self.ready_once = False
         self.beat.start()
+        self.flush.start()
 
     def cog_unload(self):
         self.beat.cancel()
+        self.flush.cancel()
 
     # ---------- доступ ----------
     def owner_ids(self):
@@ -116,19 +129,123 @@ class OnlineWatch(commands.Cog):
 
     async def ping(self, member, st):
         now = time.time()
-        for wid in pr.notify_whom(self.bot.db, member.id):
+        for wid in pr.notify_whom(self.bot.db, member.id, "online"):
             if now - self.pinged.get((wid, member.id), 0) < PING_GAP:
                 continue
             self.pinged[(wid, member.id)] = now
-            user = self.bot.get_user(wid)
-            if not user:
-                continue
             extra = [pr.DEVICE.get(st[1], st[1])] if st[1] else []
             if st[2]:
                 extra.append(f"🎮 {st[2]}")
             tail = f" ({', '.join(extra)})" if extra else ""
-            await safe_dm(user, f"🟢 **{member.display_name}** зашёл в сеть{tail}.\n-# Слежка за онлайном · "
-                                f"выключить — `/бот онлайн`")
+            self.push(wid, f"🟢 **{member.display_name}** зашёл в сеть{tail}")
+
+    # ---------- события на сервере ----------
+    def push(self, wid, line):
+        q = self.queue.setdefault(wid, [])
+        if len(q) < 60:
+            q.append(f"`{time.strftime('%H:%M', time.gmtime(time.time() + 3 * 3600))}` {line}")
+
+    def sees(self, wid, guild, channel=None):
+        """Следящий сам на этом сервере и видит канал."""
+        me = guild.get_member(wid) if guild else None
+        if not me:
+            return False
+        if channel is None:
+            return True
+        try:
+            return channel.permissions_for(me).view_channel
+        except Exception:  # noqa: BLE001
+            return False
+
+    def event(self, uid, kind, guild, channel, line):
+        if uid not in self.ids or guild is None:
+            return
+        for wid in pr.notify_whom(self.bot.db, uid, kind):
+            if wid != uid and self.sees(wid, guild, channel):
+                self.push(wid, line)
+
+    @staticmethod
+    def where(guild, channel):
+        return f"{channel.mention if channel else '—'} · {guild.name}"
+
+    @commands.Cog.listener()
+    async def on_voice_state_update(self, member, before, after):
+        if member.id not in self.ids:
+            return
+        g, b, a = member.guild, before.channel, after.channel
+        name = f"**{member.display_name}**"
+        if b != a:
+            if b and a:
+                self.event(member.id, "voice", g, a, f"🎙 {name} перешёл {b.mention} → {a.mention} · {g.name}")
+            elif a:
+                self.event(member.id, "voice", g, a, f"🎙 {name} зашёл в войс {self.where(g, a)}")
+            elif b:
+                self.event(member.id, "voice", g, b, f"🎙 {name} вышел из войса {self.where(g, b)}")
+        elif a and not before.self_stream and after.self_stream:
+            self.event(member.id, "voice", g, a, f"🔴 {name} включил стрим в {self.where(g, a)}")
+
+    @commands.Cog.listener()
+    async def on_message(self, msg):
+        if msg.author.bot or not msg.guild or msg.author.id not in self.ids:
+            return
+        body = snip(msg.content) or ("📎 вложение" if msg.attachments else "(без текста)")
+        self.event(msg.author.id, "message", msg.guild, msg.channel,
+                   f"💬 **{msg.author.display_name}** в {self.where(msg.guild, msg.channel)}: {body} [→]({msg.jump_url})")
+
+    @commands.Cog.listener()
+    async def on_message_edit(self, before, after):
+        if after.author.bot or not after.guild or after.author.id not in self.ids or before.content == after.content:
+            return
+        self.event(after.author.id, "edit", after.guild, after.channel,
+                   f"✏️ **{after.author.display_name}** изменил в {self.where(after.guild, after.channel)}: "
+                   f"~~{snip(before.content) or '—'}~~ → {snip(after.content) or '—'} [→]({after.jump_url})")
+
+    @commands.Cog.listener()
+    async def on_message_delete(self, msg):
+        if msg.author.bot or not msg.guild or msg.author.id not in self.ids:
+            return
+        body = snip(msg.content) or ("📎 вложение" if msg.attachments else "(без текста)")
+        self.event(msg.author.id, "delete", msg.guild, msg.channel,
+                   f"🗑 **{msg.author.display_name}** удалил в {self.where(msg.guild, msg.channel)}: {body}")
+
+    @commands.Cog.listener()
+    async def on_member_update(self, before, after):
+        if after.id in self.ids and before.nick != after.nick:
+            self.event(after.id, "member", after.guild, None,
+                       f"🏷 **{before.display_name}** сменил ник → **{after.display_name}** · {after.guild.name}")
+
+    @commands.Cog.listener()
+    async def on_member_remove(self, member):
+        if member.id in self.ids:
+            self.event(member.id, "member", member.guild, None,
+                       f"🚪 **{member.display_name}** вышел с сервера {member.guild.name}")
+
+    @commands.Cog.listener()
+    async def on_member_join(self, member):
+        if member.id in self.ids:
+            self.event(member.id, "member", member.guild, None,
+                       f"🚪 **{member.display_name}** зашёл на сервер {member.guild.name}")
+
+    @tasks.loop(seconds=FLUSH_SEC)
+    @guarded
+    async def flush(self):
+        queue, self.queue = self.queue, {}
+        for wid, lines in queue.items():
+            user = self.bot.get_user(wid)
+            if not user or not lines:
+                continue
+            chunk = ""
+            for line in lines + ["-# Слежка · что присылать — `/бот онлайн`"]:
+                if len(chunk) + len(line) + 1 > 1900:
+                    await safe_dm(user, chunk, suppress_embeds=True)
+                    chunk = ""
+                chunk += line + "\n"
+            if chunk.strip():
+                await safe_dm(user, chunk, suppress_embeds=True)
+
+    @flush.before_loop
+    async def _before_flush(self):
+        await self.bot.wait_until_ready()
 
     # ---------- отчёт ----------
     def activity(self, uid, frm, to):
@@ -147,7 +264,7 @@ class OnlineWatch(commands.Cog):
                 msgs += t["msgs"]
         return voice, msgs
 
-    def report_text(self, uid, days):
+    def report_text(self, uid, days, watcher=None):
         now = int(time.time())
         frm = now - days * 86400
         rep = pr.report(self.bot.db, uid, frm, now)
@@ -155,6 +272,10 @@ class OnlineWatch(commands.Cog):
         voice, msgs = self.activity(uid, frm, now)
         if voice or msgs:
             text = text.replace("\nЧаще всего", f"\nВ войсе семьи: {pr.dur(voice)} · сообщений: {msgs}\nЧаще всего", 1)
+        if watcher:
+            row = next((r for r in pr.targets(self.bot.db, watcher) if r["user_id"] == uid), None)
+            kinds = pr.events_of(row)
+            text += "\n🔔 В ЛС: " + (", ".join(pr.KINDS[k][1].lower() for k in kinds) if kinds else "ничего")
         if not self.bot.presences_on:
             text += "\n⚠️ У бота выключен Presence Intent — статусы не видны. Developer Portal → Bot → Presence Intent."
         return text[:1950]
@@ -175,7 +296,8 @@ class OnlineWatch(commands.Cog):
                     tail = f" · был {pr.when(seen['last_on'])}" if seen["last_on"] else ""
                 elif st[2]:
                     tail = f" · 🎮 {st[2]}"
-                lines.append(f"{'🔔' if r['notify'] else '▫️'} **{self.name(r['user_id'])}** — "
+                marks = "".join(pr.KINDS[k][0] for k in pr.events_of(r)) or "▫️"
+                lines.append(f"{marks} **{self.name(r['user_id'])}** — "
                              f"{pr.STATUS.get(st[0], st[0])}{tail}")
         else:
             lines += ["", "Пока ни за кем не следишь."]
@@ -200,7 +322,7 @@ class OnlineWatch(commands.Cog):
             self.refresh_ids()
             self.track_now(участник.id)
             note = "✅ Начал следить. Отчёт наполнится со временем.\n\n"
-        await inter.response.send_message(note + self.report_text(участник.id, дней or 7),
+        await inter.response.send_message(note + self.report_text(участник.id, дней or 7, inter.user.id),
                                           view=Person(self, inter.user.id, участник.id, дней or 7), ephemeral=True)
 
 
@@ -221,7 +343,7 @@ class Panel(Base):
         if rows:
             sel = discord.ui.Select(placeholder="📊 Отчёт по человеку…", options=[
                 discord.SelectOption(label=cog.name(r["user_id"])[:100], value=str(r["user_id"]),
-                                     emoji="🔔" if r["notify"] else None) for r in rows[:25]])
+                                     emoji="🔔" if pr.events_of(r) else None) for r in rows[:25]])
             sel.callback = self.pick
             self.pick_sel = sel
             self.add_item(sel)
@@ -246,7 +368,7 @@ class Panel(Base):
 
     async def pick(self, inter):
         uid = int(self.pick_sel.values[0])
-        await inter.response.edit_message(content=self.cog.report_text(uid, 7),
+        await inter.response.edit_message(content=self.cog.report_text(uid, 7, self.watcher),
                                           view=Person(self.cog, self.watcher, uid, 7))
 
 
@@ -255,32 +377,34 @@ class Person(Base):
         super().__init__(cog, watcher)
         self.uid, self.days = uid, days
         row = next((r for r in pr.targets(cog.bot.db, watcher) if r["user_id"] == uid), None)
-        self.notify = bool(row and row["notify"])
+        self.kinds = pr.events_of(row)
         for d in PERIODS:
             b = discord.ui.Button(label=f"{d} дн.", style=discord.ButtonStyle.primary if d == days
                                   else discord.ButtonStyle.secondary, row=0)
             b.callback = self.period(d)
             self.add_item(b)
-        bell = discord.ui.Button(label="Не писать, когда заходит" if self.notify else "Писать в ЛС, когда заходит",
-                                 emoji="🔕" if self.notify else "🔔", style=discord.ButtonStyle.secondary, row=1)
-        bell.callback = self.toggle
-        self.add_item(bell)
-        drop = discord.ui.Button(label="Перестать следить", emoji="🗑", style=discord.ButtonStyle.danger, row=1)
+        self.pick = discord.ui.Select(placeholder="🔔 Что присылать в ЛС (ничего не выбрано — молчу)", min_values=0,
+                                      max_values=len(pr.KINDS), row=1, options=[
+            discord.SelectOption(label=label, value=k, emoji=em, default=k in self.kinds)
+            for k, (em, label) in pr.KINDS.items()])
+        self.pick.callback = self.toggle
+        self.add_item(self.pick)
+        drop = discord.ui.Button(label="Перестать следить", emoji="🗑", style=discord.ButtonStyle.danger, row=2)
         drop.callback = self.drop
         self.add_item(drop)
-        back = discord.ui.Button(label="Все", emoji="⬅️", style=discord.ButtonStyle.secondary, row=1)
+        back = discord.ui.Button(label="Все", emoji="⬅️", style=discord.ButtonStyle.secondary, row=2)
         back.callback = self.back
         self.add_item(back)
 
     def period(self, d):
         async def cb(inter):
-            await inter.response.edit_message(content=self.cog.report_text(self.uid, d),
+            await inter.response.edit_message(content=self.cog.report_text(self.uid, d, self.watcher),
                                               view=Person(self.cog, self.watcher, self.uid, d))
         return cb
 
     async def toggle(self, inter):
-        pr.set_notify(self.cog.bot.db, self.watcher, self.uid, not self.notify)
-        await inter.response.edit_message(content=self.cog.report_text(self.uid, self.days),
+        pr.set_events(self.cog.bot.db, self.watcher, self.uid, self.pick.values)
+        await inter.response.edit_message(content=self.cog.report_text(self.uid, self.days, self.watcher),
                                           view=Person(self.cog, self.watcher, self.uid, self.days))
 
     async def drop(self, inter):
