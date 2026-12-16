@@ -24,6 +24,7 @@ class Store(unittest.TestCase):
         self.path = os.path.join(self.tmp.name, "t.db")
         self.db = DB(self.path)
         tg.ensure(self.db)
+        pr.ensure(self.db)
 
     def tearDown(self):
         self.db.c.close()
@@ -84,6 +85,33 @@ class Store(unittest.TestCase):
         self.assertEqual(tg.state(self.db, 1)["tz"], 120)
         self.assertEqual([tg.times(n) for n in (1, 3, 11, 22, 25)],
                          ["1 заход", "3 захода", "11 заходов", "22 захода", "25 заходов"])
+
+    def test_discord_together(self):
+        self.push([(NOW - 3600, NOW - 3000, "")])
+        pr.add(self.db, 1, 50)
+        pr.log(self.db, 50, "online", "desktop", "", now=int(NOW - 3300))
+        pr.log(self.db, 50, "idle", "desktop", "Игра", now=int(NOW - 3000))
+        pr.log(self.db, 50, "offline", now=int(NOW - 2700))
+        rep = tg.report(self.db, 1, 1, NOW)
+        d = rep["days"]["2026-12-16"]
+        self.assertEqual((rep["ids"], int(d["sec"]), int(d["dsec"]), int(d["all"]), d["dn"]), ([50], 600, 600, 900, 1))
+        self.assertEqual(int(sum(rep["hours"])), 900)
+        self.assertEqual(rep["dsessions"][0][3], "ПК, 🎮 Игра")
+        self.assertIn("не в сети", tg.discord_now(self.db, rep, NOW)[0])
+        t = tg.render(self.db, 1, 7, now=NOW)
+        self.assertIn("🎧 `", t)
+        self.assertIn("TG 10 мин · DS 10 мин", t)
+        pr.add(self.db, 1, 60)  # ещё один в слежке — сам собой в «мои» не попадает
+        self.assertEqual(tg.discord_ids(self.db, 1), [50])
+        pr.log(self.db, 60, "online", now=int(NOW - 3100))
+        tg.set_discord(self.db, 1, [50, 60, 999])  # не из списка — нельзя
+        rep = tg.report(self.db, 1, 1, NOW)
+        self.assertEqual((rep["ids"], int(rep["all"])), ([50, 60], 3600))
+        self.assertTrue(rep["dsessions"][-1][2])
+        pr.mark_down(self.db, int(NOW - 600), [60])
+        self.assertEqual(tg.discord_gaps(self.db, [60], NOW - 7200, NOW), [(NOW - 600, NOW)])
+        tg.set_discord(self.db, 1, [])
+        self.assertEqual(tg.discord_ids(self.db, 1), [])  # снял все — не подставляем
 
     def test_past_day_not_live(self):
         """Открытая сессия видна «сейчас» только в сегодняшнем дне."""
@@ -146,6 +174,16 @@ class Site(unittest.TestCase):
                 self.assertIn("&lt;b&gt;обрыв", t)
                 for d in ("7", "30", "90", "мусор"):
                     self.assertEqual((await c.get("/admin/tg", params={"d": d, "day": "2020-01-01"})).status, 200)
+                pr.ensure(bot.db)
+                pr.add(bot.db, LEAD, 77)
+                pr.log(bot.db, 77, "online", "mobile", "<i>", now=int(now - 50))
+                bot.get_cog.side_effect = lambda n: None
+                t = await (await c.get("/admin/tg")).text()
+                self.assertIn("Discord</span>", t)
+                self.assertIn('value="77" checked', t)
+                self.assertNotIn("<i>)", t)
+                await c.post("/admin/tg", data={"csrf": w.csrf_of(sess), "act": "discord"})
+                self.assertEqual(tg.discord_ids(bot.db, LEAD), [])
                 await c.post("/admin/tg", data={"csrf": "плохой", "notify": "1"})
                 self.assertFalse(tg.state(bot.db, LEAD)["notify"])
                 await c.post("/admin/tg", data={"csrf": w.csrf_of(sess), "notify": "1"})

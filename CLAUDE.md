@@ -551,10 +551,11 @@ flags — состояние при входе; снимки `snap`+`here` ра�
   желанию. ЛС о событиях (`presence.KINDS`: online · voice · message · edit · delete · member, колонка `events`) — пачкой
   раз в 20 с (`flush`), только с серверов, где следящий есть сам, и из каналов, которые он видит (`sees`). Таблицы вырезаются из копий базы семьям (`strip_foreign`), в аналитика НЕ добавлять. На сайте — `/admin/watch` (`core/webwatch.py`, `WatchPages`: только
   `owner_ids`, список — вошедшего; кнопка в `/admin`). Тесты — `tests/test_presence.py`, `test_web.test_watch_owner_only`.
-- **Журнал Telegram** (`core/tgonline.py` + `core/webtg.py`, `/admin/tg`, `/бот телеграм`): ТОЛЬКО владелец бота. В Telegram входит
+- **Мой онлайн: Telegram + Discord** (`core/tgonline.py` + `core/webtg.py`, `/admin/tg`, `/бот телеграм`): ТОЛЬКО владелец бота. В Telegram входит
   лишь программа на его ПК (`C:/Users/kingq/tg-online`, вне репозитория), сюда шлёт отрезки «зашёл — вышел» через `POST /api/v1/tg`
   (тот же ключ, что у объявлений; сервер отвечает `have` — с какого места слать дальше). Сессию Telegram, номер и имя аккаунта на
-  хост НЕ переносить. Простой программы — `tg_gaps`. Время показываем по часам ПК владельца (`tg_state.tz`), не МСК; заходы с паузой <10 мин — один период (`groups`). Вырезается из копий базы, в аналитика не добавлять. Тесты — `tests/test_tgonline.py`.
+  хост НЕ переносить. Простой программы — `tg_gaps`. Время показываем по часам ПК владельца (`tg_state.tz`), не МСК; заходы с паузой <10 мин — один период (`groups`). Discord — второй полосой: только СВОИ аккаунты владельца
+  (`tg_state.discord`, отмечает на странице; он подтвердил 2026.12.16, что Telegram и Discord в журнале — его), итог — `union`. Вырезается из копий базы, в аналитика не добавлять. Тесты — `tests/test_tgonline.py`.
 - **Обложки новостей** (`core/newsart.py`, тумблер `auto:covers`): `poster` — Pillow 1280×720 (фон: фото/ИИ/градиент,
   плашка «семья · вид», заголовок Montserrat, дата); `cover(bot, g, title, text, mode)` — ai · photo · plain, не вышло — градиент.
   Ретранслятор: фото источника (`message_image`, RSS `feed_image`) → `relay_posts.image`, обложка — файл `relay_posts.cover`

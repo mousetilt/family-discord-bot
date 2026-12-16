@@ -3,6 +3,8 @@
 
 Пишет программа на ПК владельца (tg-online/tg_online.py): только она входит в Telegram, сюда приходят лишь отрезки
 «зашёл — вышел» (`POST /api/v1/tg`, ключ — core/webapi.py). Доступа к Telegram, номера и имени аккаунта у бота нет.
+Discord: свои аккаунты владельца из списка слежки (tg_state.discord — id через запятую; выбор на странице журнала)
+добавляются второй полосой, итог дня — «хоть где-то», пересечения не двоятся.
 Ключ записи — (владелец, начало), поэтому повторная отправка ничего не двоит. Показ — сайт `/admin/tg`
 (core/webtg.py) и `/бот телеграм`. Пока программа не работала — tg_gaps («нет данных»), в онлайн не считаем."""
 import datetime as dt
@@ -27,8 +29,13 @@ CREATE TABLE IF NOT EXISTS tg_state(user_id INTEGER PRIMARY KEY, beat REAL DEFAU
 
 
 def ensure(db):
+    pr.ensure(db)  # список слежки — свои аккаунты Discord берём оттуда
     db.c.executescript(SCHEMA)
-    if "tz" not in {r[1] for r in db.c.execute("PRAGMA table_info(tg_state)")}:
+    cols = {r[1] for r in db.c.execute("PRAGMA table_info(tg_state)")}
+    if "discord" not in cols:
+        db.c.execute("ALTER TABLE tg_state ADD COLUMN discord TEXT")  # свои аккаунты Discord; NULL — не выбирал
+        db.c.commit()
+    if "tz" not in cols:
         db.c.execute("ALTER TABLE tg_state ADD COLUMN tz INTEGER")  # минуты от UTC — как на ПК владельца
         db.c.commit()
 
@@ -46,12 +53,66 @@ def zone_name(z):
 
 def state(db, uid):
     r = db.one("SELECT * FROM tg_state WHERE user_id=?", uid)
-    return dict(r) if r else {"user_id": uid, "beat": 0, "notify": 0, "tz": None}
+    return dict(r) if r else {"user_id": uid, "beat": 0, "notify": 0, "tz": None, "discord": None}
 
 
 def set_notify(db, uid, on):
     db.q("INSERT INTO tg_state(user_id, notify) VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET notify=excluded.notify",
          uid, 1 if on else 0)
+
+
+def discord_ids(db, uid):
+    """Свои аккаунты Discord — только из списка слежки владельца. Не выбирал, а в списке один — берём его."""
+    mine = [r["user_id"] for r in pr.targets(db, uid)]
+    raw = state(db, uid).get("discord")
+    if raw is None:
+        if len(mine) != 1:
+            return []
+        set_discord(db, uid, mine)  # запоминаем: добавит в слежку ещё кого-то — чужой сюда не попадёт
+        return mine
+    have_ = {int(x) for x in raw.split(",") if x.isdigit()}
+    return [u for u in mine if u in have_]
+
+
+def set_discord(db, uid, ids):
+    mine = {r["user_id"] for r in pr.targets(db, uid)}
+    db.q("INSERT INTO tg_state(user_id, discord) VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET "
+         "discord=excluded.discord", uid, ",".join(str(u) for u in ids if u in mine))
+
+
+def union(parts):
+    """Склеивает пересекающиеся отрезки [(a, b)]."""
+    out = []
+    for a, b in sorted(parts):
+        if out and a <= out[-1][1]:
+            out[-1][1] = max(out[-1][1], b)
+        else:
+            out.append([a, b])
+    return [(a, b) for a, b in out]
+
+
+def discord_sessions(db, ids, frm, to, now=None):
+    """Как sessions(), но из presence_log: подряд идущие «в сети/отошёл/не беспокоить» — один заход; заметка — с чего и
+    во что играл. Несколько аккаунтов — заходы вперемешку, в заметке имя не нужно: время считаем через union."""
+    now, out = now or to, []
+    for u in ids:
+        run = None
+        for a, b, st, dev, game in pr.segments(db, u, frm, to):
+            if st not in pr.ON:
+                run = None
+                continue
+            if run is None or a > run["b"]:
+                run = {"a": a, "b": b, "notes": []}
+                out.append(run)
+            run["b"] = b
+            for n in (pr.DEVICE.get(dev, ""), f"🎮 {game}" if game else ""):
+                if n and n not in run["notes"]:
+                    run["notes"].append(n)
+    return sorted((r["a"], r["b"], r["b"] >= now, ", ".join(r["notes"][:5])) for r in out)
+
+
+def discord_gaps(db, ids, frm, to):
+    return union([(a, b) for u in ids for a, b, st, *_ in pr.segments(db, u, frm, to) if st == pr.UNKNOWN])
 
 
 def _ts(v, now):
@@ -172,7 +233,7 @@ def groups(ss, pause=PAUSE):
             out.append({"start": x[0], "end": x[1], "sec": 0, "live": False, "items": []})
         g = out[-1]
         g["end"] = max(g["end"], x[1])
-        g["sec"] += x[1] - x[0]
+        g["sec"] = sum(b - a for a, b in union([i[:2] for i in g["items"]] + [x[:2]]))
         g["live"] = g["live"] or x[2]
         g["items"].append(x)
     return out
@@ -186,7 +247,8 @@ def report(db, uid, days, now=None):
     first = db.one("SELECT MIN(start) m FROM tg_sessions WHERE user_id=?", uid)["m"]
     by = {}
     for i in range(days):
-        by[day_of(day_start(now, days - 1 - i, z), z)] = {"sec": 0, "n": 0, "bars": [], "gaps": []}
+        by[day_of(day_start(now, days - 1 - i, z), z)] = {"sec": 0, "n": 0, "bars": [], "gaps": [], "dsec": 0, "dn": 0,
+                                                                 "dbars": [], "dgaps": [], "all": 0}
     hours = [0] * 24
     for a, b, *_ in ss:
         by[day_of(a, z)]["n"] += 1
@@ -194,16 +256,36 @@ def report(db, uid, days, now=None):
             d = by[day_of(x, z)]
             d["sec"] += y - x
             d["bars"].append((x, y))
-        for h, sec in split_hours(a, b, z):
-            hours[h] += sec
     for a, b in gg:
         for x, y in split_days(a, b, z):
             by[day_of(x, z)]["gaps"].append((x, y))
+    ids = discord_ids(db, uid)
+    ds = discord_sessions(db, ids, frm, now, now)
+    for a, b, *_ in ds:
+        by[day_of(a, z)]["dn"] += 1
+    du = union([x[:2] for x in ds])
+    for a, b in du:
+        for x, y in split_days(a, b, z):
+            by[day_of(x, z)]["dsec"] += y - x
+            by[day_of(x, z)]["dbars"].append((x, y))
+    for a, b in discord_gaps(db, ids, frm, now):
+        for x, y in split_days(a, b, z):
+            by[day_of(x, z)]["dgaps"].append((x, y))
+    both = union([x[:2] for x in ss] + du)  # сидел сразу в двух — считаем один раз
+    for a, b in both:
+        for x, y in split_days(a, b, z):
+            by[day_of(x, z)]["all"] += y - x
+        for h, sec in split_hours(a, b, z):
+            hours[h] += sec
+    for u in ids:
+        t = db.one("SELECT MIN(ts) m FROM presence_log WHERE user_id=?", u)["m"]
+        first = min(x for x in (first, t) if x) if first or t else None
     if first:  # дни до начала журнала — не «ноль», их просто нет
         by = {k: v for k, v in by.items() if k >= day_of(first, z)}
     total = sum(b - a for a, b, *_ in ss)
     beat = state(db, uid)["beat"] or 0
-    return {"sessions": ss, "days": by, "hours": hours, "total": total, "count": len(ss), "avg": total / max(1, len(by)),
+    return {"sessions": ss, "days": by, "hours": hours, "total": total, "count": len(ss), "ids": ids, "dsessions": ds,
+            "all": sum(b - a for a, b in both), "avg": sum(b - a for a, b in both) / max(1, len(by)),
             "longest": max((b - a for a, b, *_ in ss), default=0), "gap": sum(b - a for a, b in gg), "zone": z,
             "first": first, "beat": beat, "alive": bool(beat) and now - beat <= LOST_SEC,
             "live": ss[-1] if ss and ss[-1][2] else None}
@@ -267,6 +349,26 @@ def now_line(db, uid, rep, now=None):
     return "⚫ Сейчас не в сети", was + "." if was else "Ещё не заходил."
 
 
+def discord_now(db, rep, now=None):
+    """То же для Discord."""
+    now, z = now or time.time(), rep["zone"]
+    ds, last = rep["dsessions"], [pr.last(db, u) for u in rep["ids"]]
+    live = [x for x in ds if x[2]]
+    if live:
+        st = {r["status"] for r in last if r}
+        word = "🟢 Сейчас в сети" if "online" in st else "⛔ В сети, «не беспокоить»" if "dnd" in st else "🌙 В сети, но отошёл"
+        a = min(x[0] for x in live)
+        return word, f"Зашёл {moment(a, now, z)}" + (f": {live[-1][3]}." if live[-1][3] else ".")
+    if not any(last):
+        return "❔ Данных ещё нет", "Журнал Discord начнётся, когда статус сменится."
+    if all(not r or r["status"] == pr.UNKNOWN for r in last):
+        return "❔ Не знаю", "Бот был выключен — жду смены статуса."
+    if not ds:
+        return "⚫ Сейчас не в сети", "За выбранный период не заходил."
+    b = max(x[1] for x in ds)
+    return "⚫ Сейчас не в сети", f"Последний раз был {moment(b, now, z)}."
+
+
 def group_line(g, z=pr.MSK):
     """«01:02 – 01:30» и «в сети 24 мин · 14 заходов»."""
     a, b = hm(g["start"], z), "сейчас" if g["live"] else hm(g["end"], z)
@@ -281,15 +383,21 @@ def render(db, uid, days, url="", now=None):
     rep = report(db, uid, days, now)
     z = rep["zone"]
     cur, sub = now_line(db, uid, rep, now)
-    lines = [f"**✈️ Telegram — {cur}**", sub, "",
-             f"**{'Сегодня' if days == 1 else f'За {days} дн.'}:** в сети {dur(rep['total'])}, {times(rep['count'])}"
+    lines = [f"**✈️ Telegram — {cur}**", sub]
+    if rep["ids"]:
+        lines += ["**🎧 Discord — {}**".format(*discord_now(db, rep, now)), discord_now(db, rep, now)[1]]
+    lines += ["",
+             f"**{'Сегодня' if days == 1 else f'За {days} дн.'}:** в сети {dur(rep['all'])}"
+             + (f" (Telegram {dur(rep['total'])}, Discord {dur(sum(d['dsec'] for d in rep['days'].values()))})"
+                if rep["ids"] else f", {times(rep['count'])}")
              + (f", в среднем {dur(rep['avg'])} в день" if days > 1 else "")]
     if days > 1 and rep["days"]:
         items = list(rep["days"].items())[-14:]
-        top = max(d["sec"] for _, d in items)
+        top = max(d["all"] for _, d in items)
         lines.append("```")
         for k, d in items[::-1]:
-            lines.append(f"{dt.date.fromisoformat(k):%d.%m} {pr.bar(d['sec'], top)} {dur(d['sec'])}, {times(d['n'])}")
+            lines.append(f"{dt.date.fromisoformat(k):%d.%m} {pr.bar(d['all'], top)} {dur(d['all'])}"
+                         + (f" · TG {dur(d['sec'])} · DS {dur(d['dsec'])}" if rep["ids"] else f", {times(d['n'])}"))
         lines.append("```")
     tail = []
     if rep["gap"] >= 60:
@@ -297,16 +405,17 @@ def render(db, uid, days, url="", now=None):
     tail.append(f"-# Время — {zone_name(z)}" + (", как на твоём ПК." if state(db, uid)["tz"] is not None else " (Москва)."))
     if url:
         tail.append(f"[Открыть весь журнал на сайте]({url}/admin/tg)")
-    last = groups(rep["sessions"])[-8:][::-1]
+    last = sorted([("✈️", g) for g in groups(rep["sessions"])] + [("🎧", g) for g in groups(rep["dsessions"])],
+                  key=lambda x: x[1]["end"])[-9:][::-1]
     if last:
         lines += ["", "**Когда был в последнее время**"]
         day = None
-        for g in last:
+        for icon, g in last:
             k = day_of(g["start"], z)
             if k != day:
                 day = k
                 lines.append(f"__{day_name(k, now, z)}__")
             a, b = group_line(g, z)
-            lines.append(f"`{a}` {b}")
+            lines.append(f"{icon} `{a}` {b}")
     end = "\n".join(tail)
     return "\n".join(lines)[:1890 - len(end)] + "\n" + end

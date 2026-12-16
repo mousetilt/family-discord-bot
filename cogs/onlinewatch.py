@@ -302,6 +302,8 @@ class OnlineWatch(commands.Cog):
                              f"{pr.STATUS.get(st[0], st[0])}{tail}")
         else:
             lines += ["", "Пока ни за кем не следишь."]
+        if tgonline.discord_ids(self.bot.db, watcher):
+            lines.append("\n🕒 Вместе с Telegram — `/бот телеграм`.")
         return "\n".join(lines)[:1950]
 
     @app_commands.command(name="онлайн", description="Слежка за онлайном выбранных людей (видишь только ты)")
@@ -326,7 +328,7 @@ class OnlineWatch(commands.Cog):
         await inter.response.send_message(note + self.report_text(участник.id, дней or 7, inter.user.id),
                                           view=Person(self, inter.user.id, участник.id, дней or 7), ephemeral=True)
 
-    @app_commands.command(name="телеграм", description="Журнал онлайна второго аккаунта Telegram (видишь только ты)")
+    @app_commands.command(name="телеграм", description="Мой онлайн: Telegram и Discord вместе (видишь только ты)")
     @app_commands.describe(дней="За сколько дней (1–90, по умолчанию — сегодня)")
     async def telegram(self, inter: discord.Interaction, дней: Optional[app_commands.Range[int, 1, 90]] = None):
         if not self.allowed(inter.user):

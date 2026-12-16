@@ -2420,7 +2420,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
                 f'<div class="btns"><a class="btn" href="/admin/billing">💎 Подписки и промокоды</a>'
                 f'<a class="btn" href="/admin/console">🎮 Пульт бота: личка, каналы, войс{f" · новых: {self.dm_unread()}" if self.dm_unread() else ""}'
                 f'</a><a class="btn" href="/admin/watch">👁 Слежка за онлайном</a>'
-                f'<a class="btn" href="/admin/tg">✈️ Журнал Telegram</a></div>'
+                f'<a class="btn" href="/admin/tg">🕒 Мой онлайн: Telegram и Discord</a></div>'
                 f'<h2 class="section">Серверы</h2><div class="grid">{"".join(cards)}</div>'
                 f'<div class="card" style="margin-top:16px"><h2>Последние ошибки</h2><table><tr>'
                 f'<th>Ошибка</th><th>Раз</th><th>Когда (МСК)</th></tr>{er}</table></div>'
