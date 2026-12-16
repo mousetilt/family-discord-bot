@@ -258,12 +258,28 @@ def feed_id(guid):
     return -int(hashlib.md5(guid.encode("utf-8")).hexdigest()[:15], 16)
 
 
-class RelayButton(discord.ui.DynamicItem[discord.ui.Button], template=r"relay:(?P<a>pub|skip):(?P<m>-?\d+)"):
+RELAY_LOOK = {"pub": ("Опубликовать", "📰", discord.ButtonStyle.success),
+              "skip": ("Пропустить", "✖️", discord.ButtonStyle.secondary),
+              "redo": ("Всё равно сделать новость", "📰", discord.ButtonStyle.primary)}
+RELAY_BACK = 24 * 3600   # сколько назад догоняем пропущенное в канале-источнике (бот был выключен, ИИ не отвечал)
+RELAY_TRIES = 6          # попыток ИИ на одну новость (раз в 20 минут), потом — честно пишем в бот-команды
+
+
+def message_text(message):
+    """Весь текст новости: сообщение, эмбеды (с полями) и пересланное сообщение (у «Переслать» свой content пуст)."""
+    out = []
+    for m in (message, *(getattr(message, "message_snapshots", None) or ())):
+        out.append(getattr(m, "content", "") or "")
+        for e in getattr(m, "embeds", None) or ():
+            out += [e.title or "", e.description or ""]
+            out += [f"{f.name}: {f.value}" for f in getattr(e, "fields", None) or ()]
+    return "\n".join(x for x in out if x).strip()
+
+
+class RelayButton(discord.ui.DynamicItem[discord.ui.Button], template=r"relay:(?P<a>pub|skip|redo):(?P<m>-?\d+)"):
     def __init__(self, a, mid):
-        super().__init__(discord.ui.Button(label="Опубликовать" if a == "pub" else "Пропустить",
-                                           emoji="📰" if a == "pub" else "✖️",
-                                           style=discord.ButtonStyle.success if a == "pub" else discord.ButtonStyle.secondary,
-                                           custom_id=f"relay:{a}:{mid}"))
+        label, emoji, style = RELAY_LOOK[a]
+        super().__init__(discord.ui.Button(label=label, emoji=emoji, style=style, custom_id=f"relay:{a}:{mid}"))
         self.a, self.mid = a, mid
 
     @classmethod
@@ -307,8 +323,12 @@ class Automation(commands.Cog):
         for col in ("image", "cover"):  # фото исходной новости (ссылка) и готовая обложка (файл в uploads/…/posts)
             if col not in bot.db._cols("relay_posts"):
                 bot.db.c.execute(f"ALTER TABLE relay_posts ADD COLUMN {col} TEXT")
+        for col, kind in (("raw", "TEXT"), ("source", "TEXT"), ("reason", "TEXT"), ("tries", "INTEGER DEFAULT 0")):
+            if col not in bot.db._cols("relay_posts"):  # исходный текст и почему новость не вышла
+                bot.db.c.execute(f"ALTER TABLE relay_posts ADD COLUMN {col} {kind}")
         bot.db.c.commit()
         self._search_last = {}
+        self._relay_busy = set()  # (сервер, новость) — сейчас в работе: слушатель и цикл не делают одно и то же дважды
         self.sched_loop.start()
         self.rss_loop.start()
 
@@ -563,10 +583,7 @@ class Automation(commands.Cog):
         src = self.bot.db.gget(g, "relay:src")
         if not src or str(message.channel.id) != str(src) or not self.on(g, "relay"):
             return
-        text = message.content or ""
-        for e in message.embeds:
-            text += f"\n{e.title or ''}\n{e.description or ''}"
-        await self.relay_process(g, message.id, text.strip(), f"#{message.channel.name}", message_image(message))
+        await self.relay_process(g, message.id, message_text(message), f"#{message.channel.name}", message_image(message))
 
     async def cover_png(self, g, title_, text, mode="ai", kind="ОБЪЯВЛЕНИЕ"):
         """Обложка своего объявления (ai · plain) → PNG или None."""
@@ -590,59 +607,142 @@ class Automation(commands.Cog):
             return None
         return uploads.save_post(g.id, png)[0] if png else None
 
-    async def relay_process(self, g, mid, text, source, image_url=None):
+    async def relay_process(self, g, mid, text, source, image_url=None, force=False):
         """Общий путь ретранслятора (канал-источник и RSS): фильтр, дедуп, ИИ-выжимка, черновик или публикация.
-        mid — уникальный номер записи (id сообщения; у RSS — отрицательный хэш ссылки)."""
-        if len(text) < 40:
-            return
-        words = [w.strip().lower() for w in (self.bot.db.gget(g, "relay:filter") or "").split(",") if w.strip()]
-        if words and not any(w in text.lower() for w in words):
-            return
+        mid — уникальный номер записи (id сообщения; у RSS — отрицательный хэш ссылки). force — просит человек:
+        фильтр и прошлый отказ не важны. → что вышло: posted · draft · skip · wait · done (уже обработано раньше)."""
+        key = (g.id, mid)
+        if key in self._relay_busy:
+            return "wait"
+        self._relay_busy.add(key)
+        try:
+            return await self._relay_process(g, mid, text, source, image_url, force)
+        finally:
+            self._relay_busy.discard(key)
+
+    async def _relay_process(self, g, mid, text, source, image_url, force):
         db = self.bot.db
-        if db.one("SELECT 1 FROM relay_posts WHERE guild_id=? AND message_id=?", g.id, mid):
-            return
-        db.q("INSERT INTO relay_posts(guild_id, message_id, status, ts) VALUES(?,?,'new',?)", g.id, mid,
-             int(time.time()))
+        old = db.one("SELECT status, text, tries FROM relay_posts WHERE guild_id=? AND message_id=?", g.id, mid)
+        if old and (old["status"] == "posted" or old["text"] or (old["status"] == "skip" and not force)):
+            return "done"
+        if not old:
+            db.q("INSERT INTO relay_posts(guild_id, message_id, status, ts, tries) VALUES(?,?,'new',?,0)", g.id, mid,
+                 int(time.time()))
+        db.q("UPDATE relay_posts SET status='new', raw=?, source=?, image=?, reason=NULL WHERE guild_id=? AND message_id=?",
+             text[:6000], source, image_url, g.id, mid)
+
+        def finish(status, reason):
+            db.q("UPDATE relay_posts SET status=?, reason=? WHERE guild_id=? AND message_id=?", status, reason, g.id, mid)
+
+        if not force:
+            words = [w.strip().lower() for w in (db.gget(g, "relay:filter") or "").split(",") if w.strip()]
+            if len(text) < 40:
+                finish("skip", "слишком короткое сообщение")
+                return "skip"
+            if words and not any(w in text.lower() for w in words):
+                finish("skip", "нет слов из фильтра")
+                return "skip"
         ai = self.bot.ai_for(g)
-        if not ai.on:
-            return
+        data, err = None, None
         system = self.bot.brand(g, f"Ты редактор новостей RP-семьи «{config.FAMILY}». Тебе дают внешний анонс "
                                    "(обновление игры, чейнджлог, новости проекта). Вытащи только полезное для игроков: "
                                    "что изменилось, важные даты/цифры, что делать. Без воды и рекламы, 3–8 пунктов, "
-                                   "Discord-разметка. Если пользы нет (реклама, флуд, мелочь) — skip=true. "
+                                   "Discord-разметка. Список исправлений и мелких правок игры — это ТОЖЕ новость, её не "
+                                   "пропускай. skip=true только если про игру в тексте ничего нет: чистая реклама, "
+                                   "розыгрыш, стрим, болтовня. "
                                    'Формат: {"skip":false,"title":"до 80 символов","text":"до 1500 символов"}')
-        try:
-            data = await ai.ask_json(system, text[:6000], max_tokens=900)
-        except Exception as e:
-            log.warning("Ретранслятор: %s", e)
-            return
-        if not isinstance(data, dict) or data.get("skip") or not data.get("text"):
-            db.q("UPDATE relay_posts SET status='skip' WHERE guild_id=? AND message_id=?", g.id, mid)
-            return
+        if force:
+            system += "\nРуководство уже решило, что новость нужна: skip всегда false."
+        if not ai.on:
+            err = "ИИ у семьи выключен (нет ключа)"
+        else:
+            try:
+                data = await ai.ask_json(system, text[:6000], max_tokens=1500)
+            except Exception as e:  # noqa: BLE001 — лимит или сбой ИИ: новость не теряем, повторим позже
+                log.warning("Ретранслятор: %s", e)
+                err = "ИИ не ответил"
+            if not err and (not isinstance(data, dict) or not (data.get("text") or data.get("skip"))):
+                err = "ИИ ответил непонятно"
+        if err:
+            tries = ((old["tries"] if old else 0) or 0) + 1
+            db.q("UPDATE relay_posts SET tries=? WHERE guild_id=? AND message_id=?", tries, g.id, mid)
+            finish("new", err)
+            if tries >= RELAY_TRIES:
+                finish("skip", err)
+                await self.relay_notice(g, mid, text, source, err)
+                return "skip"
+            return "wait"
+        if not data.get("text") or (data.get("skip") and not force):
+            finish("skip", "ИИ не нашёл новостей про игру")
+            await self.relay_notice(g, mid, text, source, "не нашёл в ней ничего про игру")
+            return "skip"
         title_, body = str(data.get("title") or "Новости")[:200], str(data["text"])[:3500]
         cover = await self.make_cover(g, title_, body, image_url)
         db.q("UPDATE relay_posts SET title=?, text=?, image=?, cover=? WHERE guild_id=? AND message_id=?",
              title_, body, image_url, cover, g.id, mid)
         if (db.gget(g, "relay:mode") or "draft") == "auto":
-            await self.relay_publish(g, mid)
-            return
-        c = self.bot.ch(g, "botcmd")
-        if c:
-            from core import uploads
-            v = discord.ui.View(timeout=None)
-            v.add_item(RelayButton("pub", mid))
-            v.add_item(RelayButton("skip", mid))
-            e = self.bot.embed(f"📰 Черновик новости · {title_}", body, config.COLOR, g)
-            e.set_footer(text=f"Из {source} · опубликовать в новости?")
-            pic = uploads.take_post(g.id, cover, keep=True)
-            extra = {}
-            if pic:
-                extra["file"] = discord.File(io.BytesIO(pic[1]), filename="cover.png")
-                e.set_image(url="attachment://cover.png")
             try:
-                await c.send(embed=e, view=v, **extra)
-            except discord.HTTPException:
-                pass
+                if await self.relay_publish(g, mid):
+                    return "posted"
+            except discord.HTTPException as e:
+                log.warning("Ретранслятор, публикация: %s", e)
+            finish("new", "не смог написать в канал новостей — проверь его и права бота")
+        await self.relay_draft(g, mid)
+        return "draft"
+
+    async def relay_draft(self, g, mid):
+        """Черновик новости в бот-команды с кнопками → отправлен ли."""
+        r = self.bot.db.one("SELECT * FROM relay_posts WHERE guild_id=? AND message_id=?", g.id, mid)
+        c = self.bot.ch(g, "botcmd")
+        if not c or not r or not r["text"]:
+            return False
+        v = discord.ui.View(timeout=None)
+        v.add_item(RelayButton("pub", mid))
+        v.add_item(RelayButton("skip", mid))
+        e = self.bot.embed(f"📰 Черновик новости · {r['title']}"[:256], r["text"], config.COLOR, g)
+        e.set_footer(text=f"Из {r['source'] or 'источника'} · опубликовать в новости?"
+                          + (f" · {r['reason']}" if r["reason"] else ""))
+        pic = uploads.take_post(g.id, r["cover"], keep=True) if r["cover"] else None
+        extra = {}
+        if pic:
+            extra["file"] = discord.File(io.BytesIO(pic[1]), filename="cover.png")
+            e.set_image(url="attachment://cover.png")
+        try:
+            await c.send(embed=e, view=v, **extra)
+        except discord.HTTPException:
+            return False
+        return True
+
+    async def relay_notice(self, g, mid, text, source, why):
+        """Новость не вышла — говорим об этом в бот-командах (раньше бот молчал, и казалось, что он сломан)."""
+        c = self.bot.ch(g, "botcmd")
+        if not c:
+            return
+        v = discord.ui.View(timeout=None)
+        v.add_item(RelayButton("redo", mid))
+        e = self.bot.embed("📰 Новость не опубликована", f"Из {source}: {why}.\n>>> {text[:300]}", config.COLOR, g)
+        try:
+            await c.send(embed=e, view=v)
+        except discord.HTTPException:
+            pass
+
+    async def relay_recent(self, g, limit=10):
+        """Последние сообщения канала-источника (не старше RELAY_BACK), новые первыми. Нет канала или прав — None."""
+        src = self.bot.db.gget(g, "relay:src")
+        c = g.get_channel(int(src)) if src and str(src).isdigit() else None
+        if not c:
+            return None
+        after = max(time.time() - RELAY_BACK, int(self.bot.db.gget(g, "relay:since") or 0))
+        try:
+            return [m async for m in c.history(limit=limit) if m.author.id != self.bot.user.id
+                    and m.created_at.timestamp() >= after]
+        except discord.HTTPException:
+            return None
+
+    async def relay_catchup(self, g):
+        """Догнать пропущенное: бот перезапускался, когда вышла новость, или ИИ тогда не ответил."""
+        for m in reversed(await self.relay_recent(g) or []):
+            await self.relay_process(g, m.id, message_text(m), f"#{m.channel.name}", message_image(m))
 
     async def relay_publish(self, g, mid):
         r = self.bot.db.one("SELECT * FROM relay_posts WHERE guild_id=? AND message_id=?", g.id, mid)
@@ -666,6 +766,8 @@ class Automation(commands.Cog):
         if not inter.guild or not self.bot.has(inter.user, POSTERS):
             return await inter.response.send_message("⛔ Решает руководство.", ephemeral=True)
         r = self.bot.db.one("SELECT status FROM relay_posts WHERE guild_id=? AND message_id=?", inter.guild.id, mid)
+        if a == "redo":
+            return await self.relay_redo(inter, mid)
         if not r or r["status"] in ("posted", "skip"):
             return await inter.response.send_message("Уже решено.", ephemeral=True)
         if a == "skip":
@@ -679,6 +781,68 @@ class Automation(commands.Cog):
         await inter.response.edit_message(content=f"📰 Опубликовано в {c.mention} ({inter.user.mention})." if c else
                                           "❌ Нет канала для новостей.", view=None)
 
+    RELAY_SAY = {"posted": "✅ Новость опубликована.", "draft": "📝 Черновик — в бот-командах, там кнопка «Опубликовать».",
+                 "wait": "⏳ ИИ сейчас не отвечает или новость уже делается. Повторю сам в течение 20 минут.",
+                 "skip": "❌ ИИ так и не ответил — проверь `/ии` и попробуй позже.", "done": "Эта новость уже готова."}
+
+    async def relay_redo(self, inter, mid):
+        r = self.bot.db.one("SELECT * FROM relay_posts WHERE guild_id=? AND message_id=?", inter.guild.id, mid)
+        if not r or not r["raw"]:
+            return await inter.response.send_message("Исходный текст не сохранился — `/ретранслятор проверить`.",
+                                                     ephemeral=True)
+        await inter.response.defer(ephemeral=True, thinking=True)
+        res = await self.relay_process(inter.guild, mid, r["raw"], r["source"] or "источника", r["image"], force=True)
+        await inter.followup.send(self.RELAY_SAY[res], ephemeral=True)
+        if res in ("posted", "draft", "done"):
+            try:
+                await inter.message.edit(view=None)
+            except discord.HTTPException:
+                pass
+
+    @relay.command(name="проверить", description="Почему новость не вышла: настройки + сделать последнюю новость сейчас")
+    @staff_only(config.LEAD)
+    async def relay_check(self, inter: discord.Interaction):
+        db, g = self.bot.db, inter.guild
+        await inter.response.defer(ephemeral=True, thinking=True)
+        src, dst = db.gget(g, "relay:src"), db.gget(g, "relay:dst")
+        sc = g.get_channel(int(src)) if src else None
+        dc = g.get_channel(int(dst)) if dst else self.bot.ch(g, "news")
+        auto = (db.gget(g, "relay:mode") or "draft") == "auto"
+        words = db.gget(g, "relay:filter")
+        out = [f"{'🟢 Включён' if self.on(g, 'relay') else '🔴 Выключен'} · {sc.mention if sc else 'источник не выбран'} → "
+               f"{dc.mention if dc else 'канала новостей нет'}",
+               "Режим: " + ("публикую сразу" if auto else "сначала черновик в бот-команды")
+               + (f" · фильтр: {words}" if words else "")]
+        if not sc or not self.on(g, "relay"):
+            out.append("Настроить: `/ретранслятор настроить`.")
+            return await inter.followup.send("\n".join(out)[:1900], ephemeral=True)
+        msgs = await self.relay_recent(g)
+        if msgs is None:
+            out.append(f"❌ Не могу прочитать {sc.mention} — дай боту «Просмотр канала» и «Читать историю».")
+        elif not msgs:
+            out.append("За сутки в источнике новостей не было.")
+        else:
+            m = msgs[0]
+            r = db.one("SELECT * FROM relay_posts WHERE guild_id=? AND message_id=?", g.id, m.id)
+            link = f"[последняя новость]({m.jump_url})"
+            if r and r["status"] == "posted":
+                out.append(f"✅ {link} уже опубликована.")
+            elif r and r["status"] != "skip" and r["text"]:
+                ok = await self.relay_draft(g, m.id)
+                out.append(f"📝 {link} ждёт решения" + (", черновик прислал в бот-команды ещё раз." if ok else
+                                                        ", но канала бот-команд нет или туда нельзя писать."))
+            else:
+                was = (r["reason"] or "бот решил, что это мелочь" if r["status"] == "skip" else r["reason"] or
+                       "ИИ тогда не ответил") if r else "бот её не видел (был выключен или настроен позже)"
+                out.append(f"{link} не вышла: {was}. Делаю сейчас…")
+                if r:  # отклонённый раньше черновик делаем заново
+                    uploads.drop_post(g.id, r["cover"])
+                    db.q("UPDATE relay_posts SET text=NULL, cover=NULL, tries=0 WHERE guild_id=? AND message_id=?",
+                         g.id, m.id)
+                res = await self.relay_process(g, m.id, message_text(m), f"#{sc.name}", message_image(m), force=True)
+                out.append(self.RELAY_SAY[res])
+        await inter.followup.send("\n".join(out)[:1900], ephemeral=True)
+
     @relay.command(name="настроить", description="Откуда брать анонсы и куда публиковать выжимку")
     @app_commands.rename(src="источник", dst="куда", mode="режим", words="фильтр")
     @app_commands.describe(src="Канал, куда приходят чужие анонсы (подпишитесь на них кнопкой «Подписаться» в Discord)",
@@ -691,6 +855,8 @@ class Automation(commands.Cog):
     async def relay_set(self, inter: discord.Interaction, src: discord.TextChannel, dst: discord.TextChannel = None,
                         mode: app_commands.Choice[str] = None, words: str = None):
         db, g = self.bot.db, inter.guild
+        if str(db.gget(g, "relay:src") or "") != str(src.id):  # старое в новом источнике не пересказываем
+            db.gset(g, "relay:since", int(time.time()))
         db.gset(g, "relay:src", src.id)
         if dst:
             db.gset(g, "relay:dst", dst.id)
@@ -750,8 +916,15 @@ class Automation(commands.Cog):
     @guarded
     async def rss_loop(self):
         for g in list(self.bot.home_guilds):
+            if not self.on(g, "relay"):
+                continue
+            if self.bot.db.gget(g, "relay:src"):
+                try:
+                    await self.relay_catchup(g)
+                except Exception:  # noqa: BLE001 — одна семья не мешает остальным
+                    log.exception("Ретранслятор: догоняю пропущенное")
             url = self.bot.db.gget(g, "relay:rss")
-            if not url or not self.on(g, "relay"):
+            if not url:
                 continue
             items = await self.fetch_feed(url) or []
             for guid, title, body, img in items[:10]:
