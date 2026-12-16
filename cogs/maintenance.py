@@ -210,6 +210,9 @@ def host_view():
 def _restart_in_place(via_launcher=False):
     """Перезапускает текущий процесс бота на месте (не зависит от авто-рестарта хоста).
     via_launcher=True — через launcher.py, который перед стартом подтянет код из GitHub."""
+    if os.getenv("SHVEICAR_PC"):  # временный запуск на ПК: процессом управляет run_pc.py — обновит и поднимет сам
+        logging.shutdown()         # (execv на Windows создаёт новый процесс, и запустились бы два бота)
+        os._exit(75)
     script = "launcher.py" if via_launcher and os.path.isfile(os.path.join(ROOT, "launcher.py")) else "bot.py"
     os.execv(sys.executable, [sys.executable, "-u", os.path.join(ROOT, script)])
 
