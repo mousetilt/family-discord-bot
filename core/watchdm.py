@@ -10,8 +10,7 @@ from core import presence as pr, tgonline as tg
 
 LIMIT = 1900
 PERIODS = ((1, "сутки"), (7, "7 дней"), (30, "30 дней"), (90, "90 дней"))
-DAYS_BACK = 2        # за столько последних дней — каждый заход в Telegram и каждая смена статуса
-LOG_MAX = 60
+DAYS_BACK = 2        # за столько последних дней — каждый заход в сообщениях; остальное — файлом
 SEND_HOUR = 9        # ежедневная статистика — утром, когда вчерашний день закончился
 
 
@@ -47,7 +46,7 @@ def table(rows):
 
 
 def telegram(db, wid, now):
-    """Telegram + свой Discord: сейчас, дни, итоги по периодам, каждый период за последние дни."""
+    """Telegram + свой Discord: сейчас, дни, итоги по периодам, каждый заход за последние дни."""
     out = [tg.render(db, wid, 14, now=now)]
     rows = []
     for d, name in PERIODS:
@@ -57,19 +56,47 @@ def telegram(db, wid, now):
                                                  f"{tg.dur(r['all'])}" if r["ids"] else ""))
     lines = ["**✈️ Telegram и Discord по периодам**"] + table(rows)
     rep = tg.report(db, wid, 30, now)
-    lines += [f"Чаще всего в сети: {pr.peak_hours(rep['hours'])}", "", "**Все заходы за последние дни**"]
-    rep, z = tg.report(db, wid, DAYS_BACK, now), tg.zone(db, wid)
-    items = sorted([("✈️", g) for g in tg.groups(rep["sessions"])] + [("🎧", g) for g in tg.groups(rep["dsessions"])],
-                   key=lambda x: -x[1]["start"])
-    day = None
-    for icon, g in items:
-        k = tg.day_of(g["start"], z)
-        if k != day:
-            day = k
-            lines.append(f"__{tg.day_name(k, now, z)}__")
-        a, b = tg.group_line(g, z)
-        lines.append(f"{icon} `{a}` {b}")
-    return out + chunks(lines if items else lines + ["Заходов не было."])
+    lines += [f"Чаще всего в сети: {pr.peak_hours(rep['hours'])}", "", ""]
+    z = tg.zone(db, wid)
+    ss = tg.sessions(db, wid, tg.day_start(now, DAYS_BACK - 1, z), now, now)
+    return out + chunks(lines[:-1] + ["**✈️ Telegram — каждый заход**"] + visits(ss, z, now))
+
+
+def visits(ss, z, now, mark="`"):
+    """Каждый заход отдельно, по дням, свежие сверху: «23:19:05 → 23:21:40 · 2 мин 35 с»."""
+    out, by = [], {}
+    for x in ss:
+        by.setdefault(tg.day_of(x[0], z), []).append(x)
+    for k in sorted(by, reverse=True):
+        out.append(f"{tg.day_name(k, now, z)} — {tg.times(len(by[k]))}, {tg.hms(sum(int(b) - int(a) for a, b, *_ in by[k]))}")
+        for a, b, live, note in reversed(by[k]):
+            end = "ещё в сети" if live else tg.hm(b, z, True)
+            if tg.day_of(a, z) != tg.day_of(b, z) and not live:
+                end += f" ({dt.datetime.fromtimestamp(b, z):%d.%m})"
+            out.append(f"{mark}{tg.hm(a, z, True)} → {end}{mark} {tg.hms(int(b) - int(a))}" + (f" · {note}" if note else ""))
+    return out or ["Заходов не было."]
+
+
+def full_log(db, wid, people, now=None):
+    """Файл: все заходы и смены статуса, что есть в базе (до 90 дней)."""
+    now = now or time.time()
+    z, frm = tg.zone(db, wid), now - 90 * 86400
+    out = [f"Время — {tg.zone_name(z)}. Зашёл → вышел, сколько был."]
+    if tg.state(db, wid)["beat"]:
+        out += ["", "===== TELEGRAM ====="] + visits(tg.sessions(db, wid, frm, now, now), z, now, "")
+        lost = tg.gaps(db, wid, frm, now, now)
+        if lost:
+            out += ["", "Программа не работала (данных нет):"] + [
+                f"{dt.datetime.fromtimestamp(a, z):%d.%m %H:%M:%S} → {dt.datetime.fromtimestamp(b, z):%d.%m %H:%M:%S}"
+                for a, b in lost]
+    for name, uid in people:
+        out += ["", f"===== DISCORD: {name} ====="] + visits(tg.discord_sessions(db, [uid], frm, now, now), z, now, "")
+        out += ["", "Смены статуса:"]
+        for r in db.all("SELECT * FROM presence_log WHERE user_id=? AND ts>=? ORDER BY ts DESC, id DESC", uid, int(frm)):
+            out.append(f"{dt.datetime.fromtimestamp(r['ts'], z):%d.%m %H:%M:%S} {pr.STATUS.get(r['status'], r['status'])}"
+                       + (f" · {pr.DEVICE.get(r['device'], r['device'])}" if r["device"] else "")
+                       + (f" · {r['game']}" if r["game"] else ""))
+    return "\n".join(out)
 
 
 def person(db, name, uid, state, activity, z, now):
@@ -106,16 +133,8 @@ def person(db, name, uid, state, activity, z, now):
         lines.append("**Игры:** " + ", ".join(f"{k} {pr.dur(v)}" for k, v in
                                               sorted(month["games"].items(), key=lambda x: -x[1])[:10]))
     out = chunks(lines)
-    rows = db.all("SELECT * FROM presence_log WHERE user_id=? AND ts>=? ORDER BY ts DESC, id DESC LIMIT ?", uid,
-                  int(now - DAYS_BACK * 86400), LOG_MAX)
-    if rows:
-        log = [f"**{name} — смены статуса** (последние {len(rows)})"]
-        for r in rows:
-            log.append(f"`{dt.datetime.fromtimestamp(r['ts'], z):%d.%m %H:%M}` {pr.STATUS.get(r['status'], r['status'])}"
-                       + (f" · {pr.DEVICE.get(r['device'], r['device'])}" if r["device"] else "")
-                       + (f" · 🎮 {r['game']}" if r["game"] else ""))
-        out += chunks(log)
-    return out
+    ss = tg.discord_sessions(db, [uid], tg.day_start(now, DAYS_BACK - 1, z), now, now)
+    return out + chunks([f"**🎧 {name} в Discord — каждый заход**"] + visits(ss, z, now))
 
 
 def texts(db, wid, people, now=None):

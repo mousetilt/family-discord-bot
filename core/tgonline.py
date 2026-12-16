@@ -314,6 +314,13 @@ def exact(sec):
     return f"{sec // 60} мин {sec % 60:02d} с" if 60 <= sec < 600 else dur(sec) if sec else "меньше секунды"
 
 
+def hms(sec):
+    """Всегда с секундами: «1 ч 02 мин 35 с»."""
+    sec = int(max(0, sec or 0))
+    h, m, s = sec // 3600, sec % 3600 // 60, sec % 60
+    return f"{h} ч {m:02d} мин {s:02d} с" if h else f"{m} мин {s:02d} с" if m else f"{s} с"
+
+
 def times(n):
     n10, n100 = n % 10, n % 100
     return f"{n} " + ("заход" if n10 == 1 and n100 != 11 else

@@ -47,12 +47,17 @@ class TgPages:
             err, fresh = tg.push(db, uid, body)
             if err:
                 return jerr(err)
-            if fresh and tg.state(db, uid)["notify"]:
-                self.bot.spawn(self.tg_ping(uid), name="tg-ping")
-            cog = self.watch_cog()
-            if cog and tg.state(db, uid)["notify"]:
-                for a, b in tg.just_left(db, uid, before):
-                    cog.push(uid, f"✈️ Telegram: второй аккаунт вышел, был в сети {tg.exact(b - a)}")
+            cog, z = self.watch_cog(), tg.zone(db, uid)
+            if tg.state(db, uid)["notify"]:
+                if cog:
+                    for a, b in tg.just_left(db, uid, before):
+                        cog.push(uid, f"✈️ ⚫ **Telegram** вышел: зашёл {tg.hm(a, z, True)}, вышел {tg.hm(b, z, True)}, "
+                                      f"был **{tg.hms(int(b) - int(a))}**", b)
+                if fresh and cog:
+                    a = db.one("SELECT MAX(start) m FROM tg_sessions WHERE user_id=? AND end IS NULL", uid)["m"]
+                    cog.push(uid, "✈️ 🟢 **Telegram** зашёл в сеть", a)
+                elif fresh:
+                    self.bot.spawn(self.tg_ping(uid), name="tg-ping")
         return jok(have=tg.have(db, uid), limit=tg.MAX_ROWS)
 
     async def tg_ping(self, uid):

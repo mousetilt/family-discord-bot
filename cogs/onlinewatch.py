@@ -7,6 +7,7 @@
 есть на этом сервере и видит этот канал (как пульт: чужие семьи и скрытые каналы не открываем). ЛС — пачкой раз в
 FLUSH_SEC, чтобы не спамить. Данные —
 core/presence.py; пишется только смена статуса тех, за кем следят. Нужен Presence Intent (как для анонсов стримов)."""
+import io
 import logging
 import os
 import time
@@ -22,7 +23,6 @@ from core.botcore import guarded, safe_dm
 log = logging.getLogger("family-bot.onlinewatch")
 ALIVE = "presence:alive"     # отметка «бот работает» — чтобы знать, сколько он лежал
 DOWN_GAP = 600               # дольше — время простоя пишем как «неизвестно»
-PING_GAP = 600               # ЛС «зашёл в сеть» — не чаще раза в 10 мин на человека
 MAX_TARGETS = 25
 PERIODS = (1, 7, 30)
 FLUSH_SEC = 20
@@ -40,7 +40,6 @@ class OnlineWatch(commands.Cog):
         pr.ensure(bot.db)
         tgonline.ensure(bot.db)
         self.ids = pr.watched(bot.db)
-        self.pinged = {}
         self.queue = {}          # watcher_id → [строки]
         self.ready_once = False
         bot.add_dynamic_items(DailyButton)
@@ -135,14 +134,13 @@ class OnlineWatch(commands.Cog):
             now = int(time.time())
             start = pr.run_start(self.bot.db, after.id, now)
             for wid in pr.notify_whom(self.bot.db, after.id, "offline"):
-                self.push(wid, f"⚫ **{after.display_name}** вышел из сети, был {pr.dur(now - start)}")
+                z = tgonline.zone(self.bot.db, wid)
+                self.push(wid, f"⚫ **{after.display_name}** вышел из сети: зашёл "
+                               f"{tgonline.hm(start, z, True)}, вышел {tgonline.hm(now, z, True)}, был "
+                               f"**{tgonline.hms(now - start)}**", now)
 
     async def ping(self, member, st):
-        now = time.time()
         for wid in pr.notify_whom(self.bot.db, member.id, "online"):
-            if now - self.pinged.get((wid, member.id), 0) < PING_GAP:
-                continue
-            self.pinged[(wid, member.id)] = now
             extra = [pr.DEVICE.get(st[1], st[1])] if st[1] else []
             if st[2]:
                 extra.append(f"🎮 {st[2]}")
@@ -150,10 +148,10 @@ class OnlineWatch(commands.Cog):
             self.push(wid, f"🟢 **{member.display_name}** зашёл в сеть{tail}")
 
     # ---------- события на сервере ----------
-    def push(self, wid, line):
+    def push(self, wid, line, ts=None):
         q = self.queue.setdefault(wid, [])
         if len(q) < 60:
-            q.append(f"`{tgonline.hm(time.time(), tgonline.zone(self.bot.db, wid))}` {line}")
+            q.append(f"`{tgonline.hm(ts or time.time(), tgonline.zone(self.bot.db, wid), True)}` {line}")
 
     def sees(self, wid, guild, channel=None):
         """Следящий сам на этом сервере и видит канал."""
@@ -280,6 +278,9 @@ class OnlineWatch(commands.Cog):
             kw = {}
             if i == len(texts) - 1:
                 kw["view"] = daily_view(self.daily_on(wid))
+                data = watchdm.full_log(self.bot.db, wid, [(self.name(r["user_id"]), r["user_id"])
+                                                           for r in pr.targets(self.bot.db, wid)])
+                kw["file"] = discord.File(io.BytesIO(data.encode("utf-8-sig")), "все_заходы.txt")
             if not await safe_dm(user, t, suppress_embeds=True, **kw):
                 return False
         return True

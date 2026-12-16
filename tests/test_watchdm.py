@@ -36,10 +36,19 @@ class WatchDM(unittest.TestCase):
         out = watchdm.texts(self.db, 1, [("Петя", 5, ("offline", "", ""), lambda a, b: (3600, 7))], now=NOW)
         self.assertTrue(all(0 < len(t) <= 2000 for t in out), [len(t) for t in out])
         text = "\n".join(out)
-        for x in ("Telegram", "За 90 дней", "сообщений 7", "По периодам".lower(), "телефон", "Игра", "смены статуса",
-                  "Все заходы"):
+        for x in ("Telegram", "За 90 дней", "сообщений 7", "По периодам".lower(), "телефон", "Игра", "каждый заход",
+                  "5 мин 00 с"):
             self.assertIn(x, text)
         self.assertTrue(all(t.count("```") % 2 == 0 for t in out))
+
+    def test_visits_and_file(self):
+        self.fill()
+        tg.push(self.db, 1, {"sessions": [[NOW - 60, None, ""]]}, now=NOW)
+        log = watchdm.full_log(self.db, 1, [("Петя", 5)], now=NOW)
+        for x in ("TELEGRAM", "DISCORD: Петя", "ещё в сети", "Смены статуса"):
+            self.assertIn(x, log)
+        self.assertEqual(log.split("DISCORD")[0].count("→ ") - 1, 60)  # каждый заход отдельно + строка-пояснение
+        self.assertEqual([tg.hms(x) for x in (5, 155, 3755)], ["5 с", "2 мин 35 с", "1 ч 02 мин 35 с"])
 
     def test_empty(self):
         out = watchdm.texts(self.db, 1, [("Петя", 5, ("offline", "", ""), lambda a, b: (0, 0))], now=NOW)
@@ -66,7 +75,7 @@ class WatchDM(unittest.TestCase):
     def cog(self):
         from cogs.onlinewatch import OnlineWatch
         cog = OnlineWatch.__new__(OnlineWatch)
-        cog.queue, cog.ids, cog.pinged = {}, {5}, {}
+        cog.queue, cog.ids = {}, {5}
         cog.bot = types.SimpleNamespace(db=self.db, home_id=1, guilds=[], home_guilds=[],
                                         get_guild=lambda g: types.SimpleNamespace(owner_id=1),
                                         get_user=lambda u: types.SimpleNamespace(id=u))
@@ -78,7 +87,7 @@ class WatchDM(unittest.TestCase):
         m = types.SimpleNamespace(id=5, status="offline", activities=(), display_name="Петя")
         cog = self.cog()
         asyncio.run(cog.on_presence_update(None, m))
-        self.assertIn("вышел из сети, был 10 мин", cog.queue[1][0])
+        self.assertRegex(cog.queue[1][0], r"зашёл \d\d:\d\d:\d\d, вышел \d\d:\d\d:\d\d, был \*\*10 мин 0\d с")
 
     def test_daily_only_owner_and_once(self):
         self.fill(time.time())
@@ -93,6 +102,7 @@ class WatchDM(unittest.TestCase):
                 n = dm.await_count
                 self.assertGreater(n, 2)
                 self.assertIn("view", dm.await_args.kwargs)
+                self.assertIn("file", dm.await_args.kwargs)
                 self.db.set("watch:sent:1", "9999-01-01")
                 asyncio.run(cog.daily.coro(cog))
                 self.assertEqual(dm.await_count, n)
