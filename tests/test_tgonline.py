@@ -1,0 +1,136 @@
+# -*- coding: utf-8 -*-
+"""Журнал онлайна Telegram: приём с ПК, подсчёты, доступ."""
+import asyncio
+import datetime as dt
+import os
+import sqlite3
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+from aiohttp.test_utils import TestClient, TestServer
+
+from core import presence as pr, tgonline as tg, webapi
+from core.db import DB
+from tests.test_web import LEAD, OWNER, make_bot, w
+
+NOW = dt.datetime(2026, 12, 16, 12, 0, tzinfo=pr.MSK).timestamp()
+
+
+class Store(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = os.path.join(self.tmp.name, "t.db")
+        self.db = DB(self.path)
+        tg.ensure(self.db)
+
+    def tearDown(self):
+        self.db.c.close()
+        self.tmp.cleanup()
+
+    def push(self, sessions=(), gaps=(), beat=NOW, now=NOW):
+        return tg.push(self.db, 1, {"sessions": [list(s) for s in sessions], "gaps": [list(g) for g in gaps],
+                                    "beat": beat}, now)
+
+    def test_resend_and_close(self):
+        a = NOW - 100
+        self.assertEqual(self.push([(a, None)]), (None, True))
+        self.assertEqual(self.push([(a, None)]), (None, False))  # повтор — не новый заход
+        self.assertEqual(tg.have(self.db, 1)["sessions"], 0)     # открытую пришлют ещё раз
+        rep = tg.report(self.db, 1, 1, NOW)
+        self.assertTrue(rep["live"])
+        self.assertEqual(int(rep["total"]), 100)
+        self.push([(a, NOW - 40, "")])
+        rep = tg.report(self.db, 1, 1, NOW)
+        self.assertEqual((rep["count"], int(rep["total"]), rep["live"]), (1, 60, None))
+        self.assertEqual(tg.have(self.db, 1)["sessions"], a)
+        self.push([(a, None)])  # запоздалый старый запрос не открывает сессию снова
+        self.assertFalse(tg.report(self.db, 1, 1, NOW)["live"])
+
+    def test_midnight_and_gaps(self):
+        mid = tg.day_start(NOW)
+        self.push([(mid - 600, mid + 300, "")], [(mid + 3600, mid + 7200)])
+        rep = tg.report(self.db, 1, 7, NOW)
+        self.assertEqual(int(rep["days"]["2026-12-15"]["sec"]), 600)
+        self.assertEqual(int(rep["days"]["2026-12-16"]["sec"]), 300)
+        self.assertEqual(rep["count"], 1)
+        self.assertEqual(int(rep["gap"]), 3600)
+        self.assertEqual(int(rep["avg"]), 450)  # журналу два дня, а не семь
+        one = tg.report(self.db, 1, 1, NOW)
+        self.assertEqual(int(one["total"]), 300)
+
+    def test_program_lost(self):
+        self.push([(NOW - 7200, None)], beat=NOW - 3600)
+        rep = tg.report(self.db, 1, 1, NOW)
+        self.assertFalse(rep["alive"] or rep["live"])
+        self.assertEqual(int(rep["total"]), 3600 + tg.BEAT_PAD)  # не «в сети» до бесконечности
+        self.assertIn("Неизвестно", tg.now_line(self.db, 1, rep, NOW)[0])
+        self.assertIn("не работала", tg.render(self.db, 1, 1, now=NOW))
+
+    def test_bad_input(self):
+        for s in ([["x", 1]], [[NOW, NOW - 5]], [[True, None]], [[float("nan"), None]], "abc", [[NOW + 9999, None]], [5]):
+            err, _ = tg.push(self.db, 1, {"sessions": s}, NOW)
+            self.assertTrue(err, s)
+        self.assertFalse(self.db.all("SELECT * FROM tg_sessions"))
+
+    def test_render_limits(self):
+        self.push([(NOW - 86400 * d - 500, NOW - 86400 * d - 100, "") for d in range(90)])
+        for d in (1, 7, 90):
+            self.assertLessEqual(len(tg.render(self.db, 1, d, "https://x.y", NOW)), 1900)
+        self.assertIn("Данных ещё нет", tg.render(self.db, 2, 7, now=NOW))
+
+    def test_not_in_family_backups(self):
+        from cogs.daily import strip_foreign
+        self.push([(NOW - 50, NOW, "")], [(NOW - 90, NOW - 60)])
+        self.db.c.commit()
+        conn = sqlite3.connect(self.path)
+        strip_foreign(conn, 777)
+        for t in tg.TABLES:
+            self.assertEqual(conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0], 0)
+        conn.close()
+
+
+class Site(unittest.TestCase):
+    def test_owner_only_flow(self):
+        async def go():
+            bot, _ = make_bot()
+            cog = w.Web(bot)
+            cog.owner_ids = lambda: {LEAD}
+            bot.db.set(webapi.HASH, webapi.token_hash("shv_test"))
+            bot.db.set(webapi.USER, LEAD)
+            h = {"Authorization": "Bearer shv_test"}
+            now = time.time()
+            async with TestClient(TestServer(cog.make_app())) as c:
+                r = await c.post("/api/v1/tg", json={"beat": now}, headers={"Authorization": "Bearer shv_no"})
+                self.assertEqual(r.status, 401)
+                r = await c.post("/api/v1/tg", json={"beat": now, "sessions": [[now - 90000, now - 86000, "<b>обрыв</b>"],
+                                                                              [now - 60, None, ""]]}, headers=h)
+                self.assertAlmostEqual((await r.json())["have"]["sessions"], now - 90000, places=3)
+                self.assertEqual((await c.post("/api/v1/tg", json={"sessions": [["x"]]}, headers=h)).status, 400)
+                r = await c.get("/admin/tg", allow_redirects=False)
+                self.assertNotEqual(r.status, 200)  # без входа
+                for uid, ok in ((OWNER, False), (LEAD, True)):
+                    sess = {"k": "s", "u": uid, "n": "Я", "e": int(now) + 600}
+                    c.session.cookie_jar.update_cookies({w.COOKIE: w.sign(sess)})
+                    r = await c.get("/admin/tg?d=7", allow_redirects=False)
+                    self.assertEqual(r.status, 200 if ok else 302)
+                t = await r.text()
+                self.assertIn("🟢 В сети", t)
+                self.assertIn("&lt;b&gt;обрыв", t)
+                for d in ("1", "30", "90", "мусор"):
+                    self.assertEqual((await c.get("/admin/tg", params={"d": d})).status, 200)
+                await c.post("/admin/tg", data={"csrf": "плохой", "notify": "1"})
+                self.assertFalse(tg.state(bot.db, LEAD)["notify"])
+                await c.post("/admin/tg", data={"csrf": w.csrf_of(sess), "notify": "1"})
+                self.assertTrue(tg.state(bot.db, LEAD)["notify"])
+                bot.spawn.reset_mock()
+                await c.post("/api/v1/tg", json={"sessions": [[now - 5, None, ""]]}, headers=h)
+                self.assertEqual(bot.spawn.call_count, 1)
+                bot.spawn.call_args.args[0].close()
+        with patch.object(webapi, "FAIL_PAUSE", 0):
+            asyncio.run(go())
+
+
+if __name__ == "__main__":
+    unittest.main()

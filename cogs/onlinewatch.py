@@ -15,7 +15,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from core import presence as pr, stats
+from core import presence as pr, stats, tgonline
 from core.botcore import guarded, safe_dm
 
 log = logging.getLogger("family-bot.onlinewatch")
@@ -37,6 +37,7 @@ class OnlineWatch(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         pr.ensure(bot.db)
+        tgonline.ensure(bot.db)
         self.ids = pr.watched(bot.db)
         self.pinged = {}
         self.queue = {}          # watcher_id → [строки]
@@ -324,6 +325,15 @@ class OnlineWatch(commands.Cog):
             note = "✅ Начал следить. Отчёт наполнится со временем.\n\n"
         await inter.response.send_message(note + self.report_text(участник.id, дней or 7, inter.user.id),
                                           view=Person(self, inter.user.id, участник.id, дней or 7), ephemeral=True)
+
+    @app_commands.command(name="телеграм", description="Журнал онлайна второго аккаунта Telegram (видишь только ты)")
+    @app_commands.describe(дней="За сколько дней (1–90, по умолчанию — сегодня)")
+    async def telegram(self, inter: discord.Interaction, дней: Optional[app_commands.Range[int, 1, 90]] = None):
+        if not self.allowed(inter.user):
+            return await inter.response.send_message("Это личный инструмент владельца бота.", ephemeral=True)
+        site = self.bot.get_cog("Web")
+        await inter.response.send_message(tgonline.render(self.bot.db, inter.user.id, дней or 1,
+                                                          site.base_url() if site else ""), ephemeral=True)
 
 
 # ---------- окна ----------

@@ -11,6 +11,7 @@ SHA-256 — `web:api_hash`, чей — `web:api_user`). Ключ действу�
   POST /api/v1/drafts/<id>/edit        — {title?, text?, ping?, channel_id?}
   POST /api/v1/drafts/<id>/image       — перерисовать {image, image_url?}
   POST /api/v1/drafts/<id>/publish     — опубликовать; /cancel — отменить
+  GET/POST /api/v1/tg                  — журнал онлайна Telegram (core/tgonline.py)
 Черновик также приходит владельцу в ЛС с кнопками «Опубликовать»/«Отменить» (`apid:pub|del:<id>`)."""
 import asyncio
 import hashlib
@@ -94,7 +95,7 @@ class ApiPages:
         return (f'<div class="card" style="margin-top:16px"><h2>🤖 Ключ для Claude — объявления через чат</h2>'
                 f'<p class="muted small">Пишешь Claude «опубликуй объявление…» → он готовит черновик с обложкой → ты '
                 f'говоришь «да» (или жмёшь кнопку в ЛС от бота) → бот публикует. Ключ работает только на серверах, '
-                f'где ты руководишь, и только для объявлений. {state}</p><div class="btns">'
+                f'где ты руководишь, для объявлений и журнала Telegram. {state}</p><div class="btns">'
                 f'<form method="post" action="/admin/apikey" style="display:inline">{csrf}<button class="btn sm" '
                 f'name="a" value="new">🔑 {"Создать новый" if on else "Создать"} ключ (скачать файл)</button></form>'
                 f'{off}</div></div>')
@@ -292,6 +293,8 @@ class ApiPages:
             from core import newsart
             return jok(user=uid, families=fams, image_modes=list(IMAGE_MODES), pings=list(PINGS),
                        arts={k: v[0] for k, v in newsart.ART.items()})
+        if what == "tg":  # журнал онлайна Telegram с ПК владельца (core/tgonline.py)
+            return await self.api_tg(request, uid, body)
         if what != "drafts":
             return jerr("Нет такого адреса", 404)
         if not did:
