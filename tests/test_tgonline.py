@@ -65,8 +65,32 @@ class Store(unittest.TestCase):
         rep = tg.report(self.db, 1, 1, NOW)
         self.assertFalse(rep["alive"] or rep["live"])
         self.assertEqual(int(rep["total"]), 3600 + tg.BEAT_PAD)  # не «в сети» до бесконечности
-        self.assertIn("Неизвестно", tg.now_line(self.db, 1, rep, NOW)[0])
+        self.assertIn("не на связи", tg.now_line(self.db, 1, rep, NOW)[0])
         self.assertIn("не работала", tg.render(self.db, 1, 1, now=NOW))
+
+    def test_groups_and_zone(self):
+        tg.push(self.db, 1, {"tz": 120, "beat": NOW}, NOW)
+        z = tg.zone(self.db, 1)
+        self.assertEqual((tg.zone_name(z), tg.hm(NOW, z)), ("UTC+2", "11:00"))
+        a = tg.day_start(NOW) + 1800  # 00:30 МСК = 23:30 вчера у владельца
+        self.push([(a, a + 60, ""), (a + 300, a + 420, ""), (a + 5000, a + 5010, "")])
+        rep = tg.report(self.db, 1, 2, NOW)
+        self.assertEqual([d["n"] for d in rep["days"].values()], [2, 1])
+        gs = tg.groups(rep["sessions"])
+        self.assertEqual([(len(g["items"]), int(g["sec"])) for g in gs], [(2, 180), (1, 10)])
+        self.assertEqual(tg.group_line(gs[0], z), ("23:30 – 23:37", "в сети 3 мин 00 с · 2 захода"))
+        for bad in (True, "120", 99999, 1.5):
+            tg.push(self.db, 1, {"tz": bad}, NOW)
+        self.assertEqual(tg.state(self.db, 1)["tz"], 120)
+        self.assertEqual([tg.times(n) for n in (1, 3, 11, 22, 25)],
+                         ["1 заход", "3 захода", "11 заходов", "22 захода", "25 заходов"])
+
+    def test_past_day_not_live(self):
+        """Открытая сессия видна «сейчас» только в сегодняшнем дне."""
+        mid = tg.day_start(NOW)
+        self.push([(mid - 600, None)])
+        self.assertFalse(tg.sessions(self.db, 1, mid - 86400, mid, NOW)[0][2])
+        self.assertTrue(tg.sessions(self.db, 1, mid, NOW, NOW)[0][2])
 
     def test_bad_input(self):
         for s in ([["x", 1]], [[NOW, NOW - 5]], [[True, None]], [[float("nan"), None]], "abc", [[NOW + 9999, None]], [5]):
@@ -116,10 +140,12 @@ class Site(unittest.TestCase):
                     r = await c.get("/admin/tg?d=7", allow_redirects=False)
                     self.assertEqual(r.status, 200 if ok else 302)
                 t = await r.text()
-                self.assertIn("🟢 В сети", t)
+                self.assertIn("🟢 Сейчас в сети", t)
+                self.assertIn("Вчера", t)
+                t = await (await c.get("/admin/tg", params={"day": tg.day_of(now - 90000)})).text()
                 self.assertIn("&lt;b&gt;обрыв", t)
-                for d in ("1", "30", "90", "мусор"):
-                    self.assertEqual((await c.get("/admin/tg", params={"d": d})).status, 200)
+                for d in ("7", "30", "90", "мусор"):
+                    self.assertEqual((await c.get("/admin/tg", params={"d": d, "day": "2020-01-01"})).status, 200)
                 await c.post("/admin/tg", data={"csrf": "плохой", "notify": "1"})
                 self.assertFalse(tg.state(bot.db, LEAD)["notify"])
                 await c.post("/admin/tg", data={"csrf": w.csrf_of(sess), "notify": "1"})

@@ -14,6 +14,7 @@ from core import presence as pr
 KEEP_DAYS = 365
 LOST_SEC = 300        # метки программы нет дольше — данных «сейчас» нет
 BEAT_PAD = 90         # открытая сессия не длиннее последней метки + запас
+PAUSE = 600           # пауза короче — тот же период активности
 MAX_ROWS = 500        # за один запрос
 TABLES = ("tg_sessions", "tg_gaps", "tg_state")
 SCHEMA = """
@@ -27,11 +28,25 @@ CREATE TABLE IF NOT EXISTS tg_state(user_id INTEGER PRIMARY KEY, beat REAL DEFAU
 
 def ensure(db):
     db.c.executescript(SCHEMA)
+    if "tz" not in {r[1] for r in db.c.execute("PRAGMA table_info(tg_state)")}:
+        db.c.execute("ALTER TABLE tg_state ADD COLUMN tz INTEGER")  # минуты от UTC — как на ПК владельца
+        db.c.commit()
+
+
+def zone(db, uid):
+    """Часы владельца (их присылает программа); ещё не присылала — МСК."""
+    m = state(db, uid).get("tz")
+    return pr.MSK if m is None else dt.timezone(dt.timedelta(minutes=m))
+
+
+def zone_name(z):
+    m = int(z.utcoffset(None).total_seconds()) // 60
+    return f"UTC{'+' if m >= 0 else '−'}{abs(m) // 60}" + (f":{abs(m) % 60:02d}" if m % 60 else "")
 
 
 def state(db, uid):
     r = db.one("SELECT * FROM tg_state WHERE user_id=?", uid)
-    return dict(r) if r else {"user_id": uid, "beat": 0, "notify": 0}
+    return dict(r) if r else {"user_id": uid, "beat": 0, "notify": 0, "tz": None}
 
 
 def set_notify(db, uid, on):
@@ -54,7 +69,7 @@ def have(db, uid):
 
 
 def push(db, uid, body, now=None):
-    """Приём от программы: {beat, sessions: [[start, end|null, note]], gaps: [[start, end]]}.
+    """Приём от программы: {beat, tz, sessions: [[start, end|null, note]], gaps: [[start, end]]}.
     → (ошибка | None, началась ли только что новая сессия)."""
     now = now or time.time()
     rows, gaps = body.get("sessions") or [], body.get("gaps") or []
@@ -86,70 +101,110 @@ def push(db, uid, body, now=None):
     if beat:
         db.q("INSERT INTO tg_state(user_id, beat) VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET "
              "beat=MAX(beat, excluded.beat)", uid, beat)
+    tz = body.get("tz")
+    if isinstance(tz, int) and not isinstance(tz, bool) and abs(tz) <= 14 * 60:
+        db.q("INSERT INTO tg_state(user_id, tz) VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET tz=excluded.tz", uid, tz)
     old = now - KEEP_DAYS * 86400
     db.q("DELETE FROM tg_sessions WHERE user_id=? AND start<?", uid, old)
     db.q("DELETE FROM tg_gaps WHERE user_id=? AND end<?", uid, old)
     return None, fresh
 
 
-def day_start(now=None, back=0):
-    """Полночь МСК сегодня минус back дней."""
-    d = dt.datetime.fromtimestamp(now or time.time(), pr.MSK).replace(hour=0, minute=0, second=0, microsecond=0)
+def day_start(now=None, back=0, z=pr.MSK):
+    """Полночь сегодня минус back дней."""
+    d = dt.datetime.fromtimestamp(now or time.time(), z).replace(hour=0, minute=0, second=0, microsecond=0)
     return (d - dt.timedelta(days=back)).timestamp()
 
 
-def sessions(db, uid, frm, to):
+def day_of(ts, z=pr.MSK):
+    return f"{dt.datetime.fromtimestamp(ts, z):%Y-%m-%d}"
+
+
+def split_days(a, b, z):
+    while a < b:
+        nxt = day_start(a, -1, z)
+        yield a, min(b, nxt)
+        a = nxt
+
+
+def split_hours(a, b, z):
+    while a < b:
+        t = dt.datetime.fromtimestamp(a, z)
+        nxt = (t.replace(minute=0, second=0, microsecond=0) + dt.timedelta(hours=1)).timestamp()
+        yield t.hour, min(b, nxt) - a
+        a = nxt
+
+
+def sessions(db, uid, frm, to, now=None):
     """[(начало, конец, идёт ли сейчас, заметка)] внутри [frm, to). Открытая без свежих меток обрывается по метке."""
+    now = now or to
     beat = state(db, uid)["beat"] or 0
     out = []
     for r in db.all("SELECT * FROM tg_sessions WHERE user_id=? AND start<? AND (end IS NULL OR end>=?) ORDER BY start",
                     uid, to, frm):
         a, b, note = r["start"], r["end"], r["note"] or ""
-        live = b is None and to - beat <= LOST_SEC
+        live = b is None and now - beat <= LOST_SEC
         if b is None:
-            b = to if live else max(a, min(to, beat + BEAT_PAD))
+            b = now if live else max(a, min(now, beat + BEAT_PAD))
             if not live:
                 note = note or "связь с программой пропала"
-        a, b = max(a, frm), min(b, to)
-        if b >= a:
-            out.append((a, b, live, note))
+        if b < frm:
+            continue
+        out.append((max(a, frm), min(b, to), live and b <= to, note))
     return out
 
 
-def gaps(db, uid, frm, to):
-    out = [(max(r["start"], frm), min(r["end"], to)) for r in db.all(
+def gaps(db, uid, frm, to, now=None):
+    now = now or to
+    rows = [(r["start"], r["end"]) for r in db.all(
         "SELECT * FROM tg_gaps WHERE user_id=? AND start<? AND end>? ORDER BY start", uid, to, frm)]
     beat = state(db, uid)["beat"] or 0
-    if beat and to - beat > LOST_SEC:
-        out.append((max(beat, frm), to))
-    return [(a, b) for a, b in out if b > a]
+    if beat and now - beat > LOST_SEC:
+        rows.append((beat, now))
+    return [(max(a, frm), min(b, to)) for a, b in rows if min(b, to) > max(a, frm)]
+
+
+def groups(ss, pause=PAUSE):
+    """Заходы с короткими паузами — один период: [{start, end, sec (реально в сети), live, items}]."""
+    out = []
+    for x in ss:
+        if not out or x[0] - out[-1]["end"] > pause:
+            out.append({"start": x[0], "end": x[1], "sec": 0, "live": False, "items": []})
+        g = out[-1]
+        g["end"] = max(g["end"], x[1])
+        g["sec"] += x[1] - x[0]
+        g["live"] = g["live"] or x[2]
+        g["items"].append(x)
+    return out
 
 
 def report(db, uid, days, now=None):
     now = now or time.time()
-    frm = day_start(now, days - 1)
+    z = zone(db, uid)
+    frm = day_start(now, days - 1, z)
     ss, gg = sessions(db, uid, frm, now), gaps(db, uid, frm, now)
     first = db.one("SELECT MIN(start) m FROM tg_sessions WHERE user_id=?", uid)["m"]
     by = {}
     for i in range(days):
-        by[pr.day_of(day_start(now, days - 1 - i) + 3600)] = {"sec": 0, "n": 0, "bars": [], "gaps": []}
+        by[day_of(day_start(now, days - 1 - i, z), z)] = {"sec": 0, "n": 0, "bars": [], "gaps": []}
     hours = [0] * 24
-    for a, b, live, _note in ss:
-        by[pr.day_of(a)]["n"] += 1
-        for x, y in pr._split_days(a, b):
-            d = by[pr.day_of(x)]
+    for a, b, *_ in ss:
+        by[day_of(a, z)]["n"] += 1
+        for x, y in split_days(a, b, z):
+            d = by[day_of(x, z)]
             d["sec"] += y - x
             d["bars"].append((x, y))
-        for h, sec in pr._split_hours(a, b):
+        for h, sec in split_hours(a, b, z):
             hours[h] += sec
     for a, b in gg:
-        for x, y in pr._split_days(a, b):
-            by[pr.day_of(x)]["gaps"].append((x, y))
+        for x, y in split_days(a, b, z):
+            by[day_of(x, z)]["gaps"].append((x, y))
+    if first:  # дни до начала журнала — не «ноль», их просто нет
+        by = {k: v for k, v in by.items() if k >= day_of(first, z)}
     total = sum(b - a for a, b, *_ in ss)
-    seen = max(1, len([k for k in by if first and k >= pr.day_of(first)]))  # дни, когда журнал уже вёлся
     beat = state(db, uid)["beat"] or 0
-    return {"sessions": ss, "days": by, "hours": hours, "total": total, "count": len(ss), "avg": total / seen,
-            "longest": max((b - a for a, b, *_ in ss), default=0), "gap": sum(b - a for a, b in gg),
+    return {"sessions": ss, "days": by, "hours": hours, "total": total, "count": len(ss), "avg": total / max(1, len(by)),
+            "longest": max((b - a for a, b, *_ in ss), default=0), "gap": sum(b - a for a, b in gg), "zone": z,
             "first": first, "beat": beat, "alive": bool(beat) and now - beat <= LOST_SEC,
             "live": ss[-1] if ss and ss[-1][2] else None}
 
@@ -158,52 +213,100 @@ def dur(sec):
     sec = int(max(0, sec or 0))
     if sec < 60:
         return f"{sec} с"
-    if sec < 600:
-        return f"{sec // 60} мин {sec % 60:02d} с"
-    return pr.dur(sec)
+    if sec < 3600:
+        return f"{sec // 60} мин"
+    return f"{sec // 3600} ч {sec % 3600 // 60} мин"
+
+
+def exact(sec):
+    """Длина одного захода: до 10 минут — с секундами."""
+    sec = int(max(0, sec))
+    return f"{sec // 60} мин {sec % 60:02d} с" if 60 <= sec < 600 else dur(sec) if sec else "меньше секунды"
+
+
+def times(n):
+    n10, n100 = n % 10, n % 100
+    return f"{n} " + ("заход" if n10 == 1 and n100 != 11 else
+                      "захода" if 2 <= n10 <= 4 and not 12 <= n100 <= 14 else "заходов")
+
+
+def hm(ts, z=pr.MSK, sec=False):
+    return dt.datetime.fromtimestamp(ts, z).strftime("%H:%M:%S" if sec else "%H:%M")
+
+
+def day_name(key, now, z=pr.MSK):
+    d = dt.date.fromisoformat(key)
+    today = dt.datetime.fromtimestamp(now, z).date()
+    short = f"{d:%d.%m}, {'пн вт ср чт пт сб вс'.split()[d.weekday()]}"
+    return {0: f"Сегодня ({short})", 1: f"Вчера ({short})"}.get((today - d).days, short)
+
+
+def moment(ts, now, z=pr.MSK):
+    """«сегодня в 03:23 (6 ч назад)»."""
+    days = (dt.datetime.fromtimestamp(now, z).date() - dt.datetime.fromtimestamp(ts, z).date()).days
+    day = {0: "сегодня", 1: "вчера"}.get(days) or f"{dt.datetime.fromtimestamp(ts, z):%d.%m}"
+    ago = now - ts
+    rel = "только что" if ago < 60 else f"{int(ago // 60)} мин назад" if ago < 3600 else \
+        f"{int(ago // 3600)} ч назад" if ago < 86400 else f"{int(ago // 86400)} дн. назад"
+    return f"{day} в {hm(ts, z)} ({rel})"
 
 
 def now_line(db, uid, rep, now=None):
     """Что сейчас: (значок и текст, подробность)."""
-    now = now or time.time()
+    now, z = now or time.time(), rep["zone"]
+    last = db.one("SELECT start, end FROM tg_sessions WHERE user_id=? AND end IS NOT NULL ORDER BY start DESC LIMIT 1", uid)
+    was = f"Последний раз был {moment(last['end'], now, z)}, провёл {exact(last['end'] - last['start'])}" if last else ""
     if not rep["beat"]:
-        return "❔ Данных ещё нет", "программа на ПК ни разу не присылала журнал"
+        return "❔ Данных ещё нет", "Программа на ПК ни разу не присылала журнал."
     if not rep["alive"]:
-        return "❔ Неизвестно", f"программа на ПК молчит, последняя связь {pr.when(int(rep['beat']), int(now))}"
+        return "❔ Не знаю: программа на ПК не на связи", (
+            f"Последние данные — {moment(rep['beat'], now, z)}. " + (was + "." if was else ""))
     if rep["live"]:
         r = db.one("SELECT MAX(start) m FROM tg_sessions WHERE user_id=? AND end IS NULL", uid)
-        return "🟢 В сети", f"уже {dur(now - r['m'])}"
-    r = db.one("SELECT MAX(end) m FROM tg_sessions WHERE user_id=?", uid)
-    return "⚫ Не в сети", f"был {pr.when(int(r['m']), int(now))}" if r["m"] else "ещё не заходил"
+        return "🟢 Сейчас в сети", f"Зашёл в {hm(r['m'], z)}, уже {exact(now - r['m'])}."
+    return "⚫ Сейчас не в сети", was + "." if was else "Ещё не заходил."
 
 
-def hm(ts):
-    return f"{dt.datetime.fromtimestamp(ts, pr.MSK):%H:%M}"
+def group_line(g, z=pr.MSK):
+    """«01:02 – 01:30» и «в сети 24 мин · 14 заходов»."""
+    a, b = hm(g["start"], z), "сейчас" if g["live"] else hm(g["end"], z)
+    span = a if a == b else f"{a} – {b}"
+    n = len(g["items"])
+    return span, f"в сети {exact(g['sec'])}" + (f" · {times(n)}" if n > 1 else "")
 
 
 def render(db, uid, days, url="", now=None):
     """Отчёт для Discord (≤1900 знаков)."""
     now = now or time.time()
     rep = report(db, uid, days, now)
+    z = rep["zone"]
     cur, sub = now_line(db, uid, rep, now)
-    lines = [f"**✈️ Telegram** — {cur} · {sub}", "",
-             f"**{'Сегодня' if days == 1 else f'За {days} дн.'}:** в сети {dur(rep['total'])} · заходов {rep['count']} · "
-             f"дольше всего {dur(rep['longest'])}"]
-    if days > 1:
-        lines.append(f"В среднем {dur(rep['avg'])} в день · чаще всего {pr.peak_hours(rep['hours'])} МСК")
+    lines = [f"**✈️ Telegram — {cur}**", sub, "",
+             f"**{'Сегодня' if days == 1 else f'За {days} дн.'}:** в сети {dur(rep['total'])}, {times(rep['count'])}"
+             + (f", в среднем {dur(rep['avg'])} в день" if days > 1 else "")]
+    if days > 1 and rep["days"]:
         items = list(rep["days"].items())[-14:]
         top = max(d["sec"] for _, d in items)
         lines.append("```")
-        for k, d in items:
-            lines.append(f"{dt.date.fromisoformat(k):%d.%m} {pr.bar(d['sec'], top)} {dur(d['sec'])} · {d['n']}")
+        for k, d in items[::-1]:
+            lines.append(f"{dt.date.fromisoformat(k):%d.%m} {pr.bar(d['sec'], top)} {dur(d['sec'])}, {times(d['n'])}")
         lines.append("```")
-    last = rep["sessions"][-10:][::-1]
-    if last:
-        lines += ["", "**Последние заходы (МСК)**"]
-        lines += [f"{dt.datetime.fromtimestamp(a, pr.MSK):%d.%m} · {hm(a)} → {'сейчас' if live else hm(b)} · {dur(b - a)}"
-                  for a, b, live, _ in last]
+    tail = []
     if rep["gap"] >= 60:
-        lines.append(f"-# ❔ {pr.dur(rep['gap'])} программа на ПК не работала — за это время данных нет.")
+        tail.append(f"-# ❔ {dur(rep['gap'])} программа на ПК не работала — за это время данных нет.")
+    tail.append(f"-# Время — {zone_name(z)}" + (", как на твоём ПК." if state(db, uid)["tz"] is not None else " (Москва)."))
     if url:
-        lines.append(f"[Открыть весь журнал на сайте]({url}/admin/tg)")
-    return "\n".join(lines)[:1900]
+        tail.append(f"[Открыть весь журнал на сайте]({url}/admin/tg)")
+    last = groups(rep["sessions"])[-8:][::-1]
+    if last:
+        lines += ["", "**Когда был в последнее время**"]
+        day = None
+        for g in last:
+            k = day_of(g["start"], z)
+            if k != day:
+                day = k
+                lines.append(f"__{day_name(k, now, z)}__")
+            a, b = group_line(g, z)
+            lines.append(f"`{a}` {b}")
+    end = "\n".join(tail)
+    return "\n".join(lines)[:1890 - len(end)] + "\n" + end
