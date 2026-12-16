@@ -4,7 +4,7 @@ import asyncio
 import datetime as dt
 import types
 import unittest
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import discord
 
@@ -107,10 +107,26 @@ class Relay(unittest.TestCase):
         self.db.q("INSERT INTO relay_posts(guild_id, message_id, status, ts) VALUES(5,77,'skip',1)")
         self.cog.on = lambda g, a: True
         inter = MagicMock(guild=self.g)
-        inter.response.defer, inter.followup.send = AsyncMock(), AsyncMock()
+        inter.response.defer, inter.edit_original_response = AsyncMock(), AsyncMock()
         asyncio.run(au.Automation.relay_check.callback(self.cog, inter))
-        self.assertIn("Черновик", inter.followup.send.await_args.args[0])
+        self.assertIn("Черновик", inter.edit_original_response.await_args.kwargs["content"])
+        self.assertIn("Делаю сейчас", inter.edit_original_response.await_args_list[0].kwargs["content"])
         self.assertTrue(self.row()["text"])
+
+    def test_slow_picture_does_not_hold_news(self):
+        from core import newsart, uploads
+        modes = []
+
+        async def slow(bot, g, title, text, mode, photo=None, kind=""):
+            modes.append(mode)
+            if mode == "ai":
+                await asyncio.sleep(30)
+            return b"png"
+        self.cog.on = lambda g, a: True
+        with patch.object(newsart, "cover", slow), patch.object(au, "COVER_SEC", 0.05), \
+                patch.object(uploads, "save_post", return_value=("a.png", None)):
+            self.assertEqual(asyncio.run(au.Automation.make_cover(self.cog, self.g, "т", "т")), "a.png")
+        self.assertEqual(modes, ["ai", "plain"])
 
     def test_forwarded_text(self):
         snap = types.SimpleNamespace(content=FIX, embeds=[])

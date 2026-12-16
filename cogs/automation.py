@@ -262,6 +262,7 @@ RELAY_LOOK = {"pub": ("Опубликовать", "📰", discord.ButtonStyle.su
               "skip": ("Пропустить", "✖️", discord.ButtonStyle.secondary),
               "redo": ("Всё равно сделать новость", "📰", discord.ButtonStyle.primary)}
 RELAY_BACK = 24 * 3600   # сколько назад догоняем пропущенное в канале-источнике (бот был выключен, ИИ не отвечал)
+COVER_SEC = 60           # дольше рисунок к новости не ждём: 3 попытки с повторами могли тянуться десять минут и больше
 RELAY_TRIES = 6          # попыток ИИ на одну новость (раз в 20 минут), потом — честно пишем в бот-команды
 
 
@@ -601,7 +602,12 @@ class Automation(commands.Cog):
         from core import newsart, uploads
         photo = await newsart.fetch_image(photo_url) if photo_url else None
         try:
-            png = await newsart.cover(self.bot, g, title_, text, "photo" if photo else "ai", photo, kind)
+            try:
+                png = await asyncio.wait_for(
+                    newsart.cover(self.bot, g, title_, text, "photo" if photo else "ai", photo, kind), COVER_SEC)
+            except asyncio.TimeoutError:  # сервис картинок тормозит — новость важнее рисунка
+                log.info("Обложка новости: дольше %d с — делаю без рисунка", COVER_SEC)
+                png = await newsart.cover(self.bot, g, title_, text, "plain", kind=kind)
         except Exception:  # noqa: BLE001 — без обложки новость всё равно выйдет
             log.exception("Обложка новости")
             return None
@@ -657,7 +663,7 @@ class Automation(commands.Cog):
             err = "ИИ у семьи выключен (нет ключа)"
         else:
             try:
-                data = await ai.ask_json(system, text[:6000], max_tokens=1500)
+                data = await asyncio.wait_for(ai.ask_json(system, text[:6000], max_tokens=1500), 90)
             except Exception as e:  # noqa: BLE001 — лимит или сбой ИИ: новость не теряем, повторим позже
                 log.warning("Ретранслятор: %s", e)
                 err = "ИИ не ответил"
@@ -834,14 +840,15 @@ class Automation(commands.Cog):
             else:
                 was = (r["reason"] or "бот решил, что это мелочь" if r["status"] == "skip" else r["reason"] or
                        "ИИ тогда не ответил") if r else "бот её не видел (был выключен или настроен позже)"
-                out.append(f"{link} не вышла: {was}. Делаю сейчас…")
+                out.append(f"{link} не вышла: {was}. Делаю сейчас — до пары минут…")
+                await inter.edit_original_response(content="\n".join(out)[:1900])  # не держим «думает» молча
                 if r:  # отклонённый раньше черновик делаем заново
                     uploads.drop_post(g.id, r["cover"])
                     db.q("UPDATE relay_posts SET text=NULL, cover=NULL, tries=0 WHERE guild_id=? AND message_id=?",
                          g.id, m.id)
                 res = await self.relay_process(g, m.id, message_text(m), f"#{sc.name}", message_image(m), force=True)
                 out.append(self.RELAY_SAY[res])
-        await inter.followup.send("\n".join(out)[:1900], ephemeral=True)
+        await inter.edit_original_response(content="\n".join(out)[:1900])
 
     @relay.command(name="настроить", description="Откуда брать анонсы и куда публиковать выжимку")
     @app_commands.rename(src="источник", dst="куда", mode="режим", words="фильтр")
