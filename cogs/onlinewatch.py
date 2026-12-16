@@ -8,6 +8,7 @@
 FLUSH_SEC, чтобы не спамить. Данные —
 core/presence.py; пишется только смена статуса тех, за кем следят. Нужен Presence Intent (как для анонсов стримов)."""
 import logging
+import os
 import time
 from typing import Optional
 
@@ -15,7 +16,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from core import presence as pr, stats, tgonline
+from core import presence as pr, stats, tgonline, watchdm
 from core.botcore import guarded, safe_dm
 
 log = logging.getLogger("family-bot.onlinewatch")
@@ -42,11 +43,14 @@ class OnlineWatch(commands.Cog):
         self.pinged = {}
         self.queue = {}          # watcher_id → [строки]
         self.ready_once = False
+        bot.add_dynamic_items(DailyButton)
         self.beat.start()
+        self.daily.start()
         self.flush.start()
 
     def cog_unload(self):
         self.beat.cancel()
+        self.daily.cancel()
         self.flush.cancel()
 
     # ---------- доступ ----------
@@ -127,6 +131,11 @@ class OnlineWatch(commands.Cog):
             return
         if prev and pr.came_online(prev["status"], st[0]):
             await self.ping(after, st)
+        elif prev and prev["status"] in pr.ON and st[0] not in pr.ON:
+            now = int(time.time())
+            start = pr.run_start(self.bot.db, after.id, now)
+            for wid in pr.notify_whom(self.bot.db, after.id, "offline"):
+                self.push(wid, f"⚫ **{after.display_name}** вышел из сети, был {pr.dur(now - start)}")
 
     async def ping(self, member, st):
         now = time.time()
@@ -144,7 +153,7 @@ class OnlineWatch(commands.Cog):
     def push(self, wid, line):
         q = self.queue.setdefault(wid, [])
         if len(q) < 60:
-            q.append(f"`{time.strftime('%H:%M', time.gmtime(time.time() + 3 * 3600))}` {line}")
+            q.append(f"`{tgonline.hm(time.time(), tgonline.zone(self.bot.db, wid))}` {line}")
 
     def sees(self, wid, guild, channel=None):
         """Следящий сам на этом сервере и видит канал."""
@@ -248,6 +257,48 @@ class OnlineWatch(commands.Cog):
     async def _before_flush(self):
         await self.bot.wait_until_ready()
 
+    # ---------- вся статистика в ЛС (пока сайта нет — сама, раз в день) ----------
+    def daily_on(self, wid):
+        v = self.bot.db.get(f"watch:daily:{wid}")
+        return bool(os.getenv("SHVEICAR_PC")) if v is None else str(v) == "1"
+
+    def full_texts(self, wid):
+        people = [(self.name(u), u, self.state(u), lambda a, b, u=u: self.activity(u, a, b))
+                  for u in (r["user_id"] for r in pr.targets(self.bot.db, wid))]
+        return watchdm.texts(self.bot.db, wid, people)
+
+    async def send_full(self, wid):
+        """Всё, что было на страницах слежки и журнала Telegram, — в ЛС владельцу. → дошло ли."""
+        if wid not in self.owner_ids():
+            return False
+        texts = self.full_texts(wid)
+        try:
+            user = self.bot.get_user(wid) or await self.bot.fetch_user(wid)
+        except discord.HTTPException:
+            return False
+        for i, t in enumerate(texts):
+            kw = {}
+            if i == len(texts) - 1:
+                kw["view"] = daily_view(self.daily_on(wid))
+            if not await safe_dm(user, t, suppress_embeds=True, **kw):
+                return False
+        return True
+
+    @tasks.loop(minutes=5)
+    @guarded
+    async def daily(self):
+        db = self.bot.db
+        for wid in self.owner_ids():
+            if not self.daily_on(wid) or not watchdm.has_data(db, wid):
+                continue
+            mark = watchdm.due(db.get(f"watch:sent:{wid}"), tgonline.zone(db, wid))
+            if mark and await self.send_full(wid):
+                db.set(f"watch:sent:{wid}", mark)
+
+    @daily.before_loop
+    async def _before_daily(self):
+        await self.bot.wait_until_ready()
+
     # ---------- отчёт ----------
     def activity(self, uid, frm, to):
         """Войс и сообщения по статистике семей, где он есть."""
@@ -339,6 +390,45 @@ class OnlineWatch(commands.Cog):
 
 
 # ---------- окна ----------
+class DailyButton(discord.ui.DynamicItem[discord.ui.Button], template=r"watchdm:(?P<a>now|on|off)"):
+    """Кнопки под статистикой в ЛС: свежая сейчас · присылать каждый день или нет."""
+    LOOK = {"now": ("Свежая статистика", "🔄"), "on": ("Присылать каждый день", "🔔"),
+            "off": ("Не присылать каждый день", "🔕")}
+
+    def __init__(self, a):
+        label, emoji = self.LOOK[a]
+        super().__init__(discord.ui.Button(label=label, emoji=emoji, custom_id=f"watchdm:{a}",
+                                           style=discord.ButtonStyle.primary if a == "now"
+                                           else discord.ButtonStyle.secondary))
+        self.a = a
+
+    @classmethod
+    async def from_custom_id(cls, inter, item, match):
+        return cls(match["a"])
+
+    async def callback(self, inter: discord.Interaction):
+        cog = inter.client.get_cog("OnlineWatch")
+        if not cog or not cog.allowed(inter.user):
+            return await inter.response.send_message("Это личный инструмент владельца бота.", ephemeral=True)
+        if self.a == "now":
+            await inter.response.defer(ephemeral=True, thinking=True)
+            ok = await cog.send_full(inter.user.id)
+            return await inter.followup.send("📬 Отправил в личку." if ok else
+                                             "❌ Не смог написать в личку — открой ЛС от участников сервера.", ephemeral=True)
+        cog.bot.db.set(f"watch:daily:{inter.user.id}", "1" if self.a == "on" else "0")
+        if inter.guild:
+            return await inter.response.send_message("✅ Буду присылать каждое утро." if self.a == "on" else
+                                                     "✅ Больше не присылаю.", ephemeral=True)
+        await inter.response.edit_message(view=daily_view(self.a == "on"))
+
+
+def daily_view(on):
+    v = discord.ui.View(timeout=None)
+    v.add_item(DailyButton("now"))
+    v.add_item(DailyButton("off" if on else "on"))
+    return v
+
+
 class Base(discord.ui.View):
     def __init__(self, cog, watcher):
         super().__init__(timeout=900)
@@ -359,6 +449,9 @@ class Panel(Base):
             sel.callback = self.pick
             self.pick_sel = sel
             self.add_item(sel)
+        full = discord.ui.Button(label="Вся статистика в ЛС", emoji="📬", style=discord.ButtonStyle.primary, row=3)
+        full.callback = self.full
+        self.add_item(full)
 
     @discord.ui.select(cls=discord.ui.UserSelect, placeholder="➕ Добавить людей…", min_values=1, max_values=10)
     async def add_people(self, inter, select):
@@ -377,6 +470,12 @@ class Panel(Base):
         if len(have) >= MAX_TARGETS:
             text += f"\n-# Не больше {MAX_TARGETS} человек."
         await inter.response.edit_message(content=text, view=Panel(self.cog, self.watcher))
+
+    async def full(self, inter):
+        await inter.response.defer(ephemeral=True, thinking=True)
+        ok = await self.cog.send_full(self.watcher)
+        await inter.followup.send("📬 Отправил в личку." if ok else
+                                  "❌ Не смог написать в личку — открой ЛС от участников сервера.", ephemeral=True)
 
     async def pick(self, inter):
         uid = int(self.pick_sel.values[0])

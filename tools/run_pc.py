@@ -118,6 +118,7 @@ def main():
             say("✅ всё готово к запуску")
         return 1 if bad else 0
     env = dict(os.environ, SHVEICAR_PC="1", PYTHONUTF8="1")
+    env.setdefault("WEB_PORT", "26076")  # сюда программа журнала Telegram шлёт данные, пока сайта нет
     while True:
         if host_alive():
             say("хостинг ожил — на ПК не запускаю")

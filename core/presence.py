@@ -29,7 +29,8 @@ TABLES = ("watch_targets", "presence_log")  # личное владельца �
 
 
 # о чём писать в ЛС следящему (watch_targets.events, через запятую)
-KINDS = {"online": ("🟢", "Зашёл в сеть"), "voice": ("🎙", "Войс: зашёл, вышел, перешёл, стрим"),
+KINDS = {"online": ("🟢", "Зашёл в сеть"), "offline": ("⚫", "Вышел из сети (сколько пробыл)"),
+         "voice": ("🎙", "Войс: зашёл, вышел, перешёл, стрим"),
          "message": ("💬", "Написал сообщение"), "edit": ("✏️", "Изменил сообщение"),
          "delete": ("🗑", "Удалил сообщение"), "member": ("🏷", "Сменил ник, вышел с сервера")}
 
@@ -41,6 +42,11 @@ def ensure(db):
         db.c.execute("ALTER TABLE watch_targets ADD COLUMN events TEXT DEFAULT ''")
         db.c.execute("UPDATE watch_targets SET events='online' WHERE notify=1")
         db.c.commit()
+    if not db.get("watch:offline_init"):  # «вышел из сети» появилось позже: кому писали про вход — пишем и про выход
+        db.c.execute("UPDATE watch_targets SET events=events || ',offline' WHERE ','||events||',' LIKE '%,online,%' "
+                     "AND ','||events||',' NOT LIKE '%,offline,%'")
+        db.c.commit()
+        db.set("watch:offline_init", 1)
 
 
 # ---------- кто за кем ----------
@@ -153,31 +159,42 @@ def segments(db, uid, frm, to):
     return out
 
 
-def day_of(ts):
-    return dt.datetime.fromtimestamp(ts, MSK).strftime("%Y-%m-%d")
+def run_start(db, uid, now):
+    """Когда начался последний заход (подряд «в сети/отошёл/не беспокоить»)."""
+    start = None
+    for a, _, st, *_ in reversed(segments(db, uid, now - 7 * 86400, now)):
+        if st in ON:
+            start = a
+        elif start is not None:
+            break
+    return start or now
 
 
-def _split_days(a, b):
+def day_of(ts, z=MSK):
+    return dt.datetime.fromtimestamp(ts, z).strftime("%Y-%m-%d")
+
+
+def _split_days(a, b, z=MSK):
     while a < b:
-        nxt = int((dt.datetime.fromtimestamp(a, MSK).replace(hour=0, minute=0, second=0, microsecond=0)
+        nxt = int((dt.datetime.fromtimestamp(a, z).replace(hour=0, minute=0, second=0, microsecond=0)
                    + dt.timedelta(days=1)).timestamp())
         yield a, min(b, nxt)
         a = min(b, nxt)
 
 
-def _split_hours(a, b):
+def _split_hours(a, b, z=MSK):
     while a < b:
         nxt = (a // 3600 + 1) * 3600
-        yield dt.datetime.fromtimestamp(a, MSK).hour, min(b, nxt) - a
+        yield dt.datetime.fromtimestamp(a, z).hour, min(b, nxt) - a
         a = min(b, nxt)
 
 
-def report(db, uid, frm, to):
+def report(db, uid, frm, to, z=MSK):
     segs = segments(db, uid, frm, to)
     out = {"online": 0, "unknown": 0, "sessions": 0, "days": {}, "hours": [0] * 24, "games": {}, "devices": {},
            "status": {}, "last_on": None, "since": None, "longest": 0}
-    d = dt.datetime.fromtimestamp(frm, MSK).date()
-    end = dt.datetime.fromtimestamp(max(frm, to - 1), MSK).date()
+    d = dt.datetime.fromtimestamp(frm, z).date()
+    end = dt.datetime.fromtimestamp(max(frm, to - 1), z).date()
     while d <= end:
         out["days"][d.isoformat()] = 0
         d += dt.timedelta(days=1)
@@ -196,11 +213,11 @@ def report(db, uid, frm, to):
                 out["devices"][dev] = out["devices"].get(dev, 0) + (b - a)
             if game:
                 out["games"][game] = out["games"].get(game, 0) + (b - a)
-            for x, y in _split_days(a, b):
-                k = day_of(x)
+            for x, y in _split_days(a, b, z):
+                k = day_of(x, z)
                 if k in out["days"]:
                     out["days"][k] += y - x
-            for h, sec in _split_hours(a, b):
+            for h, sec in _split_hours(a, b, z):
                 out["hours"][h] += sec
             if not prev_on:
                 out["sessions"] += 1

@@ -43,11 +43,16 @@ class TgPages:
         from core.webapi import jerr, jok
         db = self.bot.db
         if request.method == "POST":
+            before = tg.have(db, uid)["sessions"]
             err, fresh = tg.push(db, uid, body)
             if err:
                 return jerr(err)
             if fresh and tg.state(db, uid)["notify"]:
                 self.bot.spawn(self.tg_ping(uid), name="tg-ping")
+            cog = self.watch_cog()
+            if cog and tg.state(db, uid)["notify"]:
+                for a, b in tg.just_left(db, uid, before):
+                    cog.push(uid, f"✈️ Telegram: второй аккаунт вышел, был в сети {tg.exact(b - a)}")
         return jok(have=tg.have(db, uid), limit=tg.MAX_ROWS)
 
     async def tg_ping(self, uid):

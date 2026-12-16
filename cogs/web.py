@@ -462,7 +462,12 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         try:
             self.runner = web.AppRunner(app, access_log=None)
             await self.runner.setup()
-            await web.TCPSite(self.runner, "0.0.0.0", p).start()
+            # на ПК — только для программ на нём же (журнал Telegram), в сеть не открываем
+            await web.TCPSite(self.runner, "127.0.0.1" if os.getenv("SHVEICAR_PC") else "0.0.0.0", p).start()
+            if os.getenv("SHVEICAR_PC"):  # людям ссылки не даём: снаружи сайт не открывается
+                self.fail = "бот временно работает на ПК — сайт вернётся вместе с хостингом"
+                log.info("Сайт: приём данных на этом ПК, порт %s", p)
+                return
             self.started = p
             log.info("Сайт: слушаю порт %s", p)
         except Exception as e:  # noqa: BLE001 — порт занят и т.п.: бот работает и без сайта

@@ -574,6 +574,10 @@ flags — состояние при входе; снимки `snap`+`here` ра�
   повторяет последние 3 (`covers:recent`). Качество: `tech_check` (резкость — отношение краёв после лёгкого размытия;
   <4 — «мутная»), `ai_check` (ИИ со зрением, `CHECK_SYSTEM`: лица, текст, тема); до `TRIES`=3 попыток, берётся лучшая;
   итог — `info` (API отдаёт `image_check`). Перед показом владельцу Claude сам смотрит картинку.
+- **Вся статистика слежки в ЛС** (`core/watchdm.py`, `OnlineWatch.send_full/daily`): то же, что `/admin/watch` и `/admin/tg`, текстом; каждое
+  утро после 9:00 по часам владельца (`watch:daily:<uid>`; не задано — только пока бот на ПК, `SHVEICAR_PC`), кнопки `watchdm:now|on|off`,
+  «📬» в `/бот онлайн`. Событие `offline` (сколько пробыл), выход из Telegram — `tg.just_left`. На ПК сайт слушает только 127.0.0.1:26076 — приём
+  журнала Telegram (программа сама идёт туда, если хостинг лежит), `Web.started` остаётся None. Тесты — `tests/test_watchdm.py`.
 - **Объявления через Claude** (`core/webapi.py`, `ApiPages`): ключ — `/admin` → «🤖 Ключ для Claude» (файл
   `shveicar_api_key.txt` скачивается один раз, в базе `web:api_hash` + `web:api_user`), Bearer-API `/api/v1/me|drafts…`
   (только `owner_ids` и только где `can_manage`), таблица `api_drafts`, превью в ЛС с кнопками `apid:pub|del:<id>`.

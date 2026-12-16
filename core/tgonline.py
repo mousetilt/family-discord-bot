@@ -171,6 +171,14 @@ def push(db, uid, body, now=None):
     return None, fresh
 
 
+def just_left(db, uid, before, now=None):
+    """Заходы, которые закрылись только что (после начала before): [(начало, конец)]. Старое, досланное пачкой, — нет."""
+    now = now or time.time()
+    return [(r["start"], r["end"]) for r in db.all(
+        "SELECT start, end FROM tg_sessions WHERE user_id=? AND start>? AND end>? ORDER BY start",
+        uid, before, now - LOST_SEC)]
+
+
 def day_start(now=None, back=0, z=pr.MSK):
     """Полночь сегодня минус back дней."""
     d = dt.datetime.fromtimestamp(now or time.time(), z).replace(hour=0, minute=0, second=0, microsecond=0)

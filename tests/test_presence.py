@@ -125,6 +125,8 @@ class Presence(unittest.TestCase):
             def permissions_for(self, m):
                 return Perm(self.ok)
 
+        from core import tgonline
+        tgonline.ensure(self.db)
         guild = types.SimpleNamespace(name="Сервер", get_member=lambda uid: object() if uid == 1 else None)
         other = types.SimpleNamespace(name="Чужой", get_member=lambda uid: None)
         cog = OnlineWatch.__new__(OnlineWatch)
