@@ -611,5 +611,72 @@ class WhoDidIt(unittest.IsolatedAsyncioTestCase):
         self.assertIn("неизвестно", await self.delete(2))
 
 
+class PublicIssues(unittest.IsolatedAsyncioTestCase):
+    """В-12: в публичную задачу GitHub не попадает ничего, что написал или как назвал себя человек."""
+    SECRET = ("Привет", "Ivan_Test", "12-34-56", "Семья Секретная", "Users", os.path.expanduser("~"))
+
+    async def asyncSetUp(self):
+        from core.db import DB
+        self.E = importlib.import_module("cogs.errorwatch")
+        self.db = DB(":memory:")
+        self.db.c.execute("CREATE TABLE bot_errors(sig TEXT PRIMARY KEY, title TEXT, sample TEXT, count INTEGER DEFAULT 1,"
+                          " first_ts INTEGER, last_ts INTEGER, reported INTEGER DEFAULT 0, issue INTEGER, version TEXT)")
+        bot = MagicMock(db=self.db)
+        bot.wait_until_ready = asyncio.Event().wait
+        self.dev = MagicMock(send=AsyncMock())
+        bot.get_user.return_value = self.dev
+        self.db.set("dev:user", 1)
+        self.db.set("dev:gh_token", "t")
+        self.cog = self.E.ErrorWatch(bot)  # база от прежней версии — колонка добавляется сама
+        self.addCleanup(self.cog.cog_unload)
+        self.sent = []
+
+        async def gh(method, path, token, payload=None):
+            self.sent.append(payload)
+            return 201, {"number": 5}
+        self.cog.gh = gh
+
+    def record(self, msg, *args, exc=None):
+        import logging
+        return logging.LogRecord("family-bot.test", logging.ERROR, os.path.join(self.E.ROOT, "cogs", "applications.py"),
+                                 77, msg, args, exc, "on_submit")
+
+    async def test_issue_is_clean(self):
+        import sys
+        try:
+            try:
+                int("Привет, я @Ivan_Test 12-34-56")
+            except ValueError as e:
+                raise RuntimeError("Семья Секретная") from e
+        except RuntimeError:
+            self.cog.collector.emit(self.record("Окно заявки %s от %s", "Семья Секретная", "Ivan_Test", exc=sys.exc_info()))
+        try:
+            import json
+            json.loads("{Привет Ivan_Test")  # падает в чужой библиотеке, путь — из домашней папки
+        except ValueError:
+            t, e, tb = sys.exc_info()
+            self.cog.collector.emit(self.record("x", exc=(t, e, tb.tb_next)))
+        self.cog.collector.emit(self.record("Семья Секретная: Привет от Ivan_Test"))  # текст собран заранее (f-строка)
+        await self.cog.report()
+        self.assertEqual(len(self.sent), 3)
+        for p in self.sent:
+            text = p["title"] + p["body"]
+            for s in self.SECRET:
+                self.assertNotIn(s, text)
+        first = self.sent[0]["title"] + self.sent[0]["body"]
+        for s in ("RuntimeError", "ValueError", "tests/test_fix_d4.py", "повторов: 1"):
+            self.assertIn(s, first)
+        self.assertIn("cogs/applications.py:77", self.sent[2]["title"])
+        blob = self.dev.send.await_args.kwargs["file"].fp.read().decode()  # разработчику в ЛС — полностью
+        self.assertIn("Привет, я @Ivan_Test", blob)
+
+    async def test_old_rows(self):
+        self.db.q("INSERT INTO bot_errors(sig, title, sample, first_ts, last_ts, version) VALUES(?,?,?,?,?,?)",
+                  "log:x:Привет", "Ivan_Test", "Привет", 1, 1, "1")
+        await self.cog.report()
+        for s in self.SECRET:
+            self.assertNotIn(s, self.sent[0]["title"] + self.sent[0]["body"])
+
+
 if __name__ == "__main__":
     unittest.main()
