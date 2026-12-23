@@ -648,6 +648,27 @@ class Treasury(commands.Cog):
         return (f"🧾 Заявка №{pid} ушла казначею: {head.replace('**', '')}. Подтвердят — напишу в ЛС."
                 + ("" if image else " В следующий раз прикладывай скрин перевода — так быстрее."))
 
+    # ---------- премия за сбор ----------
+    def bonus_mark(self, gid, mid, by):
+        """Отметка «премия за сбор выдана» в карточке сбора (by=None — снять)."""
+        r = self.bot.db.one("SELECT data FROM events WHERE message_id=? AND guild_id=?", mid, gid)
+        if r:
+            d = json.loads(r["data"])
+            d["bonus_paid"] = by
+            self.bot.db.q("UPDATE events SET data=? WHERE message_id=? AND guild_id=?", json.dumps(d), mid, gid)
+
+    def bonus_waiting(self, gid, mid):
+        """Премия ждёт второго подтверждения → номер операции; «expired» — не дождалась (операция закрыта); иначе None."""
+        for r in self.bot.db.all("SELECT id, payload, ts FROM treasury_pending WHERE guild_id=? AND kind='payout' AND "
+                                 "status='wait'", gid):
+            if json.loads(r["payload"] or "{}").get("event") != mid:
+                continue
+            if int(now().timestamp()) - r["ts"] <= PENDING_TTL:
+                return r["id"]
+            self.bot.db.q("UPDATE treasury_pending SET status='expired' WHERE id=?", r["id"])
+            return "expired"
+        return None
+
     # ---------- второе подтверждение операций «себе» ----------
     async def second_confirm(self, guild, actor, kind, payload, summary):
         """Операция, где проводящий — сам получатель. Не проводим: в канал казны с кнопками для другого человека."""
@@ -671,6 +692,7 @@ class Treasury(commands.Cog):
         try:
             await c.send(content=who or None, embed=e, view=v, allowed_mentions=discord.AllowedMentions(roles=True))
         except discord.HTTPException:
+            self.bot.db.q("UPDATE treasury_pending SET status='fail' WHERE id=?", pid)
             return "❌ Не смог отправить операцию на подтверждение — проверь права бота в канале казны."
         return f"🔐 Это операция себе — ушла на подтверждение другому человеку из казны (№{pid}, канал {c.mention})."
 
@@ -679,7 +701,11 @@ class Treasury(commands.Cog):
         r = db.one("SELECT * FROM treasury_pending WHERE guild_id=? AND id=?", g.id, pid) if g else None
         if not r or r["status"] != "wait":
             return await inter.response.send_message("Уже решено.", ephemeral=True)
+        p = json.loads(r["payload"] or "{}")
+        event = p.get("event")  # премия за сбор: не состоялась — снимаем отметку «выдана»
         if int(now().timestamp()) - r["ts"] > PENDING_TTL:
+            if event:
+                self.bonus_mark(g.id, event, None)
             db.q("UPDATE treasury_pending SET status='expired' WHERE id=?", pid)
             return await inter.response.edit_message(content="⌛ Не подтвердили за 2 суток — отменено.", view=None)
         if not self.allowed(inter.user):
@@ -689,6 +715,8 @@ class Treasury(commands.Cog):
                                                      "Отклонить свою операцию можно.", ephemeral=True)
         if not ok:
             db.q("UPDATE treasury_pending SET status='no' WHERE id=?", pid)
+            if event:
+                self.bonus_mark(g.id, event, None)
             if r["kind"] in ("due_claim", "fine_claim"):
                 m = g.get_member(r["actor_id"])
                 if m:
@@ -698,12 +726,13 @@ class Treasury(commands.Cog):
         db.q("UPDATE treasury_pending SET status='ok' WHERE id=?", pid)
         await inter.response.edit_message(content=f"✅ Подтвердил {inter.user.mention} — провожу…", view=None)
         actor = g.get_member(r["actor_id"]) or inter.user
-        p = json.loads(r["payload"] or "{}")
         try:
             if r["kind"] == "payout":
                 pairs = [(g.get_member(uid), a) for uid, a in p.get("pairs", [])]
                 text = await self.payout(g, actor, pairs, f"{p.get('reason', 'выплата')} (подтвердил {inter.user.display_name})",
                                          p.get("ranks", False), confirmed=True, after=p.get("after"))
+                if event and text.startswith("❌"):
+                    self.bonus_mark(g.id, event, None)
             elif r["kind"] in ("due_claim", "fine_claim"):
                 m = g.get_member(p.get("uid", 0))
                 if not m:
@@ -724,9 +753,10 @@ class Treasury(commands.Cog):
             text = f"❌ Не получилось: {str(e)[:150]}"
         await inter.followup.send(text[:1900])
 
-    async def payout(self, guild, actor, pairs, reason, ranks=False, confirmed=False, after=None):
+    async def payout(self, guild, actor, pairs, reason, ranks=False, confirmed=False, after=None, event=None):
         """Выплаты из казны: каждому — расход с пометкой «зарплата», уведомление в ЛС, одна запись в журнал.
-        Если среди получателей сам проводящий — сначала второе подтверждение (confirmed=True — уже подтверждено)."""
+        Если среди получателей сам проводящий — сначала второе подтверждение (confirmed=True — уже подтверждено).
+        event — номер сбора, за который премия: не подтвердят — отметка «выдана» снимется."""
         reason = clean(reason, 120) or "зарплата"
         pairs = [(m, int(a)) for m, a in pairs if m and a and a > 0]
         if not pairs:
@@ -734,7 +764,7 @@ class Treasury(commands.Cog):
         if not confirmed and any(m.id == actor.id for m, _ in pairs):
             return await self.second_confirm(guild, actor, "payout",
                                              {"pairs": [[m.id, a] for m, a in pairs], "reason": reason, "ranks": ranks,
-                                              "after": after or {}},
+                                              "after": after or {}, "event": event},
                                              self.pay_preview(guild, pairs, reason))
         for m, a in pairs:
             await self.tx(guild, "out", a, actor, m.id, f"зарплата: {reason}", quiet=True)

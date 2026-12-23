@@ -10,6 +10,7 @@ import asyncio
 import datetime as dt
 import json
 import logging
+from typing import Any
 
 import discord
 from discord import app_commands
@@ -155,21 +156,27 @@ class BonusModal(discord.ui.Modal, title="Премия за сбор"):
 
     async def on_submit(self, inter: discord.Interaction):
         from core.parse import parse_amount
-        bot, g = inter.client, inter.guild
+        bot: Any = inter.client
+        g: Any = inter.guild
         row = bot.db.one("SELECT data FROM events WHERE message_id=? AND guild_id=?", self.mid, g.id)
         n = parse_amount(self.amount.value)
         if not row or not n:
             return await inter.response.send_message("❌ Не понял сумму или сбор не найден.", ephemeral=True)
         d = json.loads(row["data"])
+        tr = bot.get_cog("Treasury")
         if d.get("bonus_paid"):
-            return await inter.response.send_message("✅ Премию за этот сбор уже выдали.", ephemeral=True)
+            wait = tr.bonus_waiting(g.id, self.mid)
+            if wait != "expired":
+                return await inter.response.send_message(
+                    f"⏳ Премия за этот сбор ждёт подтверждения другого человека из казны (№{wait})." if wait else
+                    "✅ Премию за этот сбор уже выдали.", ephemeral=True)
+        # отметка — ДО выплаты и без await между проверкой и записью: второе нажатие увидит «уже выдали»
+        tr.bonus_mark(g.id, self.mid, inter.user.id)
         pairs = [(g.get_member(u), n) for u in d.get("came") or [] if g.get_member(u)]
         await inter.response.defer(ephemeral=True)
-        text = await bot.get_cog("Treasury").payout(g, inter.user, pairs, f"премия за сбор: {d['what']}"[:120])
-        if text.startswith(("💸", "✅")):
-            fresh = json.loads(bot.db.one("SELECT data FROM events WHERE message_id=?", self.mid)["data"])
-            fresh["bonus_paid"] = inter.user.id
-            bot.db.q("UPDATE events SET data=? WHERE message_id=?", json.dumps(fresh), self.mid)
+        text = await tr.payout(g, inter.user, pairs, f"премия за сбор: {d['what']}"[:120], event=self.mid)
+        if text.startswith("❌"):  # отказ до выплаты — премию можно выдать заново
+            tr.bonus_mark(g.id, self.mid, None)
         await inter.followup.send(text[:1900], ephemeral=True)
 
 

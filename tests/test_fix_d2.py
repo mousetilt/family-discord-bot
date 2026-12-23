@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Исправления аудита, участок d2: помощник, семья, заявки, сборы, войс. Без сети и Discord."""
 import asyncio
+import json
 import os
 import types
 import unittest
@@ -704,6 +705,74 @@ class InterviewQueue(unittest.TestCase):
                     await t
         asyncio.run(run())
         self.assertIs(self.b.at, self.r1)
+
+
+class GatherBonus(unittest.TestCase):
+    """В-26: премия за сбор — один раз, сколько бы ни нажимали."""
+
+    def setUp(self):
+        from cogs import treasury
+        self.f = f = Family(treasurer=8)
+        self.tr = tr = object.__new__(treasury.Treasury)  # без __init__: фоновые циклы не нужны
+        tr.bot = f.bot
+        f.bot.db.c.executescript(treasury.PENDING_SCHEMA)
+        f.bot.get_cog = MagicMock(side_effect=lambda n: tr if n == "Treasury" else None)
+        f.bot.ch = MagicMock(return_value=MagicMock(send=AsyncMock(return_value=MagicMock(id=900))))
+        tr.journal = AsyncMock()
+        self.boss, self.cash, self.worker = f.member(1, "leader"), f.member(2, "treasurer"), f.member(3, "member")
+        f.g.get_member.side_effect = {1: self.boss, 2: self.cash, 3: self.worker}.get
+        d = {"what": "МП", "yes": [2, 3], "came": [2, 3], "checked": True, "maybe": [], "no": [], "author": 2}
+        f.bot.db.q("INSERT INTO events(message_id,guild_id,data,created_at) VALUES(50,?,?,'x')", GID, json.dumps(d))
+
+    async def press(self, who):
+        from cogs.gatherings import BonusModal
+        modal = BonusModal(50)
+        modal.amount._value = "10к"
+        inter = MagicMock(user=who, guild=self.f.g, client=self.f.bot, response=AsyncMock(), followup=AsyncMock())
+        inter.response.defer.side_effect = lambda **kw: asyncio.sleep(0)  # пока ждём Discord, успевает нажать другой
+        await modal.on_submit(inter)
+        said = inter.followup.send.await_args or inter.response.send_message.await_args
+        return said.args[0]
+
+    async def decide(self, ok, who=None):
+        pid = self.f.bot.db.one("SELECT MAX(id) m FROM treasury_pending")["m"]
+        inter = MagicMock(user=who or self.boss, guild=self.f.g, client=self.f.bot, response=AsyncMock(), followup=AsyncMock())
+        await self.tr.decide_pending(inter, pid, ok)
+
+    def paid(self):
+        return self.f.bot.db.one("SELECT COUNT(*) n FROM treasury_tx WHERE kind='out'")["n"]
+
+    def test_two_people_at_once(self):
+        async def go():
+            return await asyncio.gather(self.press(self.boss), self.press(self.boss))
+        said = asyncio.run(go())
+        self.assertEqual(self.paid(), 2)
+        self.assertEqual(sum("уже" in s for s in said), 1)
+
+    def test_second_confirm(self):
+        """Казначей сам был на сборе: премия ждёт второго человека — и второй раз не создаётся."""
+        async def go():
+            first = await self.press(self.cash)
+            self.assertTrue(first.startswith("🔐"), first)
+            self.assertIn("ждёт", await self.press(self.cash))
+            await self.decide(True)
+            self.assertEqual(self.paid(), 2)
+            self.assertIn("уже", await self.press(self.boss))
+        asyncio.run(go())
+        self.assertEqual((self.paid(), self.f.bot.db.one("SELECT COUNT(*) n FROM treasury_pending")["n"]), (2, 1))
+
+    def test_released(self):
+        """Отклонили или не подтвердили вовремя — премию можно выдать заново."""
+        async def go():
+            await self.press(self.cash)
+            await self.decide(False)
+            await self.press(self.cash)
+            self.f.bot.db.q("UPDATE treasury_pending SET ts=1")
+            await self.press(self.boss)
+        asyncio.run(go())
+        self.assertEqual(self.paid(), 2)
+        self.assertEqual([r["status"] for r in self.f.bot.db.all("SELECT status FROM treasury_pending ORDER BY id")],
+                         ["no", "expired"])
 
 
 if __name__ == "__main__":
