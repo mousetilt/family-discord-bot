@@ -526,5 +526,39 @@ class Pictures(unittest.TestCase):
         self.assertIn("баланс 777", self.prompt)
 
 
+class Report(unittest.TestCase):
+    """В-53: «Пожаловаться» не выдаёт жалобщика и не отчитывает человека до решения руководства."""
+
+    def test_hidden(self):
+        from cogs.context_menus import ReportModal
+        from cogs.moderation import FlagAction, Moderation
+        db, queue = DB(":memory:"), MagicMock(send=AsyncMock())
+        bot = MagicMock(db=db, give_warn=AsyncMock())
+        bot.has.return_value = False
+        bot.ch.side_effect = lambda g, k: queue if k == "modqueue" else None
+        mod = object.__new__(Moderation)
+        mod.bot = bot
+        bot.get_cog.return_value = mod
+        author = MagicMock(id=3, mention="<@3>", send=AsyncMock())
+        msg = MagicMock(id=50, content="привет", author=author, guild=MagicMock(id=GID), channel=MagicMock(id=6, send=AsyncMock()))
+        inter = MagicMock(client=bot, user=MagicMock(id=2, mention="<@2>"), guild=msg.guild, response=AsyncMock())
+        modal = ReportModal(msg)
+        modal.comment._value = "обзывается"
+        asyncio.run(modal.on_submit(inter))
+        msg.channel.send.assert_not_awaited()
+        author.send.assert_not_awaited()
+        self.assertTrue(inter.response.send_message.await_args.kwargs["ephemeral"])
+        text = bot.embed.call_args.args[1]  # руководство видит, кто и на что жалуется
+        self.assertIn("<@2>", text)
+        self.assertIn("обзывается", text)
+        # выговор по жалобе уходит нарушителю в ЛС — и там жалобщика быть не должно
+        press = MagicMock(client=bot, guild=msg.guild, response=AsyncMock())
+        bot.has.return_value = True
+        msg.guild.get_channel.return_value = None
+        asyncio.run(FlagAction("warn", 1).callback(press))
+        self.assertNotIn("<@2>", bot.give_warn.await_args.args[3])
+        self.assertNotIn("обзывается", bot.give_warn.await_args.args[3])
+
+
 if __name__ == "__main__":
     unittest.main()

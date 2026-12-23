@@ -4,6 +4,7 @@
 import datetime as dt
 import json
 import time
+from typing import Any
 
 import discord
 from discord import app_commands
@@ -32,6 +33,9 @@ class ReasonModal(discord.ui.Modal):
         await self.on_done(inter, self.reason.value)
 
 
+REPORT = "Жалоба участника"
+
+
 class ReportModal(discord.ui.Modal, title="Жалоба на сообщение"):
     comment = discord.ui.TextInput(label="Что не так? (необязательно)", style=discord.TextStyle.paragraph,
                                    max_length=400, required=False)
@@ -41,11 +45,16 @@ class ReportModal(discord.ui.Modal, title="Жалоба на сообщение"
         self.message = message
 
     async def on_submit(self, inter: discord.Interaction):
-        mod = inter.client.get_cog("Moderation")
-        await inter.response.send_message("✅ Жалоба отправлена руководству. Спасибо!", ephemeral=True)
-        if mod:
-            await mod.flag(self.message, "Жалоба участника", "medium",
-                           f"Пожаловался {inter.user.mention}: {self.comment.value or 'без комментария'}", False)
+        bot: Any = inter.client
+        mod, m = bot.get_cog("Moderation"), self.message
+        if not mod:
+            return await inter.response.send_message("❌ Жалобы сейчас не принимаются — напиши руководству.", ephemeral=True)
+        await inter.response.send_message("✅ Жалоба отправлена руководству. Кто пожаловался, видит только оно.", ephemeral=True)
+        # low — только в очередь руководства: ни в канал, ни в ЛС автору (это ещё не нарушение, а жалоба)
+        await mod.flag(m, REPORT, "low", f"Пожаловался {inter.user.mention}: {self.comment.value or 'без комментария'}", False)
+        # из базы причина попадает в выговор и ЛС нарушителю — там жалобщика и его слов быть не должно
+        bot.db.q("UPDATE flags SET reason='жалоба на сообщение' WHERE guild_id=? AND message_id=? AND category=?",
+                 m.guild.id, m.id, REPORT)
 
 
 # ─────────────────────────────── меню управления ───────────────────────────────
