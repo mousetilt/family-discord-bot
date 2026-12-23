@@ -1062,5 +1062,69 @@ class AnalystTimeout(unittest.TestCase):
         self.assertLess(asyncio.run(go()), 2)
 
 
+class LonelyVisit(unittest.TestCase):
+    """В-50: нечем говорить и слышать — к ИИ не ходим; не вышло зайти — пауза, а не попытка каждые 2 минуты."""
+
+    def setUp(self):
+        from cogs.persona import Persona
+        self.bot = bot = MagicMock(db=DB(":memory:"))
+        self.ch = MagicMock(id=30, permissions_for=lambda m: discord.Permissions(connect=True, speak=True, view_channel=True))
+        self.ch.name = "Балкон"
+        self.m = MagicMock(id=2, bot=False, display_name="Тест")
+        self.m.voice.channel, self.m.voice.self_deaf, self.m.voice.deaf = self.ch, False, False
+        self.ch.members = [self.m]
+        self.g = types.SimpleNamespace(id=GID, guild_id=GID, voice_channels=[self.ch], me=MagicMock())
+        bot.home_guilds, bot.ch.return_value, bot.has.return_value = [self.g], None, True
+        self.jv = MagicMock(listeners={}, asking=set(), start=AsyncMock(return_value="❌ Не могу зайти в войс"))
+        self.jv.whisper_key.return_value = ""
+        self.music = MagicMock()
+        self.music.vc.return_value = None
+        self.music.dn.is_ready.return_value = True
+        bot.get_cog.side_effect = {"Jarvis": self.jv, "Music": self.music}.get
+        bot.spawn.side_effect = lambda c, name=None: self.tasks.append(c)
+        self.tasks = []
+        self.cog = cog = object.__new__(Persona)
+        cog.bot, cog.alone, cog.why, cog.visited, cog.last_visit, cog.no_go = bot, {}, {}, {}, {}, {}
+        cog.novisit = MagicMock(return_value=False)
+        cog.line = AsyncMock(return_value="Ты чего один?")
+
+    def evening(self, passes=40):
+        clock = {"t": 10_000.0}
+
+        async def go():
+            for _ in range(passes):  # проход раз в 2 минуты
+                await type(self.cog).lonely.coro(self.cog)
+                while self.tasks:
+                    await self.tasks.pop(0)
+                clock["t"] += 120
+        with patch("cogs.persona.time.monotonic", lambda: clock["t"]), patch("cogs.persona.in_hours", lambda *a: True), \
+                patch("cogs.persona.safe_num", lambda b, g, k: 20):
+            asyncio.new_event_loop().run_until_complete(go())
+
+    def test_no_groq(self):
+        self.evening()
+        self.cog.line.assert_not_awaited()
+        self.assertIn("Groq", self.cog.why[2])
+
+    def test_cannot_enter(self):
+        self.jv.whisper_key.return_value = "k"
+        self.evening()  # 80 минут
+        self.assertLessEqual(self.cog.line.await_count, 1)
+        self.assertIsNone(self.bot.db.gget(GID, "persona:visit_hint:2"))  # подсказку человек не слышал
+
+    def test_works(self):
+        self.jv.whisper_key.return_value = "k"
+
+        async def start(g, m, hello=None):
+            self.jv.listeners[GID] = MagicMock(channel_id=30)
+            return "🎙 Слушаю"
+        self.jv.start.side_effect = start
+        with patch("asyncio.sleep", AsyncMock()):
+            self.jv.say, self.jv.stop = AsyncMock(), AsyncMock()
+            self.evening(15)
+        self.jv.start.assert_awaited_once()
+        self.assertIsNotNone(self.bot.db.gget(GID, "persona:visit_hint:2"))
+
+
 if __name__ == "__main__":
     unittest.main()
