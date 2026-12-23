@@ -1,6 +1,7 @@
 """Исправления аудита: сайт, роли, сборка сервера, панели, настройки, ники."""
 import asyncio
 import os
+import random
 import time
 import types
 import unittest
@@ -566,6 +567,84 @@ class ProjectNames(unittest.TestCase):
         bot.db.gset(5, "family:project", "Black Russia")
         self.assertEqual(projects.info(bot.db, 5)["name"], "Black Russia")
         self.assertFalse(projects.forum_ok(bot.db, 5))
+
+
+def old_together(db, gid, uid, frm, to, extra=()):
+    """Прежняя формула «с кем сидел» — перебор всех пар: по ней сверяем быструю."""
+    from core import stats
+    acc = {}
+    rows = stats.sessions(db, gid, frm, to, extra=extra)
+    for a in (s for s in rows if s["user_id"] == uid and s["channel_id"] is not None):
+        lo, hi = max(a["start"], frm), min(a["end"], to)
+        for b in rows:
+            if b["user_id"] != uid and b["channel_id"] == a["channel_id"]:
+                sec = max(0, min(b["end"], hi) - max(b["start"], lo))
+                if sec:
+                    acc[b["user_id"]] = acc.get(b["user_id"], 0) + sec
+    return acc
+
+
+def old_totals(db, gid, frm, to, extra=()):
+    """Прежний подсчёт войса — по одной сессии."""
+    from core import stats
+    out = {}
+    for s in stats.sessions(db, gid, frm, to, extra=extra):
+        sec = max(0, min(s["end"], to) - max(s["start"], frm))
+        if sec:
+            d = out.setdefault(s["user_id"], {"voice": 0, "msgs": 0, "days": set(), "last": 0})
+            d["voice"] += sec
+            d["days"].add(stats.day_of(max(s["start"], frm)))
+            d["last"] = max(d["last"], min(s["end"], to))
+    return {u: {**d, "days": len(d["days"])} for u, d in out.items()}
+
+
+class Together(unittest.TestCase):
+    """В-51: «с кем сидел» считается быстро и так же, как раньше."""
+
+    def setUp(self):
+        from core import stats
+        from core.db import DB
+        self.stats, self.db = stats, DB(":memory:")
+        stats.ensure(self.db)
+
+    def fill(self, rnd, people, n, span, channels):
+        rows = []
+        for _ in range(n):
+            s = rnd.randrange(1_000_000, 1_000_000 + span)
+            rows.append((rnd.choice((5, 5, 5, 6)), rnd.randrange(1, people + 1), rnd.choice(channels), s, s + rnd.randrange(5, 6000)))
+        self.db.c.executemany("INSERT INTO voice_sess(guild_id,user_id,channel_id,start,end) VALUES(?,?,?,?,?)", rows)
+
+    def test_same_as_before(self):
+        for seed in range(40):
+            rnd = random.Random(seed)
+            self.db.q("DELETE FROM voice_sess")
+            self.fill(rnd, 6, 120, 40_000, (1, 2, 3, None))
+            frm = rnd.choice((0, 1_005_000, 1_010_000))
+            to = rnd.choice((1_020_000, 1_030_000, 2_000_000))
+            live = [{"user_id": u, "channel_id": rnd.choice((1, 2, None)), "start": 1_015_000, "end": 1_045_000}
+                    for u in (1, 2, 3)]
+            for uid in range(1, 7):
+                got = self.stats.together(self.db, 5, uid, frm, to, extra=live)
+                self.assertEqual(dict(got), old_together(self.db, 5, uid, frm, to, live), (seed, uid))
+                self.assertEqual([s for _, s in got], sorted((s for _, s in got), reverse=True))
+                one = self.stats.totals(self.db, 5, frm, to, extra=live, uid=uid)
+                self.assertEqual(one.get(uid), self.stats.totals(self.db, 5, frm, to, extra=live).get(uid))
+                self.assertLessEqual(set(one), {uid})
+            self.assertEqual(self.stats.totals(self.db, 5, frm, to, extra=live), old_totals(self.db, 5, frm, to, live))
+
+    def test_day_of(self):
+        import datetime as dt
+        rnd = random.Random(1)
+        for _ in range(500):
+            ts = rnd.uniform(0, 2_500_000_000)
+            self.assertEqual(self.stats.day_of(ts),
+                             dt.datetime.fromtimestamp(ts, self.stats.MSK).strftime("%Y-%m-%d"))
+
+    def test_big_history_is_fast(self):
+        self.fill(random.Random(2), 60, 50_000, 300 * 86400, (1, 2, 3, 4))
+        t = time.process_time()
+        self.stats.together(self.db, 5, 7, 0, 2_000_000_000)
+        self.assertLess(time.process_time() - t, 1.5)  # было — десятки секунд
 
 
 if __name__ == "__main__":

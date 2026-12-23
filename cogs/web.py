@@ -1388,7 +1388,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         kind, frm, to, label = self.period()
         db = self.bot.db
         live = stats.live_sessions(self.bot, g, frm, to)
-        tot = stats.totals(db, g.id, frm, to, extra=live).get(uid, {"voice": 0, "msgs": 0, "days": 0, "last": 0})
+        tot = stats.totals(db, g.id, frm, to, extra=live, uid=uid).get(uid, {"voice": 0, "msgs": 0, "days": 0, "last": 0})
         name = self.name_of(g, uid)
         back = "" if me else \
             f'<a class="btn ghost" href="/g/{g.id}?tab=stats&p={esc(self.q.get("p", "week"))}">↩️ Ко всем</a>'
