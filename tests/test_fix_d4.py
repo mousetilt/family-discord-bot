@@ -178,6 +178,7 @@ class Man:
 
     def __init__(self, uid, room):
         self.id, self.display_name, self.sent, self.voice = uid, f"u{uid}", [], NS(channel=room)
+        self.mention = f"<@{uid}>"
         room.members.append(self)
 
     async def send(self, **k):
@@ -301,6 +302,67 @@ class VoiceStop(JarvisCase):
         self.assertEqual(self.status(mid)["status"], "done")
         self.assertTrue(self.vc.left)
         self.assertTrue(answer, "команда помощника оборвалась на середине")
+
+
+class StayAtMeeting(JarvisCase):
+    """В-38: объявления и перенос не уводят бота с записи собрания, чужой войс в протокол не попадает."""
+
+    async def test_announce_elsewhere_skipped(self):
+        li = self.listen(meeting=True)
+        self.assertFalse(await self.music.announce(self.g, [20], text="Напоминаю"))
+        self.assertEqual((self.vc.channel.id, li.channel_id, self.music.hold[5], self.said), (10, 10, 10, []))
+        self.assertTrue(await self.music.announce(self.g, [20, 10], text="Сбор"))
+        self.assertEqual(self.said, [10], "говорим только там, где идёт запись")
+        self.assertTrue(await self.music.announce(self.g, [20], text="Тревога", siren=True, priority=True))
+        self.assertEqual(set(self.said), {10})
+
+    async def test_alarm_answer_is_honest(self):
+        self.listen(meeting=True)
+        self.music.voice_targets = lambda g, limit=3: [self.b]
+        self.bot.log = AsyncMock()
+        inter = MagicMock(guild=self.g, response=MagicMock(send_message=AsyncMock()),
+                          followup=MagicMock(send=AsyncMock()))
+        inter.user = self.boss
+        await self.M.Music.alarm_cmd.callback(self.music, inter, "налёт")
+        self.assertIn("запис", inter.followup.send.await_args.args[0])
+
+    async def test_commands_listener_returns(self):
+        """Обычный слушатель: сходил сказать в чужой войс — вернулся к хозяину и слушает его."""
+        li = self.listen()
+        self.assertTrue(await self.music.announce(self.g, [20], text="Напоминаю"))
+        self.assertEqual(self.said, [20])
+        self.assertEqual((self.vc.channel.id, li.channel_id, self.music.hold[5]), (10, 10, 10))
+
+    async def test_dragged_away_comes_back(self):
+        li = self.listen(meeting=True)
+        with patch.object(self.J, "RETURN_WAIT", 0):
+            await self.vc.move_to(self.b)
+            self.assertEqual((li.channel_id, self.music.hold[5]), (10, 10))
+            self.assertTrue(await self.until(lambda: self.vc.channel.id == 10), "не вернулся на собрание")
+            self.assertIsNotNone(li.minutes)
+
+    async def test_cannot_return_closes_minutes(self):
+        li = self.listen(meeting=True)
+        mid = li.meeting_id
+        self.music.back = AsyncMock()  # вернуться не вышло
+        with patch.object(self.J, "RETURN_WAIT", 0):
+            await self.vc.move_to(self.b)
+            self.assertTrue(await self.until(lambda: self.boss.sent), "отчёт не ушёл")
+        self.assertEqual(self.status(mid)["status"], "done")
+
+    async def test_foreign_voice_not_recorded(self):
+        li = self.listen(meeting=True)
+        self.vc.channel, self.vc.secret_key = self.b, b"x"
+        with patch.object(self.J, "parse_rtp", side_effect=AssertionError("звук чужого войса разобран")):
+            li.packet(self.vc, b"data")
+
+    async def test_second_minutes_elsewhere_keeps_first(self):
+        li = self.listen(meeting=True)
+        mid = li.meeting_id
+        self.men[2] = Man(2, self.b)
+        res = await self.jv.minutes_start(self.g, self.men[2])
+        self.assertIn("протокол", res)
+        self.assertEqual((li.meeting_id, li.channel_id), (mid, 10))
 
 
 if __name__ == "__main__":

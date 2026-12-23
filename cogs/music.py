@@ -326,7 +326,7 @@ class Music(commands.Cog):
         return self.players.setdefault(guild.id, Player())
 
     # ---------- воспроизведение ----------
-    def recording(self, guild, channel_id):
+    def recording(self, guild, channel_id=None):
         """Голосовой Швейцар ведёт протокол собрания в ДРУГОМ войсе → id того войса (уводить бота нельзя)."""
         jv = self.bot.get_cog("Jarvis")
         li = jv.listeners.get(guild.id) if jv else None
@@ -872,6 +872,10 @@ class Music(commands.Cog):
         await inter.response.send_message(f"🗣 Голос бота: **{voice.name}**." + (" Сейчас скажу пару слов." if here else
                                           " Зайди в войс и повтори команду, чтобы послушать."), ephemeral=True)
         if here:
+            rec = self.recording(inter.guild, here.id)
+            if rec:
+                return await inter.followup.send(f"🔴 Послушать пока нельзя: идёт запись собрания в <#{rec}>.",
+                                                 ephemeral=True)
             await self.announce(inter.guild, [here.id], "Ну как вам мой голос? Швейцар на связи, не благодарите.")
 
     def voice_targets(self, guild, limit=3):
@@ -899,6 +903,12 @@ class Music(commands.Cog):
             return False
         lock = self.locks.setdefault(guild.id, asyncio.Lock())
         async with lock:
+            rec = self.recording(guild)
+            if rec:  # идёт запись собрания: с неё не уходим — говорим только там (тревогу — в любом случае)
+                channel_ids = [rec] if priority or rec in channel_ids else []
+                if not channel_ids:
+                    log.info("Объявление пропустил: идёт запись собрания")
+                    return False
             p = self.player(guild)
             vc = self.vc(guild)
             if vc and vc.is_playing() and p.current:
@@ -930,7 +940,7 @@ class Music(commands.Cog):
                 return False
             for cid in channel_ids:
                 ch = self.dn.get_channel(cid)
-                if not ch:
+                if not ch or self.recording(guild, cid):  # запись могла начаться, пока говорили в прошлом войсе
                     continue
                 try:
                     await self.go(guild, ch)
@@ -967,7 +977,12 @@ class Music(commands.Cog):
         await inter.response.send_message("🚨 Поднимаю тревогу в голосовых каналах…", ephemeral=True)
         ok = await self.alarm(inter.guild, f"Внимание! Тревога! {text}")
         await self.bot.log(inter.guild, f"🚨 Тревога от {inter.user.mention}: {text}", color=0xE53935)
-        if not ok:
+        rec = self.recording(inter.guild)
+        if rec:
+            await inter.followup.send(f"🔴 Идёт запись собрания, уйти оттуда не могу — тревогу поднял только в <#{rec}>."
+                                      if ok else f"🔴 Идёт запись собрания в <#{rec}> — тревогу голосом поднять не вышло.",
+                                      ephemeral=True)
+        elif not ok:
             await inter.followup.send("Голосовой модуль не готов — попробуй через пару секунд.", ephemeral=True)
 
 

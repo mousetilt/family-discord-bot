@@ -66,6 +66,7 @@ MIN_SEC, MAX_SEC = 0.6, 15
 MEET_SILENCE, MEET_MAX = 1.6, 25
 MEET_QUEUE_BYTES = 64 * 1024 * 1024  # очередь на распознавание в протоколе — не больше (память хостинга)
 MEET_GRACE = 90        # собрание опустело (или ушёл весь совет) — ждём столько, потом закрываем и шлём отчёт
+RETURN_WAIT, RETURN_MAX = 1.5, 3  # увели с места: через сколько секунд вернуться и сколько раз за одну запись
 IDLE_STOP = 30 * 60    # нет команд 30 минут — уходим
 DAILY_LIMIT = int(getattr(config, "WHISPER_DAILY", 0) or 1800)  # бесплатный Groq даёт 2000 распознаваний в сутки
 WHISPER_RPM = int(getattr(config, "WHISPER_RPM", 0) or 18)  # у Groq лимит 20/мин — держим с запасом, чтобы не ловить 429
@@ -240,6 +241,7 @@ class Listener:
         self.minutes = None     # протокол собрания: не None — записываем всех, а не только команды (строки — в базе)
         self.meeting_id = None  # запись в meetings
         self.auto_meeting = False  # сам зашёл на «📋 Собрание» — сам и уйдёт, когда оно кончится
+        self.returning, self.returns = False, 0  # возвращаемся на место после объявления или переноса
         self.skipped = 0        # фраз, которые не успели распознать (лимит) — пишем в отчёт честно
         # Звук берём штатным слушателем discord.py (его поток сам читает UDP-сокет войса) — пакеты кладём сюда.
         # Раньше читали сокет сами через loop.sock_recv с таймаутом: после переподключения номер старого сокета
@@ -434,6 +436,9 @@ class Listener:
                 log.debug("пакет: %s", e)
 
     def packet(self, vc, data):
+        here = getattr(vc, "channel", None)
+        if here is not None and here.id != self.channel_id:
+            return  # бот на минуту в другом войсе (объявление, перенос): людей там не слушаем и не записываем
         r = parse_rtp(data, vc.secret_key)
         if not r:
             return
@@ -1061,6 +1066,9 @@ class Jarvis(commands.Cog):
         li = self.listeners.get(guild.id)
         if li and li.minutes is not None and member.voice and li.channel_id == member.voice.channel.id:
             return f"📝 Протокол в <#{li.channel_id}> уже ведётся."
+        if li and li.minutes is not None:
+            return (f"❌ Я сейчас веду протокол собрания в <#{li.channel_id}> — новый начну, когда оно закончится "
+                    "(или выключи запись: `/собрание запись`).")
         if not li or not member.voice or li.channel_id != member.voice.channel.id:
             stop_hint = "" if auto else " Закончить: «Швейцар, закончи протокол»."
             res = await self.start(guild, member, hello=self.REC_HELLO + stop_hint)
@@ -1366,6 +1374,33 @@ class Jarvis(commands.Cog):
             return
         await self.stop(guild, "меня отключили от голосового канала")
 
+    async def return_back(self, guild, li):
+        """Бота увели с места — объявление или кто-то перенёс. Дожидаемся конца фразы и возвращаемся. Не вышло или
+        уводят раз за разом — честно заканчиваем (протокол закрывается с отчётом), а не слушаем чужой войс."""
+        if li.returning:
+            return
+        li.returning = True
+        try:
+            await asyncio.sleep(RETURN_WAIT)
+            music = self.bot.get_cog("Music")
+            if not music:
+                return
+            async with music.locks.setdefault(guild.id, asyncio.Lock()):
+                def away():
+                    vc = music.vc(guild)
+                    return bool(vc and vc.channel and vc.channel.id != li.channel_id)
+                if self.listeners.get(guild.id) is not li or not away():
+                    return
+                li.returns += 1
+                dch = music.dn.get_channel(li.channel_id)
+                if dch and li.returns <= RETURN_MAX:
+                    await music.back(guild, dch)
+                if not away():
+                    return
+        finally:
+            li.returning = False
+        await self.stop(guild, "меня увели в другой войс, вернуться не вышло")
+
     async def follow(self, guild, li, channel):
         music = self.bot.get_cog("Music")
         vc = music.vc(guild) if music else None
@@ -1405,8 +1440,14 @@ class Jarvis(commands.Cog):
                 self.bot.spawn(self.kicked(g, li))  # отключили вручную или оборвалась связь
                 return
             if after.channel and before.channel != after.channel:
-                li.reset(after.channel.id)  # бота перенесли (или он перешёл сам) — слушаем в новом канале
                 music = self.bot.get_cog("Music")
+                lock = music.locks.get(g.id) if music else None
+                if li.minutes is not None or (lock and lock.locked()):
+                    # идёт запись собрания или бот отошёл сделать объявление: место слушателя прежнее
+                    if after.channel.id != li.channel_id:
+                        self.bot.spawn(self.return_back(g, li))
+                    return
+                li.reset(after.channel.id)  # бота перенесли (или он перешёл сам) — слушаем в новом канале
                 if music:
                     music.hold[g.id] = after.channel.id
             return
