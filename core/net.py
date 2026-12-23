@@ -47,8 +47,8 @@ def is_public(ip):
     return a.is_global and not a.is_multicast
 
 
-async def _lookup(host, port, family=socket.AF_UNSPEC):
-    infos = await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM, family=family)
+async def _lookup(host, port, family=socket.AF_UNSPEC, flags=0):
+    infos = await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM, family=family, flags=flags)
     return [(i[0], i[4][0]) for i in infos]
 
 
@@ -73,7 +73,7 @@ class PublicResolver(AbstractResolver):
     """DNS для aiohttp: соединяемся только с теми адресами, которые сами только что проверили."""
 
     async def resolve(self, host, port=0, family=socket.AF_INET):
-        found = [(f, ip) for f, ip in await _lookup(host, port, family) if is_public(ip)]
+        found = [(f, ip) for f, ip in await _lookup(host, port, family, socket.AI_ADDRCONFIG) if is_public(ip)]
         if not found:
             raise OSError(INSIDE)
         return [{"hostname": host, "host": ip, "port": port, "family": f, "proto": 0, "flags": socket.AI_NUMERICHOST}
