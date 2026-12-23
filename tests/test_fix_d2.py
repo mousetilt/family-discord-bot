@@ -560,5 +560,63 @@ class Report(unittest.TestCase):
         self.assertNotIn("обзывается", bot.give_warn.await_args.args[3])
 
 
+class Blacklisted(unittest.TestCase):
+    """В-4: чёрный список проверяется при «Принять», а карточка показывает правду."""
+
+    def setUp(self):
+        from cogs.applications import Applications
+        self.f = f = Family(council=8)
+        f.bot.get_cog = MagicMock(return_value=None)
+        self.cog = cog = object.__new__(Applications)
+        cog.bot, cog.stat, cog.refresh_panel, cog.to_archive = f.bot, MagicMock(), MagicMock(), MagicMock()
+        self.hr, self.boss, self.m = f.member(1, "recruiter"), f.member(4, "council"), f.member(2)
+        self.m.created_at = discord.utils.utcnow()
+        self.m.display_avatar.url = "https://cdn.discordapp.com/x.png"
+        self.m.display_avatar.replace.return_value.read = AsyncMock(return_value=None)
+        f.g.get_member.side_effect = {2: self.m}.get
+        self.app = f.bot.db.q("INSERT INTO applications(guild_id,user_id,nick,static_id,status,created_at) VALUES(?,?,?,?,?,?)",
+                              GID, 2, "Тест", "77", "new", "2026-01-01T00:00:00+00:00").lastrowid
+        f.bot.db.q("INSERT INTO blacklist(guild_id,static_id,reason,active) VALUES(?,?,?,1)", GID, "77", "вор")
+
+    def status(self):
+        return self.f.bot.db.one("SELECT status FROM applications WHERE id=?", self.app)["status"]
+
+    def press(self, who, action="accept"):
+        inter = MagicMock(user=who, guild=self.f.g, client=self.f.bot, response=AsyncMock(), followup=AsyncMock(),
+                          edit_original_response=AsyncMock(), message=MagicMock(edit=AsyncMock()))
+        asyncio.run(self.cog.act(inter, action, self.app))
+        return inter
+
+    def test_card(self):
+        from cogs.applications import app_embed
+        a = self.f.bot.db.one("SELECT * FROM applications WHERE id=?", self.app)
+        field = next(x for x in app_embed(self.f.bot, a, None, self.f.g).fields if "Чёрный" in x.name)
+        self.assertIn("вор", field.value)
+        self.f.bot.db.q("UPDATE blacklist SET active=0")
+        field = next(x for x in app_embed(self.f.bot, a, None, self.f.g).fields if "Чёрный" in x.name)
+        self.assertEqual(field.value, "чисто")
+
+    def test_refused_then_confirmed(self):
+        said = self.press(self.hr).response.send_message.await_args
+        self.assertIn("вор", said.args[0])
+        self.assertNotIn("view", said.kwargs)  # рекрутёру кнопки обхода нет
+        self.assertEqual(self.status(), "new")
+        inter = self.press(self.boss)
+        view = inter.response.send_message.await_args.kwargs["view"]
+        self.assertEqual((self.status(), self.m.roles), ("new", []))
+        yes = MagicMock(user=self.boss, guild=self.f.g, client=self.f.bot, response=AsyncMock(), followup=AsyncMock())
+        asyncio.run(view.children[0].callback(yes))
+        self.assertEqual(self.status(), "accepted")
+        self.assertEqual([r.name for r in self.m.roles], ["newbie"])
+        self.assertIn("чёрн", str(self.f.bot.log.await_args_list).lower())
+        inter.message.edit.assert_awaited()
+
+    def test_manual_uses_application(self):
+        """/принять без Static: берём его из заявки — ЧС по нему всё равно находится."""
+        ok, text = asyncio.run(self.cog.manual_accept(self.f.g, self.hr, self.m))
+        self.assertFalse(ok)
+        self.assertIn("чёрном списке", text)
+
+
 if __name__ == "__main__":
     unittest.main()
