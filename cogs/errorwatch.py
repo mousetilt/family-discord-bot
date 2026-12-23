@@ -5,7 +5,8 @@
 • Раз в 10 мин новые ошибки → ЛС разработчику (dev:user, по умолчанию владелец домашнего сервера): что, где,
   сколько раз + файл с трассировками.
 • Если задан токен GitHub (/разработчик github) — на каждую новую ошибку заводится issue с меткой bot-error
-  в репозитории (dev:gh_repo). Claude Code в следующей сессии: `gh issue list --label bot-error` → чинит → закрывает.
+  в репозитории (dev:gh_repo). Репозиторий публичный, поэтому в задаче только тип ошибки, место и стек (public()),
+  без текстов: в них бывают ники, названия чужих серверов и то, что написал человек. Полностью — в ЛС разработчику.
 • Шум сети (переподключения Discord/голоса) — не баги кода, не отчитываемся (NOISE)."""
 import collections
 import io
@@ -50,7 +51,7 @@ def transient(exc_info):
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS bot_errors(
     sig TEXT PRIMARY KEY, title TEXT, sample TEXT, count INTEGER DEFAULT 1, first_ts INTEGER, last_ts INTEGER,
-    reported INTEGER DEFAULT 0, issue INTEGER, version TEXT);
+    reported INTEGER DEFAULT 0, issue INTEGER, version TEXT, pub TEXT);
 """
 SECRETS = [
     (re.compile(r"[MNO][A-Za-z\d_-]{20,}\.[\w-]{5,7}\.[\w-]{20,}"), "<discord-token>"),
@@ -95,6 +96,39 @@ def signature(record):
     return f"log:{record.name}:{tmpl}", f"{record.name}: {clean(msg)[:90]}", clean(msg)[:4000]
 
 
+def place(filename, lineno, func):
+    """Место в коде без путей этого компьютера (в них бывает имя пользователя): наш файл — от корня, чужой — имя."""
+    path = os.path.abspath(filename)
+    if path.startswith(ROOT + os.sep) and "site-packages" not in path:
+        name = os.path.relpath(path, ROOT)
+    elif "site-packages" in path:
+        name = path.split("site-packages", 1)[1].lstrip("\\/")
+    else:
+        name = os.path.basename(path)
+    return f"{name.replace(os.sep, '/')}:{lineno} ({func})"
+
+
+def public(record):
+    """Отчёт, который можно показать всем: первая строка — заголовок, дальше стек. Ни текста исключения, ни сообщения
+    журнала — в них попадает то, что написал или как назвал себя человек."""
+    exc = record.exc_info[1] if record.exc_info else None
+    if exc is None:
+        where = place(record.pathname, record.lineno, record.funcName)
+        return f"Ошибка в журнале: {where}\n{record.name}, без исключения"
+    parts, seen = [], set()
+    while exc is not None and id(exc) not in seen and len(parts) < 6:
+        seen.add(id(exc))
+        code = getattr(exc, "code", None)
+        name = type(exc).__name__ + (f" {code}" if isinstance(code, int) and code else "")
+        parts.append((name, [(f.filename, f.lineno, f.name) for f in traceback.extract_tb(exc.__traceback__)]))
+        exc = exc.__cause__ or (None if exc.__suppress_context__ else exc.__context__)
+    name, frames = parts[0]
+    ours = [f for f in frames if f[0].startswith(ROOT) and "site-packages" not in f[0]] or frames[-1:]
+    title = f"{name} в {place(*ours[-1])}" if ours else name
+    return "\n".join([title] + [f"{'из-за ' if i else ''}{n}\n" + "\n".join("  " + place(*f) for f in fr[-25:])
+                                for i, (n, fr) in enumerate(parts)])
+
+
 class ErrorCollector(logging.Handler):
     """Копит ошибки в памяти (emit может прийти из любого потока); в базу их пишет цикл кога."""
 
@@ -112,7 +146,7 @@ class ErrorCollector(logging.Handler):
                 # utils.sane_wait_for в discord.py/disnake при таймауте подключения к войсу бросает
                 # задачи Event.wait() без отмены — сборщик мусора потом ругается. Безвредно.
                 return
-            self.queue.append((signature(record), int(record.created)))
+            self.queue.append((signature(record), int(record.created), public(record)))
         except Exception:
             pass
 
@@ -142,9 +176,8 @@ class TokenModal(discord.ui.Modal, title="GitHub: задачи об ошибка
         log.warning("Отчёты об ошибках: подключён GitHub %s", repo)
         await inter.followup.send(
             f"✅ Подключено: новые ошибки будут задачами в **{repo}** с меткой `bot-error`."
-            + ("\n⚠️ Репозиторий **публичный** — задачи видны всем. Секреты, ключи и Discord ID бот вырезает, но "
-               "текст ошибок (например, ники) может попасть. Надёжнее сделать репозиторий приватным." if info == "public"
-               else ""), ephemeral=True)
+            + "\nВ задаче — только тип ошибки и место в коде. Тексты (в них бывают ники и сообщения людей) приходят "
+              "лишь в файле в ЛС разработчику.", ephemeral=True)
 
 
 class ErrorWatch(commands.Cog):
@@ -154,6 +187,8 @@ class ErrorWatch(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         bot.db.c.executescript(SCHEMA)
+        if "pub" not in {r[1] for r in bot.db.c.execute("PRAGMA table_info(bot_errors)")}:
+            bot.db.c.execute("ALTER TABLE bot_errors ADD COLUMN pub TEXT")  # база прежней версии
         bot.db.c.commit()
         self.collector = ErrorCollector()
         logging.getLogger().addHandler(self.collector)
@@ -185,12 +220,12 @@ class ErrorWatch(commands.Cog):
     def flush(self):
         db = self.bot.db
         while self.collector.queue:
-            (sig, title, text), ts = self.collector.queue.popleft()
+            (sig, title, text), ts, pub = self.collector.queue.popleft()
             if db.one("SELECT 1 FROM bot_errors WHERE sig=?", sig):
-                db.q("UPDATE bot_errors SET count=count+1, last_ts=?, sample=? WHERE sig=?", ts, text, sig)
+                db.q("UPDATE bot_errors SET count=count+1, last_ts=?, sample=?, pub=? WHERE sig=?", ts, text, pub, sig)
             else:
-                db.q("INSERT INTO bot_errors(sig, title, sample, first_ts, last_ts, version) VALUES(?,?,?,?,?,?)",
-                     sig, title[:200], text, ts, ts, self.version())
+                db.q("INSERT INTO bot_errors(sig, title, sample, first_ts, last_ts, version, pub) VALUES(?,?,?,?,?,?,?)",
+                     sig, title[:200], text, ts, ts, self.version(), pub)
 
     # ---------- GitHub ----------
     async def gh(self, method, path, token, payload=None):
@@ -215,13 +250,14 @@ class ErrorWatch(commands.Cog):
         token, repo = self.bot.db.get("dev:gh_token"), self.bot.db.get("dev:gh_repo") or DEFAULT_REPO
         if not token:
             return None
+        title, _, stack = (row["pub"] or "Ошибка бота").partition("\n")
         body = (f"Автоотчёт бота. Версия **{row['version']}**, повторов: {row['count']}, впервые "
                 f"{time.strftime('%Y-%m-%d %H:%M', time.gmtime(row['first_ts']))} UTC.\n\n"
-                f"Подпись: `{row['sig'][:200]}`\n\n```\n{row['sample'][:6000]}\n```\n\n"
-                "_Секреты и Discord ID вырезаны ботом._")
+                + (f"```\n{stack[:6000]}\n```\n\n" if stack else "")
+                + "_Текста ошибки здесь нет намеренно: он — в файле `errors.txt` в ЛС разработчику._")
         try:
             st, data = await self.gh("POST", f"/repos/{repo}/issues", token,
-                                     {"title": f"🐞 {row['title']}"[:250], "body": body, "labels": ["bot-error"]})
+                                     {"title": f"🐞 {title}"[:250], "body": body, "labels": ["bot-error"]})
         except Exception as e:
             log.warning("GitHub issue: %s", type(e).__name__)
             return None

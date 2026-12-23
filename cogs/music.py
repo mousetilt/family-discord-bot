@@ -16,6 +16,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from core import config
+from core.ytworker import NotFound, Pool, YtError, check_literal
 
 try:
     import disnake
@@ -32,8 +33,7 @@ if not FFMPEG:
     except Exception:
         FFMPEG = "ffmpeg"
 
-YTDL = {"format": "bestaudio/best", "quiet": True, "no_warnings": True, "noplaylist": True,
-        "default_search": "ytsearch", "source_address": "0.0.0.0"}
+PERSON_GAP, GUILD_WAIT = 5, 4   # пауза между поисками одного человека, с; сколько поисков ждут очереди на сервере
 BEFORE = "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 -nostdin"
 LOOP_NAMES = {"off": "выкл", "track": "трек", "queue": "очередь"}
 
@@ -105,15 +105,6 @@ else:
     Overlay = None
 
 
-def _extract(query, playlist=False):
-    import yt_dlp
-    opts = dict(YTDL)
-    if playlist:
-        opts.update(noplaylist=False, extract_flat="in_playlist", playlistend=25)
-    with yt_dlp.YoutubeDL(opts) as y:
-        return y.extract_info(query, download=False)
-
-
 def fmt_dur(sec):
     if not sec:
         return "∞"
@@ -121,11 +112,9 @@ def fmt_dur(sec):
     return f"{sec // 3600}:{sec % 3600 // 60:02d}:{sec % 60:02d}" if sec >= 3600 else f"{sec // 60}:{sec % 60:02d}"
 
 
-def _related(track, exclude):
-    """Похожие треки для автоплея (в потоке): рекомендации SoundCloud к треку, иначе поиск по исполнителю.
-    Возвращает список (title, url, duration, thumb, artist) без уже звучавших."""
-    import yt_dlp
-    opts = dict(YTDL, noplaylist=False, extract_flat="in_playlist", playlistend=15)
+async def _related(ask, track, exclude):
+    """Похожие треки для автоплея: рекомендации SoundCloud к треку, иначе поиск по исполнителю.
+    ask(запрос) — поиск списком. Возвращает список (title, url, duration, thumb, artist) без уже звучавших."""
     queries = []
     if "soundcloud.com/" in (track.url or ""):
         queries.append(track.url.split("?")[0].rstrip("/") + "/recommended")
@@ -136,28 +125,27 @@ def _related(track, exclude):
         queries.append(f"scsearch15:{artist}")
     queries.append(f"scsearch15:{track.title}")
     found, seen = [], set()
-    with yt_dlp.YoutubeDL(opts) as y:
-        for q in queries:
-            try:
-                info = y.extract_info(q, download=False) or {}
-            except Exception as e:
-                log.info("Автоплей: %s — %s", q, str(e)[:120])
+    for q in queries:
+        try:
+            info = await ask(q)
+        except Exception as e:
+            log.info("Автоплей: %s — %s", q, str(e)[:120])
+            continue
+        for en in info.get("entries") or []:
+            url = en and (en.get("webpage_url") or en.get("url"))
+            if not url or not url.startswith("http") or url.split("?")[0] in exclude:
                 continue
-            for en in info.get("entries") or []:
-                url = en and (en.get("webpage_url") or en.get("url"))
-                if not url or not url.startswith("http") or url.split("?")[0] in exclude:
-                    continue
-                name = norm_title(en.get("title"))
-                if name and (name in exclude or name in seen):
-                    continue  # та же песня у другого загрузчика — не по кругу
-                seen.add(name)
-                dur = en.get("duration")
-                if dur and (dur < 45 or dur > 900):  # без джинглов и часовых миксов
-                    continue
-                found.append((en.get("title") or "Без названия", url, dur, en.get("thumbnail"),
-                               en.get("artist") or en.get("uploader")))
-            if found:
-                break
+            name = norm_title(en.get("title"))
+            if name and (name in exclude or name in seen):
+                continue  # та же песня у другого загрузчика — не по кругу
+            seen.add(name)
+            dur = en.get("duration")
+            if dur and (dur < 45 or dur > 900):  # без джинглов и часовых миксов
+                continue
+            found.append((en.get("title") or "Без названия", url, dur, en.get("thumbnail"),
+                           en.get("artist") or en.get("uploader")))
+        if found:
+            break
     return found
 
 
@@ -245,6 +233,8 @@ class Music(commands.Cog):
         self.hold = {}  # guild_id -> channel_id: голосовой Швейцар слушает — из войса не выходим
         self.voice_fails, self.voice_down = {}, {}
         self.greeted = {}
+        self.yt = Pool()  # поиск — в отдельных процессах, см. core/ytworker.py
+        self.turns, self.searches, self.waiting = {}, {}, {}
         self.dn = None
         if disnake:
             self.dn = disnake.Client(intents=disnake.Intents(guilds=True, voice_states=True))
@@ -258,6 +248,7 @@ class Music(commands.Cog):
             log.exception("Голосовой модуль disnake не запустился")
 
     async def cog_unload(self):
+        await self.yt.close()
         if self.dn:
             await self.dn.close()
 
@@ -292,6 +283,34 @@ class Music(commands.Cog):
                 await asyncio.sleep(0.5)
         return await asyncio.wait_for(ch.connect(), timeout=30)
 
+    def lookup(self, guild):
+        """Замок поиска сервера: yt-dlp для одной семьи работает по одному запросу за раз."""
+        return self.searches.setdefault(guild.id, asyncio.Lock())
+
+    async def search(self, guild, uid, query, playlist=False):
+        """Поиск по просьбе человека: пауза между его просьбами и очередь сервера. Отказ — YtError с причиной."""
+        if re.match(r"https?://", query):
+            check_literal(query)
+        else:
+            query = f"scsearch1:{query}"
+        moment = time.monotonic()
+        start = max(moment, self.turns.get(uid, 0))
+        if start - moment > PERSON_GAP * 2:
+            raise YtError("не так быстро — прошлые просьбы ещё не разобраны, подожди несколько секунд")
+        if self.waiting.get(guild.id, 0) >= GUILD_WAIT:
+            raise YtError("на этом сервере уже ищу несколько треков — повтори через полминуты")
+        if len(self.turns) > 500:
+            self.turns = {k: v for k, v in self.turns.items() if v > moment}
+        self.turns[uid] = start + PERSON_GAP
+        self.waiting[guild.id] = self.waiting.get(guild.id, 0) + 1
+        try:
+            if start > moment:
+                await asyncio.sleep(start - moment)
+            async with self.lookup(guild):
+                return await self.yt.extract(query, playlist)
+        finally:
+            self.waiting[guild.id] -= 1
+
     def humans(self, guild, channel_id):
         ch = guild.get_channel(channel_id)
         return [m for m in ch.members if not m.bot] if ch else []
@@ -307,7 +326,7 @@ class Music(commands.Cog):
         return self.players.setdefault(guild.id, Player())
 
     # ---------- воспроизведение ----------
-    def recording(self, guild, channel_id):
+    def recording(self, guild, channel_id=None):
         """Голосовой Швейцар ведёт протокол собрания в ДРУГОМ войсе → id того войса (уводить бота нельзя)."""
         jv = self.bot.get_cog("Jarvis")
         li = jv.listeners.get(guild.id) if jv else None
@@ -344,10 +363,11 @@ class Music(commands.Cog):
             return None
         return vc
 
-    async def source(self, track, volume):
+    async def source(self, guild, track, volume):
         url, headers = track.url, None
         if not track.radio:
-            info = await asyncio.to_thread(_extract, track.url)
+            async with self.lookup(guild):
+                info = await self.yt.extract(track.url)
             if "entries" in info:
                 info = info["entries"][0]
             url = info["url"]
@@ -410,7 +430,7 @@ class Music(commands.Cog):
             p.current = track
             p.remember(track)
             try:
-                src = await self.source(track, p.volume)
+                src = await self.source(guild, track, p.volume)
                 break
             except Exception as e:
                 log.warning("Не удалось воспроизвести %s: %s", track.title, e)
@@ -489,8 +509,12 @@ class Music(commands.Cog):
         """Автоплей: кладёт в очередь один похожий трек. False — ничего не нашлось."""
         p = self.player(guild)
         gen = p.gen
+
+        async def ask(q):
+            async with self.lookup(guild):
+                return await self.yt.request("flat", q, 15)
         try:
-            found = await asyncio.wait_for(asyncio.to_thread(_related, track, set(p.history)), timeout=40)
+            found = await asyncio.wait_for(_related(ask, track, set(p.history)), timeout=40)
         except Exception as e:
             log.info("Автоплей не нашёл похожего: %s", e)
             return False
@@ -583,9 +607,9 @@ class Music(commands.Cog):
         is_url = re.match(r"https?://", query)
         playlist = bool(is_url and "list=" in query)
         try:
-            info = await asyncio.to_thread(_extract, query if is_url else f"scsearch1:{query}", playlist)
+            info = await self.search(inter.guild, inter.user.id, query, playlist)
         except Exception as e:
-            return await inter.followup.send("❌ Не получилось включить. YouTube блокирует хостинги — напиши название песни (ищу на SoundCloud), дай ссылку SoundCloud или включи /радио." if "Sign in" in str(e) else f"❌ Не нашёл: {str(e)[:200]}")
+            return await inter.followup.send("❌ Не получилось включить. YouTube блокирует хостинги — напиши название песни (ищу на SoundCloud), дай ссылку SoundCloud или включи /радио." if "Sign in" in str(e) else f"❌ {'Не нашёл' if isinstance(e, NotFound) else 'Не получилось'}: {str(e)[:200]}")
         entries = info.get("entries") if info.get("entries") is not None else [info]
         added = []
         for en in entries:
@@ -630,11 +654,10 @@ class Music(commands.Cog):
         p = self.player(guild)
         if text_channel:
             p.text = text_channel
-        is_url = re.match(r"https?://", query)
         try:
-            info = await asyncio.to_thread(_extract, query if is_url else f"scsearch1:{query}", False)
+            info = await self.search(guild, member.id, query)
         except Exception as e:
-            return f"не нашёл: {str(e)[:120]}"
+            return f"{'не нашёл' if isinstance(e, NotFound) else 'не получилось'}: {str(e)[:120]}"
         entries = info.get("entries") if info.get("entries") is not None else [info]
         added = []
         for en in entries:
@@ -660,6 +683,13 @@ class Music(commands.Cog):
         if not station and not url:
             return await inter.response.send_message("Выбери станцию или вставь ссылку на поток.", ephemeral=True)
         await inter.response.defer()
+        if url:  # свою ссылку откроет ffmpeg — внутренние адреса хостинга ему не показываем
+            try:
+                check_literal(url)
+                async with self.lookup(inter.guild):
+                    await self.yt.request("host", url)
+            except YtError as e:
+                return await inter.followup.send(f"❌ Не включу: {str(e)[:200]}")
         vc = await self.join(inter)
         if not vc:
             return
@@ -842,6 +872,10 @@ class Music(commands.Cog):
         await inter.response.send_message(f"🗣 Голос бота: **{voice.name}**." + (" Сейчас скажу пару слов." if here else
                                           " Зайди в войс и повтори команду, чтобы послушать."), ephemeral=True)
         if here:
+            rec = self.recording(inter.guild, here.id)
+            if rec:
+                return await inter.followup.send(f"🔴 Послушать пока нельзя: идёт запись собрания в <#{rec}>.",
+                                                 ephemeral=True)
             await self.announce(inter.guild, [here.id], "Ну как вам мой голос? Швейцар на связи, не благодарите.")
 
     def voice_targets(self, guild, limit=3):
@@ -869,6 +903,12 @@ class Music(commands.Cog):
             return False
         lock = self.locks.setdefault(guild.id, asyncio.Lock())
         async with lock:
+            rec = self.recording(guild)
+            if rec:  # идёт запись собрания: с неё не уходим — говорим только там (тревогу — в любом случае)
+                channel_ids = [rec] if priority or rec in channel_ids else []
+                if not channel_ids:
+                    log.info("Объявление пропустил: идёт запись собрания")
+                    return False
             p = self.player(guild)
             vc = self.vc(guild)
             if vc and vc.is_playing() and p.current:
@@ -900,7 +940,7 @@ class Music(commands.Cog):
                 return False
             for cid in channel_ids:
                 ch = self.dn.get_channel(cid)
-                if not ch:
+                if not ch or self.recording(guild, cid):  # запись могла начаться, пока говорили в прошлом войсе
                     continue
                 try:
                     await self.go(guild, ch)
@@ -937,7 +977,12 @@ class Music(commands.Cog):
         await inter.response.send_message("🚨 Поднимаю тревогу в голосовых каналах…", ephemeral=True)
         ok = await self.alarm(inter.guild, f"Внимание! Тревога! {text}")
         await self.bot.log(inter.guild, f"🚨 Тревога от {inter.user.mention}: {text}", color=0xE53935)
-        if not ok:
+        rec = self.recording(inter.guild)
+        if rec:
+            await inter.followup.send(f"🔴 Идёт запись собрания, уйти оттуда не могу — тревогу поднял только в <#{rec}>."
+                                      if ok else f"🔴 Идёт запись собрания в <#{rec}> — тревогу голосом поднять не вышло.",
+                                      ephemeral=True)
+        elif not ok:
             await inter.followup.send("Голосовой модуль не готов — попробуй через пару секунд.", ephemeral=True)
 
 

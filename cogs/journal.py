@@ -12,6 +12,7 @@ Discord). Всё ещё и в таблицу member_log (по guild_id) — `/ж
 import asyncio
 import logging
 import time
+from datetime import timedelta
 
 import discord
 from discord import app_commands
@@ -38,6 +39,9 @@ KINDS = {"voice": "🎙 Войс", "mic": "🎤 Микро и камера", "me
 CHANNEL = {"voice": "voice_log", "mic": "voice_log"}   # остальное — в audit
 LINE_MAX, DESC_MAX = 600, 3900
 AUDIT_WINDOW = 20   # секунд: запись журнала аудита свежее этого — относится к событию
+AUDIT_WAIT = 1.5    # запись в журнале аудита появляется чуть позже события
+# отключения, переносы и удаления Discord копит в одной записи: время у неё старое, растёт только счётчик count
+MERGE_FRESH, MERGE_KEEP = 5, 3600   # с: новая запись — про это событие; старше часа — уже точно не растёт
 SUS_WINDOW, SUS_N = 600, 5   # «подозрительно»: 5 одинаковых действий над чужими за 10 минут от не-руководства
 SUS_WHAT = {"roles": "снимает роли у людей", "delete": "удаляет чужие сообщения", "timeout": "раздаёт тайм-ауты"}
 A = discord.AuditLogAction
@@ -95,6 +99,10 @@ class Journal(commands.Cog):
         self.buf = {}       # (guild_id, ключ канала) → [строки]
         self.sus, self.sus_alerted = {}, {}  # (guild_id, actor_id, что) → [monotonic]; когда последний раз тревожили
         self.joined = {}    # (guild_id, user_id) → когда зашёл в текущий войс (monotonic)
+        self.audit = {}     # id записи аудита → (count, сколько из него ещё ничьи, когда смотрели)
+        self.waiting = {}   # (guild_id, действие, канал, чьё) → события, для которых сейчас ищем автора
+        self.audit_locks = {}
+        self.blind = {}     # (guild_id, channel_id) → когда удалили сообщение, автора которого мы не знаем
         self.flush.start()
         self.cleanup.start()
 
@@ -196,23 +204,87 @@ class Journal(commands.Cog):
         return {c.id for c in (self.bot.ch(guild, k) for k in ("voice_log", "audit", "logs")) if c}
 
     # ---------- кто это сделал (журнал аудита) ----------
-    async def actor(self, guild, action, target_id=None, check=None):
+    async def actor(self, guild, action, target_id=None):
         """Автор действия над участником из журнала аудита — свежая запись (до AUDIT_WINDOW с). Нет прав — None."""
         if not guild.me.guild_permissions.view_audit_log:
             return None
-        await asyncio.sleep(1.5)  # запись в журнал аудита появляется чуть позже события
+        await asyncio.sleep(AUDIT_WAIT)
         try:
             async for e in guild.audit_logs(limit=6, action=action):
                 if (now() - e.created_at).total_seconds() > AUDIT_WINDOW:
                     break
                 if target_id is not None and getattr(e.target, "id", None) != target_id:
                     continue
-                if check and not check(e):
-                    continue
                 return e.user or guild.get_member(e.user_id)
         except (discord.HTTPException, AttributeError):
             return None
         return None
+
+    async def merged(self, guild, action, channel_id=None, target_id=None):
+        """Автор отключения, переноса или удаления → (кто или None, уверены ли).
+        Такие действия Discord складывает в одну запись, поэтому смотрим, вырос ли её счётчик с прошлого раза, и не
+        отдаём одно действие двоим. (None, True) — точно никто другой; (None, False) — не знаем (нет права на журнал
+        аудита, запись видим впервые, подходит сразу нескольким событиям) — тогда автора не называем."""
+        if not guild.me.guild_permissions.view_audit_log:
+            return None, False
+        key, me = (guild.id, action, channel_id, target_id), {"at": now(), "res": None}
+        wait = self.waiting.setdefault(key, [])
+        wait.append(me)
+        try:
+            await asyncio.sleep(AUDIT_WAIT)
+            async with self.audit_locks.setdefault(guild.id, asyncio.Lock()):
+                if me["res"] is None:
+                    entries, sure = await self.fresh_entries(guild, action, channel_id, target_id, me["at"])
+                    rivals = [x for x in wait if x["res"] is None]
+                    free = sum(self.audit[e.id][1] for e in entries)
+                    if not entries:
+                        me["res"] = (None, sure)
+                    elif len({e.user_id for e in entries}) == 1 and free >= len(rivals):
+                        e = entries[0]
+                        count, left, at = self.audit[e.id]
+                        self.audit[e.id] = (count, left - 1, at)
+                        me["res"] = (e.user or guild.get_member(e.user_id), True)
+                    else:  # действий меньше, чем событий: чьи они — не узнать, никого не обвиняем
+                        for x in rivals:
+                            x["res"] = (None, False)
+                        for e in entries:
+                            count, _, at = self.audit[e.id]
+                            self.audit[e.id] = (count, 0, at)
+        except discord.HTTPException:
+            return None, False
+        finally:
+            wait.remove(me)
+            if not wait:
+                self.waiting.pop(key, None)
+        return me["res"]
+
+    async def fresh_entries(self, guild, action, channel_id, target_id, at):
+        """Записи аудита, где есть действия, которые мы ещё никому не приписали, и уверены ли, что других нет."""
+        out, sure = [], True
+        blind = self.blind.get((guild.id, channel_id))
+        async for e in guild.audit_logs(limit=50, action=action):
+            if target_id is not None and getattr(e.target, "id", None) != target_id:
+                continue
+            if channel_id is not None and getattr(getattr(e.extra, "channel", None), "id", None) != channel_id:
+                continue
+            count, old = int(getattr(e.extra, "count", 1) or 1), self.audit.get(e.id)
+            age = (at - e.created_at).total_seconds()
+            if old is None:
+                left = count if age <= MERGE_FRESH else 0
+                if not left and count > 1 and age < MERGE_KEEP:
+                    sure = False  # когда счётчик вырос, мы не видели — может быть, и сейчас
+            else:
+                rest = old[1] if (at - old[2]).total_seconds() <= MERGE_FRESH else 0
+                left = max(0, count - old[0]) + rest
+            since = old[2] if old else e.created_at - timedelta(seconds=MERGE_FRESH)
+            if left and blind and target_id is not None and blind >= since:
+                left, sure = 0, False  # это могло быть то удаление, автора сообщения в котором мы не знали
+            self.audit[e.id] = (count, left, now())
+            if left:
+                out.append(e)
+        if len(self.audit) > 1000:
+            self.audit = dict(sorted(self.audit.items(), key=lambda x: x[1][2])[-500:])
+        return out, sure
 
     def by(self, actor, member):
         """« — кем», если это сделал не сам человек."""
@@ -224,9 +296,13 @@ class Journal(commands.Cog):
     @commands.Cog.listener()
     async def on_voice_state_update(self, member, before, after):
         g = member.guild
-        if member.bot or not self.bot.is_family(g):
+        if not self.bot.is_family(g):
             return
         key, bc, ac = (g.id, member.id), before.channel, after.channel
+        if member.bot:  # ботов не пишем, но их отключения и переносы тоже растят счётчик аудита — учитываем
+            if bc and bc != ac and self.on(g, "voice"):
+                await self.merged(g, A.member_move if ac else A.member_disconnect, ac.id if ac else None)
+            return
         if bc != ac and self.on(g, "voice"):
             if bc is None:
                 self.joined[key] = time.monotonic()
@@ -239,15 +315,14 @@ class Journal(commands.Cog):
                 start = self.joined.pop(key, None)
                 stay = f", пробыл {mins(time.monotonic() - start)}" if start else ""
                 if ac is None:
-                    actor = await self.actor(g, A.member_disconnect)
+                    actor, _ = await self.merged(g, A.member_disconnect)
                     text = f"{who(member)} вышел из {bc.mention}{stay}"
                     if actor and actor.id != member.id:
                         text = f"{who(member)} отключён от {bc.mention}{stay} — {who(actor)}"
                     self.put(g, "voice", text, member, actor, icon="📤")
                 else:
                     self.joined[key] = time.monotonic()
-                    actor = await self.actor(g, A.member_move,
-                                             check=lambda e: getattr(getattr(e.extra, "channel", None), "id", None) == ac.id)
+                    actor, _ = await self.merged(g, A.member_move, ac.id)
                     self.put(g, "voice", f"{who(member)} {bc.mention} → {ac.mention}{stay}"
                              + (f" — перенёс {who(actor)}" if actor and actor.id != member.id else ""),
                              member, actor, icon="🔀")
@@ -358,17 +433,18 @@ class Journal(commands.Cog):
             author = g.get_member(row["author_id"]) if row else None
             ch = g.get_channel(payload.channel_id)
             if not row or not author or not ch:
+                self.blind[(g.id, payload.channel_id)] = now()
                 return
             msg = type("Cached", (), {"author": author, "content": row["text"], "attachments": [None] * (row["files"] or 0),
                                       "channel": ch})()
         self.bot.db.q("DELETE FROM msg_cache WHERE message_id=?", payload.message_id)
         if msg.author.bot:
             return
-        actor = await self.actor(g, A.message_delete, msg.author.id,
-                                 check=lambda e: getattr(getattr(e.extra, "channel", None), "id", None) == payload.channel_id)
+        actor, sure = await self.merged(g, A.message_delete, payload.channel_id, msg.author.id)
+        by = self.by(actor, msg.author) or (" (сам)" if sure else " — кем, неизвестно")
         files = f" [+ файлов: {len(msg.attachments)}]" if msg.attachments else ""
         self.put(g, "messages", f"удалено сообщение {who(msg.author)} в {msg.channel.mention}"
-                                f"{self.by(actor, msg.author) or ' (сам)'}:\n> {cut(msg.content, 400) or '—'}{files}",
+                                f"{by}:\n> {cut(msg.content, 400) or '—'}{files}",
                  msg.author, actor, icon="🗑")
         if actor is not None and actor.id != msg.author.id:
             await self.suspect(g, actor, "delete")
