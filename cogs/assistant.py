@@ -484,6 +484,14 @@ class Assistant(commands.Cog):
             return True
         return self.bot.has(member, PERMS[action])
 
+    def can_enter(self, member, channel, connect=True):
+        """Мог бы человек сам зайти в этот войс (connect=False — хотя бы видит его). Руководству открыто всё:
+        бот — администратор, и через него нельзя попасть туда, куда не пускают самого."""
+        if self.bot.has(member, config.LEAD):
+            return True
+        p = channel.permissions_for(member)
+        return bool(p.view_channel and (p.connect or not connect))
+
     def context(self, message):
         g, me = message.guild, message.author
         if not self.bot.has(me, USERS):
@@ -511,13 +519,14 @@ class Assistant(commands.Cog):
                  "", "Голосовые каналы (id | название | кто внутри):"]
         lines[-1] = "Голосовые каналы (id | название | кто внутри | ещё называют):"
         hints = self.hints(g)
-        for c in g.voice_channels:
+        opened = [c for c in g.voice_channels if self.can_enter(me, c, connect=False)]  # закрытые от автора — не называем
+        for c in opened:
             if afk and c.id == afk.id:
                 continue
             ppl = [m.display_name for m in c.members if not m.bot][:12]
             lines.append(f"{c.id} | {c.name} | {', '.join(ppl) or '—'} | {hints.get(c.id, '—')}")
         seen, people = set(), []
-        for m in list(getattr(message, "mentions", [])) + [m for c in g.voice_channels for m in c.members] + \
+        for m in list(getattr(message, "mentions", [])) + [m for c in opened for m in c.members] + \
                 self.bot.family_members(g):
             if m.bot or m.id in seen:
                 continue
@@ -525,7 +534,7 @@ class Assistant(commands.Cog):
             nick = self.bot.db.gget(g, f"alias:{m.id}")
             people.append(f"{m.id} | {m.display_name}" + (f" ({m.name})" if m.name != m.display_name else "") +
                           (f" | прозвища: {nick}" if nick else "") +
-                          (" | сейчас в войсе" if m.voice and m.voice.channel else ""))
+                          (" | сейчас в войсе" if m.voice and m.voice.channel in opened else ""))
             if len(people) >= 50:
                 break
         lines += ["", "Участники (id | имя | прозвища):"] + people
@@ -650,16 +659,20 @@ class Assistant(commands.Cog):
         if q["users"] or q["user"] or q["names"]:
             found = [m for m in self.find_members(g, q) if not m.bot]
             inv = next((m for m in found if m.voice and m.voice.channel), None)
+            if inv and not self.can_enter(author, inv.voice.channel):
+                return [], f"{inv.display_name} сейчас в войсе, который для тебя закрыт, — туда не пойду"
             if inv:
                 return [inv.voice.channel.id], f"к {inv.display_name} в {inv.voice.channel.mention}"
             if found:
                 return [], f"{found[0].display_name} сейчас не в войсе — некуда идти"
         if a.get("to") or a.get("to_name"):
             c = self.find_voice(g, a.get("to"), a.get("to_name"))
+            if c and not self.can_enter(author, c):
+                return [], f"войс «{c.name}» для тебя закрыт — туда не пойду"
             if c:
                 return [c.id], f"в {c.mention}"
         if a.get("all"):
-            chans = music.voice_targets(g, limit=5)
+            chans = [c for c in music.voice_targets(g, limit=5) if self.can_enter(author, c)]
             if chans:
                 return [c.id for c in chans], "во все войсы, где есть люди (" + ", ".join(c.mention for c in chans) + ")"
             return [], "в войсе сейчас пусто — некому передавать"
@@ -667,12 +680,12 @@ class Assistant(commands.Cog):
         vc = music.vc(g) if music.dn else None
         bot_ch = g.get_channel(li.channel_id if li else
                                (vc.channel.id if vc and vc.is_connected() and vc.channel else 0))
-        if people(bot_ch):
+        if people(bot_ch) and self.can_enter(author, bot_ch):
             return [bot_ch.id], f"тут, в {bot_ch.mention}"
         mem = g.get_member(author.id)
         if mem and mem.voice and mem.voice.channel:
             return [mem.voice.channel.id], f"в твой войс {mem.voice.channel.mention}"
-        chans = music.voice_targets(g, limit=1)
+        chans = [c for c in music.voice_targets(g, limit=5) if self.can_enter(author, c)]
         if chans:
             return [chans[0].id], f"в {chans[0].mention}, где больше всего народу"
         return [], "в войсе сейчас пусто — некому передавать"
@@ -1951,6 +1964,9 @@ class Assistant(commands.Cog):
                         to = self.find_voice(g, a.get("to"), a.get("to_name"))
                         if not to:
                             out.append("❌ Не нашёл такой голосовой канал.")
+                            continue
+                        if not self.can_enter(me, to):
+                            out.append(f"⛔ В «{to.name}» тебе входа нет — и других туда по твоей просьбе не переношу.")
                             continue
                     people = [m for m in self.targets(message, a) if m.voice and m.voice.channel != to]
                     # себя — можно, старших по иерархии — нельзя (иначе рекрутёр мог бы выкинуть Главу из войса)
