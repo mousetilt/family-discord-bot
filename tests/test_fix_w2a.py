@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """Исправления аудита, вторая волна (участок w2a). Без сети и Discord."""
+import asyncio
 import inspect
 import logging
 import os
@@ -11,8 +12,11 @@ os.environ.setdefault("DISCORD_TOKEN", "test-token")
 import discord  # noqa: E402
 
 from cogs import hub as H  # noqa: E402
-from core import config  # noqa: E402
-from core.botcore import FamilyBot  # noqa: E402
+from cogs.assistant import Assistant  # noqa: E402
+from cogs.lawyer import GUEST_NO  # noqa: E402
+from core import config, health, webdm, webmanage  # noqa: E402
+from core.botcore import ONLY_USERS, FamilyBot  # noqa: E402
+from tests.test_fix_d2 import Family  # noqa: E402
 
 GID = 5
 
@@ -21,6 +25,11 @@ def offline_bot():
     """Настоящий FamilyBot на пустой базе в памяти (без входа в Discord)."""
     with patch.object(config, "DB_PATH", ":memory:"), patch.object(config, "GUILD_ID", 0):
         return FamilyBot()
+
+
+def server(**kw):
+    """Сервер семьи для мест, где он лишь ключ к настройкам."""
+    return MagicMock(id=GID, guild=None, guild_id=GID, **kw)
 
 
 class Inter:
@@ -60,6 +69,7 @@ class PanelWindows(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(logging.disable, logging.NOTSET)
         self.bot = offline_bot()
         self.addAsyncCleanup(self.bot.close)
+        self.bot.wait_until_ready = AsyncMock(side_effect=asyncio.Event().wait)  # фоновые циклы не стартуют
         for ext in config.EXTENSIONS:
             await self.bot.load_extension(ext)
         for p in (patch.object(self.bot, "is_family", return_value=True),
@@ -138,6 +148,254 @@ class PanelWindows(unittest.IsolatedAsyncioTestCase):
         it = await self.press("mk_sell")
         self.assertIsNone(it.modal)
         self.assertIn("10 активных", it.sent[-1][0])
+
+
+def no_roles(am):
+    """Через это упоминание нельзя позвать роль или @everyone."""
+    return not {"roles", "everyone"} & set(am.to_dict().get("parse", []))
+
+
+class SayDuringMinutes(unittest.TestCase):
+    """стык-1: бот пишет протокол в другом войсе — говорим об этом, а не «модуль не готов»."""
+
+    def test_say(self):
+        bot = offline_bot()
+        me = MagicMock(id=1, display_name="Аня")
+        music = MagicMock(dn=True, announce=AsyncMock(return_value=False))
+        music.vc.return_value = None
+        music.recording.return_value = 77
+        bot.get_cog = MagicMock(side_effect={"Music": music}.get)
+        bot.has = MagicMock(return_value=True)
+        cog = Assistant(bot)
+        cog.say_channel = MagicMock(return_value=([10], "в Балконе"))
+        bot.log = AsyncMock()
+        ctx = MagicMock(guild=server(), author=me, mentions=[], voice=False)
+        said = "\n".join(asyncio.run(cog.run(ctx, [{"type": "say", "text": "привет"}])))
+        self.assertIn("идёт запись собрания в <#77>", said)
+        self.assertNotIn("не готов", said)
+        music.recording.return_value = None
+        said = "\n".join(asyncio.run(cog.run(ctx, [{"type": "say", "text": "привет"}])))
+        self.assertIn("не готов", said)
+
+
+class NickInDm(unittest.TestCase):
+    """стык-4: на ник в личке отвечает только контроль ника, помощник молчит."""
+
+    def test_on_dm(self):
+        for mine in (True, False):
+            nick, site = MagicMock(), MagicMock()
+            nick.waiting.side_effect = lambda uid, message=None, mine=mine: message is not None and mine
+            site.dm_paused.return_value = True  # остановит разбор сразу после ника
+            bot = MagicMock()
+            bot.get_cog.side_effect = {"NickCheck": nick, "Web": site}.get
+            cog = Assistant.__new__(Assistant)
+            cog.bot = bot
+            msg = MagicMock(content="Ivan Ivanov", reference=None)
+            asyncio.run(cog.on_dm(msg))
+            nick.waiting.assert_called_once_with(msg.author.id, msg)
+            self.assertEqual(site.dm_paused.called, not mine)
+
+
+class NoNewPower(unittest.TestCase):
+    """стык-6, стык-7: роль с властью над сервером через ранг и должность не выдаёт тот, у кого её нет (К-2)."""
+
+    def setUp(self):
+        self.f = Family()
+        for r in self.f.by_key.values():
+            r.permissions = discord.Permissions(send_messages=True)
+        self.boss = self.f.member(1, "leader")
+        self.target = self.f.member(2, "member")
+        self.f.g.get_member.side_effect = {1: self.boss, 2: self.target}.get
+        self.f.bot.get_cog = MagicMock(return_value=None)
+        self.f.bot.can_post = MagicMock(return_value=(True, ""))
+        for k in ("recruiter", "senior"):
+            self.f.by_key[k].permissions = discord.Permissions(administrator=True)
+
+    def inter(self):
+        return MagicMock(client=self.f.bot, user=self.boss, guild=self.f.g, response=AsyncMock(), followup=AsyncMock())
+
+    def ways(self):
+        """Все пути: команды, «👤 Карточка», речь."""
+        from cogs.context_menus import ContextMenus
+        from cogs.staff import Staff
+        st, menu = Staff.__new__(Staff), ContextMenus.__new__(ContextMenus)
+        st.bot = menu.bot = self.f.bot
+        cog = Assistant(self.f.bot)
+        ch = MagicMock
+
+        async def slash(cmd, value):
+            it = self.inter()
+            await cmd.callback(st, it, self.target, ch(value=value))
+            return it.response.send_message.await_args
+
+        async def card(kind):
+            it = self.inter()
+            await menu.do_action(it, self.target, kind)
+            return it.response.send_message.await_args
+
+        async def speech(**a):
+            return await cog.run(MagicMock(guild=self.f.g, author=self.boss), [{"user": 2, **a}])
+        return {"/ранг": lambda: slash(Staff.rank, "senior"), "/должность": lambda: slash(Staff.post, "recruiter"),
+                "карточка: ранг": lambda: card("rank:senior"), "карточка: должность": lambda: card("post:recruiter"),
+                "речь: ранг": lambda: speech(type="rank", rank="senior"),
+                "речь: должность": lambda: speech(type="post", post="recruiter")}
+
+    def test_refused(self):
+        for name, go in self.ways().items():
+            with self.subTest(name):
+                self.assertIn("больше прав на сервере, чем у тебя", str(asyncio.run(go())))
+                self.target.add_roles.assert_not_awaited()
+
+    def test_admin_may(self):
+        self.boss.guild_permissions = discord.Permissions.all()
+        for name, go in self.ways().items():
+            with self.subTest(name):
+                self.target.roles = [self.f.by_key["member"]]
+                self.target.add_roles.reset_mock()
+                asyncio.run(go())
+                self.target.add_roles.assert_awaited_once()
+
+    def test_taking_away_is_fine(self):
+        self.target.roles.append(self.f.by_key["recruiter"])
+        asyncio.run(self.ways()["/должность"]())
+        self.assertNotIn(self.f.by_key["recruiter"], self.target.roles)
+
+
+class SitePosts(unittest.TestCase):
+    """стык-15: сайт снимает должность вместе с дополнительными ролями; одна неудача не обрывает остальные."""
+
+    def save(self, f, target, posts):
+        from aiohttp import web
+        boss = f.member(1, "leader")
+        boss.guild_permissions = discord.Permissions.all()
+        boss.top_role.position = f.g.me.top_role.position = 50
+        f.g.get_member.side_effect = {1: boss, 2: target}.get
+        f.bot.can_post = MagicMock(return_value=(True, ""))
+        page = webmanage.ManagePages()
+        page.bot, page.need, page.guild_for = f.bot, MagicMock(return_value={"u": 1, "e": 1}), MagicMock(return_value=f.g)
+        page.can_manage = MagicMock(return_value=True)
+        data = MagicMock()
+        data.get.side_effect = {"csrf": "x", "do": "posts"}.get
+        data.getall.side_effect = lambda k, d=(): posts
+        req = MagicMock(match_info={"uid": "2"}, post=AsyncMock(return_value=data))
+        with patch("cogs.web.csrf_of", return_value="x"), self.assertRaises(web.HTTPFound) as e:
+            asyncio.run(page.h_manage(req))
+        import urllib.parse
+        block = page.manage_block(f.g, {"u": 1, "e": 1}, 2)
+        return urllib.parse.unquote(e.exception.location), block
+
+    def test_extra_role(self):
+        f = Family(diplomat=6)
+        for r in f.by_key.values():
+            r.permissions, r.is_default = discord.Permissions.none(), lambda: False
+        f.bot.db.gset(GID, "rolex:recruiter", f.by_key["extra"].id)
+        t = f.member(2, "member", "extra")
+        loc, block = self.save(f, t, ["recruiter"])  # галочка стояла и осталась
+        self.assertIn("без изменений", loc)
+        self.assertIn('value="recruiter" checked', block)
+        loc, block = self.save(f, t, [])
+        self.assertEqual([r.name for r in t.roles], ["member"])
+        self.assertNotIn('value="recruiter" checked', block)
+
+    def test_one_failure(self):
+        f = Family(diplomat=60)  # роль дипломата выше бота
+        for r in f.by_key.values():
+            r.permissions, r.is_default = discord.Permissions.none(), lambda: False
+        for order in (["recruiter", "diplomat"], ["diplomat", "recruiter"]):
+            t = f.member(2, "member")
+            loc, _ = self.save(f, t, order)
+            self.assertIn("подними роль бота", loc)
+            self.assertEqual([r.name for r in t.roles], ["member", "recruiter"])
+
+
+class SmallJoints(unittest.TestCase):
+    def test_lawyer_menu_guest(self):
+        """стык-8: гость не получает ответ юриста по базе семьи через правый клик."""
+        from cogs.context_menus import ContextMenus
+        law = MagicMock(answer=AsyncMock(), may_ask=MagicMock(return_value=False))
+        cog = ContextMenus.__new__(ContextMenus)
+        cog.bot = MagicMock()
+        cog.bot.get_cog.return_value = law
+        it = MagicMock(response=AsyncMock())
+        asyncio.run(cog.m_lawyer(it, MagicMock(content="какой штраф")))
+        it.response.send_message.assert_awaited_once_with(GUEST_NO, ephemeral=True)
+        law.answer.assert_not_awaited()
+
+    def test_health_empty_base(self):
+        """стык-10: семье другого проекта общие правила «России Онлайн» базой не считаются."""
+        bot = offline_bot()
+        bot.db.gset(GID, "role:leader", 1)
+        bot.db.q("INSERT INTO kb_docs(guild_id, title, category, content) VALUES(0,'Общие','rules','текст')")
+        g = server(roles=[], channels=[])
+
+        def empty():
+            return any("База юриста пустая" in i.text for i in health.check(bot, g))
+        self.assertFalse(empty())
+        bot.db.gset(GID, "family:project", "majestic")
+        self.assertTrue(empty())
+
+    def test_blacklist_when_role_too_high(self):
+        """стык-16: роль выше бота — в ЧС внесён, карточка есть, причина названа."""
+        from cogs.blacklist import Blacklist
+        f = Family()
+        f.by_key["member"].position = 60
+        boss, m, room = f.member(1, "leader"), f.member(2, "member"), MagicMock(send=AsyncMock())
+        f.bot.ch, f.bot.outranks = MagicMock(return_value=room), MagicMock(return_value=True)
+        cog = Blacklist.__new__(Blacklist)
+        cog.bot = f.bot
+        it = MagicMock(user=boss, guild=f.g, response=AsyncMock(), followup=AsyncMock())
+        asyncio.run(Blacklist.add.callback(cog, it, "кидок", m))
+        self.assertEqual(f.bot.db.one("SELECT COUNT(*) n FROM blacklist")["n"], 1)
+        room.send.assert_awaited_once()
+        f.bot.log.assert_awaited_once()
+        self.assertIn("не исключён", it.followup.send.await_args.args[0])
+
+    def test_anon_author_reply_hidden(self):
+        """стык-17: Reply автора анонимного обращения не виден владельцу бота на пульте."""
+        db = offline_bot().db
+        webdm.ensure(db)
+        db.q("INSERT INTO appeal_replies(msg_id, guild_id, appeal_id, ts) VALUES(50,5,1,1)")
+
+        def msg(ref=None, resolved=None, title=None):
+            return MagicMock(spec=discord.Message, embeds=[MagicMock(title=title)] if title else [],
+                             reference=MagicMock(message_id=ref, resolved=resolved) if ref else None)
+        self.assertTrue(webdm.secretly(msg(50), db))
+        old = msg(title="✉️ Ответ руководства на твоё обращение №1")  # письмо до появления таблицы
+        self.assertTrue(webdm.secretly(msg(51, old), db))
+        self.assertFalse(webdm.secretly(msg(52, msg()), db))
+        self.assertFalse(webdm.secretly(msg(), db))
+
+    def test_pings(self):
+        """стыки 18–20: причина от ИИ, текст напоминания и список людей не зовут роли."""
+        from cogs.automation import SCHEMA, Automation
+        from cogs.moderation import Moderation
+        from core.people import PeopleView
+        bot = offline_bot()
+        bot.has, bot.feature = MagicMock(return_value=False), MagicMock(return_value=False)
+        bot.ch, bot.log = MagicMock(return_value=None), AsyncMock()
+        mod = Moderation.__new__(Moderation)
+        mod.bot = bot
+        m = MagicMock(content="текст", channel=MagicMock(send=AsyncMock()))
+        m.guild, m.author.id, m.channel.id, m.id = server(), 2, 3, 4
+        m.author.send = AsyncMock()
+        asyncio.run(mod.flag(m, "мат", "medium", "<@&7> смотри", True))
+        self.assertTrue(no_roles(m.channel.send.await_args.kwargs["allowed_mentions"]))
+        au = Automation.__new__(Automation)
+        au.bot = bot
+        bot.db.c.executescript(SCHEMA)
+        ch, who = MagicMock(send=AsyncMock()), MagicMock(id=2, voice=None)
+        g = server()
+        g.get_channel.return_value = g.get_channel_or_thread.return_value = ch
+        g.get_member.return_value = who
+        bot.get_guild, bot.get_cog = MagicMock(return_value=g), MagicMock(return_value=None)
+        bot.get_channel = MagicMock(return_value=ch)
+        au.remind_later(g, "remind", 1, 3, 2, "<@&7> сбор")
+        asyncio.run(au.fire_reminder(bot.db.one("SELECT * FROM reminders")))
+        self.assertTrue(no_roles(ch.send.await_args.kwargs["allowed_mentions"]))
+        view = MagicMock(ids=[1, 2])
+        it = MagicMock(response=AsyncMock())
+        asyncio.run(PeopleView.ping(view, it, None))
+        self.assertIs(it.response.send_message.await_args.kwargs["allowed_mentions"], ONLY_USERS)
 
 
 if __name__ == "__main__":

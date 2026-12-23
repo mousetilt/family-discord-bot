@@ -11,7 +11,7 @@ import random
 import discord
 
 from core import config
-from core.botcore import now, parse_dt, safe_dm
+from core.botcore import ONLY_USERS, now, parse_dt, safe_dm
 
 INACTIVE_DAYS = 5   # «неактив» без числа — как отчёт «💤 Неактив»
 LIMIT, LIMIT_MAX = 30, 60
@@ -300,7 +300,7 @@ class PeopleView(discord.ui.View):
     async def ping(self, inter: discord.Interaction, _):
         ids = self.ids[:MASS_MAX]
         await inter.response.send_message("📣 " + " ".join(f"<@{i}>" for i in ids),
-                                          allowed_mentions=discord.AllowedMentions(users=True))
+                                          allowed_mentions=ONLY_USERS)
         self.stop()
 
 

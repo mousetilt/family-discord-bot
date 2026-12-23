@@ -566,7 +566,8 @@ class Automation(commands.Cog):
         text = f"⏰ {who.mention if who else ''}, напоминаю: {r['text']}"
         try:
             if ch:
-                await ch.send(text, allowed_mentions=discord.AllowedMentions(users=[who] if who else []))
+                await ch.send(text, allowed_mentions=discord.AllowedMentions(
+                    everyone=False, roles=False, users=[who] if who else []))
             elif who:
                 await who.send(text)
         except discord.HTTPException:

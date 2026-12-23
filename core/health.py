@@ -88,7 +88,7 @@ def check(bot, guild):
     if feat("forum") and forum_ok and db.gget(guild, "forum:auth_fail"):
         out.append(Item(BAD, "Форум не пускает аккаунт семьи — введите данные заново: /форум вход"))
     if feat("lawyer"):
-        n = db.one("SELECT COUNT(*) AS n FROM kb_docs WHERE guild_id IN (?, 0)", guild.id)
+        n = db.one("SELECT COUNT(*) AS n FROM kb_docs WHERE guild_id IN (?, ?)", *bot.kb.gids(guild.id))
         if not n or not n["n"]:
             out.append(Item(WARN, "База юриста пустая — загрузите правила и законы: /база"))
     if feat("treasury") and not bot.role(guild, "treasurer"):

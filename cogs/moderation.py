@@ -10,7 +10,7 @@ import discord
 from discord.ext import commands, tasks
 
 from core import config
-from core.botcore import guarded, now, now_iso, safe_dm
+from core.botcore import ONLY_USERS, guarded, now, now_iso, safe_dm
 
 log = logging.getLogger("family-bot.mod")
 
@@ -195,7 +195,8 @@ class Moderation(commands.Cog):
         if severity in ("medium", "high") and not lead:
             try:
                 await message.channel.send(f"⚠️ {message.author.mention}, полегче: {reason or category}. "
-                                           "Руководство получило уведомление.", delete_after=30)
+                                           "Руководство получило уведомление.", delete_after=30,
+                                           allowed_mentions=ONLY_USERS)  # причину пишет ИИ
             except discord.HTTPException:
                 pass
             await safe_dm(message.author, f"⚠️ Предупреждение на сервере семьи {config.FAMILY}: {reason or category}.\n"
