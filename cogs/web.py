@@ -1678,7 +1678,8 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         inner = (
             f'<div class="card"><h2>💼 Места работы в игре</h2><p class="muted small">Для канала «кто где работает» — '
             f'по одному в строке, можно с эмодзи (до 20).</p><textarea name="jobs" style="min-height:160px">'
-            f'{esc(jobs)}</textarea></div>'
+            f'{esc(jobs)}</textarea><p class="muted small">Показывать в таблице всех или только семью — '
+            f'<a href="/g/{g.id}?tab=modules#mod-jobs">«Модули» → «Кто где работает»</a>.</p></div>'
             f'<div class="card"><h2>🏷 Шаблон ника</h2><p class="muted small">Слова <b>Имя</b>, <b>Фамилия</b>, <b>ID</b> '
             f'+ любые знаки: «Имя Фамилия [ID]», «Имя_Фамилия | ID». Проверка ника — модуль «Кадры».</p>'
             f'<input type="text" name="nick" maxlength="40" value="{esc(tpl)}"></div>'
@@ -1767,7 +1768,8 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
                 f'по умолчанию {NUMBERS[k][1]}</div></div><input class="num" type="number" name="n:{k}" '
                 f'min="{NUMBERS[k][2]}" max="{NUMBERS[k][3]}" value="{self.bot.num(g, k)}"></div>'
                 for k in MOD_NUMBERS.get(m, ()) if k in NUMBERS)
-            cards.append(f'<div class="card mod{"" if on else " off"}" data-q="{esc((title + " " + " ".join(acts.values())).lower())}">'
+            cards.append(f'<div class="card mod{"" if on else " off"}" id="mod-{m}" '
+                         f'data-q="{esc((title + " " + " ".join(acts.values())).lower())}">'
                          f'<div class="mod-h"><h2>{esc(title)}</h2>{switch(f"m:{m}", on)}</div><div class="acts">'
                          f'{rows}{nums}<div class="btns"><button type="button" class="btn ghost sm" '
                          f'onclick="allm(this,1)">Все действия вкл</button><button type="button" class="btn ghost sm" '
@@ -2071,7 +2073,9 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
             if err:
                 return [], err
             out += nums
+        from cogs.control import module_changed
         for m, (title, acts) in MODULES.items():
+            before = len(out)
             want = data.get(f"m:{m}") == "1"
             if want != module_on(db, g.id, m):
                 set_module(db, g.id, m, want)
@@ -2081,6 +2085,8 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
                 if w != action_on(db, g.id, m, a):
                     set_action(db, g.id, m, a, w)
                     out.append(f"{title} → {label.split(' (')[0][:60]}: {'вкл' if w else 'выкл'}")
+            if len(out) > before:
+                module_changed(self.bot, g, m)
         return out, None
 
     def save_numbers(self, g, data):

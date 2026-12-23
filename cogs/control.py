@@ -95,6 +95,14 @@ def render(bot, guild, mod=None):
     return "\n".join(lines)
 
 
+def module_changed(bot, guild, mod):
+    """Переключили действия модуля (здесь или на сайте) — сразу перерисовать то, что от них зависит."""
+    if mod == "jobs":  # таблица «кто где работает»: показывать ли людей не из семьи
+        jb = bot.get_cog("Jobs")
+        if jb and jb.on(guild):
+            bot.spawn(jb.refresh(guild), name="jobs-refresh")
+
+
 class ModulePick(discord.ui.Select):
     def __init__(self, bot, guild):
         self.bot = bot
@@ -125,6 +133,7 @@ class ActionSelect(discord.ui.Select):
         on = set(self.values)
         for a in MODULES[self.mod][1]:
             set_action(self.bot.db, inter.guild.id, self.mod, a, a in on)
+        module_changed(self.bot, inter.guild, self.mod)
         log.warning("Настройки «%s»: %s → %s (%s)", inter.guild.name, self.mod, sorted(on), inter.user)
         await inter.response.edit_message(content=render(self.bot, inter.guild, self.mod) + "\n\n✅ Сохранено.",
                                           view=ModulesView(self.bot, inter.guild, self.mod, self.view.back))
@@ -295,6 +304,7 @@ class ModulesView(discord.ui.View):
             return await inter.response.send_message("⛔ Только для Главы, заместителя или владельца.", ephemeral=True)
         on = not module_on(self.bot.db, inter.guild.id, self.mod)
         set_module(self.bot.db, inter.guild.id, self.mod, on)
+        module_changed(self.bot, inter.guild, self.mod)
         log.warning("Настройки «%s»: модуль %s → %s (%s)", inter.guild.name, self.mod, on, inter.user)
         await inter.response.edit_message(content=render(self.bot, inter.guild, self.mod),
                                           view=ModulesView(self.bot, inter.guild, self.mod, self.back))

@@ -4,7 +4,9 @@
 Каждый из семьи сам жмёт кнопку своего места (МВД, Больница, Вести…) — таблица правится сразу. «📝 Должность» —
 звание/должность (по желанию), «🚫 Убрать» — снять отметку. Список мест — свой у каждой семьи (`/работа места`,
 руководство), по умолчанию — государственные структуры. Руководство может отметить человека само
-(`/работа отметить`). Речью: «Швейцар, кто у нас в МВД?» — справка `jobs`. Всё по guild_id."""
+(`/работа отметить`). Отметиться может любой на сервере; показывать ли в таблице людей не из семьи — `jobs:guests`
+(`/работа показывать`, `/настройки`, сайт → «Модули»): скрытые отметки не удаляются.
+Речью: «Швейцар, кто у нас в МВД?» — справка `jobs`. Всё по guild_id."""
 import asyncio
 import logging
 import re
@@ -16,6 +18,7 @@ from discord.ext import commands, tasks
 
 from core import config
 from core.botcore import staff_only
+from core.family import set_action
 
 log = logging.getLogger("family-bot.jobs")
 
@@ -72,9 +75,25 @@ def game_ids(db, gid):
     return out
 
 
+def guests_on(bot, guild):
+    """Показывать ли в таблице людей не из семьи (по желанию руководства)."""
+    return bot.feature(guild, "jobs:guests")
+
+
+def hidden(bot, guild):
+    """Чьи отметки сейчас не видны в таблице: человек на сервере есть, но он не из семьи, а показ таких выключен."""
+    if guests_on(bot, guild):
+        return []
+    family = {m.id for m in bot.family_members(guild)}
+    people = [guild.get_member(r["user_id"]) for r in
+              bot.db.all("SELECT user_id FROM member_jobs WHERE guild_id=?", guild.id) if r["user_id"] not in family]
+    return [m for m in people if m and not getattr(m, "bot", False)]
+
+
 def roster(bot, guild):
     """→ (места, {место: [(member, строка)]}, [не отметились], [отметки на места, которых больше нет])."""
     jobs = jobs_of(bot, guild)
+    guests = guests_on(bot, guild)
     ids = game_ids(bot.db, guild.id)
     members = {m.id: m for m in bot.family_members(guild)}
     by = {j: [] for j in jobs}
@@ -84,6 +103,8 @@ def roster(bot, guild):
         m = members.get(r["user_id"]) or guild.get_member(r["user_id"])  # отмечаться может любой на сервере
         if not m or getattr(m, "bot", False):
             continue  # ушёл с сервера — в таблице не показываем (запись остаётся, вернётся — место на месте)
+        if m.id not in members and not guests:
+            continue  # не из семьи, а руководство показывает только семью — отметка тоже остаётся
         marked.add(m.id)
         _nick, static = ids.get(m.id, ("", ""))
         # игровое имя из анкеты — старое (до вступления в семью фамилия другая), показываем только Static,
@@ -102,10 +123,12 @@ def roster(bot, guild):
 def board_embed(bot, guild):
     jobs, by, missing, other = roster(bot, guild)
     total = sum(len(v) for v in by.values()) + len(other)
+    how = "**Отметь себя кнопкой ниже** — может любой на сервере." if guests_on(bot, guild) else \
+        "**Отметь себя кнопкой ниже.** В таблице — только семья."
     e = bot.embed("💼 Кто где работает",
                   f"Отметились: **{total}** · ещё нет: **{len(missing)}**\n"
                   "Нужна помощь от МВД, больницы, правительства? Смотри, кто там работает, и пиши ему — нажми на имя.\n"
-                  "**Отметь себя кнопкой ниже** — может любой на сервере. Сменил работу — нажми другую.", config.GOLD, guild)
+                  f"{how} Сменил работу — нажми другую.", config.GOLD, guild)
     budget = 5200  # у embed общий потолок 6000 знаков
     for j in jobs:
         rows = by[j]
@@ -313,8 +336,10 @@ class Jobs(commands.Cog):
                                                      ephemeral=True)
         old = self.set_job(g, m.id, jobs[i])
         was = f" (было: {old})" if old and old != jobs[i] else ""
+        note = "\nℹ️ В таблице сейчас показывают только семью, поэтому тебя там не видно. Отметка сохранена." \
+            if m in hidden(self.bot, g) else ""
         await inter.response.send_message(f"✅ Записал: ты работаешь — **{jobs[i]}**{was}.\nХочешь указать звание "
-                                          "или должность — кнопка «📝 Должность».", ephemeral=True)
+                                          f"или должность — кнопка «📝 Должность».{note}", ephemeral=True)
         self.bot.spawn(self.refresh(g))
 
     def set_job(self, guild, uid, job, post=None):
@@ -408,8 +433,32 @@ class Jobs(commands.Cog):
         if not j:
             return await inter.response.send_message("Такого места нет в списке — `/работа места`.", ephemeral=True)
         self.set_job(inter.guild, member.id, j, " ".join((post or "").split())[:40] or None)
-        await inter.response.send_message(f"✅ {member.mention} — **{j}**.", ephemeral=True)
+        note = "\nℹ️ Этот человек не из семьи, а в таблице сейчас только семья — его там не видно (`/работа показывать`)." \
+            if member in hidden(self.bot, inter.guild) else ""
+        await inter.response.send_message(f"✅ {member.mention} — **{j}**.{note}", ephemeral=True)
         self.bot.spawn(self.refresh(inter.guild))
+
+    @group.command(name="показывать", description="Кого показывать в таблице: всех или только семью — руководство")
+    @app_commands.rename(who="кого")
+    @app_commands.describe(who="«Только семью» — люди не из семьи пропадут из таблицы, их отметки сохранятся")
+    @app_commands.choices(who=[app_commands.Choice(name="Всех, кто отметился", value="all"),
+                               app_commands.Choice(name="Только семью", value="family")])
+    @staff_only(config.LEAD)
+    async def show_cmd(self, inter: discord.Interaction, who: str):
+        g = inter.guild
+        if not self.on(g):
+            return await inter.response.send_message("Включи «💼 Кто где работает» в `/настройки`.", ephemeral=True)
+        set_action(self.bot.db, g.id, "jobs", "guests", who == "all")
+        log.warning("Кто где работает «%s»: показывать %s (%s)", g.name, who, inter.user)
+        if who == "all":
+            text = "✅ В таблице — все, кто отметился. Люди не из семьи — с пометкой «🤝 не из семьи»."
+        else:
+            n = len(hidden(self.bot, g))
+            text = "✅ В таблице — только семья. " + (
+                f"Скрыл отметок: **{n}**. Они не удалены: вернёшь показ или примешь человека — появятся снова."
+                if n else "Скрывать пока некого: люди не из семьи не отмечались.")
+        await inter.response.send_message(text + "\nТо же самое — на сайте: «Модули» → «Кто где работает».", ephemeral=True)
+        self.bot.spawn(self.refresh(g))
 
 
 async def setup(bot):

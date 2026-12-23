@@ -189,6 +189,25 @@ class Logic(unittest.TestCase):
         self.assertEqual(len(out), 4)  # jobs, tease, forum, game
         self.assertEqual(self.cog.save_modules(self.g, data)[0], [])  # повтор — без изменений
 
+    def test_jobs_family_only(self):
+        """Сайт → «Модули»: выключили показ людей не из семьи — настройка в базе, таблица перерисована сразу."""
+        jobs = MagicMock()
+        self.bot.get_cog.side_effect = {"Jobs": jobs}.get
+        data = {f"m:{m}": "1" for m in fam.MODULES if module_default(m)}
+        data.update({f"a:{m}:{a}": "1" for m, (_, acts) in fam.MODULES.items() for a in acts
+                     if fam.action_on(self.bot.db, 5, m, a)})
+        self.assertIn('name="a:jobs:guests"', self.cog.t_modules(self.g, {"k": "s", "u": LEAD, "e": 9e9}))
+        self.assertEqual(self.cog.save_modules(self.g, data)[0], [])
+        jobs.refresh.assert_not_called()  # ничего не поменяли — лишний раз Discord не дёргаем
+        data.pop("a:jobs:guests")
+        out, err = self.cog.save_modules(self.g, data)
+        self.assertIsNone(err)
+        self.assertEqual(len(out), 1, out)
+        self.assertFalse(fam.action_on(self.bot.db, 5, "jobs", "guests"))
+        jobs.refresh.assert_called_once_with(self.g)
+        page = self.cog.t_more(self.g, {"k": "s", "u": LEAD, "e": 9e9})
+        self.assertIn("tab=modules#mod-jobs", page)  # из «Ещё» — ссылка к переключателю
+
     def test_modules_with_numbers(self):
         data = {f"m:{m}": "1" for m in fam.MODULES if module_default(m)}
         data.update({f"a:{m}:{a}": "1" for m, (_, acts) in fam.MODULES.items() for a in acts
