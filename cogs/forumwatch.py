@@ -61,7 +61,7 @@ CREATE TABLE IF NOT EXISTS forum_cases(
     applicant TEXT, summary TEXT, case_no TEXT, status TEXT DEFAULT 'pending', body TEXT, decision TEXT,
     channel_id INTEGER, message_id INTEGER, dthread_id INTEGER, last_post_ts INTEGER DEFAULT 0,
     checked_ts INTEGER DEFAULT 0, created_ts INTEGER, updated_ts INTEGER, notified_status TEXT, result TEXT,
-    result_post INTEGER DEFAULT 0, outcome TEXT, verdict TEXT, verdict_for TEXT, UNIQUE(guild_id, thread_id));
+    result_post INTEGER DEFAULT 0, outcome TEXT, verdict TEXT, verdict_for TEXT, unsent TEXT, UNIQUE(guild_id, thread_id));
 CREATE INDEX IF NOT EXISTS ix_forum_cases_g ON forum_cases(guild_id, role, status);
 CREATE TABLE IF NOT EXISTS forum_people(
     guild_id INTEGER NOT NULL, name TEXT NOT NULL, static_id TEXT, user_id INTEGER, head INTEGER DEFAULT 0,
@@ -257,7 +257,7 @@ class ForumWatch(commands.Cog):
             bot.db.c.execute("ALTER TABLE forum_threads ADD COLUMN tries INTEGER DEFAULT 0")
             bot.db.c.commit()
         for col, typ in (("notified_status", "TEXT"), ("result", "TEXT"), ("result_post", "INTEGER DEFAULT 0"),
-                         ("outcome", "TEXT"), ("verdict", "TEXT"), ("verdict_for", "TEXT")):
+                         ("outcome", "TEXT"), ("verdict", "TEXT"), ("verdict_for", "TEXT"), ("unsent", "TEXT")):
             try:  # отметки «уже оповестили» (добавлены позже); старым делам — текущий статус, чтобы не заспамить
                 bot.db.c.execute(f"ALTER TABLE forum_cases ADD COLUMN {col} {typ}")
                 if col == "notified_status":
@@ -540,23 +540,49 @@ class ForumWatch(commands.Cog):
         except discord.HTTPException:
             return None
 
+    async def lost_card(self, g, c):
+        """Карточку или её канал точно удалили (а не «Discord не ответил»)?"""
+        try:
+            ch = g.get_channel(c["channel_id"] or 0) or await g.fetch_channel(c["channel_id"] or 0)
+            await ch.fetch_message(c["message_id"] or 0)
+        except discord.NotFound:
+            return True
+        except discord.HTTPException:
+            return False
+        return False
+
     async def dthread(self, g, c):
-        """Ветка обновлений под карточкой (создаётся при первом обновлении)."""
-        t = g.get_thread(c["dthread_id"] or 0) or g.get_channel(c["dthread_id"] or 0)
+        """Ветка обновлений под карточкой (создаётся при первом обновлении). Через неделю тишины ветка уходит в архив и
+        пропадает из кэша — тогда берём её по номеру: первое же сообщение само её открывает."""
+        tid = c["dthread_id"] or 0
+        t = g.get_thread(tid) or g.get_channel(tid)
         if t:
             return t
+        if tid:
+            try:
+                return await g.fetch_channel(tid)
+            except discord.NotFound:
+                pass  # ветку удалили — сделаем новую
+            except discord.HTTPException:
+                return None
         msg = await self.card_message(g, c)
         if not msg:
             return None
         try:
             t = await msg.create_thread(name=f"Дело: {c['title']}"[:95], auto_archive_duration=10080)
-        except discord.HTTPException:
-            return None
+        except discord.HTTPException as e:
+            if e.code != 160004:  # «ветка уже есть»: её номер — номер самой карточки
+                return None
+            try:
+                t = await g.fetch_channel(msg.id)
+            except discord.HTTPException:
+                return None
         self.bot.db.q("UPDATE forum_cases SET dthread_id=? WHERE id=?", t.id, c["id"])
         return t
 
     async def refresh_card(self, g, case_id, note=None):
-        c = self.bot.db.one("SELECT * FROM forum_cases WHERE guild_id=? AND id=?", g.id, case_id)
+        db = self.bot.db
+        c = db.one("SELECT * FROM forum_cases WHERE guild_id=? AND id=?", g.id, case_id)
         if not c or c["role"] != "defendant":
             return
         msg = await self.card_message(g, c)
@@ -565,13 +591,39 @@ class ForumWatch(commands.Cog):
                 await msg.edit(embed=self.card(g, c))
             except discord.HTTPException:
                 pass
-        if note:
-            t = await self.dthread(g, c)
-            if t:
-                try:
-                    await t.send(note[:1900])
-                except discord.HTTPException:
-                    pass
+        if not note:
+            return
+        if not msg and c["message_id"] and await self.lost_card(g, c):  # есть новость, а карточки нет — ставим новую
+            db.q("UPDATE forum_cases SET message_id=NULL, dthread_id=NULL WHERE id=?", c["id"])
+            await self.post_card(g, c["id"])
+            c = db.one("SELECT * FROM forum_cases WHERE id=?", c["id"])
+        # новость сначала в базу: не дошла (Discord лежит, бот перезапустили) — уйдёт в следующий цикл
+        text = (c["unsent"] + "\n\n" if c["unsent"] else "") + note
+        db.q("UPDATE forum_cases SET unsent=? WHERE id=?", text[-6000:], c["id"])
+        await self.send_note(g, c, text)
+
+    async def send_note(self, g, c, text):
+        """Новость по делу — в ветку под карточкой; не вышло — в канал дел, со ссылкой на тему. → дошла ли."""
+        quiet = discord.AllowedMentions.none()
+        t = await self.dthread(g, c)
+        ch = self.bot.ch(g, "forumwatch") or g.get_channel(c["channel_id"] or 0)
+        head = f"⚖️ **{c['title'][:150]}** · {c['defendant'] or '?'}\n{'<' + c['url'] + '>' if c['url'] else ''}\n"
+        for where, body in ((t, text), (ch, head + text)):
+            if not where:
+                continue
+            try:
+                await where.send(body[:1900], allowed_mentions=quiet)
+            except discord.HTTPException as e:
+                log.warning("forumwatch: новость по делу #%s не ушла — %s", c["id"], e)
+                continue
+            self.bot.db.q("UPDATE forum_cases SET unsent=NULL WHERE id=?", c["id"])
+            return True
+        return False
+
+    async def resend_notes(self, g):
+        """Новости, которые в прошлый раз не удалось отправить."""
+        for c in self.bot.db.all("SELECT * FROM forum_cases WHERE guild_id=? AND unsent IS NOT NULL ORDER BY id LIMIT 10", g.id):
+            await self.send_note(g, c, c["unsent"])
 
     # ---------- проверка ----------
     def trust(self, g):
@@ -722,6 +774,7 @@ class ForumWatch(commands.Cog):
                     await self.tell_owner(g)
         db.gset(g, "forum:last_err", err or "")
         await self.post_missing_cards(g)
+        await self.resend_notes(g)
         try:  # итог и вердикт решённым делам, где их ещё нет (≤3 за цикл, по сохранённому тексту — без сети)
             await self.fill_verdicts(g)
         except Exception:  # noqa: BLE001

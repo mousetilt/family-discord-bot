@@ -626,5 +626,72 @@ class HiddenSection(Cycle):
         self.assertEqual((self.cases(), f.asked.count(101)), ([(100, "Ваня Ульянов")], 3))
 
 
+def http(cls, status, code=0):
+    return cls(SimpleNamespace(status=status, reason="x"), {"code": code, "message": "m"})
+
+
+class ArchivedThread(ForumBase):
+    """В-46: ветка дела ушла в архив — решение суда всё равно доходит."""
+
+    def setUp(self):
+        super().setUp()
+        self.db.q("INSERT INTO forum_cases(guild_id, thread_id, forum_id, title, url, kind, role, defendant, applicant, "
+                  "status, notified_status, channel_id, message_id, dthread_id, last_post_ts) VALUES(5, 100, 1490, 'Иск №1', "
+                  "'https://e.x/100', 'иск', 'defendant', 'Ваня', 'Истец', 'pending', 'pending', 77, 900, 900, 1000)")
+        self.card = MagicMock(id=900, edit=AsyncMock(),
+                              create_thread=AsyncMock(side_effect=http(discord.HTTPException, 400, 160004)))
+        self.ch = MagicMock(id=77, fetch_message=AsyncMock(return_value=self.card), send=AsyncMock())
+        self.thread = MagicMock(id=900, send=AsyncMock())
+        self.g.get_channel.side_effect = lambda i: self.ch if i == 77 else None
+        self.g.get_thread.return_value = None  # архивной ветки в кэше нет
+        self.g.fetch_channel = AsyncMock(side_effect=lambda i: self.thread if i == 900 else None)
+        self.bot.ch.side_effect = lambda g, k: self.ch if k == "forumwatch" else None
+
+    def verdict(self):
+        f = FakeForum(threads={100: (meta("Иск", 1491, "Рассмотрено", True), [post(3, "Судья", "Решение: штраф 50к", 3000)])})
+        asyncio.run(self.fw.read(self.g, f, 100, None, None, None, [], [], {"read": 0, "upd": 0, "new": 0}))
+
+    def test_archived_thread_gets_the_verdict(self):
+        self.verdict()
+        self.assertIn("штраф 50к", self.thread.send.await_args.args[0])
+        self.ch.send.assert_not_awaited()
+
+    def test_unknown_thread_id_is_found(self):
+        self.db.q("UPDATE forum_cases SET dthread_id=NULL")  # ветка есть (её номер — номер карточки), а в базе его нет
+        self.verdict()
+        self.assertIn("штраф 50к", self.thread.send.await_args.args[0])
+        self.assertEqual(self.db.one("SELECT dthread_id FROM forum_cases")[0], 900)
+
+    def test_locked_thread_goes_to_channel(self):
+        self.thread.send.side_effect = http(discord.Forbidden, 403)
+        self.verdict()
+        text = self.ch.send.await_args.args[0]
+        self.assertIn("штраф 50к", text)
+        self.assertIn("https://e.x/100", text)
+
+    def test_deleted_card_is_posted_again(self):
+        self.ch.fetch_message.side_effect = http(discord.NotFound, 404)
+        self.g.fetch_channel.side_effect = http(discord.NotFound, 404)
+        new = MagicMock(id=901, create_thread=AsyncMock(return_value=self.thread))
+
+        async def send(content=None, **kw):
+            self.ch.fetch_message = AsyncMock(return_value=new)
+            return new
+        self.ch.send = AsyncMock(side_effect=send)
+        self.verdict()
+        self.assertEqual(self.db.one("SELECT message_id FROM forum_cases")[0], 901)
+        self.assertIn("штраф 50к", self.thread.send.await_args.args[0])
+
+    def test_discord_down_is_retried(self):
+        down = http(discord.DiscordServerError, 503)
+        self.thread.send.side_effect = self.ch.send.side_effect = down
+        self.verdict()
+        self.thread.send.reset_mock(side_effect=True)
+        for _ in range(2):
+            asyncio.run(self.fw.resend_notes(self.g))
+        self.assertEqual(self.thread.send.await_count, 1)  # дошло со второй попытки и ровно один раз
+        self.assertIn("штраф 50к", self.thread.send.await_args.args[0])
+
+
 if __name__ == "__main__":
     unittest.main()
