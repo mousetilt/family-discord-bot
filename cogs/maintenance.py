@@ -10,14 +10,18 @@
   с кнопкой «Опубликовать в объявлениях» (upd:pub:<v>) — текст members для рядовых.
 Выпуск версии: запись в НАЧАЛО data/changelog.json → commit → push.
 
+Плохое обновление (launcher.py): новый код ставится только после «Проверки бота» на GitHub; через ALIVE_SEC после готовности
+ставим отметку «этот коммит жив» (still_alive). Не дошёл до неё два запуска подряд — launcher сам вернул прежний код, а мы
+пишем об этом владельцу.
+
 Хостинг (бесплатный тариф надо продлевать вручную раз в host:days дней, по умолчанию 4):
 • host:renewed — когда продлили (unix). Кнопка «✅ Продлил» (host:ok) в ЛС и в /бот статус ставит «сейчас»,
   «⚙️ Срок тарифа» (host:cfg) — модалка с числом дней. Напоминания владельцу домашнего сервера: за сутки, за 6 ч и
   за час до отключения (host:warned — какая ступень уже отправлена). Тумблер service:hosting.
 • Память: из cgroup контейнера (лимит хоста), иначе /proc. Сторож: занято > 85% дольше 10 мин — тревога."""
 import asyncio
-import datetime as dt
 import os
+import re
 import shutil
 import sys
 import time
@@ -30,13 +34,15 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
+import launcher
 from core import config
-from core.botcore import answer_after, guarded
+from core.botcore import guarded
 
 log = logging.getLogger("family-bot.maintenance")
 REMOTE_CHANGELOG = "https://raw.githubusercontent.com/mousetilt/family-discord-bot/main/data/changelog.json"
 
 START_TS = time.time()
+ALIVE_SEC = 60  # столько проработали после готовности — код живой
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # папка с bot.py
 
 
@@ -156,6 +162,33 @@ def mem_line():
         pct = used / limit
         return f"{'🟥' if pct > MEM_ALERT else '🟩'} Память: {mb(used)} из {mb(limit)} ({pct:.0%})"
     return f"🟩 Память процесса: {mb(used)}"
+
+
+def update_lines():
+    """Чем кончилось последнее обновление кода и почему не ставится новое — для «Статуса»."""
+    st = launcher.load_state()
+    last, skip, out = st["last"], st["skip"], []
+    sha, ts = str(last.get("sha") or "")[:7], last.get("ts")
+    when = f" <t:{int(ts)}:R>" if isinstance(ts, (int, float)) else ""
+    if last.get("result") == "back":
+        out.append(f"↩️ Последнее обновление: возвращено{when} — код `{sha}` не запустился, работаю на "
+                   f"`{str(last.get('to') or '')[:7]}`")
+    elif last.get("result") == "ok":
+        out.append(f"⬆️ Последнее обновление: поднялось{when} (код `{sha}`)")
+    else:
+        out.append("⬆️ Последнее обновление: ещё не отмечено")
+    if skip.get("why"):
+        out.append(f"   ⏸ новый код `{str(skip.get('sha') or '')[:7]}` не поставлен: {skip['why']}")
+    return out
+
+
+def backup_line(raw):
+    """raw — settings backup:last, JSON {ts, size} (пишет daily.send_backup)."""
+    try:
+        d = json.loads(raw or "")
+        return f"💾 Копия базы: ушла владельцу <t:{int(d['ts'])}:R>, {int(d['size']) / 1048576:.1f} МБ"
+    except (ValueError, TypeError, KeyError):
+        return "💾 Копия базы: ещё не отправлялась — сделать сейчас: `/бот копия`"
 
 
 class HostButton(discord.ui.DynamicItem[discord.ui.Button], template=r"host:(?P<a>ok|cfg)"):
@@ -475,6 +508,7 @@ class Maintenance(commands.Cog):
         if self._announced:
             return
         self._announced = True
+        self.bot.spawn(self.still_alive(), name="still-alive")
         entries = load_changelog()
         if not entries:
             return
@@ -504,6 +538,31 @@ class Maintenance(commands.Cog):
                 await c.send(embed=e, view=v)
             except discord.HTTPException:
                 pass
+
+    async def still_alive(self):
+        """Минута после готовности прошла: этот код рабочий. Если launcher вернул прежний — один раз сказать владельцу."""
+        await asyncio.sleep(ALIVE_SEC)
+        if self.bot.is_closed():
+            return
+        await asyncio.to_thread(launcher.mark_alive)
+        last = (await asyncio.to_thread(launcher.load_state))["last"]
+        home = self.home()
+        if last.get("result") != "back" or last.get("told") or not home:
+            return
+        cl = load_changelog()
+        text = (f"Обновление не поднялось, вернул версию **{cl[0]['v'] if cl else '—'}** (код `{str(last.get('to'))[:7]}`).\n"
+                f"Новый код `{str(last.get('sha'))[:7]}` два раза подряд не запустился, больше его не беру. Все данные на месте. "
+                "Когда на GitHub появится исправленный, поставь его как обычно: `/бот обновить`.")
+        e = self.bot.embed("↩️ Вернул прежнюю версию", text, config.GOLD, home)
+        for target in (home.owner, self.bot.ch(home, "botcmd")):
+            if target is None:
+                continue
+            try:
+                await target.send(embed=e)
+            except discord.HTTPException as err:
+                log.warning("Не сказал о возврате версии: %s", err)
+                continue
+            return await asyncio.to_thread(launcher.mark_told)
 
     async def close_update_notice(self, top):
         """Обновились — уведомление в ЛС владельца больше не актуально: убираем кнопку, следующее будет новым."""
@@ -581,6 +640,8 @@ class Maintenance(commands.Cog):
                 pass
         cl = load_changelog()
         lines.append(f"🧩 Версия: **{cl[0]['v']}** · код {ver}" if cl else f"🧩 Версия кода: {ver}")
+        lines += await asyncio.to_thread(update_lines)
+        lines.append(backup_line(self.bot.db.get("backup:last")))
         # ИИ
         if ai and getattr(ai, "on", False):
             lines.append(f"🤖 ИИ: **{ai.name}**, модель `{ai.models[0]}`"
@@ -654,15 +715,33 @@ class Maintenance(commands.Cog):
         code, out = await _run(["git", "fetch", "-q", "origin", "main"])
         if code != 0:
             return False, f"❌ GitHub недоступен:\n```\n{out.strip()[-1500:] or '(пусто)'}\n```"
-        _, changes = await _run(["git", "log", "--oneline", "--no-decorate", "HEAD..origin/main"])
-        changes = changes.strip()
-        if not changes:
+        _, out = await _run(["git", "log", "--format=%H %s", "--no-decorate", "HEAD..origin/main"])
+        if not out.strip():
             return False, "✅ Уже последняя версия."
+        commits = [ln.partition(" ") for ln in out.strip().splitlines()]  # новые сверху
+        why = await self.not_ready(commits[0][0])
+        if why:
+            return False, why
+        changes = "\n".join(f"{h[:7]} {t}" for h, _, t in commits)
         if not has_launcher:  # старая схема без загрузчика — обновляем сами
             code, out = await _run(["git", "reset", "-q", "--hard", "origin/main"])
             if code != 0:
                 return False, f"❌ Не смог обновиться:\n```\n{out[-1500:]}\n```"
         return True, f"⬇️ Новое в коде:\n```\n{changes[-1500:]}\n```\nОбновляюсь и перезапускаюсь…"
+
+    async def not_ready(self, sha):
+        """Почему этот код сейчас ставить нельзя (launcher его всё равно не возьмёт) — чтобы не выключать бота зря."""
+        if not re.fullmatch(r"[0-9a-f]{40}", sha):
+            return ""
+        if (await asyncio.to_thread(launcher.load_state))["bad"] == sha:
+            return (f"⛔ Код `{sha[:7]}` уже ставился и не запустился — я вернул прежний. Нужен новый, исправленный: "
+                    "поставлю, как только он появится на GitHub.")
+        res = await asyncio.to_thread(launcher.check_state, sha)
+        if res == "bad":
+            return f"⛔ Код `{sha[:7]}` не прошёл проверку на GitHub — не ставлю, работаю на текущем."
+        if res == "wait":
+            return f"⏳ Код `{sha[:7]}` ещё проверяется на GitHub. Обычно это пара минут — нажми ещё раз чуть позже."
+        return ""
 
     async def restart_updated(self):
         await asyncio.sleep(1.5)  # дать ответу дойти

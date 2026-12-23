@@ -11,6 +11,8 @@ on:
 permissions:
   contents: read
 
+# «check» — имя, по которому launcher.py и /бот обновить узнают, можно ли ставить этот коммит. Переименуешь здесь —
+# поменяй launcher.CHECK_NAME.
 jobs:
   check:
     runs-on: ubuntu-latest
@@ -27,7 +29,7 @@ jobs:
         run: pip install -r requirements.txt pyflakes
       - name: Необъявленные имена и опечатки (pyflakes)
         run: |
-          python -m pyflakes core cogs bot.py launcher.py | grep -v -E "imported but unused|redefinition of unused|assigned to but never used|f-string is missing placeholders" > flakes.txt || true
+          python -m pyflakes core cogs tools bot.py launcher.py | grep -v -E "imported but unused|redefinition of unused|assigned to but never used|f-string is missing placeholders" > flakes.txt || true
           cat flakes.txt
           test ! -s flakes.txt
       - name: Тесты
