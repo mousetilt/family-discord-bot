@@ -657,20 +657,32 @@ class FamilyBot(commands.Bot):
                 raise RoleError(f"должность даёт роль «{shared[0]}», а она же — ранг в семье. "
                                 "Смени ранг или раздели роли: сайт → «Роли»")
         if roles:
+            self.role_check(g, roles)
             await (member.add_roles if added else member.remove_roles)(*roles, reason=reason)
         return roles
 
+    def role_check(self, guild, roles):
+        """Сможет ли бот выдать/снять эти роли; нет — RoleError, пока ничего не тронуто."""
+        high = [r.name for r in roles if r.managed or r >= guild.me.top_role]
+        if high:
+            raise RoleError(f"роль «{high[0]}» боту не подчиняется — подними роль бота выше неё в настройках сервера")
+
     async def set_rank(self, member, key, by, reason=None, silent=False):
-        g = member.guild
-        keep = {r.id for r in self.key_roles(member, [key])}  # одна роль может стоять у двух рангов — свою не снимаем
+        """Сменить ранг: сначала выдаём новую роль, потом снимаем старые — при сбое человек остаётся в семье.
+        Не вышло — RoleError (ничего не тронуто) или ошибка Discord; журнала, ЛС и события тогда нет."""
+        g, name = member.guild, config.BASE_RANKS.get(key, key)
+        role = self.role(g, key)
+        if role is None:
+            raise RoleError(f"у семьи нет роли «{name}» — назначь её: сайт → «Роли» или `/семья роли`")
+        keep = {role.id} | {r.id for r in self.key_roles(member, [key])}  # одна роль может стоять у двух рангов — свою не снимаем
         remove = [r for r in self.key_roles(member, [k for k in config.BASE_RANKS if k != key] + ["guest"])
                   if r.id not in keep]
+        new = [role] if role not in member.roles else []
+        self.role_check(g, new + remove)
+        if new:
+            await member.add_roles(role, reason=reason)
         if remove:
             await member.remove_roles(*remove, reason=reason)
-        role = self.role(g, key)
-        if role and role not in member.roles:
-            await member.add_roles(role, reason=reason)
-        name = config.BASE_RANKS.get(key, key)
         if not silent:
             await self.log(g, f"🔁 {member.mention} → **{name}** ({by.mention if by else 'бот'})"
                               f"{' · ' + reason if reason else ''}", "hrlog", 0x1E88E5)
@@ -680,12 +692,17 @@ class FamilyBot(commands.Bot):
     async def expel(self, member, by, reason):
         g = member.guild
         roles = self.key_roles(member, config.FAMILY_RANKS + ["vacation"])
+        self.role_check(g, roles)
         if roles:
             await member.remove_roles(*roles, reason=reason)
-        guest = self.role(g, "guest")
+        guest, note = self.role(g, "guest"), ""
         if guest:
-            await member.add_roles(guest)
-        await self.log(g, f"🚪 {member.mention} исключён из семьи ({by.mention if by else 'бот'}): {reason}",
+            try:
+                await member.add_roles(guest)
+            except discord.HTTPException as e:  # из семьи уже исключён — доводим до журнала и события
+                log.warning("Исключение: роль гостя не выдана — %s", e)
+                note = f"\n⚠️ Роль «{guest.name}» выдать не вышло: {role_why(e)}"
+        await self.log(g, f"🚪 {member.mention} исключён из семьи ({by.mention if by else 'бот'}): {reason}{note}",
                        "hrlog", config.RED)
         await safe_dm(member, f"🚪 Ты исключён из семьи {config.FAMILY}. Причина: {reason}")
         self.emit(g, "expelled", member=member, by=by, reason=reason)

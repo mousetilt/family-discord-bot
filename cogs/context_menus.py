@@ -202,7 +202,10 @@ class ContextMenus(commands.Cog):
             if why := quest.rank_block(bot, target, arg):
                 return await inter.response.send_message(why, ephemeral=True)
             await inter.response.defer(ephemeral=True)
-            await bot.set_rank(target, arg, inter.user)
+            try:
+                await bot.set_rank(target, arg, inter.user)
+            except (RoleError, discord.HTTPException) as e:
+                return await inter.followup.send(f"❌ Ранг не изменён: {role_why(e)}", ephemeral=True)
             return await inter.followup.send(f"✅ {target.mention} → {config.BASE_RANKS[arg]}", ephemeral=True)
         if kind == "post":
             role = bot.role(g, arg)
@@ -260,13 +263,17 @@ class ContextMenus(commands.Cog):
                 bot.db.q("INSERT INTO blacklist(guild_id, discord_id, static_id, nick, reason, added_by, created_at) "
                          "VALUES(?,?,?,?,?,?,?)", g.id, target.id, app["static_id"] if app else None, app["nick"] if app else None, reason, i.user.id,
                          now_iso())
+                note = ""
                 if bot.in_family(target):
-                    await bot.expel(target, i.user, f"Чёрный список: {reason}")
+                    try:
+                        await bot.expel(target, i.user, f"Чёрный список: {reason}")
+                    except (RoleError, discord.HTTPException) as e:
+                        note = f"\n⚠️ Но из семьи не исключён: {role_why(e)}"
                 c = bot.ch(g, "blacklist_ch")
                 if c:
                     await c.send(embed=bot.embed("⛔ Внесён в чёрный список", f"{target.mention} — {reason}\n\nВнёс: "
                                                                             f"{i.user.mention}", 0x212121, g))
-                await i.followup.send("✅ Внесён в ЧС.", ephemeral=True)
+                await i.followup.send("✅ Внесён в ЧС." + note, ephemeral=True)
             return await inter.response.send_modal(ReasonModal(f"ЧС: {target.display_name}", done))
         if kind == "fine":
             tr = bot.get_cog("Treasury")
@@ -287,7 +294,10 @@ class ContextMenus(commands.Cog):
         if kind == "expel":
             async def done(i, reason):
                 await i.response.defer(ephemeral=True)
-                await bot.expel(target, i.user, reason)
+                try:
+                    await bot.expel(target, i.user, reason)
+                except (RoleError, discord.HTTPException) as e:
+                    return await i.followup.send(f"❌ Не исключён: {role_why(e)}", ephemeral=True)
                 await i.followup.send("✅ Исключён.", ephemeral=True)
             return await inter.response.send_modal(ReasonModal(f"Исключить: {target.display_name}", done))
 

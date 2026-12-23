@@ -30,7 +30,7 @@ def site_intent(text):
     t = str(text or "")
     return bool(SITE_RX.search(t)) and "форум" not in t.lower()
 from core.names import forms, similarity
-from core.botcore import ONLY_USERS, fmt_hours, now, now_iso, parse_dt, safe_dm
+from core.botcore import ONLY_USERS, RoleError, fmt_hours, now, now_iso, parse_dt, role_why, safe_dm
 
 log = logging.getLogger("family-bot.assistant")
 USERS = config.ORGANIZERS + config.HR + ["senior", "treasurer"]
@@ -1882,7 +1882,10 @@ class Assistant(commands.Cog):
                                        reason, me.id, now_iso(),
                                        (now() + dt.timedelta(days=days)).isoformat() if days else None)
                         if m and bot.in_family(m):
-                            await bot.expel(m, me, f"Чёрный список: {reason}")
+                            try:
+                                await bot.expel(m, me, f"Чёрный список: {reason}")
+                            except (RoleError, discord.HTTPException) as err:
+                                out.append(f"⚠️ {m.display_name}: в ЧС внесён, но из семьи не исключён — {role_why(err)}")
                         await bot.log(g, f"⛔ ЧС №{cur.lastrowid}: {m.mention if m else nick or static} — {reason} "
                                          f"({me.mention})", "hrlog", 0x212121)
                         c = bot.ch(g, "blacklist_ch")
@@ -2272,7 +2275,8 @@ class Assistant(commands.Cog):
                     out.append(f"🧹 Удалил {max(0, len(deleted) - 1)} сообщений.")
             except Exception as e:
                 log.warning("Помощник: %s — %s", t, e)
-                out.append(f"⚠️ {LABEL.get(t, t)}: не получилось ({str(e)[:100]})")
+                why = role_why(e) if isinstance(e, (RoleError, discord.Forbidden)) else str(e)[:100]
+                out.append(f"⚠️ {LABEL.get(t, t)}: не получилось ({why})")
         if cut:
             out.append(f"⚠️ Слишком много за раз: ещё {cut} не сделал — повтори для остальных.")
         acts = [o for o in out if not o.startswith(INFO)]

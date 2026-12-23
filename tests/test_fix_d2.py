@@ -236,5 +236,89 @@ class ExtraRoles(unittest.TestCase):
         self.assertEqual([r.name for r in m.roles], ["senior"])
 
 
+class RankOrder(unittest.TestCase):
+    """В-33: сначала выдать новый ранг, потом снять старый; не вышло — ничего не менять и не поздравлять."""
+
+    def setUp(self):
+        self.f = Family()
+        self.boss = self.f.member(1, "leader")
+        self.denied = discord.Forbidden(MagicMock(status=403, reason="Forbidden"), "Missing Permissions")
+
+    def names(self, m):
+        return [r.name for r in m.roles]
+
+    def test_no_role_or_too_high(self):
+        m = self.f.member(2, "newbie")
+        self.f.bot.db.gset(GID, "roleoff:senior", "1")
+        with self.assertRaises(RoleError):
+            asyncio.run(self.f.bot.set_rank(m, "senior", self.boss))
+        self.f.bot.db.gdel(GID, "roleoff:senior")
+        self.f.by_key["senior"].position = 60  # выше роли бота
+        with self.assertRaises(RoleError):
+            asyncio.run(self.f.bot.set_rank(m, "senior", self.boss))
+        self.assertEqual((self.names(m), self.f.events()), (["newbie"], []))
+        m.send.assert_not_awaited()
+
+    def test_discord_refused(self):
+        m = self.f.member(2, "newbie")
+        m.add_roles.side_effect = self.denied
+        with self.assertRaises(discord.Forbidden):
+            asyncio.run(self.f.bot.set_rank(m, "member", self.boss))
+        self.assertEqual(self.names(m), ["newbie"])
+
+    def test_expel_without_guest(self):
+        m = self.f.member(2, "member")
+        m.add_roles.side_effect = self.denied
+        asyncio.run(self.f.bot.expel(m, self.boss, "тест"))
+        self.assertEqual((self.names(m), self.f.events()), ([], ["expelled"]))
+        self.f.by_key["member"].position = 60
+        m = self.f.member(3, "member", "recruiter")
+        with self.assertRaises(RoleError):
+            asyncio.run(self.f.bot.expel(m, self.boss, "тест"))
+        self.assertEqual(self.names(m), ["member", "recruiter"])
+
+    def test_application(self):
+        """apps-4: роль не выдалась — заявка остаётся открытой, поздравлений нет, рекрутёр видит причину."""
+        from cogs.applications import Applications
+        f, db = self.f, self.f.bot.db
+        cog = object.__new__(Applications)
+        cog.bot, cog.stat, cog.refresh_panel, cog.to_archive = f.bot, MagicMock(), MagicMock(), MagicMock()
+        f.bot.get_cog = MagicMock(return_value=None)
+        m = f.member(2)
+        f.g.get_member.side_effect = {2: m}.get
+        m.add_roles.side_effect = self.denied
+        app = db.q("INSERT INTO applications(guild_id,user_id,nick,static_id,status,created_at) VALUES(?,?,?,?,?,?)",
+                   GID, 2, "Тест", "77", "taken", "2026-01-01T00:00:00+00:00").lastrowid
+        inter = MagicMock(user=self.boss, guild=f.g, response=AsyncMock(), followup=AsyncMock(),
+                          edit_original_response=AsyncMock())
+        asyncio.run(cog.act(inter, "accept", app))
+        a = db.one("SELECT * FROM applications WHERE id=?", app)
+        self.assertEqual((a["status"], a["decided_at"]), ("taken", None))
+        self.assertIn("роль", inter.followup.send.await_args.args[0])
+        m.send.assert_not_awaited()
+        cog.stat.assert_not_called()
+        ok, text = asyncio.run(cog.manual_accept(f.g, self.boss, m, "Другой", "99"))
+        a = db.one("SELECT * FROM applications WHERE id=?", app)
+        self.assertEqual((ok, a["status"], a["nick"], a["static_id"]), (False, "taken", "Тест", "77"))
+        db.q("DELETE FROM applications")
+        self.assertFalse(asyncio.run(cog.manual_accept(f.g, self.boss, m))[0])
+        self.assertIsNone(db.one("SELECT * FROM applications"))
+        self.assertEqual(f.events(), [])
+
+    def test_mentor(self):
+        """Перевод новичка не прошёл — испытательный срок остаётся открытым, без поздравления."""
+        from cogs.mentorship import Mentorship
+        f, db = self.f, self.f.bot.db
+        cog = object.__new__(Mentorship)
+        cog.bot = f.bot
+        m = f.member(2, "newbie")
+        m.add_roles.side_effect = self.denied
+        db.q("INSERT INTO mentorships(guild_id,newbie_id,mentor_id,status) VALUES(?,?,?,'active')", GID, 2, 1)
+        with self.assertRaises(discord.Forbidden):
+            asyncio.run(cog.promote(f.g, db.one("SELECT * FROM mentorships"), m, self.boss))
+        self.assertEqual(db.one("SELECT * FROM mentorships")["status"], "active")
+        m.send.assert_not_awaited()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -15,7 +15,8 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from core import config, quest
-from core.botcore import ONLY_USERS, fmt_hours, guarded, now, now_iso, parse_dt, safe_dm, staff_only
+from core.botcore import (ONLY_USERS, RoleError, fmt_hours, guarded, now, now_iso, parse_dt, role_why, safe_dm,
+                          staff_only)
 from core.people import INACTIVE_DAYS, is_inactive  # noqa: F401 — одна мерка «неактива» (отчёт, people, перевод)
 
 log = logging.getLogger("family-bot.mentor")
@@ -598,10 +599,14 @@ class Mentorship(commands.Cog):
         if not newbie:
             db.q("UPDATE mentorships SET status='left', closed_at=? WHERE id=?", now_iso(), mid)
             return await inter.followup.send("Новичок уже не на сервере.")
-        if action == "promote":
-            text = await self.promote(inter.guild, row, newbie, inter.user)
-        else:
-            await bot.expel(newbie, inter.user, "Не прошёл испытательный срок")
+        try:
+            if action == "promote":
+                text = await self.promote(inter.guild, row, newbie, inter.user)
+            else:
+                await bot.expel(newbie, inter.user, "Не прошёл испытательный срок")
+        except (RoleError, discord.HTTPException) as e:  # кнопки остаются — можно нажать ещё раз
+            return await inter.followup.send(f"❌ {newbie.mention}: не вышло — {role_why(e)}", ephemeral=True)
+        if action != "promote":
             db.q("UPDATE mentorships SET status='failed', closed_at=? WHERE id=?", now_iso(), mid)
             text = f"❌ {newbie.mention} не прошёл испытательный срок. Решение: {inter.user.mention}"
         try:
@@ -682,6 +687,7 @@ class Mentorship(commands.Cog):
         if not newbie:
             db.q("UPDATE mentorships SET status='left', closed_at=? WHERE id=?", now_iso(), row["id"])
             return
+        why = []
         _, _, warns = self.stats(row)
         exam = self.exam_ok(guild, newbie.id)
         idle_days = bot.num(guild, "auto_idle_days")
@@ -690,9 +696,11 @@ class Mentorship(commands.Cog):
         if bot.feature(guild, "hr:auto") and exam and filled and not warns and not idle:
             # авто-перевод: срок вышел, экзамен сдан (или не нужен), выговоров за срок нет
             db.q("UPDATE mentorships SET asked=1 WHERE id=?", row["id"])
-            await self.promote(guild, row, newbie, guild.me, auto=True)
-            return
-        why = []
+            try:
+                return await self.promote(guild, row, newbie, guild.me, auto=True)
+            except (RoleError, discord.HTTPException) as e:
+                log.warning("Автоперевод новичка (срок №%s): %s", row["id"], e)
+                why.append(f"🔧 {role_why(e)}")
         if not exam:
             why.append("📕 экзамен не сдан")
         if not filled:
@@ -725,7 +733,11 @@ class Mentorship(commands.Cog):
         """Перевод в Члены семьи по итогам срока (кнопкой или автоматически)."""
         bot, db = self.bot, self.bot.db
         db.q("UPDATE mentorships SET status='done', closed_at=? WHERE id=?", now_iso(), row["id"])
-        await bot.set_rank(newbie, "member", by, reason="Испытательный срок пройден" + (" (автоматически)" if auto else ""))
+        try:
+            await bot.set_rank(newbie, "member", by, reason="Испытательный срок пройден" + (" (автоматически)" if auto else ""))
+        except (RoleError, discord.HTTPException):  # не перевели — срок остаётся открытым
+            db.q("UPDATE mentorships SET status='active', closed_at=NULL WHERE id=?", row["id"])
+            raise
         await safe_dm(newbie, f"🎓 Поздравляем! Испытательный срок пройден — теперь ты 👥 Член семьи {config.FAMILY}!")
         bot.emit(guild, "mentor_done", member=newbie, mentor=guild.get_member(row["mentor_id"] or 0))
         text = (f"🎓 {newbie.mention} прошёл испытательный срок и стал 👥 Членом семьи! "
@@ -808,7 +820,7 @@ class Mentorship(commands.Cog):
         (тот же promote, что у кнопки и автоперевода). min_days — срок из команды, иначе срок семьи. → отчёт."""
         min_days = clamp_days(min_days)
         ready, idle, no_exam, fresh, higher = self.newbie_pool(guild, only_active, days, by, min_days)
-        done, failed = [], []
+        done, failed, cause = [], [], ""
         for m in ready[:BULK_MAX]:
             try:
                 row = self.bot.db.one("SELECT * FROM mentorships WHERE guild_id=? AND newbie_id=? AND status='active'",
@@ -819,8 +831,9 @@ class Mentorship(commands.Cog):
                 else:
                     await self.bot.set_rank(m, "member", by, reason="Массовый перевод новичков")
                 done.append(m.display_name)
-            except discord.HTTPException:
+            except (RoleError, discord.HTTPException) as e:
                 failed.append(m.display_name)
+                cause = role_why(e)
         lines = [f"🎓 Переведены в Члены семьи ({len(done)}): " + (", ".join(done) or "никого")]
         if len(ready) > BULK_MAX:
             lines.append(f"🔁 Ещё {len(ready) - BULK_MAX} — повтори команду.")
@@ -835,7 +848,7 @@ class Mentorship(commands.Cog):
         if higher:
             lines.append(f"⛔ Не по чину ({len(higher)}): " + ", ".join(m.display_name for m in higher[:10]))
         if failed:
-            lines.append("⚠️ Не вышло (права/иерархия ролей бота): " + ", ".join(failed[:10]))
+            lines.append(f"⚠️ Не вышло ({cause}): " + ", ".join(failed[:10]))
         if done:
             await self.bot.log(guild, f"🎓 Массовый перевод новичков в Члены семьи ({by.mention}): {', '.join(done)}"[:1900],
                                "hrlog", 0x26A69A)

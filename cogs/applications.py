@@ -14,7 +14,7 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from core import config, images, sensor, uploads
-from core.botcore import guarded, now, now_iso, parse_dt, safe_dm, staff_only
+from core.botcore import RoleError, guarded, now, now_iso, parse_dt, role_why, safe_dm, staff_only
 
 log = logging.getLogger("family-bot.apps")
 LETTERS = ["🇦", "🇧", "🇨", "🇩"]
@@ -1112,8 +1112,11 @@ class Applications(commands.Cog):
             db.q("UPDATE applications SET status='accepted', reviewer_id=?, decided_at=? WHERE id=?",
                  inter.user.id, now_iso(), app_id)
             await inter.response.defer()
+            if why := await self.accept(inter.guild, inter.user, a, member):
+                db.q("UPDATE applications SET status=?, reviewer_id=?, decided_at=? WHERE id=?",
+                     a["status"], a["reviewer_id"], a["decided_at"], app_id)  # не приняли — заявка снова открыта
+                return await inter.followup.send(why, ephemeral=True)
             self.stat(inter.guild, app_id, inter.user.id, "accepted")
-            await self.accept(inter.guild, inter.user, a, member)
             a = db.one("SELECT * FROM applications WHERE id=?", app_id)
             await inter.edit_original_response(embed=app_embed(bot, a, member, inter.guild), view=app_view(app_id, True))
             return self.to_archive(inter.guild, app_id)
@@ -1131,11 +1134,13 @@ class Applications(commands.Cog):
         self.refresh_panel(inter.guild)
 
     async def accept(self, g, by, a, member):
+        """Роль новичка, ник, поздравления. → None или почему не принят (тогда ничего не сделано)."""
         bot = self.bot
         try:
             await bot.set_rank(member, "newbie", by, reason=f"Заявка №{a['id']}", silent=True)
-        except discord.HTTPException:
-            pass
+        except (RoleError, discord.HTTPException) as e:
+            log.warning("Заявка №%s: роль новичка не выдана — %s", a["id"], e)
+            return f"❌ {member.display_name} не принят — роль новичка не выдалась: {role_why(e)}. Исправь и прими ещё раз."
         if a["nick"]:
             # своя форма ника у семьи (/ник шаблон) — ник собираем по ней, чтобы новичку не прилетело «поправь ник»
             nick = None
@@ -1246,9 +1251,15 @@ class Applications(commands.Cog):
             app_id = db.q("INSERT INTO applications(guild_id,user_id,nick,static_id,status,manual,reviewer_id,"
                           "created_at,decided_at) VALUES(?,?,?,?,'accepted',1,?,?,?)", g.id, member.id, nick, static,
                           by.id, now_iso(), now_iso()).lastrowid
-        a = db.one("SELECT * FROM applications WHERE id=?", app_id)
+        old, a = a, db.one("SELECT * FROM applications WHERE id=?", app_id)
+        if why := await self.accept(g, by, a, member):
+            if old:  # вернуть заявку, какой была
+                db.q("UPDATE applications SET status=?, manual=?, reviewer_id=?, decided_at=?, nick=?, static_id=? WHERE id=?",
+                     old["status"], old["manual"], old["reviewer_id"], old["decided_at"], old["nick"], old["static_id"], app_id)
+            else:
+                db.q("DELETE FROM applications WHERE id=?", app_id)
+            return False, why
         self.stat(g, app_id, by.id, "accepted")
-        await self.accept(g, by, a, member)
         review = bot.ch(g, "review")
         if a["message_id"] and review:  # карточка в канале заявок — закрыть кнопки
             try:

@@ -8,7 +8,8 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from core import config, quest, warnlist
-from core.botcore import answer_after, attach_image, guarded, image_error, now, now_iso, safe_dm, staff_only
+from core.botcore import (RoleError, answer_after, attach_image, guarded, image_error, now, now_iso, role_why, safe_dm,
+                          staff_only)
 
 
 LIMIT_ACTS = {"expel": ("Исключить", "🚪", discord.ButtonStyle.danger),
@@ -40,7 +41,10 @@ class ExpelReason(discord.ui.Modal, title="Исключение из семьи"
 
     async def on_submit(self, inter: discord.Interaction):
         await inter.response.defer()
-        await self.cog.bot.expel(self.member, inter.user, self.reason.value)
+        try:
+            await self.cog.bot.expel(self.member, inter.user, self.reason.value)
+        except (RoleError, discord.HTTPException) as e:  # кнопки решения остаются
+            return await inter.followup.send(f"❌ Не исключён: {role_why(e)}", ephemeral=True)
         await self.cog.limit_close(inter, f"🚪 Исключён ({inter.user.mention}): {self.reason.value}")
 
 
