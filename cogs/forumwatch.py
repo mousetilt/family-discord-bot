@@ -25,9 +25,9 @@ from core import config, projects
 from core.botcore import guarded
 from core.family import set_module
 from core.forum import (BASE, HEAD_TITLES, KIND_ICON, LAW_SECTIONS, ROLE_RANK, SECTIONS, STATUS, ForumClient,
-                        LoginError, analyze, case_number, find_person, norm, status_from, surname_rx, surname_stem,
-                        thread_id, thread_url, titles_rx)
-from core.kb import FetchBlocked, LoginRequired
+                        LoginError, analyze, case_number, beside, find_person, norm, same_name, status_from,
+                        surname_rx, surname_stem, thread_id, thread_url, titles_rx)
+from core.kb import FetchBlocked, LoginRequired, NoAccess, SiteError
 from core.secret import PREFIX, decrypt, encrypt
 from core.legal import SECTION_TEMPLATE, diff_line
 
@@ -37,6 +37,12 @@ MAX_READS = 30          # тем за цикл (остальное — в сле
 FIRST_DAYS = 30         # при первом проходе старше этого не читаем
 CASE_POLL_H = 6         # активное дело, которое не видно в списках, проверяем напрямую раз в столько часов
 DEFAULT_INTERVAL = 12
+NET = (aiohttp.ClientError, asyncio.TimeoutError, OSError)  # связь с форумом, а не сама тема
+READ_TRIES = 3          # тема не разбирается — после стольких попыток больше не берём
+NET_TRIES = 20          # то же, если не отвечает сервер: перебой в пару часов тему не теряет
+NET_ROW = 3             # столько тем подряд не открылось — форум лежит, цикл прекращаем
+TRUST_SEC = 24 * 3600   # проверка старше — «чисто» по ней не говорим
+MANUAL = "Заведено вручную"  # начало текста дела, которое завёл человек, а не монитор
 COLORS = {"pending": 0xF9A825, "reviewed": 0x43A047, "rejected": 0x616161, "closed": 0x455A64}
 ROLE_RU = {"defendant": "ответчик / обвиняемый", "plaintiff": "заявитель", "witness": "свидетель", "mention": "упоминание"}
 WANT_RU = {"open": "не рассмотренные", "reviewed": "рассмотренные / отклонённые / закрытые", "all": ""}
@@ -47,6 +53,7 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS forum_threads(
     guild_id INTEGER NOT NULL, thread_id INTEGER NOT NULL, forum_id INTEGER, title TEXT, author TEXT,
     last_ts INTEGER DEFAULT 0, seen_ts INTEGER DEFAULT 0, harvested INTEGER DEFAULT 0,
+    tries INTEGER DEFAULT 0,
     PRIMARY KEY(guild_id, thread_id));
 CREATE TABLE IF NOT EXISTS forum_cases(
     id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, thread_id INTEGER NOT NULL, forum_id INTEGER,
@@ -54,7 +61,7 @@ CREATE TABLE IF NOT EXISTS forum_cases(
     applicant TEXT, summary TEXT, case_no TEXT, status TEXT DEFAULT 'pending', body TEXT, decision TEXT,
     channel_id INTEGER, message_id INTEGER, dthread_id INTEGER, last_post_ts INTEGER DEFAULT 0,
     checked_ts INTEGER DEFAULT 0, created_ts INTEGER, updated_ts INTEGER, notified_status TEXT, result TEXT,
-    result_post INTEGER DEFAULT 0, outcome TEXT, verdict TEXT, verdict_for TEXT, UNIQUE(guild_id, thread_id));
+    result_post INTEGER DEFAULT 0, outcome TEXT, verdict TEXT, verdict_for TEXT, unsent TEXT, UNIQUE(guild_id, thread_id));
 CREATE INDEX IF NOT EXISTS ix_forum_cases_g ON forum_cases(guild_id, role, status);
 CREATE TABLE IF NOT EXISTS forum_people(
     guild_id INTEGER NOT NULL, name TEXT NOT NULL, static_id TEXT, user_id INTEGER, head INTEGER DEFAULT 0,
@@ -204,7 +211,7 @@ class AccountModal(discord.ui.Modal, title="Общий аккаунт форум
             await client.forum_page(next(iter(SECTIONS)))  # видит ли аккаунт закрытые разделы
         except LoginError as e:
             return await inter.followup.send(f"❌ Не вошёл: {e}. Ничего не сохранил.", ephemeral=True)
-        except LoginRequired:
+        except (LoginRequired, NoAccess):
             return await inter.followup.send("❌ Вошёл, но аккаунт не видит разделы жалоб и судов — у него мало прав "
                                              "на форуме. Ничего не сохранил.", ephemeral=True)
         except Exception as e:  # noqa: BLE001 — сеть, анти-флуд
@@ -246,8 +253,11 @@ class ForumWatch(commands.Cog):
             bot.db.c.commit()
         except Exception:  # noqa: BLE001 — уже есть
             pass
+        if "tries" not in {r[1] for r in bot.db.c.execute("PRAGMA table_info(forum_threads)")}:  # неудачных чтений подряд
+            bot.db.c.execute("ALTER TABLE forum_threads ADD COLUMN tries INTEGER DEFAULT 0")
+            bot.db.c.commit()
         for col, typ in (("notified_status", "TEXT"), ("result", "TEXT"), ("result_post", "INTEGER DEFAULT 0"),
-                         ("outcome", "TEXT"), ("verdict", "TEXT"), ("verdict_for", "TEXT")):
+                         ("outcome", "TEXT"), ("verdict", "TEXT"), ("verdict_for", "TEXT"), ("unsent", "TEXT")):
             try:  # отметки «уже оповестили» (добавлены позже); старым делам — текущий статус, чтобы не заспамить
                 bot.db.c.execute(f"ALTER TABLE forum_cases ADD COLUMN {col} {typ}")
                 if col == "notified_status":
@@ -470,27 +480,29 @@ class ForumWatch(commands.Cog):
         url = str(a.get("url") or "")
         m = re.search(r"/threads/(?:[^/]*\.)?(\d+)", url)
         tid = int(m.group(1)) if m else None
-        if tid and db.one("SELECT id FROM forum_cases WHERE guild_id=? AND thread_id=?", g.id, tid):
+        if tid and db.one("SELECT id FROM forum_cases WHERE guild_id=? AND (thread_id=? OR url=?)", g.id, tid, thread_url(tid)):
             return "ℹ️ Это дело уже есть в списке."
         case_no = str(a.get("case_no") or "").strip()[:20]
         if case_no and db.one("SELECT id FROM forum_cases WHERE guild_id=? AND case_no=? AND defendant LIKE ?", g.id,
                               case_no, defendant.split()[0] + "%"):
             return f"ℹ️ Дело №{case_no} на {defendant} уже есть в списке."
-        if tid is None:
-            low = db.one("SELECT MIN(thread_id) m FROM forum_cases WHERE guild_id=?", g.id)
-            tid = min(-1, ((low["m"] if low else 0) or 0) - 1)
-        who = find_person(self.people(g), defendant.lower()) if defendant else None
+        link = thread_url(tid) if tid else (url or None)
+        if tid is None or self.not_a_case(g, tid):
+            tid = self.free_id(g)
+        srx = surname_rx(self.stem(g))
+        ours = len(defendant.split()) < 2 or bool(srx and srx.search(norm(defendant))) or bool(static)
+        who = find_person(self.people(g), f"{defendant} {static}", srx) if ours else None  # «Ваня Мавроди» — не наш Ваня
         kind = str(a.get("kind") or "жалоба").lower()[:20]
         title = str(a.get("title") or f"{kind.capitalize()} на {defendant}")[:200]
         now = int(time.time())
         cur = db.q("INSERT OR IGNORE INTO forum_cases(guild_id, thread_id, forum_id, title, url, kind, role, defendant, "
                    "member_id, head, applicant, summary, case_no, status, body, checked_ts, created_ts, updated_ts, "
                    "notified_status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                   g.id, tid, None, title, thread_url(tid) if tid > 0 else (url or None), kind, "defendant",
+                   g.id, tid, None, title, link, kind, "defendant",
                    (defendant + (f" ({static})" if static else ""))[:150], who.get("user_id") if who else None,
                    int(bool(who and who.get("head"))), str(a.get("applicant") or "?")[:100],
                    str(a.get("summary") or title)[:300], str(a.get("case_no") or "")[:20] or None, "pending",
-                   f"Заведено вручную ({actor.display_name}). {str(a.get('section') or '')}"[:4000], now, now, now,
+                   f"{MANUAL} ({actor.display_name}). {str(a.get('section') or '')}"[:4000], now, now, now,
                    "pending")
         if not cur.lastrowid:
             return "ℹ️ Это дело уже есть в списке."
@@ -500,7 +512,21 @@ class ForumWatch(commands.Cog):
         except Exception:  # noqa: BLE001 — карточка не встала, но дело записано
             log.exception("Форум: карточка ручного дела")
         return f"⚖️ Дело заведено: {title}" + (" — тему форума буду отслеживать сам." if tid > 0 else
-                                               " (без ссылки на тему — статус обновляйте сами).")
+                                               " (ссылка не на тему жалоб или судов — статус обновляйте сами)." if link
+                                               else " (без ссылки на тему — статус обновляйте сами).")
+
+    def free_id(self, g):
+        """Номер для дела без темы форума — отрицательный: такие цикл форума не читает."""
+        low = self.bot.db.one("SELECT MIN(thread_id) m FROM forum_cases WHERE guild_id=?", g.id)
+        return min(-1, ((low["m"] if low else 0) or 0) - 1)
+
+    def not_a_case(self, g, tid):
+        """Уже знаем, что тема — не жалоба и не суд (закон, правила, другой раздел)?"""
+        t = self.bot.db.one("SELECT forum_id FROM forum_threads WHERE guild_id=? AND thread_id=?", g.id, tid)
+        if t and t["forum_id"]:
+            return t["forum_id"] not in SECTIONS
+        doc = self.kb_doc_by_thread(g, tid, shared=True)
+        return bool(doc and doc["category"] != "practice")
 
     async def post_missing_cards(self, g):
         for c in self.bot.db.all("SELECT id FROM forum_cases WHERE guild_id=? AND role='defendant' AND message_id IS NULL "
@@ -516,23 +542,49 @@ class ForumWatch(commands.Cog):
         except discord.HTTPException:
             return None
 
+    async def lost_card(self, g, c):
+        """Карточку или её канал точно удалили (а не «Discord не ответил»)?"""
+        try:
+            ch = g.get_channel(c["channel_id"] or 0) or await g.fetch_channel(c["channel_id"] or 0)
+            await ch.fetch_message(c["message_id"] or 0)
+        except discord.NotFound:
+            return True
+        except discord.HTTPException:
+            return False
+        return False
+
     async def dthread(self, g, c):
-        """Ветка обновлений под карточкой (создаётся при первом обновлении)."""
-        t = g.get_thread(c["dthread_id"] or 0) or g.get_channel(c["dthread_id"] or 0)
+        """Ветка обновлений под карточкой (создаётся при первом обновлении). Через неделю тишины ветка уходит в архив и
+        пропадает из кэша — тогда берём её по номеру: первое же сообщение само её открывает."""
+        tid = c["dthread_id"] or 0
+        t = g.get_thread(tid) or g.get_channel(tid)
         if t:
             return t
+        if tid:
+            try:
+                return await g.fetch_channel(tid)
+            except discord.NotFound:
+                pass  # ветку удалили — сделаем новую
+            except discord.HTTPException:
+                return None
         msg = await self.card_message(g, c)
         if not msg:
             return None
         try:
             t = await msg.create_thread(name=f"Дело: {c['title']}"[:95], auto_archive_duration=10080)
-        except discord.HTTPException:
-            return None
+        except discord.HTTPException as e:
+            if e.code != 160004:  # «ветка уже есть»: её номер — номер самой карточки
+                return None
+            try:
+                t = await g.fetch_channel(msg.id)
+            except discord.HTTPException:
+                return None
         self.bot.db.q("UPDATE forum_cases SET dthread_id=? WHERE id=?", t.id, c["id"])
         return t
 
     async def refresh_card(self, g, case_id, note=None):
-        c = self.bot.db.one("SELECT * FROM forum_cases WHERE guild_id=? AND id=?", g.id, case_id)
+        db = self.bot.db
+        c = db.one("SELECT * FROM forum_cases WHERE guild_id=? AND id=?", g.id, case_id)
         if not c or c["role"] != "defendant":
             return
         msg = await self.card_message(g, c)
@@ -541,23 +593,66 @@ class ForumWatch(commands.Cog):
                 await msg.edit(embed=self.card(g, c))
             except discord.HTTPException:
                 pass
-        if note:
-            t = await self.dthread(g, c)
-            if t:
-                try:
-                    await t.send(note[:1900])
-                except discord.HTTPException:
-                    pass
+        if not note:
+            return
+        if not msg and c["message_id"] and await self.lost_card(g, c):  # есть новость, а карточки нет — ставим новую
+            db.q("UPDATE forum_cases SET message_id=NULL, dthread_id=NULL WHERE id=?", c["id"])
+            await self.post_card(g, c["id"])
+            c = db.one("SELECT * FROM forum_cases WHERE id=?", c["id"])
+        # новость сначала в базу: не дошла (Discord лежит, бот перезапустили) — уйдёт в следующий цикл
+        text = (c["unsent"] + "\n\n" if c["unsent"] else "") + note
+        db.q("UPDATE forum_cases SET unsent=? WHERE id=?", text[-6000:], c["id"])
+        await self.send_note(g, c, text)
+
+    async def send_note(self, g, c, text):
+        """Новость по делу — в ветку под карточкой; не вышло — в канал дел, со ссылкой на тему. → дошла ли."""
+        quiet = discord.AllowedMentions.none()
+        t = await self.dthread(g, c)
+        ch = self.bot.ch(g, "forumwatch") or g.get_channel(c["channel_id"] or 0)
+        head = f"⚖️ **{c['title'][:150]}** · {c['defendant'] or '?'}\n{'<' + c['url'] + '>' if c['url'] else ''}\n"
+        for where, body in ((t, text), (ch, head + text)):
+            if not where:
+                continue
+            try:
+                await where.send(body[:1900], allowed_mentions=quiet)
+            except discord.HTTPException as e:
+                log.warning("forumwatch: новость по делу #%s не ушла — %s", c["id"], e)
+                continue
+            self.bot.db.q("UPDATE forum_cases SET unsent=NULL WHERE id=?", c["id"])
+            return True
+        return False
+
+    async def resend_notes(self, g):
+        """Новости, которые в прошлый раз не удалось отправить."""
+        for c in self.bot.db.all("SELECT * FROM forum_cases WHERE guild_id=? AND unsent IS NOT NULL ORDER BY id LIMIT 10", g.id):
+            await self.send_note(g, c, c["unsent"])
 
     # ---------- проверка ----------
+    def trust(self, g):
+        """Можно ли верить тому, что бот знает о форуме. → (когда разделы последний раз прочитаны целиком — 0, если ни разу;
+        что мешает сказать «чисто», или пустая строка)."""
+        db = self.bot.db
+        ok = int(db.gget(g, "forum:last_ok") or 0)
+        why = str(db.gget(g, "forum:auth_fail") or db.gget(g, "forum:last_err") or "")
+        if ok and not why and time.time() - ok > TRUST_SEC:
+            why = "с тех пор форум не проверялся"
+        return ok, why[:300]
+
+    def last_try_ok(self, g):
+        """Последняя проверка дошла до конца?"""
+        db = self.bot.db
+        return int(db.gget(g, "forum:last_ok") or 0) >= int(db.gget(g, "forum:last") or 0) > 0
+
     async def check_safe(self, g, manual=False):
         try:
             return await self.check(g, manual)
         except (asyncio.TimeoutError, aiohttp.ClientError) as e:  # форум не ответил — сеть, не баг; следующий цикл повторит
             log.warning("forumwatch: форум не ответил (%s)", type(e).__name__)
+            self.bot.db.gset(g, "forum:last_err", "форум не ответил")
             return "⏳ Форум не ответил вовремя — попробую в следующий раз."
         except Exception:  # noqa: BLE001
             log.exception("forumwatch: проверка упала")
+            self.bot.db.gset(g, "forum:last_err", "проверка упала — ошибка ушла разработчику")
             return "❌ Проверка упала — ошибка ушла разработчику."
 
     async def check(self, g, manual=False):
@@ -577,14 +672,26 @@ class ForumWatch(commands.Cog):
         err = None
         async with self.net_lock:
             try:
-                changes, sticky, hidden = [], {}, []
+                changes, sticky, hidden, bad, row = [], {}, [], [], 0
                 for fid in SECTIONS:
                     for page in range(1, 3 if first else 2):
                         try:
                             items = await client.forum_page(fid, page)
-                        except LoginRequired:
+                        except (LoginRequired, NoAccess):
                             hidden.append(fid)  # этот раздел аккаунту не виден — остальные смотрим
                             break
+                        except (LoginError, FetchBlocked):
+                            raise
+                        except Exception as e:  # noqa: BLE001 — один раздел не открылся: остальные всё равно смотрим
+                            net = isinstance(e, (*NET, SiteError))
+                            log.log(logging.WARNING if net else logging.ERROR, "forumwatch: раздел %s не прочитан (%s)", fid,
+                                    type(e).__name__, exc_info=None if net else e)
+                            bad.append(fid)
+                            row += 1
+                            if row >= NET_ROW:
+                                raise asyncio.TimeoutError from e
+                            break
+                        row = 0
                         st["lists"] += 1
                         sticky.setdefault(fid, []).extend(it for it in items if it.get("sticky"))
                         for it in items:
@@ -596,6 +703,10 @@ class ForumWatch(commands.Cog):
                     raise LoginRequired("ни один раздел не виден")
                 if hidden:
                     err = "аккаунту не видны разделы: " + ", ".join(SECTIONS[f][0] for f in hidden[:5])
+                if bad:
+                    err = "не открылись разделы: " + ", ".join(SECTIONS[f][0] for f in bad[:5]) + (f"; {err}" if err else "")
+                else:
+                    db.gset(g, "forum:last_ok", now)
                 moved = set()
                 for case_id, status, fid in changes:
                     # статус в карточке правим молча; оповещение (один раз) и итог — при чтении темы ниже
@@ -607,31 +718,41 @@ class ForumWatch(commands.Cog):
                     "SELECT t.* FROM forum_threads t LEFT JOIN forum_cases c ON c.guild_id=t.guild_id AND "
                     "c.thread_id=t.thread_id WHERE t.guild_id=? AND t.last_ts>t.seen_ts AND t.forum_id NOT IN "
                     f"({','.join(str(f) for f in LAW_SECTIONS)}) "
-                    "ORDER BY (c.id IS NOT NULL) DESC, t.last_ts DESC LIMIT ?", g.id, MAX_READS)]
+                    "ORDER BY COALESCE(t.tries, 0), (c.id IS NOT NULL) DESC, t.last_ts DESC LIMIT ?", g.id, MAX_READS)]
                 seen = {r["thread_id"] for _, r in todo}
                 for c in db.all("SELECT * FROM forum_cases WHERE guild_id=? AND status='pending' AND checked_ts<? "
                                 "AND thread_id>0 ORDER BY checked_ts LIMIT 5", g.id, now - CASE_POLL_H * 3600):
                     if c["thread_id"] not in seen:
                         todo.append(("case", c))
                         seen.add(c["thread_id"])
-                for cid in moved:  # дело переехало / сменило статус — читаем тему сразу, чтобы взять итог
+                late = [c["id"] for c in db.all(  # статус сменился, но тему тогда прочитать не вышло — итог ещё не взят
+                    "SELECT id FROM forum_cases WHERE guild_id=? AND thread_id>0 AND status<>'pending' AND "
+                    "','||notified_status||',' NOT LIKE '%,'||status||',%' ORDER BY checked_ts LIMIT 5", g.id)]
+                for cid in [*late, *(i for i in moved if i not in late)]:  # дело переехало / сменило статус — читаем тему сразу, чтобы взять итог
                     c = db.one("SELECT * FROM forum_cases WHERE id=?", cid)
                     if c and c["thread_id"] not in seen:
                         todo.insert(0, ("case", c))
                         seen.add(c["thread_id"])
+                row = 0  # не открылось подряд
                 for kind, r in todo[:MAX_READS + 5]:
                     try:
                         await self.read(g, client, r["thread_id"], r if kind == "thread" else None,
                                         rx, hrx, people, ignore, st)
+                        row = 0
                     except (LoginError, FetchBlocked):
                         raise
                     except LoginRequired:
-                        db.q("UPDATE forum_threads SET seen_ts=last_ts WHERE guild_id=? AND thread_id=?", g.id,
-                             r["thread_id"])  # тема закрыта даже для аккаунта — не долбим
-                    except Exception:  # noqa: BLE001 — одна кривая тема не должна ронять цикл
-                        log.warning("forumwatch: тема %s не разобрана", r["thread_id"], exc_info=True)
-                        db.q("UPDATE forum_threads SET seen_ts=last_ts WHERE guild_id=? AND thread_id=?", g.id,
-                             r["thread_id"])
+                        self.drop_thread(g, r["thread_id"])  # тема закрыта даже для аккаунта — не долбим
+                    except Exception as e:  # noqa: BLE001 — одна кривая тема не должна ронять цикл
+                        net = self.failed(g, r["thread_id"], e)
+                        row = row + 1 if net else 0
+                        if row >= NET_ROW:
+                            raise asyncio.TimeoutError from e
+                left = sum(r["n"] for r in db.all("SELECT forum_id, COUNT(*) AS n FROM forum_threads WHERE guild_id=? AND "
+                                                  "last_ts>seen_ts GROUP BY forum_id", g.id)
+                           if r["forum_id"] not in LAW_SECTIONS)
+                if left:
+                    err = (f"{err}; " if err else "") + f"ещё не прочитано тем: {left} — дочитаю в следующие проверки"
                 if self.bot.feature(g, "lawyer"):
                     await self.harvest(g, client, sticky, st)
             except LoginError as e:
@@ -639,6 +760,9 @@ class ForumWatch(commands.Cog):
                 db.gset(g, "forum:auth_fail", str(e)[:200])
                 await self.drop_client(g.id)
                 await self.alert(g, f"⚖️ Форум-монитор остановлен: {e}.\nПоправь данные: `/форум вход`.")
+            except NET as e:  # форум не ответил — сеть, не баг; непрочитанное осталось в очереди
+                log.warning("forumwatch: форум не ответил (%s)", type(e).__name__)
+                err = "форум не отвечает — непрочитанное проверю в следующий раз"
             except FetchBlocked:
                 err = "форум попросил сбавить обороты (анти-флуд) — продолжу через 30 минут"
                 self.backoff[g.id] = time.time() + 1800
@@ -652,6 +776,7 @@ class ForumWatch(commands.Cog):
                     await self.tell_owner(g)
         db.gset(g, "forum:last_err", err or "")
         await self.post_missing_cards(g)
+        await self.resend_notes(g)
         try:  # итог и вердикт решённым делам, где их ещё нет (≤3 за цикл, по сохранённому тексту — без сети)
             await self.fill_verdicts(g)
         except Exception:  # noqa: BLE001
@@ -660,25 +785,64 @@ class ForumWatch(commands.Cog):
                f"обновлений: {st['upd']}." + (f" Для юриста: {st['kb']}." if st.get("kb") else ""))
         return res + (f"\n⚠️ {err}" if err else "")
 
+    def drop_thread(self, g, tid, practice=False):
+        """Больше не брать тему (пока в ней не напишут): закрыта для аккаунта или попытки кончились."""
+        db = self.bot.db
+        if practice:  # это был сбор практики для юриста — слежка за делом ни при чём
+            db.q("UPDATE forum_threads SET harvested=1, tries=0 WHERE guild_id=? AND thread_id=?", g.id, tid)
+            return
+        db.q("UPDATE forum_threads SET seen_ts=last_ts, tries=0 WHERE guild_id=? AND thread_id=?", g.id, tid)
+        db.q("UPDATE forum_cases SET checked_ts=?, notified_status=CASE WHEN ','||notified_status||',' LIKE '%,'||status||',%' "
+             "THEN notified_status ELSE notified_status||','||status END WHERE guild_id=? AND thread_id=?", int(time.time()),
+             g.id, tid)
+
+    def failed(self, g, tid, e, practice=False):
+        """Тему не прочитали: остаётся в очереди, но не вечно (READ_TRIES; если не отвечал сервер — NET_TRIES).
+        → виновата ли связь."""
+        net = isinstance(e, NET) or (isinstance(e, SiteError) and e.status >= 500)
+        db = self.bot.db
+        t = db.one("SELECT COALESCE(tries, 0)+1 AS n FROM forum_threads WHERE guild_id=? AND thread_id=?", g.id, tid)
+        n = t["n"] if t else 1
+        if net:
+            log.info("forumwatch: тема %s не открылась (%s), попытка %s", tid, type(e).__name__, n)
+        else:
+            log.warning("forumwatch: тема %s не разобрана, попытка %s", tid, n, exc_info=e)
+            db.q("UPDATE forum_cases SET checked_ts=? WHERE guild_id=? AND thread_id=?", int(time.time()), g.id, tid)
+        if n >= (NET_TRIES if net else READ_TRIES):
+            log.warning("forumwatch: тему %s больше не беру — %s попыток", tid, n)
+            self.drop_thread(g, tid, practice)
+        else:
+            db.q("UPDATE forum_threads SET tries=? WHERE guild_id=? AND thread_id=?", n, g.id, tid)
+        return net
+
     # ---------- для юриста: судебная практика, формы документов, законы ----------
-    def kb_doc_by_thread(self, g, tid):
-        for r in self.bot.db.all("SELECT id, guild_id, url, title, content FROM kb_docs WHERE guild_id IN (0, ?) "
-                                 "AND url LIKE ?", g.id, f"%{tid}/%"):
+    def kb_doc_by_thread(self, g, tid, shared=False):
+        """Документ базы по теме форума: свой, а с shared — ещё и общий для всех семей (guild_id=0)."""
+        for r in self.bot.db.all("SELECT id, guild_id, url, title, category, content FROM kb_docs WHERE guild_id IN (?, ?) "
+                                 "AND url LIKE ? ORDER BY guild_id DESC", g.id, 0 if shared else g.id, f"%{tid}/%"):
             if thread_id(r["url"]) == tid:
                 return r
         return None
 
     def kb_put(self, g, tid, title, category, content):
-        """Тема форума → база юриста. Документ уже есть (свой или общий) — обновляем на месте.
+        """Тема форума → база юриста семьи; документ уже есть — обновляем на месте. Общий документ (guild_id=0) читают
+        все семьи, поэтому его правит только главный сервер и только законом; практика и формы — всегда в свою базу.
         → старый текст (None — документа не было)."""
-        old = self.kb_doc_by_thread(g, tid)
-        if old:
-            if (old["content"] or "") != content:
-                self.bot.db.q("UPDATE kb_docs SET title=?, category=?, content=?, updated_at=? WHERE id=?", title[:200],
-                              category, content, discord.utils.utcnow().isoformat(), old["id"])
-                self.bot.kb.invalidate()
-            return old["content"] or ""
-        self.bot.kb.add(g.id, title[:200], thread_url(tid), category, content, 0)
+        old = self.kb_doc_by_thread(g, tid, shared=category == "laws")
+        if old and not old["guild_id"] and not self.bot.is_home(g):
+            return content  # закон у семьи уже есть — общий, его обновит главный сервер
+        try:
+            if old:
+                if (old["content"] or "") != content:
+                    self.bot.kb.check_size(old["guild_id"], content, old["id"])
+                    self.bot.db.q("UPDATE kb_docs SET title=?, category=?, content=?, updated_at=? WHERE id=?", title[:200],
+                                  category, content, discord.utils.utcnow().isoformat(), old["id"])
+                    self.bot.kb.invalidate()
+                return old["content"] or ""
+            self.bot.kb.add(g.id, title[:200], thread_url(tid), category, content, 0)
+        except ValueError as e:  # база семьи заполнена — форум следим дальше
+            log.warning("forumwatch: «%s» не записан в базу юриста — %s", title[:60], e)
+            return content
         return None
 
     async def practice_doc(self, g, tid):
@@ -711,24 +875,34 @@ class ForumWatch(commands.Cog):
         # 1) судебная практика: рассмотренные/отклонённые темы — по 3 за цикл, каждую один раз
         closed = [f for f, s in SECTIONS.items() if s[2] != "pending"]
         for r in db.all(f"SELECT * FROM forum_threads WHERE guild_id=? AND harvested=0 AND forum_id IN "
-                        f"({','.join('?' * len(closed))}) ORDER BY last_ts DESC LIMIT 3", g.id, *closed):
-            db.q("UPDATE forum_threads SET harvested=1 WHERE guild_id=? AND thread_id=?", g.id, r["thread_id"])
+                        f"({','.join('?' * len(closed))}) ORDER BY COALESCE(tries, 0), last_ts DESC LIMIT 3", g.id, *closed):
             try:
                 meta, posts = await client.thread(r["thread_id"])
                 if meta["pages"] > 1:
                     posts = posts[:1] + (await client.thread(r["thread_id"], latest=True))[1]
             except (LoginError, FetchBlocked):
                 raise
-            except Exception:  # noqa: BLE001
+            except LoginRequired:
+                self.drop_thread(g, r["thread_id"], practice=True)
                 continue
+            except Exception as e:  # noqa: BLE001
+                self.failed(g, r["thread_id"], e, practice=True)
+                if isinstance(e, NET):
+                    raise
+                continue
+            db.q("UPDATE forum_threads SET harvested=1, tries=0 WHERE guild_id=? AND thread_id=?", g.id, r["thread_id"])
             if posts and posts[0]["text"]:
                 fid = meta["forum_id"] or r["forum_id"]
+                if fid not in SECTIONS:  # тему успели унести в другой раздел
+                    continue
                 self.kb_put(g, r["thread_id"], f"Практика: {meta['title'] or r['title']}", "practice",
                             self.practice_text(SECTIONS.get(fid, ("",))[0], status_from(fid, meta["prefix"],
                                                meta["locked"]), thread_url(r["thread_id"]), posts))
                 got["practice"] += 1
         # дела семьи с решением — тоже практика (без сети)
         for c in db.all("SELECT * FROM forum_cases WHERE guild_id=? AND status<>'pending' AND decision<>''", g.id):
+            if c["thread_id"] <= 0 or c["forum_id"] not in SECTIONS:
+                continue  # раздел неизвестен — может быть чем угодно, в практику не берём
             body = (f"Раздел: {SECTIONS.get(c['forum_id'], ('',))[0]}. Итог: {STATUS.get(c['status'])}. "
                     f"Тема: {c['url']}\nДело против: {c['defendant']}. Подал: {c['applicant']}. Суть: {c['summary']}\n"
                     f"Заявление:\n{(c['body'] or '')[:2000]}\n\nРешение / ответ:\n{c['decision']}")
@@ -741,8 +915,8 @@ class ForumWatch(commands.Cog):
                         continue
                     try:
                         title, content = await client.document(it["id"], max_pages=1)
-                    except (LoginError, FetchBlocked):
-                        raise
+                    except (LoginError, FetchBlocked, *NET):
+                        raise  # отметку «за неделю сделано» не ставим — формы возьмём в следующий раз
                     except Exception:  # noqa: BLE001
                         continue
                     if len(content) > 40:
@@ -755,7 +929,7 @@ class ForumWatch(commands.Cog):
                 for page in (1, 2):
                     try:
                         items = await client.forum_page(fid, page)
-                    except LoginRequired:
+                    except (LoginRequired, NoAccess):
                         break
                     for it in items:
                         self.remember(g, fid, it, 0)
@@ -765,16 +939,23 @@ class ForumWatch(commands.Cog):
         init = not db.gget(g, "forum:laws_init")  # первая загрузка — без отчёта «что изменилось»
         changed, added = [], []
         rows = db.all(f"SELECT * FROM forum_threads WHERE guild_id=? AND forum_id IN "
-                      f"({','.join(str(f) for f in LAW_SECTIONS)}) AND last_ts>seen_ts ORDER BY last_ts DESC LIMIT 8",
+                      f"({','.join(str(f) for f in LAW_SECTIONS)}) AND last_ts>seen_ts ORDER BY COALESCE(tries, 0), "
+                      "last_ts DESC LIMIT 8",
                       g.id)
         for r in rows:
-            db.q("UPDATE forum_threads SET seen_ts=last_ts WHERE guild_id=? AND thread_id=?", g.id, r["thread_id"])
             try:
                 title, content = await client.document(r["thread_id"])
             except (LoginError, FetchBlocked):
                 raise
-            except Exception:  # noqa: BLE001
+            except LoginRequired:
+                self.drop_thread(g, r["thread_id"])
                 continue
+            except Exception as e:  # noqa: BLE001
+                self.failed(g, r["thread_id"], e)
+                if isinstance(e, NET):
+                    raise
+                continue
+            db.q("UPDATE forum_threads SET seen_ts=last_ts, tries=0 WHERE guild_id=? AND thread_id=?", g.id, r["thread_id"])
             if len(content) < 50:
                 continue
             prefix = LAW_SECTIONS.get(r["forum_id"], "")
@@ -818,7 +999,7 @@ class ForumWatch(commands.Cog):
                 target = c
                 break
         if target is None:
-            p = find_person(self.people(g), q)
+            p = find_person(self.people(g), q, surname_rx(self.stem(g)))
             if p:
                 mine = [c for c in rows if (p["user_id"] and c["member_id"] == p["user_id"]) or
                         norm(p["name"]).lower() in norm(c["defendant"]).lower() or (p["head"] and c["head"])]
@@ -906,11 +1087,9 @@ class ForumWatch(commands.Cog):
         """«Имя Фамилия» (в любом падеже, латиницей) в тексте: фамилия + имя рядом с ней."""
         last = name.split()[-1].lower()
         rx = surname_rx(re.sub(r"(а|ой|ая|ий)$", "", last) if len(last) > 5 else last)
-        for m in (rx.finditer(text) if rx else []):
-            zone = text[max(0, m.start() - 40):m.end() + 15]
-            if find_person([{"name": name, "static": None}], zone, zone):
-                return True
-        return False
+        first = name.split()[0].lower()
+        return any(same_name(first, w.lower()) for m in (rx.finditer(text) if rx else [])
+                   for w in beside(text, m.start(), m.end()))
 
     def person_hits(self, g, member, names, statics, cases=None, heads=None):
         """Дела форума, где фигурирует человек. → [(дело, роль)]: роль относительно ЭТОГО человека.
@@ -1006,7 +1185,7 @@ class ForumWatch(commands.Cog):
                     f"{'Кто ты' if self_check else 'Кто это'} по игре — Имя Фамилия и статик?")
         hits = [(c, role, self.case_status(g, c)) for c, role in self.person_hits(g, member, names, statics)]
         fit = [h for h in hits if self.status_fits(h[2], status)]
-        last = int(db.gget(g, "forum:last") or 0)
+        last, why = self.trust(g)
         ident = ", ".join(names[:2]) + (f", static {statics[0]}" if statics else "")
         head = f"🔎 Форум по **{label}**" + (f" ({ident})" if ident else "") + \
             (f" — только {WANT_RU[status]}" if status != "all" else "") + ":"
@@ -1032,10 +1211,13 @@ class ForumWatch(commands.Cog):
                 break
         if not last:
             return (head + "\n" + ("\n".join(lines) + "\n" if lines else "") +
-                    "Форум ещё ни разу не проверялся — вход не настроен (владелец сервера: `/форум вход`), "
-                    "так что «чисто» сказать не могу.")
+                    f"{self.never(why)}, так что «чисто» сказать не могу.")
         if lines:
-            body = "\n".join(lines)
+            body = "\n".join(lines) + (f"\n⚠️ Нового могу не знать: {why}." if why else "")
+        elif why:
+            what = f"{WANT_RU[status]} " if status != "all" else ""
+            body = (f"Точно не скажу: {why}. В том, что удалось прочитать, {what}жалоб, исков и обращений против {you} нет — "
+                    f"но целиком форум прочитан <t:{last}:R>.")
         else:
             what = f"{WANT_RU[status]} " if status != "all" else ""
             body = f"Чисто: {what}жалоб, исков и обращений против {you} не вижу."
@@ -1051,17 +1233,21 @@ class ForumWatch(commands.Cog):
             note += " · не из семьи: вижу только темы, где упомянута семья"
         return head + "\n" + body + note
 
+    @staticmethod
+    def never(why):
+        return "Форум ещё ни разу не удалось прочитать — " + (
+            why or "вход не настроен (владелец сервера: `/форум вход`)")
+
     def family_report(self, g, status="all"):
         """«На кого-то из семьи есть не рассмотренные жалобы?» — дела по ВСЕМ отслеживаемым: участники семьи (анкета,
         ник, статик), ручной список форума и дела, которые не удалось привязать к человеку. По людям, только реальное."""
         db = self.bot.db
         status = status if status in WANT_RU else "all"
-        last = int(db.gget(g, "forum:last") or 0)
+        last, why = self.trust(g)
         what = f" — только {WANT_RU[status]}" if status != "all" else ""
         head = f"🔎 Форум по всей семье{what}:"
         if not last:
-            return (head + "\nФорум ещё ни разу не проверялся — вход не настроен (владелец сервера: `/форум вход`), "
-                    "так что «чисто у всех» сказать не могу.")
+            return head + f"\n{self.never(why)}, так что «чисто у всех» сказать не могу."
         cases = db.all("SELECT * FROM forum_cases WHERE guild_id=? ORDER BY (status='pending') DESC, updated_ts DESC",
                        g.id)
         people = self.people(g)
@@ -1121,7 +1307,11 @@ class ForumWatch(commands.Cog):
         if len(order) > shown:
             out.append(f"… и ещё {len(order) - shown} чел. — все дела в канале «суды и жалобы»")
         if out:
-            body = "\n".join(out)
+            body = "\n".join(out) + (f"\n⚠️ Нового могу не знать: {why}." if why else "")
+        elif why:
+            w = f"{WANT_RU[status]} " if status != "all" else ""
+            body = (f"Точно не скажу: {why}. В том, что удалось прочитать, {w}жалоб, исков и обращений ни на кого из семьи "
+                    f"нет — но целиком форум прочитан <t:{last}:R>.")
         else:
             w = f"{WANT_RU[status]} " if status != "all" else ""
             body = f"Чисто у всех: {w}жалоб, исков и обращений ни на кого из семьи не вижу."
@@ -1140,13 +1330,16 @@ class ForumWatch(commands.Cog):
             return "⏳ Форум как раз проверяется — если что-то всплывёт, придёт в канал дел."
         last = int(self.bot.db.gget(g, "forum:last") or 0)
         if time.time() - last < 180:
-            return "-# Форум проверял пару минут назад — данные свежие."
+            return ("-# Форум проверял пару минут назад — данные свежие." if self.last_try_ok(g) else
+                    "-# Пару минут назад форум прочитать не удалось — попробую ещё раз чуть позже.")
 
         async def run():
             await self.check_safe(g, manual=True)
             try:
                 text = report() if report else self.person_report(g, member, game_name, static, self_check, status)
-                await channel.send(("🔄 Свежая проверка:\n" + text)[:1900])
+                top = "🔄 Свежая проверка:" if self.last_try_ok(g) else \
+                    "⚠️ Свежая проверка не удалась, вот что известно с прошлых раз:"
+                await channel.send(f"{top}\n{text}"[:1900])
             except discord.HTTPException:
                 pass
             except Exception:  # noqa: BLE001
@@ -1180,6 +1373,11 @@ class ForumWatch(commands.Cog):
         if c:
             meta, posts = await client.thread(tid, latest=True)
             st["read"] += 1
+            if c["forum_id"] is None and meta["forum_id"] and meta["forum_id"] not in SECTIONS \
+                    and str(c["body"] or "").startswith(MANUAL):
+                log.info("forumwatch: дело #%s — ссылка не на тему жалоб или судов, тему не читаем", c["id"])
+                db.q("UPDATE forum_cases SET thread_id=?, checked_ts=? WHERE id=?", self.free_id(g), now, c["id"])
+                return
             last = c["last_post_ts"] or 0
             new = [p for p in posts if p["ts"] > last] if last else []  # дело только что заведено/импорт — без спама
             status = status_from(meta["forum_id"] or c["forum_id"], meta["prefix"], meta["locked"])
@@ -1195,7 +1393,7 @@ class ForumWatch(commands.Cog):
             db.q("UPDATE forum_cases SET last_post_ts=?, status=?, forum_id=COALESCE(?, forum_id), decision=?, "
                  "notified_status=?, checked_ts=?, updated_ts=? WHERE id=?", top, status, meta["forum_id"], decision,
                  ",".join(sorted(told)), now, now, c["id"])
-            db.q("UPDATE forum_threads SET seen_ts=last_ts WHERE guild_id=? AND thread_id=?", g.id, tid)
+            db.q("UPDATE forum_threads SET seen_ts=last_ts, tries=0 WHERE guild_id=? AND thread_id=?", g.id, tid)
             if c["role"] != "defendant":
                 return
             if not c["message_id"]:
@@ -1237,19 +1435,22 @@ class ForumWatch(commands.Cog):
         st["read"] += 1
         if again:
             posts = [p for p in posts if p["ts"] > trow["seen_ts"]]
-        db.q("UPDATE forum_threads SET seen_ts=last_ts WHERE guild_id=? AND thread_id=?", g.id, tid)
+        done = ("UPDATE forum_threads SET seen_ts=last_ts, tries=0 WHERE guild_id=? AND thread_id=?", g.id, tid)
         title = meta["title"] or (trow["title"] if trow else "")
         author = trow["author"] if trow else (posts[0]["author"] if posts else "")
         text = "\n\n".join(p["text"] for p in posts[:10])
         res = analyze(title, text, author, rx, people, hrx, ignore)
         if not res:
+            db.q(*done)
             return
         fid = meta["forum_id"] or (trow["forum_id"] if trow else None)
         sec, kind = SECTIONS.get(fid, ("раздел форума", "жалоба", ""))[:2]
         info = await self.classify(g, title, text, author, sec, res, people)
-        who = res["who"] or find_person(people, info.get("who") or "")
+        who = res["who"] or (None if res["unsure"] else find_person(people, info.get("who") or "", rx))
         head = bool(res["head"] or info.get("head") or (who and who.get("head")))
         defendant = (who["name"] if who else info.get("who") or res["name"]) or "—"
+        if res["unsure"] and not who:  # «Алекс Ульянов», а в семье и Александр, и Алексей — не гадаем
+            defendant = f"{defendant[:110]} — уточните, кто это"
         if head and not who:
             defendant = f"{defendant} (Глава семьи)"
         cur = db.q("INSERT OR IGNORE INTO forum_cases(guild_id, thread_id, forum_id, title, url, kind, role, defendant, "
@@ -1260,6 +1461,7 @@ class ForumWatch(commands.Cog):
                    (info.get("summary") or title)[:300], info.get("case_no") or case_number(title),
                    status_from(fid, meta["prefix"], meta["locked"]), text[:4000],
                    max([p["ts"] for p in posts] or [now]), now, now, now)
+        db.q(*done)  # «прочитано» — только когда дело записано: перезапуск посреди разбора тему не теряет
         if info["role"] == "defendant" and cur.lastrowid:
             st["new"] += 1
             status = status_from(fid, meta["prefix"], meta["locked"])
@@ -1521,10 +1723,11 @@ class ForumWatch(commands.Cog):
                 lines += ["", "**Тихий лог (не ответчик):**"] + [
                     f"· [{c['title'][:60]}]({c['url']}) — {c['defendant'] or '?'}: {ROLE_RU.get(c['role'], c['role'])}"
                     for c in quiet]
-        last = int(db.gget(g, "forum:last") or 0)
+        last = self.trust(g)[0]
         state = ("🔴 вход не работает: " + db.gget(g, "forum:auth_fail")) if db.gget(g, "forum:auth_fail") else \
             ("🟢 слежу" if self.creds(g) and self.bot.feature(g, "forum:watch") else "⚪ выключено (`/форум вход`)")
-        head = f"{state} · раз в {self.interval(g)} мин" + (f" · последняя проверка <t:{last}:R>" if last else "")
+        head = f"{state} · раз в {self.interval(g)} мин" + (f" · форум прочитан <t:{last}:R>" if last else
+                                                                   " · форум ещё ни разу не прочитан")
         if db.gget(g, "forum:last_err"):
             head += f"\n⚠️ {db.gget(g, 'forum:last_err')}"
         await inter.response.send_message(embed=self.bot.embed("⚖️ Дела на форуме", head + "\n\n" + (

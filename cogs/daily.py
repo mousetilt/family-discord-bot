@@ -8,11 +8,14 @@
 • Выговоры снимаются сами через N дней без новых выговоров (warn_days)."""
 import asyncio
 import datetime as dt
+import importlib.util
 import io
+import json
 import logging
 import os
 import sqlite3
 import tempfile
+import time
 import zipfile
 
 import discord
@@ -30,6 +33,8 @@ INACTIVE_DAYS = 5
 
 BACKUP_DIR = os.path.join(os.path.dirname(os.path.abspath(config.DB_PATH)), "backups")
 KEEP_HOST = 7
+# LZMA жмёт базу заметно лучше Deflate (вложение в ЛС — до 10 МБ); Python без него собирают редко, но бывает
+ZIP_METHOD = zipfile.ZIP_LZMA if importlib.util.find_spec("_lzma") else zipfile.ZIP_DEFLATED
 
 
 def host_backup(path, folder=BACKUP_DIR, name=None, keep=KEEP_HOST):
@@ -150,46 +155,61 @@ SECRET_GUILD_KEYS = ("forum:pass", "forum:cookies", "ai:groq", "ai:gemini", "ai:
 SECRET_KEYS = ("dev:gh_token", "forum:pass", "forum:cookies", "web:secret", "bill:cryptopay", "bill:polar")
 
 
+# из копии для ЛС: бот скачает или посчитает это заново сам, а места занимает больше всего остального
+REFETCH = ("msg_cache", "kb_vec", "game_arena")
+
+
+def slim(conn):
+    """Убрать из копии то, что восстановится само: кэш сообщений, векторы базы знаний, матчи арены и историю цен рынка
+    (последний день остаётся)."""
+    have = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    for t in REFETCH:
+        if t in have:
+            conn.execute(f"DELETE FROM {t}")
+    if "game_prices" in have:
+        for gid, kind, day in conn.execute("SELECT guild_id, kind, MAX(day) FROM game_prices GROUP BY guild_id, kind").fetchall():
+            conn.execute("DELETE FROM game_prices WHERE guild_id=? AND kind=? AND day<>?", (gid, kind, day))
+    conn.commit()
+
+
 def make_backup(path, only_gid=None, home_gid=None):
     """Целостная копия базы (даже если бот в этот момент пишет) → zip в памяти.
     only_gid — оставить только данные этой семьи (владельцу чужого сервера — не вся база бота)."""
-    tmp = os.path.join(tempfile.gettempdir(), f"family_backup_{os.getpid()}_{only_gid or 0}.db")
-    src = sqlite3.connect(path)
-    try:
-        dst = sqlite3.connect(tmp)
+    # своя папка на каждую копию: плановая и ручная могут делаться одновременно
+    with tempfile.TemporaryDirectory(prefix="family_backup_", ignore_cleanup_errors=True) as folder:
+        tmp = os.path.join(folder, "family.db")
+        src = sqlite3.connect(path)
         try:
-            src.backup(dst)
-            # анонимные обращения: в копии автора нет (её получает владелец сервера — обычно Глава,
-            # а панель обещает, что руководство не узнает, кто написал). В живой базе он остаётся — для ответа в ЛС.
+            dst = sqlite3.connect(tmp)
             try:
-                dst.execute("UPDATE appeals SET user_id=NULL WHERE anon=1")
-                dst.commit()
-            except sqlite3.Error:
-                pass
-            for t in ("msg_cache", "kb_vec"):  # суточный кэш сообщений и векторы базы знаний — не данные семьи
+                src.backup(dst)
+                # анонимные обращения: в копии автора нет (её получает владелец сервера — обычно Глава,
+                # а панель обещает, что руководство не узнает, кто написал). В живой базе он остаётся — для ответа в ЛС.
                 try:
-                    dst.execute(f"DELETE FROM {t}")
+                    dst.execute("UPDATE appeals SET user_id=NULL WHERE anon=1")
                     dst.commit()
                 except sqlite3.Error:
                     pass
-            # секреты не уходят ни в одну копию (копия — вложение в ЛС Discord): пароль и сессия форума,
-            # ключи ИИ всех семей, токен GitHub разработчика. После восстановления их вводят заново
-            for table, keys in (("guild_settings", SECRET_GUILD_KEYS), ("settings", SECRET_KEYS)):
-                try:
-                    dst.execute(f"DELETE FROM {table} WHERE key IN ({','.join('?' * len(keys))})", keys)
-                    dst.commit()
-                except sqlite3.Error:
-                    pass
-            if only_gid:
-                strip_foreign(dst, only_gid)
+                slim(dst)
+                # секреты не уходят ни в одну копию (копия — вложение в ЛС Discord): пароль и сессия форума,
+                # ключи ИИ всех семей, токен GitHub разработчика. После восстановления их вводят заново
+                for table, keys in (("guild_settings", SECRET_GUILD_KEYS), ("settings", SECRET_KEYS)):
+                    try:
+                        dst.execute(f"DELETE FROM {table} WHERE key IN ({','.join('?' * len(keys))})", keys)
+                        dst.commit()
+                    except sqlite3.Error:
+                        pass
+                if only_gid:
+                    strip_foreign(dst, only_gid)
+                else:
+                    dst.execute("VACUUM")  # DELETE и UPDATE оставляют старые данные в файле — их можно было прочесть
+            finally:
+                dst.close()
         finally:
-            dst.close()
-    finally:
-        src.close()
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
-        z.write(tmp, "family.db")
-    os.remove(tmp)
+            src.close()
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", ZIP_METHOD) as z:
+            z.write(tmp, "family.db")
     buf.seek(0)
     return buf
 
@@ -252,10 +272,13 @@ class Daily(commands.Cog):
             return await safe_dm(owner, f"💾 База семьи {config.FAMILY} выросла до {size // 1024 // 1024} МБ — в ЛС уже не "
                                         "помещается. Скачай файл family.db с хостинга вручную.")
         name = f"family-{now().strftime('%Y-%m-%d')}.zip"
-        return await safe_dm(owner, f"💾 Резервная копия базы семьи {config.FAMILY} за {now().strftime('%d.%m.%Y')}. "
+        sent = await safe_dm(owner, f"💾 Резервная копия базы семьи {config.FAMILY} за {now().strftime('%d.%m.%Y')}. "
                                     "Храни её у себя: если хостинг потеряет данные, базу можно вернуть из этого файла. "
                                     "Никому не пересылай — внутри заявки, выговоры и обращения.",
                              file=discord.File(buf, filename=name))
+        if sent and not only:  # когда ушла последняя полная копия и сколько весила — для «Статуса»
+            self.bot.db.set("backup:last", json.dumps({"ts": int(time.time()), "size": size}))
+        return sent
 
     async def backup(self, guild):
         t = now()

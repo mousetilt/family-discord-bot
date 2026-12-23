@@ -6,14 +6,15 @@ import datetime as dt
 import io
 import logging
 import time
+from urllib.parse import urlsplit
 
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from core import config
+from core import config, projects
 from core.ai import AIUnavailable
-from core.kb import FetchBlocked, LoginRequired, fetch_url, new_session, read_file
+from core.kb import SHARED_PROJECT, FetchBlocked, LoginRequired, NoAccess, fetch_url, new_session, read_file
 from core.forum import SECTIONS, thread_id
 from core.family import text as family_text
 from core.vision import read_images
@@ -21,8 +22,13 @@ from core.legal import SECTION_TEMPLATE, TEMPLATES, change_report, pick_template
 
 log = logging.getLogger("family-bot.lawyer")
 REFRESH_SKIP_H = 24  # /база обновить без «всё заново» пропускает документы, обновлённые за это время
+GUEST_NO = "⚖️ Юрист отвечает только семье и её друзьям. Хочешь к нам — подай заявку, с правилами поможем."
+GUEST_SEC = 600      # гостю об этом — не чаще раза в 10 минут
 AUTO_BATCH = 40      # авто-проверка базы: документов за один заход (раз в 30 мин) — весь круг за сутки, без нагрузки
 # «Практика», которую перезаписали постами автора (нет шапки «Раздел: … Итог: …» и решения) — восстановить
+BROKEN_BATCH = 5     # повреждённой практики за заход: чинится понемногу, места законов не занимает
+RETRY_H = (6, 24, 72, 168)  # документ не скачался — следующая попытка через столько часов (дальше — раз в неделю)
+HOST_REFUSALS = 3    # столько отказов подряд от одного сайта — остальное с него в другой раз
 PRACTICE_BROKEN = "(category='practice' AND content NOT LIKE 'Раздел:%')"
 CHANGES_SCHEMA = """CREATE TABLE IF NOT EXISTS kb_changes(
     id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, doc_id INTEGER, title TEXT, url TEXT,
@@ -136,7 +142,11 @@ class TextDocModal(discord.ui.Modal, title="Добавить текст в ба�
         self.cat = cat
 
     async def on_submit(self, inter: discord.Interaction):
-        doc_id, _ = inter.client.kb.add(inter.guild.id, self.name.value, None, self.cat, self.body.value, inter.user.id)
+        try:
+            doc_id, _ = inter.client.kb.add(inter.guild.id, self.name.value, None, self.cat, self.body.value,
+                                            inter.user.id)
+        except ValueError as e:  # база заполнена
+            return await inter.response.send_message(f"❌ Не добавил: {e}", ephemeral=True)
         await inter.response.send_message(f"✅ Документ №{doc_id} «{self.name.value}» добавлен.", ephemeral=True)
 
 
@@ -197,6 +207,11 @@ class Lawyer(commands.Cog):
         self.refreshing = set()  # серверы, где идёт /база обновить
         if getattr(bot, "db", None) is not None:
             bot.db.c.executescript(CHANGES_SCHEMA)
+            have = {r[1] for r in bot.db.c.execute("PRAGMA table_info(kb_docs)")}
+            for col in ("tries", "next_try"):  # неудачных скачиваний подряд и когда пробовать снова
+                if col not in have:
+                    bot.db.c.execute(f"ALTER TABLE kb_docs ADD COLUMN {col} INTEGER DEFAULT 0")
+            bot.db.c.commit()
             # «изменения» практики (жалобы/решения) в канал юриста не шлём — убрать то, что накопилось до починки
             bot.db.q("DELETE FROM kb_changes WHERE posted=0 AND doc_id IN "
                      "(SELECT id FROM kb_docs WHERE category='practice')")
@@ -228,10 +243,19 @@ class Lawyer(commands.Cog):
         → True, если изменился. Подозрительно короткий ответ (страница ошибки) базу не затирает."""
         old = r["content"] or ""
         now = discord.utils.utcnow().isoformat()
-        if old and len(content) < len(old) * 0.3:
+        self.bot.db.q("UPDATE kb_docs SET tries=0, next_try=0 WHERE id=?", r["id"])
+        # практику собирает форум-монитор: с шапкой «Раздел:» текст верный, даже если он короче испорченного старого
+        whole = r["category"] == "practice" and content.startswith("Раздел:")
+        if old and not whole and len(content) < len(old) * 0.3:
             log.info("Юрист: «%s» пришёл подозрительно коротким (%s из %s знаков) — не затираю", r["title"],
                      len(content), len(old))
             self.bot.db.q("UPDATE kb_docs SET updated_at=? WHERE id=?", now, r["id"])  # проверен — дальше по кругу
+            return False
+        try:
+            self.bot.kb.check_size(r["guild_id"], content, r["id"])
+        except ValueError as e:
+            log.info("Юрист: «%s» не обновлён — %s", r["title"], e)
+            self.bot.db.q("UPDATE kb_docs SET updated_at=? WHERE id=?", now, r["id"])
             return False
         self.bot.db.q("UPDATE kb_docs SET content=?, updated_at=? WHERE id=?", content, now, r["id"])
         if r["category"] == "practice":
@@ -239,21 +263,32 @@ class Lawyer(commands.Cog):
         report = change_report(old, content) if old and old != content else []
         if not report:
             return False
-        # общий документ (guild_id=0) меняется у всех семей — каждой в её канал юриста
-        targets = [g.id for g in self.bot.home_guilds] if not r["guild_id"] else [r["guild_id"]]
+        # общий документ (guild_id=0) меняется у всех семей этого проекта — каждой в её канал юриста
+        targets = [g.id for g in self.bot.home_guilds if projects.key_of(self.bot.db, g.id) == SHARED_PROJECT] if not r["guild_id"] else [r["guild_id"]]
         for gid in targets:
             self.bot.db.q("INSERT INTO kb_changes(guild_id, doc_id, title, url, report, ts) VALUES(?,?,?,?,?,?)",
                           gid, r["id"], r["title"], r["url"], "\n".join(report), int(time.time()))
         return True
 
-    def due_docs(self, g, limit):
-        """Документы со ссылками, не проверявшиеся сутки: свои + общие (общие проверяет только главный сервер)."""
+    def due_docs(self, g, limit, broken=BROKEN_BATCH):
+        """Документы со ссылками, не проверявшиеся сутки: свои + общие (общие проверяет только главный сервер), и в конце —
+        до broken повреждённой практики. Кто недавно не скачался — ждёт своего срока (next_try)."""
         cutoff = (discord.utils.utcnow() - dt.timedelta(hours=REFRESH_SKIP_H)).isoformat()
         gids = (0, g.id) if self.bot.is_home(g) else (g.id, g.id)
+        ts = int(time.time())
+        bad = self.bot.db.all(
+            "SELECT * FROM kb_docs WHERE guild_id IN (?, ?) AND url IS NOT NULL AND COALESCE(next_try, 0)<=? AND "
+            f"{PRACTICE_BROKEN} ORDER BY COALESCE(tries, 0), updated_at LIMIT ?", *gids, ts, min(broken, limit)) if broken else []
         return self.bot.db.all(
-            "SELECT * FROM kb_docs WHERE guild_id IN (?, ?) AND url IS NOT NULL AND "
-            f"({PRACTICE_BROKEN} OR (category<>'practice' AND (updated_at IS NULL OR updated_at<?))) "
-            f"ORDER BY {PRACTICE_BROKEN} DESC, updated_at LIMIT ?", *gids, cutoff, limit)
+            "SELECT * FROM kb_docs WHERE guild_id IN (?, ?) AND url IS NOT NULL AND COALESCE(next_try, 0)<=? AND "
+            "category<>'practice' AND (updated_at IS NULL OR updated_at<?) ORDER BY updated_at LIMIT ?", *gids, ts, cutoff,
+            limit - len(bad)) + bad
+
+    def not_fetched(self, r):
+        """Документ не скачался: следующая попытка — позже, и с каждым разом всё реже."""
+        n = (r["tries"] or 0) + 1
+        self.bot.db.q("UPDATE kb_docs SET tries=?, next_try=? WHERE id=?", n,
+                      int(time.time()) + RETRY_H[min(n, len(RETRY_H)) - 1] * 3600, r["id"])
 
     @tasks.loop(minutes=30)
     async def auto_loop(self):
@@ -279,18 +314,26 @@ class Lawyer(commands.Cog):
             return
         fw = self.bot.get_cog("ForumWatch")
         acct = bool(fw and fw.creds(g))
+        refused = {}  # сайт → отказов подряд
         async with new_session() as s:
             for i, r in enumerate(rows):
+                host = urlsplit(r["url"]).hostname
+                if refused.get(host, 0) >= HOST_REFUSALS:
+                    continue  # сайт сейчас не пускает — его документы в следующий заход
                 if i:
                     await asyncio.sleep(3)
                 try:
                     self.save_fetched(r, await self.fetch_for(g, r, s, acct))
-                except FetchBlocked:
-                    break  # форум притормозил — остальное в следующий заход
-                except Exception as e:  # noqa: BLE001 — недоступен: отметим проверенным, ошибку не копим каждый день
+                    refused[host] = 0
+                except FetchBlocked as e:
+                    if e.status == 429:  # «слишком часто» — документ не виноват
+                        refused[host] = HOST_REFUSALS
+                        continue
+                    refused[host] = refused.get(host, 0) + 1
+                    self.not_fetched(r)
+                except Exception as e:  # noqa: BLE001 — недоступен: попробуем позже
                     log.info("Юрист: авто-проверка «%s» — %s", r["title"][:60], str(e)[:120])
-                    self.bot.db.q("UPDATE kb_docs SET updated_at=? WHERE id=?",
-                                  discord.utils.utcnow().isoformat(), r["id"])
+                    self.not_fetched(r)
         self.bot.kb.invalidate()
 
     async def post_changes(self, g, force=False):
@@ -298,7 +341,7 @@ class Lawyer(commands.Cog):
         rows = self.bot.db.all("SELECT * FROM kb_changes WHERE guild_id=? AND posted=0 ORDER BY id", g.id)
         if not rows:
             return
-        circle_done = not self.due_docs(g, 1)
+        circle_done = not self.due_docs(g, 1, broken=0)
         stale = time.time() - rows[0]["ts"] > 6 * 3600
         if not (force or circle_done or stale):
             return
@@ -352,12 +395,16 @@ class Lawyer(commands.Cog):
         """Документ по ссылке: как гость, а закрытую тему форума — аккаунтом семьи (/форум вход), если он есть."""
         try:
             return await fetch_url(url, session=session)
-        except LoginRequired:
+        except (LoginRequired, NoAccess):
             fw = self.bot.get_cog("ForumWatch")
             got = await fw.fetch_doc(guild, url) if fw else None
             if not got:
                 raise
             return got
+
+    def may_ask(self, member):
+        """Юрист отвечает по внутренней базе семьи (и за счёт её ИИ) — только семье и друзьям семьи."""
+        return bool(self.bot.in_family(member) or self.bot.has(member, config.FAMILY_PLUS))
 
     def cooldown_left(self, uid, sec=15):
         last = self.cool.get(uid, 0)
@@ -549,6 +596,8 @@ class Lawyer(commands.Cog):
                          doc: app_commands.Choice[str] = None, case: str = None):
         mode = "doc" if doc else (mode.value if mode else "q")
         template = doc.value if doc else None
+        if not self.may_ask(inter.user):
+            return await inter.response.send_message(GUEST_NO, ephemeral=True)
         left = self.cooldown_left(inter.user.id)
         if left:
             return await inter.response.send_message(f"⏳ Подожди {left} сек.", ephemeral=True)
@@ -562,6 +611,8 @@ class Lawyer(commands.Cog):
 
     @lawyer_cmd.autocomplete("case")
     async def case_ac(self, inter: discord.Interaction, current: str):
+        if not self.may_ask(inter.user):
+            return []
         cur = (current or "").lower()
         rows = self.bot.db.all("SELECT id, title, defendant, case_no FROM forum_cases WHERE guild_id=? "
                                "ORDER BY (status='pending') DESC, updated_ts DESC LIMIT 60", inter.guild.id)
@@ -591,6 +642,10 @@ class Lawyer(commands.Cog):
         asst = self.bot.get_cog("Assistant")
         if asst and asst.claims(message, in_lawyer_channel=in_channel or in_thread):
             return  # это просьба помощнику «Швейцар» — он ответит сам, двух ответов не надо
+        if not self.may_ask(message.author):
+            if not self.cooldown_left(("гость", message.author.id), GUEST_SEC):  # отказ — один раз, а не на каждое сообщение
+                await message.reply(GUEST_NO, mention_author=False)
+            return
         question = message.content.replace(self.bot.user.mention, "").replace(f"<@!{self.bot.user.id}>", "").strip()
         images = await read_images(message) if self.bot.ai_for(message.guild).vision else []
         if images and len(question) < 3:
@@ -662,6 +717,8 @@ class Lawyer(commands.Cog):
     @kb.command(name="найти", description="Найти пункт в правилах и законах (работает без ИИ)")
     @app_commands.rename(query="запрос")
     async def kb_find(self, inter: discord.Interaction, query: str):
+        if not self.may_ask(inter.user):
+            return await inter.response.send_message(GUEST_NO, ephemeral=True)
         hits = self.bot.kb.search(inter.guild.id, query, k=4)
         if not hits:
             return await inter.response.send_message("Ничего не нашлось.", ephemeral=True)
@@ -687,7 +744,6 @@ class Lawyer(commands.Cog):
     async def kb_project(self, inter: discord.Interaction):
         if not self.bot.has(inter.user, KB_STAFF):
             return await inter.response.send_message("⛔ Недостаточно прав.", ephemeral=True)
-        from core import projects
         proj = projects.info(self.bot.db, inter.guild.id)
         urls = proj["rules"]
         if not urls:
@@ -725,7 +781,10 @@ class Lawyer(commands.Cog):
         except Exception as e:
             return await inter.followup.send(f"❌ Не получилось скачать: {e}\nМожно добавить текстом: `/база текст` "
                                              "или файлом: `/база файл`.", ephemeral=True)
-        doc_id, new = self.bot.kb.add(inter.guild.id, title or t, url2, cat.value, content, inter.user.id)
+        try:
+            doc_id, new = self.bot.kb.add(inter.guild.id, title or t, url2, cat.value, content, inter.user.id)
+        except ValueError as e:  # слишком длинный или база заполнена
+            return await inter.followup.send(f"❌ Не добавил: {e}", ephemeral=True)
         await inter.followup.send(f"✅ {'Добавлен' if new else 'Обновлён'} документ №{doc_id} «{title or t}» — "
                                   f"{len(content)} знаков.", ephemeral=True)
 
@@ -745,8 +804,11 @@ class Lawyer(commands.Cog):
             return await inter.followup.send(f"❌ Не смог прочитать файл: {e}", ephemeral=True)
         if len(content) < 20:
             return await inter.followup.send("В файле почти нет текста.", ephemeral=True)
-        doc_id, _ = self.bot.kb.add(inter.guild.id, title or file.filename.rsplit(".", 1)[0], None, cat.value, content,
-                                    inter.user.id)
+        try:
+            doc_id, _ = self.bot.kb.add(inter.guild.id, title or file.filename.rsplit(".", 1)[0], None, cat.value,
+                                        content, inter.user.id)
+        except ValueError as e:  # слишком длинный или база заполнена
+            return await inter.followup.send(f"❌ Не добавил: {e}", ephemeral=True)
         await inter.followup.send(f"✅ Документ №{doc_id} добавлен — {len(content)} знаков.", ephemeral=True)
 
     @kb.command(name="текст", description="Добавить документ, вставив текст")
@@ -760,7 +822,7 @@ class Lawyer(commands.Cog):
     @kb.command(name="список", description="Документы в базе знаний")
     async def kb_list(self, inter: discord.Interaction):
         rows = self.bot.db.all("SELECT id, title, url, category, LENGTH(content) n, updated_at FROM kb_docs "
-                               "WHERE guild_id IN (0, ?) ORDER BY category, id", inter.guild.id)
+                               "WHERE guild_id IN (?, ?) ORDER BY category, id", *self.bot.kb.gids(inter.guild.id))
         lines = [f"`{r['id']}` {config.KB_CATEGORIES.get(r['category'], r['category'])[:2]} "
                  f"{'[' + r['title'][:70] + '](' + r['url'] + ')' if r['url'] else r['title'][:70]} · "
                  f"{r['n'] // 1000} тыс. · {r['updated_at'][:10]}" for r in rows]
@@ -791,8 +853,8 @@ class Lawyer(commands.Cog):
         if g.id in self.refreshing:
             return await inter.response.send_message("⏳ Обновление уже идёт — ход и отчёт приходят в ЛС тому, кто "
                                                      "его запустил.", ephemeral=True)
-        rows = self.bot.db.all(f"SELECT *, {PRACTICE_BROKEN} AS broken FROM kb_docs WHERE guild_id IN (0, ?) "
-                               "AND url IS NOT NULL ORDER BY id", g.id)
+        rows = self.bot.db.all(f"SELECT *, {PRACTICE_BROKEN} AS broken FROM kb_docs WHERE guild_id IN (?, ?) "
+                               "AND url IS NOT NULL ORDER BY id", *self.bot.kb.gids(g.id))
         # «Практику» (жалобы + решения) ведёт форум-монитор — перекачиваем только повреждённую
         rows = [r for r in rows if r["category"] != "practice" or r["broken"]]
         fresh = (discord.utils.utcnow() - dt.timedelta(hours=REFRESH_SKIP_H)).isoformat()

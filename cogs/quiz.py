@@ -156,7 +156,8 @@ class Quiz(commands.Cog):
             return await inter.response.send_message(f"Ты уже прошёл: **{mine['score']}/{mine['total']}**. Итоги — "
                                                      f"<t:{row['closes']}:R>.", ephemeral=True)
         if row["status"] != "open" or time.time() > row["closes"]:
-            return await inter.response.send_message("Квиз закрыт — итоги уже в объявлениях.", ephemeral=True)
+            return await inter.response.send_message("Квиз закрыт — итоги " + (
+                "вот-вот будут" if row["status"] == "open" else "уже") + " в объявлениях.", ephemeral=True)
         qs = json.loads(row["questions"])
         random.shuffle(qs)
         run = {"qid": qid, "qs": qs, "i": 0, "score": 0, "wrong": [],
@@ -203,9 +204,9 @@ class Quiz(commands.Cog):
     async def loop(self):
         t = dt.datetime.now(dt.timezone.utc)
         for g in self.bot.home_guilds:
-            if not self.bot.feature(g, "lawyer:quiz"):
+            await self.close_due(g)  # итоги обещаны и тем, кто прошёл квиз, запущенный вручную
+            if not self.bot.feature(g, "lawyer:quiz"):  # тумблер — только про выпуск по субботам
                 continue
-            await self.close_due(g)
             week = f"{t.isocalendar()[0]}-{t.isocalendar()[1]}"
             if t.weekday() == WEEKDAY and t.hour >= HOUR_UTC and self.bot.db.gget(g, "quiz:week") != week:
                 self.bot.db.gset(g, "quiz:week", week)

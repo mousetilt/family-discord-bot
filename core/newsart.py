@@ -15,7 +15,7 @@ import logging
 import re
 import textwrap
 
-from core import config
+from core import config, net
 
 log = logging.getLogger("family-bot.newsart")
 W, H = 1280, 720
@@ -239,13 +239,12 @@ async def fetch_image(url, session=None):
     if not isinstance(url, str) or not url.startswith("https://") or len(url) > 1000:
         return None
     own = session is None
-    s = session or aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=25))
+    s = session or net.public_session(timeout=aiohttp.ClientTimeout(total=25))
     try:
-        async with s.get(url, allow_redirects=True) as r:
+        async with (net.open_public(s, url) if own else s.get(url, allow_redirects=True)) as r:
             if r.status != 200 or not str(r.headers.get("Content-Type", "")).startswith("image/"):
                 return None
-            data = await r.content.read(MAX_BYTES + 1)
-            return data if 0 < len(data) <= MAX_BYTES else None
+            return await net.read_limited(r, MAX_BYTES) or None
     except Exception:  # noqa: BLE001 — сеть/таймаут: просто без фото
         return None
     finally:

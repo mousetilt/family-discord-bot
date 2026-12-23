@@ -15,8 +15,9 @@ import aiohttp
 import discord
 from bs4 import BeautifulSoup
 
-from . import config
+from . import config, projects
 from .family import brand, text as family_text
+from .net import TooBig, check_public_url, open_public, public_session, text_limited
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
       "Chrome/130.0 Safari/537.36")
@@ -37,6 +38,11 @@ CREATE TABLE IF NOT EXISTS kb_vec(guild_id INTEGER NOT NULL, hash TEXT NOT NULL,
 INDEX_BATCH = 300   # за один вопрос доиндексируем не больше стольких кусков (остальное — со следующими вопросами)
 SMART_CHARS = 10000  # смысловой поиск точнее — ИИ хватает в 2 раза меньше текста, чем при поиске по словам
 SMART_CHARS_CLAUDE = 18000  # у Claude длинный контекст: больше найденных фрагментов — полнее ответ юриста
+SHARED_PROJECT = "ro"     # чьи общие документы (guild_id=0): правила и законы «России Онлайн»
+PAGE_MAX = 5_000_000      # байт одной страницы в распакованном виде
+PAGE_TYPES = ("text/html", "text/plain", "application/xhtml+xml")
+DOC_MAX = 1_000_000       # знаков в одном документе
+FAMILY_MAX = 30_000_000   # знаков во всей базе подключённой семьи (главная — без предела): память у всех семей общая
 WARM_BATCH = 400    # фоновая доиндексация за один заход (эмбеддинги Gemini бесплатны, но с лимитом в минуту)
 
 
@@ -102,6 +108,7 @@ class KnowledgeBase:
     def __init__(self, db):
         self.db = db
         self._chunks = {}  # guild_id -> (chunks, df, avg)
+        self._seen = {}    # guild_id -> чьи документы вошли в куски (gids)
         self._vec = {}     # (guild_id куска, hash) -> вектор (array): кэш смыслового поиска
         self._pruned = set()  # guild_id, у которых после пересборки уже почищены векторы удалённых кусков
         try:
@@ -119,23 +126,43 @@ class KnowledgeBase:
         return {"id": 0, "title": brand(self.db, gid, f"Правила семьи {config.FAMILY}"), "url": None, "category": "family",
                 "content": text}
 
+    def gids(self, gid):
+        """Чьи документы видит семья: свои и общие (guild_id=0). Общие — правила и законы «России Онлайн», семьям других
+        проектов они не нужны: юрист и квиз учили бы их чужим правилам."""
+        return (0 if projects.key_of(self.db, gid) == SHARED_PROJECT else gid, gid)
+
     def docs(self, gid, cats=None):
-        """Документы семьи + общие для всех (guild_id=0, правила проекта)."""
-        rows = [dict(r) for r in self.db.all("SELECT * FROM kb_docs WHERE guild_id IN (0, ?) ORDER BY id", gid)]
+        """Документы семьи + общие (guild_id=0, правила проекта) — если проект тот же."""
+        rows = [dict(r) for r in self.db.all("SELECT * FROM kb_docs WHERE guild_id IN (?, ?) ORDER BY id", *self.gids(gid))]
         rows.append({**self.family_doc(gid), "guild_id": gid})
         if cats:
             rows = [r for r in rows if r["category"] in cats]
         return rows
 
+    def check_size(self, gid, content, doc_id=None):
+        """Поместится ли документ (doc_id — вместо этого старого). Нет — ValueError с объяснением для человека."""
+        if len(content or "") > DOC_MAX:
+            raise ValueError(f"документ слишком длинный — {len(content):,} знаков, а можно до {DOC_MAX:,}. Раздели его на "
+                             "части.".replace(",", " "))
+        if not gid or str(self.db.get("home_guild") or "") == str(gid):
+            return
+        used = self.db.one("SELECT COALESCE(SUM(LENGTH(content)), 0) AS n FROM kb_docs WHERE guild_id=? AND id<>?", gid,
+                           doc_id or 0)["n"]
+        if used + len(content or "") > FAMILY_MAX:
+            raise ValueError("база юриста заполнена — удали ненужные документы: /база список, /база удалить")
+
     def add(self, gid, title, url, category, content, by):
+        """Новый документ (или замена по той же ссылке) → (id, новый ли). Не помещается — ValueError (check_size)."""
         now = discord.utils.utcnow().isoformat()
         if url:
             old = self.db.one("SELECT id FROM kb_docs WHERE guild_id=? AND url=?", gid, url)
             if old:
+                self.check_size(gid, content, old["id"])
                 self.db.q("UPDATE kb_docs SET title=?, category=?, content=?, updated_at=? WHERE id=?",
                           title, category, content, now, old["id"])
                 self.invalidate()
                 return old["id"], False
+        self.check_size(gid, content)
         cur = self.db.q("INSERT INTO kb_docs(guild_id,title,url,category,content,added_by,added_at,updated_at) "
                         "VALUES(?,?,?,?,?,?,?,?)", gid, title, url, category, content, by, now, now)
         self.invalidate()
@@ -167,11 +194,18 @@ class KnowledgeBase:
             df.update(set(ch["tf"]))
         avg = sum(c["len"] for c in chunks) / max(len(chunks), 1)
         self._chunks[gid] = (chunks, df, avg)
+        self._seen[gid] = self.gids(gid)
         return self._chunks[gid]
+
+    def _ready(self, gid):
+        """Куски базы семьи — из памяти; семья сменила проект (общие документы появились или ушли) — собрать заново."""
+        if gid in self._chunks and self._seen.get(gid) == self.gids(gid):
+            return self._chunks[gid]
+        return self._build(gid)
 
     def search(self, gid, query, k=10, cats=None):
         from .legal import asked_refs, exists, expand_query, title_fits
-        chunks, df, avg = self._chunks.get(gid) or self._build(gid)
+        chunks, df, avg = self._ready(gid)
         refs = asked_refs(query)  # «ст. 12.3 УК» — кусок с этой статьёй должен быть первым
         query = expand_query(query)  # «УК», «ДМ», «ВС» → слова, которые есть в документах
         q = tokens(query)
@@ -233,9 +267,9 @@ class KnowledgeBase:
     def prune(self, gid):
         """Удалить векторы кусков, которых больше нет (документ обновили/удалили). Вектор привязан к хэшу текста
         куска, так что изменённый кусок просто получит новый вектор, а старый тут уйдёт. → сколько удалено."""
-        chunks = (self._chunks.get(gid) or self._build(gid))[0]
+        chunks = self._ready(gid)[0]
         removed = 0
-        for g in {gid, 0}:  # общие документы (guild_id=0) входят в базу любой семьи целиком
+        for g in set(self.gids(gid)):  # общие документы (guild_id=0) входят в базу семьи целиком — или не входят вовсе
             alive = {c["hash"] for c in chunks if c["gid"] == g}
             for r in self.db.all("SELECT hash FROM kb_vec WHERE guild_id=?", g):
                 if r["hash"] not in alive:
@@ -247,7 +281,7 @@ class KnowledgeBase:
 
     def missing(self, gid):
         """Сколько кусков базы семьи ещё без вектора."""
-        chunks = (self._chunks.get(gid) or self._build(gid))[0]
+        chunks = self._ready(gid)[0]
         self._load_vecs(chunks)
         return sum(1 for c in chunks if (c["gid"], c["hash"]) not in self._vec)
 
@@ -258,7 +292,7 @@ class KnowledgeBase:
             return 0
         if gid not in self._pruned:
             self.prune(gid)
-        chunks = (self._chunks.get(gid) or self._build(gid))[0]
+        chunks = self._ready(gid)[0]
         before = self.missing(gid)
         done = 0
         while done < limit:
@@ -289,7 +323,7 @@ class KnowledgeBase:
         """Ближайшие по смыслу куски. Нет ключа Gemini / ошибка — None (тогда работает поиск по словам)."""
         if ai is None or not getattr(ai, "keys", {}).get("gemini"):
             return None
-        chunks = (self._chunks.get(gid) or self._build(gid))[0]
+        chunks = self._ready(gid)[0]
         if cats:
             chunks = [c for c in chunks if c["category"] in cats]
         if not chunks:
@@ -346,7 +380,7 @@ class KnowledgeBase:
     def sample(self, gid, cats=None, max_chars=20000):
         """Кусок базы для генерации вопросов экзамена."""
         import random
-        built = self._chunks.get(gid) or self._build(gid)
+        built = self._ready(gid)
         chunks = [c for c in built[0] if not cats or c["category"] in cats]
         random.shuffle(chunks)
         out, used = [], 0
@@ -420,6 +454,14 @@ class FetchBlocked(ValueError):
         self.status = status
 
 
+class SiteError(ValueError):
+    """Сайт ответил ошибкой. 5xx — беда на его стороне: документ не виноват, стоит попробовать позже."""
+
+    def __init__(self, status):
+        super().__init__(f"Сайт ответил кодом {status}")
+        self.status = status
+
+
 def _headers(url):
     parts = urlsplit(url)
     referer = LAWS_SECTION if parts.netloc == "forum.russia.online" else f"{parts.scheme}://{parts.netloc}/"
@@ -437,6 +479,18 @@ class LoginRequired(ValueError):
     """Форум отдал страницу входа: раздел только для зарегистрированных (повторы не помогут)."""
 
 
+class NoAccess(ValueError):
+    """Форум ответил «недостаточно прав»: вход есть, но раздел или тема этому аккаунту закрыты. Повторы не помогут."""
+
+
+NO_RIGHTS = re.compile(r"недостаточно\s+прав|нет\s+прав|not\s+have\s+permission", re.I)
+
+
+def _is_no_rights(html):
+    """403 от XenForo со страницей ошибки о правах (а не анти-флуд и не страница входа)."""
+    return 'data-template="error"' in html[:5000] and bool(NO_RIGHTS.search(html))
+
+
 def _is_login_wall(html):
     """403 от XenForo со страницей входа — это не анти-флуд, повторять бессмысленно."""
     head = html[:5000]
@@ -444,8 +498,8 @@ def _is_login_wall(html):
 
 
 def new_session():
-    """Сессия для скачивания документов: одна на прогон — общие куки и keep-alive."""
-    return aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=40))
+    """Сессия для скачивания документов: одна на прогон — общие куки и keep-alive. Внутренняя сеть недоступна."""
+    return public_session(timeout=aiohttp.ClientTimeout(total=40))
 
 
 async def _get(session, url):
@@ -453,13 +507,19 @@ async def _get(session, url):
     for attempt in range(len(RETRY_DELAYS) + 1):
         if attempt:
             await asyncio.sleep(RETRY_DELAYS[attempt - 1] + random.uniform(0, 1.5))
-        async with session.get(url, allow_redirects=True, headers=_headers(url)) as r:
+        async with open_public(session, url, _headers, checked=True) as r:  # саму ссылку проверил fetch_url
             if r.status == 200:
-                return await r.text(errors="replace")
+                kind = r.headers.get("Content-Type", "").split(";")[0].strip().lower()
+                if kind and kind not in PAGE_TYPES:
+                    raise ValueError(f"по ссылке не страница с текстом ({kind[:60]}) — загрузи документ файлом: /база файл")
+                return await text_limited(r, PAGE_MAX)
             status = r.status
             if status not in RETRY_CODES:
-                raise ValueError(f"Сайт ответил кодом {status}")
-            if status == 403 and _is_login_wall(await r.text(errors="replace")):
+                raise SiteError(status)
+            page = await text_limited(r, PAGE_MAX) if status == 403 else ""
+            if _is_no_rights(page):
+                raise NoAccess("у аккаунта форума нет прав на этот раздел или тему")
+            if page and _is_login_wall(page):
                 raise LoginRequired("Тема закрыта для гостей (форум просит войти) — владелец сервера может "
                                     "подключить общий аккаунт (/форум вход), или загрузи текст файлом: /база файл")
             retry_after = r.headers.get("Retry-After", "")
@@ -479,37 +539,21 @@ async def _fetch(s, url, max_pages):
             try:
                 _, _, more, _ = await asyncio.to_thread(parse_thread, await _get(s, f"{base}page-{p}"), author)
                 posts += more
-            except FetchBlocked:
+            except (FetchBlocked, TooBig):
                 raise  # не сохраняем полдокумента вместо целого — пусть останется старая версия
             except Exception:
                 break
         content = "\n\n".join(posts).strip()
         if not content:
             raise ValueError("Не нашёл текст в теме — возможно, она закрыта для гостей.")
+        if len(content) > DOC_MAX:
+            raise TooBig("тема слишком длинная для одного документа — загрузи нужную часть текстом или файлом")
         return title, content, base
     html = await _get(s, url)
     title, content = await asyncio.to_thread(parse_generic, html)
     if len(content) < 50:
         raise ValueError("На странице почти нет текста.")
     return title, content[:300000], url
-
-
-async def check_public_url(url):
-    """Только http(s) и только внешние адреса: ссылкой из /база нельзя заставить бота лезть во внутреннюю сеть
-    хостинга (localhost, 10.x, 192.168.x, метаданные облака)."""
-    import ipaddress
-    import socket
-    parts = urlsplit(url)
-    if parts.scheme not in ("http", "https") or not parts.hostname:
-        raise ValueError("нужна обычная ссылка http(s)://…")
-    try:
-        infos = await asyncio.get_running_loop().getaddrinfo(parts.hostname, parts.port or 443, type=socket.SOCK_STREAM)
-    except OSError:
-        raise ValueError("такой сайт не найден") from None
-    for info in infos:
-        ip = ipaddress.ip_address(info[4][0].split("%")[0])
-        if not ip.is_global or ip.is_multicast:
-            raise ValueError("это внутренний адрес — такие ссылки не скачиваю")
 
 
 async def fetch_url(url, max_pages=10, session=None):

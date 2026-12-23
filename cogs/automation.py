@@ -21,7 +21,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from core import config, uploads
+from core import config, net, uploads
 from core.botcore import guarded, staff_only
 from core.parse import parse_when as _parse_when
 
@@ -34,6 +34,9 @@ DRAFT_KINDS = {"announce": "объявление для семьи", "event": "�
                "recruit": "объявление о наборе в семью", "congrats": "поздравление"}
 MISSED_CHANNELS = ["news", "chat", "gather", "ideas", "achievements", "flood", "treaties", "market", "market_chat",
                    "friends_chat", "guides", "newbie_q"]
+
+MISSED_MUST = ("news", "gather")  # объявления и сборы попадают в сводку всегда, сколько бы ни болтали в остальных каналах
+MISSED_CHARS, MUST_CHARS = 9000, 4500  # всего текста для ИИ; из них — не больше на объявления и сборы
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS scheduled(
@@ -196,8 +199,12 @@ class DraftView(discord.ui.View):
         await inter.response.send_modal(WhenModal(self.cog, self.title_, self.text, image=self.image))
 
 
+FEED_FIELD, FEED_ITEMS = 20_000, 20  # знаков в одном поле и записей из ленты: чужая лента не должна занимать бота надолго
+
+
 def parse_feed(xml_text):
-    """RSS 2.0 / Atom → [(ссылка, заголовок, текст)] (стандартная библиотека, без feedparser)."""
+    """RSS 2.0 / Atom → [(ссылка, заголовок, текст, картинка)] (стандартная библиотека, без feedparser).
+    Регулярки — только линейные (`[^<>]`, а не `[^>]`): разбор идёт в главном цикле, а ленту задаёт чужая семья."""
     import html
     import re as _re
     import xml.etree.ElementTree as ET
@@ -205,7 +212,7 @@ def parse_feed(xml_text):
         root = ET.fromstring(xml_text)
     except ET.ParseError:
         return []
-    strip = lambda t: _re.sub(r"\s+", " ", _re.sub(r"<[^>]+>", " ", html.unescape(t or ""))).strip()  # noqa: E731
+    strip = lambda t: _re.sub(r"\s+", " ", _re.sub(r"<[^<>]+>", " ", html.unescape((t or "")[:FEED_FIELD]))).strip()  # noqa: E731
     out = []
     for it in root.iter():
         tag = it.tag.rsplit("}", 1)[-1]
@@ -218,7 +225,9 @@ def parse_feed(xml_text):
         body = next((strip(get[k].text) for k in ("description", "summary", "content") if k in get and get[k].text), "")
         guid = (get["guid"].text if "guid" in get else None) or (get["id"].text if "id" in get else None) or href or title
         if guid:
-            out.append((guid.strip(), title, body, feed_image(it)))
+            out.append((guid.strip()[:FEED_FIELD], title, body, feed_image(it)))
+            if len(out) >= FEED_ITEMS:
+                break
     return out
 
 
@@ -233,7 +242,7 @@ def feed_image(item):
                 tag != "content" or str(c.get("medium", "image")) == "image"):
             return url
         if tag in ("description", "summary", "content", "encoded") and c.text:
-            m = _re.search(r"<img[^>]+src=[\"'](https://[^\"']+)", c.text)
+            m = _re.search(r"<img[^<>]+src=[\"'](https://[^\"'<>]+)", c.text[:FEED_FIELD])
             if m:
                 return m.group(1)
     return None
@@ -256,6 +265,22 @@ def feed_id(guid):
     """Стабильный отрицательный номер записи RSS (у сообщений Discord номера положительные — не пересекутся)."""
     import hashlib
     return -int(hashlib.md5(guid.encode("utf-8")).hexdigest()[:15], 16)
+
+
+def share_out(groups, budget):
+    """Поделить место между каналами: groups — [[строки от старых к новым], …] → то же, но в сумме не длиннее budget.
+    Каналу, где мало пишут, хватает его доли, остаток достаётся шумным; из каждого берём последние строки."""
+    out = [[] for _ in groups]
+    order = sorted(range(len(groups)), key=lambda i: sum(len(x) + 1 for x in groups[i]))
+    for n, i in enumerate(order):
+        room = share = budget // (len(order) - n)
+        for line in reversed(groups[i]):
+            if len(line) + 1 > room:
+                break
+            out[i].insert(0, line)
+            room -= len(line) + 1
+        budget -= share - room
+    return out
 
 
 RELAY_LOOK = {"pub": ("Опубликовать", "📰", discord.ButtonStyle.success),
@@ -399,29 +424,36 @@ class Automation(commands.Cog):
             return "Сводка «что пропустил» у семьи выключена (`/настройки` → «Автоматизация»)."
         hours = max(1, min(72, int(hours or 12)))
         since = discord.utils.utcnow() - dt.timedelta(hours=hours)
-        lines = []
+        must, rest = [], []
         for key in MISSED_CHANNELS:
             ch = self.bot.ch(g, key)
             if not isinstance(ch, discord.TextChannel) or not ch.permissions_for(member).read_message_history:
                 continue
+            lines = []
             try:
-                async for m in ch.history(after=since, limit=60, oldest_first=True):
+                async for m in ch.history(after=since, limit=60, oldest_first=False):  # последние 60, а не первые
                     text = m.content or ""
                     if m.embeds:
                         e = m.embeds[0]
                         text = f"{e.title or ''} {e.description or ''} {text}"
-                    text = " ".join(text.split())[:220]
+                    text = " ".join(text.split())[:350 if key in MISSED_MUST else 220]
                     if text and m.author.id != member.id:
                         who = "бот" if m.author.bot else m.author.display_name
-                        lines.append(f"[#{ch.name}] {who}: {text}")
+                        lines.insert(0, f"[#{ch.name}] {who}: {text}")
             except discord.HTTPException:
-                continue
-        for r in self.bot.db.all("SELECT text FROM chronicle WHERE guild_id=? AND created_at>? ORDER BY id DESC LIMIT 10",
-                                 g.id, since.isoformat()):
-            lines.append(f"[летопись] {str(r['text'])[:200]}")
+                pass  # что успели прочитать — в сводку
+            if lines:
+                (must if key in MISSED_MUST else rest).append(lines)
+        rows = self.bot.db.all("SELECT text FROM chronicle WHERE guild_id=? AND created_at>? ORDER BY id DESC LIMIT 10",
+                               g.id, since.isoformat())
+        if rows:
+            rest.append([f"[летопись] {str(r['text'])[:200]}" for r in reversed(rows)])
+        lines = [x for part in must + rest for x in part]
         if not lines:
             return f"😴 За {hours} ч ничего не было. Тишина, как на кладбище."
-        blob = "\n".join(lines)[-9000:]
+        top = "\n".join(x for part in share_out(must, MUST_CHARS) for x in part)
+        low = "\n".join(x for part in share_out(rest, MISSED_CHARS - len(top)) for x in part)
+        blob = "\n\n".join(x for x in (top and "ОБЪЯВЛЕНИЯ И СБОРЫ:\n" + top, low and "ОСТАЛЬНОЕ:\n" + low) if x)
         ai = self.bot.ai_for(g)
         if not ai.on:
             return f"За {hours} ч: {len(lines)} сообщений. ИИ не подключён — сводку сделать не могу."
@@ -896,10 +928,10 @@ class Automation(commands.Cog):
         items = await self.fetch_feed(url)
         if items is None:
             return await inter.followup.send("❌ По ссылке нет RSS/Atom-ленты (или сайт не ответил).", ephemeral=True)
-        db.gset(g, "relay:rss", url)
-        for guid, _, _ in items:  # что уже было в ленте — не пересказываем, только новое
+        for guid, *_ in items:  # что уже было в ленте — не пересказываем, только новое (отмечаем ДО подключения)
             db.q("INSERT OR IGNORE INTO relay_posts(guild_id, message_id, status, ts) VALUES(?,?,'skip',?)",
                  g.id, feed_id(guid), int(time.time()))
+        db.gset(g, "relay:rss", url)
         db.gset(g, "mod:auto", "1")
         db.gset(g, "mod:auto:relay", "1")
         await inter.followup.send(f"📰 RSS подключён ({len(items)} записей в ленте — их пропускаю). Новые буду "
@@ -908,15 +940,16 @@ class Automation(commands.Cog):
     async def fetch_feed(self, url):
         """Скачать ленту (до 2 МБ, 20 с). Только адрес, который сам задал руководитель; без обхода защит."""
         try:
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20),
-                                             headers={"User-Agent": "family-bot-relay/1.0"}) as s:
-                async with s.get(url) as r:
+            async with net.public_session(timeout=aiohttp.ClientTimeout(total=20),
+                                          headers={"User-Agent": "family-bot-relay/1.0"}) as s:
+                async with net.open_public(s, url) as r:
                     if r.status != 200:
                         return None
-                    raw = await r.content.read(2 * 1024 * 1024)
-        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+                    raw = await net.read_limited(r, 2 * 1024 * 1024)
+            items = await asyncio.to_thread(parse_feed, raw.decode("utf-8", "replace"))
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:  # сеть, больше 2 МБ, битые данные
+            log.info("Ретранслятор: лента не скачалась — %s", str(e)[:150] or type(e).__name__)
             return None
-        items = parse_feed(raw.decode("utf-8", "replace"))
         return items if items else None
 
     @tasks.loop(minutes=20)

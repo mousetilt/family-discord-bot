@@ -68,6 +68,7 @@ class ManualCase(unittest.TestCase):
         fw = ForumWatch.__new__(ForumWatch)
         fw.bot = bot
         fw.people = lambda g: [{"name": "Ваня Ульянов", "user_id": 5, "head": 0, "static_id": "64524"}]
+        fw.stem = lambda g: "Ульянов"
         return fw, db
 
     def test_with_url_and_without(self):
