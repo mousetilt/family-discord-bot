@@ -21,7 +21,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from core import config, uploads
+from core import config, net, uploads
 from core.botcore import guarded, staff_only
 from core.parse import parse_when as _parse_when
 
@@ -902,10 +902,10 @@ class Automation(commands.Cog):
         items = await self.fetch_feed(url)
         if items is None:
             return await inter.followup.send("❌ По ссылке нет RSS/Atom-ленты (или сайт не ответил).", ephemeral=True)
-        db.gset(g, "relay:rss", url)
-        for guid, _, _ in items:  # что уже было в ленте — не пересказываем, только новое
+        for guid, *_ in items:  # что уже было в ленте — не пересказываем, только новое (отмечаем ДО подключения)
             db.q("INSERT OR IGNORE INTO relay_posts(guild_id, message_id, status, ts) VALUES(?,?,'skip',?)",
                  g.id, feed_id(guid), int(time.time()))
+        db.gset(g, "relay:rss", url)
         db.gset(g, "mod:auto", "1")
         db.gset(g, "mod:auto:relay", "1")
         await inter.followup.send(f"📰 RSS подключён ({len(items)} записей в ленте — их пропускаю). Новые буду "
@@ -914,15 +914,16 @@ class Automation(commands.Cog):
     async def fetch_feed(self, url):
         """Скачать ленту (до 2 МБ, 20 с). Только адрес, который сам задал руководитель; без обхода защит."""
         try:
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20),
-                                             headers={"User-Agent": "family-bot-relay/1.0"}) as s:
-                async with s.get(url) as r:
+            async with net.public_session(timeout=aiohttp.ClientTimeout(total=20),
+                                          headers={"User-Agent": "family-bot-relay/1.0"}) as s:
+                async with net.open_public(s, url) as r:
                     if r.status != 200:
                         return None
-                    raw = await r.content.read(2 * 1024 * 1024)
-        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+                    raw = await net.read_limited(r, 2 * 1024 * 1024)
+            items = await asyncio.to_thread(parse_feed, raw.decode("utf-8", "replace"))
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:  # сеть, больше 2 МБ, битые данные
+            log.info("Ретранслятор: лента не скачалась — %s", str(e)[:150] or type(e).__name__)
             return None
-        items = parse_feed(raw.decode("utf-8", "replace"))
         return items if items else None
 
     @tasks.loop(minutes=20)

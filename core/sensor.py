@@ -14,6 +14,7 @@ import aiohttp
 import discord
 
 from . import config
+from .net import TooBig, read_limited
 
 BASE = "https://discord-sensor.com/api"
 HOME = "https://discord-sensor.com"
@@ -46,7 +47,7 @@ def reset():
 async def get(session, path):
     try:
         async with session.get(BASE + path, allow_redirects=False) as r:
-            body = await r.content.read(2_000_000)
+            body = await read_limited(r, 2_000_000)
             if r.headers.get("cf-mitigated") or r.status in (401, 403, 429):
                 raise Closed("discord-sensor не пускает бота" + (" — слишком много запросов" if r.status == 429 else
                                                                   f" (проверка «вы не бот», код {r.status})"))
@@ -56,6 +57,8 @@ async def get(session, path):
                 raise SensorError(f"discord-sensor ответил ошибкой {r.status}")
     except (aiohttp.ClientError, asyncio.TimeoutError) as e:
         raise SensorError("discord-sensor не отвечает") from e
+    except TooBig as e:
+        raise SensorError("discord-sensor прислал слишком длинный ответ") from e
     try:
         return json.loads(body)
     except ValueError as e:

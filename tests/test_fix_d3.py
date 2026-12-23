@@ -25,7 +25,7 @@ from cogs import forumwatch as fw_mod
 from cogs import lawyer as lw
 from cogs import quiz as quiz_mod
 from core import kb as kbm
-from core import gameapi, net
+from core import gameapi, net, newsart, sensor
 from core.db import DB
 from core.forum import SECTIONS, ForumClient, analyze, find_person, surname_rx
 
@@ -949,6 +949,80 @@ class OtherProject(unittest.TestCase):
         self.db.q("UPDATE kb_docs SET content=? WHERE id=1", old)
         cog.save_fetched(self.db.one("SELECT * FROM kb_docs WHERE id=1"), old.replace("10 лет", "12 лет"))
         self.assertEqual([r["guild_id"] for r in self.db.all("SELECT guild_id FROM kb_changes")], [6])
+
+
+class RssCommand(unittest.TestCase):
+    """В-31, В-32: /ретранслятор rss целиком — настоящая загрузка и настоящий разбор."""
+
+    def setUp(self):
+        self.db = DB(":memory:")
+        self.db.c.executescript(au.SCHEMA)
+        self.cog = au.Automation.__new__(au.Automation)
+        self.cog.bot = MagicMock(db=self.db)
+        self.said = AsyncMock()
+
+    def command(self, body, **kw):
+        async def go():
+            async with site(rss={"body": body, "headers": {"Content-Type": "application/xml"}, **kw}) as url:
+                inter = MagicMock()
+                inter.guild = MagicMock(spec=discord.Guild, id=5)
+                inter.response.defer = AsyncMock()
+                inter.followup.send = self.said
+                with patch.object(net, "is_public", return_value=True):
+                    await self.cog.relay_rss.callback(self.cog, inter, f"{url}/rss")
+        asyncio.run(go())
+        return self.said.await_args.args[0]
+
+    def marked(self):
+        return self.db.one("SELECT COUNT(*) FROM relay_posts WHERE status='skip'")[0]
+
+    def test_connects_and_skips_old(self):
+        self.assertIn("RSS подключён", self.command(rss(n=3).encode()))
+        self.assertTrue(self.db.gget(5, "relay:rss").endswith("/rss"))
+        self.assertEqual((self.db.gget(5, "mod:auto:relay"), self.marked()), ("1", 3))
+
+    def test_long_feed_is_read_whole(self):
+        body = rss(body="Длинная новость. " * 700, n=20).encode()
+        self.assertGreater(len(body), 400_000)
+        self.assertIn("RSS подключён (20", self.command(body))
+
+    def test_not_a_feed_changes_nothing(self):
+        for body in (b"<html>", b"x" * 2_200_000, rss(title="&amp;#" + "9" * 5000 + ";").encode()):
+            self.assertIn("нет RSS", self.command(body))
+            self.assertIsNone(self.db.gget(5, "relay:rss"))
+            self.assertEqual(self.marked(), 0)
+
+
+class WholePictures(unittest.TestCase):
+    """В-32: фото новости и ответ discord-sensor докачиваются до конца."""
+
+    def test_photo(self):
+        photo = os.urandom(1_200_000)
+
+        class Https:  # fetch_image берёт только https — подменяем адрес на локальный
+            def __init__(self, s, url):
+                self.s, self.url = s, url
+
+            def get(self, _url, **kw):
+                return self.s.get(self.url, **kw)
+
+        async def go(size):
+            page = {"body": photo[:size], "headers": {"Content-Type": "image/jpeg"}}
+            async with site(p=page) as url, aiohttp.ClientSession() as s:
+                return await newsart.fetch_image("https://e.x/p.jpg", Https(s, f"{url}/p"))
+        self.assertEqual(asyncio.run(go(None)), photo)
+        with patch.object(newsart, "MAX_BYTES", 1_000_000):
+            self.assertIsNone(asyncio.run(go(None)))  # больше предела — без фото, а не обрезок
+
+    def test_sensor(self):
+        data = {"guilds": [{"id": str(i), "name": "Сервер " * 20} for i in range(5000)]}
+
+        async def go():
+            body = json.dumps(data, ensure_ascii=False).encode()
+            async with site(x={"body": body, "headers": {"Content-Type": "application/json"}}) as url, aiohttp.ClientSession() as s:
+                with patch.object(sensor, "BASE", url):
+                    return await sensor.get(s, "/x")
+        self.assertEqual(asyncio.run(go()), data)
 
 
 if __name__ == "__main__":
