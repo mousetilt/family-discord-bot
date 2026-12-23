@@ -270,7 +270,16 @@ class Listener:
         self.running = False
         self.unsubscribe()
         for t in self.tasks:
-            t.cancel()
+            if not self.inside(t):  # остановили голосом: команда ещё выполняется здесь же — доработает и выйдет сама
+                t.cancel()
+
+    def inside(self, task=None):
+        """Мы сейчас внутри задачи этого слушателя (разбираем фразу)? task — именно в этой."""
+        try:
+            me = asyncio.current_task()
+        except RuntimeError:  # вне цикла (бот выгружается)
+            return False
+        return me is not None and (me is task if task else me in self.tasks)
 
     def subscribe(self, vc):
         """Повесить слушатель пакетов на текущее голосовое соединение (после переподключения — на новое).
@@ -663,11 +672,13 @@ class Listener:
                 if persona:
                     persona.set_novisit(self.guild, uid, True)
                 await self.cog.say(self.guild, "Понял, больше сам не зайду. Передумаешь — команда «помощник визиты».")
-                return await self.cog.stop(self.guild, "попросили не заходить")
+                self.bot.spawn(self.cog.stop(self.guild, "попросили не заходить"))  # отдельно: stop гасит и эту задачу
+                return None
             if STOP.search(cmd) and len(cmd) < 40:
                 if uid != self.owner and not self.bot.has(member, self.cog.users_roles):
                     return await self.cog.say(self.guild, "Не ты меня звал — не тебе и выгонять.")
-                return await self.cog.stop(self.guild, "голосовой командой")
+                self.bot.spawn(self.cog.stop(self.guild, "голосовой командой"))
+                return None
             asst = self.bot.get_cog("Assistant")
             if not asst:
                 return
@@ -1082,9 +1093,16 @@ class Jarvis(commands.Cog):
         meet = self.bot.ch(guild, "meeting")
         if meet and li.channel_id == meet.id:
             self.meet_paused.add(guild.id)  # выключили руками — сам заново не включаю, пока собрание не разойдётся
-        if auto:
-            await self.stop(guild, "выключил " + getattr(by, "display_name", "совет"))
-        return await self.finish(guild, mid, getattr(by, "display_name", str(by)), skipped, diag)
+        name = getattr(by, "display_name", str(by))
+
+        async def close():
+            if auto:
+                await self.stop(guild, "выключил " + name)
+            return await self.finish(guild, mid, name, skipped, diag)
+        task = self.bot.spawn(close())  # отдельно от того, кто попросил: голосом просят изнутри слушателя
+        if li.inside():
+            return "📝 Заканчиваю протокол — отчёт придёт в ЛС Главе и в канал совета."
+        return await asyncio.shield(task)
 
     async def finish(self, guild, mid, why="", skipped=0, diag=""):
         """Закрыть собрание: расшифровка + черновой отчёт ИИ → в канал совета и в ЛС Главе (и тому, кто включал).

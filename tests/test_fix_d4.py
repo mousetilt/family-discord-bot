@@ -161,5 +161,147 @@ class SlowLinks(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(m.player(inter.guild).queue)
 
 
+# ═════════════ голосовой Швейцар ═════════════
+NS = types.SimpleNamespace
+
+
+class Room:
+    def __init__(self, cid):
+        self.id, self.members, self.name, self.mention, self.sent = cid, [], str(cid), f"<#{cid}>", []
+
+    async def send(self, *a, **k):
+        self.sent.append(a or k)
+
+
+class Man:
+    bot = False
+
+    def __init__(self, uid, room):
+        self.id, self.display_name, self.sent, self.voice = uid, f"u{uid}", [], NS(channel=room)
+        room.members.append(self)
+
+    async def send(self, **k):
+        self.sent.append(k)
+
+
+class Voice:
+    """Голосовое соединение disnake: переход сразу приходит событием, выход — с настоящей паузой."""
+    secret_key = socket = source = None
+
+    def __init__(self, cog, guild, ch):
+        self.cog, self.guild, self.channel, self.left = cog, guild, ch, False
+
+    def is_connected(self):
+        return not self.left
+
+    def is_playing(self):
+        return False
+
+    async def move_to(self, ch):
+        old, self.channel = self.channel, ch
+        await self.cog.on_voice_state_update(NS(id=999, bot=True, guild=self.guild), NS(channel=old), NS(channel=ch))
+
+    async def disconnect(self, force=False):
+        await asyncio.sleep(0.01)
+        self.left = True
+
+
+class JarvisCase(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        from core.db import DB
+        self.J = importlib.import_module("cogs.jarvis")
+        self.mins = importlib.import_module("core.minutes")
+        self.db = DB(":memory:")
+        self.M, self.music = music_cog()
+        self.addAsyncCleanup(self.cleanup)
+        self.bg = []
+        bot = self.bot = MagicMock(db=self.db)
+        bot.user.id = 999
+        bot.spawn = lambda c, name=None: self.bg.append(asyncio.create_task(c)) or self.bg[-1]
+        bot.has = lambda m, roles: m.id == 1
+        self.jv = self.J.Jarvis(bot)
+        self.music.bot = bot
+        self.asst = MagicMock(awaiting=lambda *a: False)
+        bot.get_cog = {"Jarvis": self.jv, "Music": self.music, "Assistant": self.asst}.get
+        self.a, self.b = Room(10), Room(20)
+        self.boss = Man(1, self.a)
+        rooms, men = {10: self.a, 20: self.b}, {1: self.boss}
+        self.g = NS(id=5, name="t", owner=self.boss, me=None, get_channel=rooms.get, get_member=men.get,
+                    voice_channels=[self.a, self.b])
+        self.men = men
+        bot.ch = lambda g, k: self.a if k == "meeting" else None
+        bot.role = lambda g, k: None
+        bot.ai_for = lambda g: NS(on=False, keys={"groq": "k"})
+        self.vc = Voice(self.jv, self.g, self.a)
+        self.music.vc = lambda g: None if self.vc.left else self.vc
+        self.music.dn = NS(is_ready=lambda: True, get_channel=rooms.get, close=AsyncMock())
+        self.music.tts, self.said = AsyncMock(return_value="x.mp3"), []
+        self.music._play_file = AsyncMock(side_effect=lambda vc, f: self.said.append(vc.channel.id))
+        p = patch.object(self.M, "GO_SETTLE", 0)
+        p.start()
+        self.addCleanup(p.stop)
+
+    async def cleanup(self):
+        self.jv.cog_unload()
+        for t in self.bg:
+            t.cancel()
+        await asyncio.gather(*self.bg, return_exceptions=True)
+
+    def listen(self, meeting=False, auto=True):
+        li = self.jv.listeners[5] = self.J.Listener(self.jv, self.g, 10, 1)
+        self.music.hold[5] = 10
+        if meeting:
+            li.minutes, li.auto_meeting = [], auto
+            li.meeting_id = self.mins.open_meeting(self.db, 5, 10, 1, auto, [1])
+        return li
+
+    def hears(self, text, delay=0):
+        async def tr(guild, pcm, low=False, wait=False):
+            if delay:
+                await asyncio.sleep(delay)
+            return text(pcm) if callable(text) else text
+        self.jv.transcribe = tr
+
+    def status(self, mid):
+        return self.db.one("SELECT * FROM meetings WHERE id=?", mid)
+
+    async def until(self, cond, sec=5):
+        end = time.monotonic() + sec
+        while not cond() and time.monotonic() < end:
+            await asyncio.sleep(0.02)
+        return cond()
+
+
+class VoiceStop(JarvisCase):
+    """В-37: остановка голосом не отменяет сама себя."""
+
+    async def test_leave_by_voice(self):
+        for phrase in ("Швейцар, выйди.", "Швейцар, больше не заходи ко мне."):
+            with self.subTest(phrase):
+                self.vc.left = False
+                li = self.listen()
+                self.hears(phrase)
+                li.enqueue(1, b"\0" * 1000)
+                self.assertTrue(await self.until(lambda: self.vc.left), "бот остался в войсе")
+                self.assertNotIn(5, self.jv.listeners)
+
+    async def test_minutes_stopped_by_voice(self):
+        li = self.listen(meeting=True)
+        mid = li.meeting_id
+        self.mins.add_line(self.db, mid, 5, 1, "привет")
+        self.hears("Швейцар, закончи протокол.")
+        answer = []
+
+        async def handle(ctx, cmd, send):  # ровно то, что делает действие protocol у помощника
+            answer.append(await self.jv.minutes_stop(self.g, ctx.author))
+            return answer[0]
+        self.asst.handle = handle
+        li.enqueue(1, b"\0" * 1000)
+        self.assertTrue(await self.until(lambda: self.boss.sent), "отчёт не ушёл")
+        self.assertEqual(self.status(mid)["status"], "done")
+        self.assertTrue(self.vc.left)
+        self.assertTrue(answer, "команда помощника оборвалась на середине")
+
+
 if __name__ == "__main__":
     unittest.main()
