@@ -41,9 +41,10 @@ PROJECTS = {
         "money": "",
     },
 }
+# по словам без знаков и лишних пробелов. «Россия» сама по себе — не «Россия Онлайн»: это и Black Russia, и Россия RP
 ALIASES = {
-    "ro": re.compile(r"росси|^ро$|russia|rus\s*online", re.I),
-    "majestic": re.compile(r"maj|мадж|маж|мажест|меджест|маджест", re.I),
+    "ro": re.compile(r"(игра |проект )?((россия|russia|rus) ?(онлайн|online)( .*)?|р ?о|r ?o)"),
+    "majestic": re.compile(r"(.* )?(maj|мадж|маж|majest\w*|(ма|ме|мэ)д?жест\w*)( .*)?"),
 }
 DEFAULT = os.getenv("PROJECT", "ro").strip().lower() or "ro"
 
@@ -53,8 +54,9 @@ def detect(text):
     t = (text or "").strip()
     if not t:
         return DEFAULT
+    words = " ".join(re.sub(r"[\W_]+", " ", t.lower()).split())
     for key, rx in ALIASES.items():
-        if rx.search(t):
+        if rx.fullmatch(words):
             return key
     return "other"
 

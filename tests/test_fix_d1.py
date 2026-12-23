@@ -544,5 +544,29 @@ class SettingsFit(unittest.TestCase):
         self.assertEqual(card.count("Длинное действие"), 25)  # короче, но все на месте
 
 
+class ProjectNames(unittest.TestCase):
+    """В-17: чужой проект со словом «Россия» — это не «Россия Онлайн»."""
+
+    def test_detect(self):
+        from core import projects
+        for key, names in {
+            "ro": ("Россия Онлайн", "россия  онлайн", "Россия-Онлайн", "РоссияОнлайн", "Russia Online", "russia-online",
+                   "RUS online", "РО", "ро", "RO", "Р.О.", "«Россия Онлайн»", "Россия Онлайн, Арбатский",
+                   "игра Россия Онлайн", "Проект «Россия Онлайн»", "Россия Online"),
+            "majestic": ("Majestic RP", "majestic", "Маджестик", "мажестик рп", "Меджестик", "Мадж", "GTA 5 Majestic"),
+            "other": ("Black Russia", "Amazing Russia", "Amazing Russia Online", "Radmir Россия", "CRMP Россия", "Россия RP",
+                      "Россия", "GTA5RP", "Мажор РП", "Major RP", "Россия 90-х", "Проспект РО-ДИНА", "Матрёшка РП"),
+        }.items():
+            for n in names:
+                self.assertEqual(projects.detect(n), key, n)
+
+    def test_name_kept(self):
+        from core import projects
+        bot, _ = make_bot()
+        bot.db.gset(5, "family:project", "Black Russia")
+        self.assertEqual(projects.info(bot.db, 5)["name"], "Black Russia")
+        self.assertFalse(projects.forum_ok(bot.db, 5))
+
+
 if __name__ == "__main__":
     unittest.main()
