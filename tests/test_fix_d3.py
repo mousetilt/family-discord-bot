@@ -415,5 +415,95 @@ class SharedDocs(ForumBase):
         self.assertEqual(self.docs(5), [])
 
 
+def item(tid, title, ts, **kw):
+    return {"id": tid, "title": title, "url": "", "author": "Вася", "start_ts": ts, "last_ts": ts, "prefix": "",
+            "locked": False, "sticky": False, **kw}
+
+
+class Cycle(ForumBase):
+    """Полный цикл проверки с поддельным форумом."""
+
+    def setUp(self):
+        super().setUp()
+        self.now = int(time.time())
+        self.bot.feature = lambda g, k: k != "lawyer"
+        self.db.gset(5, "forum:surname", "Ульянов")
+        self.db.q("INSERT INTO forum_people(guild_id, name, static_id, user_id) VALUES(5, 'Ваня Ульянов', '64524', 11)")
+
+    def check(self, forum, manual=False):
+        self.fw.client = lambda g, creds: forum
+        return asyncio.run(self.fw.check_safe(self.g, manual))
+
+    def cases(self):
+        return [(r["thread_id"], r["defendant"]) for r in self.db.all("SELECT * FROM forum_cases ORDER BY id")]
+
+    def complaint(self, tid=100):
+        return (meta("Жалоба на игрока"), [post(1, "Вася", "Ник нарушителя: Ваня Ульянов", self.now)])
+
+
+class NetFailures(Cycle):
+    """В-34: форум оборвал связь на чтении темы — жалоба остаётся в очереди."""
+
+    def test_network_error_keeps_the_thread(self):
+        lists = {1513: [item(100, "Жалоба на игрока", self.now)]}
+        for err in (aiohttp.ServerDisconnectedError(), asyncio.TimeoutError(), kbm.SiteError(503)):
+            self.check(FakeForum(lists, {100: err}))
+            self.assertEqual(self.cases(), [], err)
+        self.check(FakeForum(lists, {100: self.complaint()}))
+        self.assertEqual(self.cases(), [(100, "Ваня Ульянов")])
+
+    def test_broken_thread_is_dropped_after_tries(self):
+        f = FakeForum({1513: [item(100, "Тема", self.now)]}, {100: RuntimeError("не разобрал")})
+        for _ in range(6):
+            self.check(f)
+        self.assertEqual(f.asked, [100] * 3)
+
+    def test_dead_page_is_dropped_too(self):
+        f = FakeForum({1513: [item(100, "Тема", self.now), item(101, "Другая", self.now)]},
+                      {100: kbm.SiteError(500), 101: (meta(), [])})
+        for _ in range(fw_mod.NET_TRIES + 5):
+            self.check(f)
+        self.assertEqual(f.asked.count(100), fw_mod.NET_TRIES)
+
+    def test_forum_down_stops_the_cycle(self):
+        n = 12
+        f = FakeForum({1513: [item(100 + i, "Тема", self.now) for i in range(n)]},
+                      {100 + i: aiohttp.ServerDisconnectedError() for i in range(n)})
+        self.assertIn("не отвечает", self.check(f))
+        self.assertEqual(len(f.asked), 3)
+
+    def test_restart_in_the_middle(self):
+        """Бот упал, пока ИИ разбирал тему, — после перезапуска она читается снова."""
+        f = FakeForum({1513: [item(100, "Жалоба на игрока", self.now)]}, {100: self.complaint()})
+        with patch.object(self.fw, "classify", AsyncMock(side_effect=asyncio.CancelledError)), \
+                self.assertRaises(asyncio.CancelledError):
+            self.check(f)
+        self.check(f)
+        self.assertEqual(self.cases(), [(100, "Ваня Ульянов")])
+
+    def test_moved_case_is_read_later(self):
+        """Дело перенесли в «рассмотренные», а прочитать тему сразу не вышло, — итог берём в следующий раз."""
+        self.check(FakeForum({1513: [item(100, "Жалоба на игрока", self.now)]}, {100: self.complaint()}))
+        moved = {1514: [item(100, "Жалоба на игрока", self.now)]}
+        self.check(FakeForum(moved, {100: aiohttp.ServerDisconnectedError()}))
+        self.assertIsNone(self.db.one("SELECT decision FROM forum_cases")[0])
+        m, posts = self.complaint()
+        self.check(FakeForum(moved, {100: ({**m, "forum_id": 1514}, posts + [post(2, "Админ", "Решение: бан", self.now)])}))
+        self.assertEqual(self.db.one("SELECT decision FROM forum_cases")[0], "Решение: бан")
+
+    def test_practice_and_laws_wait_for_network(self):
+        self.bot.feature = lambda g, k: True
+        lists = {1514: [item(200, "Жалоба на Кого-то", self.now)], 1471: [item(300, "УК", self.now)]}
+        down = aiohttp.ServerDisconnectedError()
+        th = (meta("Жалоба", 1514), [post(1, "Вася", "Ник нарушителя: Кто-то"), post(2, "Админ", "Решение: отказ")])
+        self.check(FakeForum(lists, {200: th}))  # тема прочитана, в «практику» ещё не взята — см. ниже
+        self.db.q("DELETE FROM kb_docs")
+        self.db.q("UPDATE forum_threads SET harvested=0, seen_ts=CASE thread_id WHEN 300 THEN 0 ELSE seen_ts END, tries=0")
+        self.check(FakeForum(lists, {200: down}, {300: down}))
+        self.assertEqual(self.docs(5), [])
+        self.check(FakeForum(lists, {200: th}, {300: ("УК", "Статья 1. " * 20)}))
+        self.assertEqual(sorted(d[1] for d in self.docs(5)), ["laws", "practice"])
+
+
 if __name__ == "__main__":
     unittest.main()

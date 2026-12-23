@@ -27,7 +27,7 @@ from core.family import set_module
 from core.forum import (BASE, HEAD_TITLES, KIND_ICON, LAW_SECTIONS, ROLE_RANK, SECTIONS, STATUS, ForumClient,
                         LoginError, analyze, case_number, find_person, norm, status_from, surname_rx, surname_stem,
                         thread_id, thread_url, titles_rx)
-from core.kb import FetchBlocked, LoginRequired
+from core.kb import FetchBlocked, LoginRequired, SiteError
 from core.secret import PREFIX, decrypt, encrypt
 from core.legal import SECTION_TEMPLATE, diff_line
 
@@ -37,6 +37,10 @@ MAX_READS = 30          # тем за цикл (остальное — в сле
 FIRST_DAYS = 30         # при первом проходе старше этого не читаем
 CASE_POLL_H = 6         # активное дело, которое не видно в списках, проверяем напрямую раз в столько часов
 DEFAULT_INTERVAL = 12
+NET = (aiohttp.ClientError, asyncio.TimeoutError, OSError)  # связь с форумом, а не сама тема
+READ_TRIES = 3          # тема не разбирается — после стольких попыток больше не берём
+NET_TRIES = 20          # то же, если не отвечает сервер: перебой в пару часов тему не теряет
+NET_ROW = 3             # столько тем подряд не открылось — форум лежит, цикл прекращаем
 MANUAL = "Заведено вручную"  # начало текста дела, которое завёл человек, а не монитор
 COLORS = {"pending": 0xF9A825, "reviewed": 0x43A047, "rejected": 0x616161, "closed": 0x455A64}
 ROLE_RU = {"defendant": "ответчик / обвиняемый", "plaintiff": "заявитель", "witness": "свидетель", "mention": "упоминание"}
@@ -48,6 +52,7 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS forum_threads(
     guild_id INTEGER NOT NULL, thread_id INTEGER NOT NULL, forum_id INTEGER, title TEXT, author TEXT,
     last_ts INTEGER DEFAULT 0, seen_ts INTEGER DEFAULT 0, harvested INTEGER DEFAULT 0,
+    tries INTEGER DEFAULT 0,
     PRIMARY KEY(guild_id, thread_id));
 CREATE TABLE IF NOT EXISTS forum_cases(
     id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, thread_id INTEGER NOT NULL, forum_id INTEGER,
@@ -247,6 +252,9 @@ class ForumWatch(commands.Cog):
             bot.db.c.commit()
         except Exception:  # noqa: BLE001 — уже есть
             pass
+        if "tries" not in {r[1] for r in bot.db.c.execute("PRAGMA table_info(forum_threads)")}:  # неудачных чтений подряд
+            bot.db.c.execute("ALTER TABLE forum_threads ADD COLUMN tries INTEGER DEFAULT 0")
+            bot.db.c.commit()
         for col, typ in (("notified_status", "TEXT"), ("result", "TEXT"), ("result_post", "INTEGER DEFAULT 0"),
                          ("outcome", "TEXT"), ("verdict", "TEXT"), ("verdict_for", "TEXT")):
             try:  # отметки «уже оповестили» (добавлены позже); старым делам — текущий статус, чтобы не заспамить
@@ -622,31 +630,36 @@ class ForumWatch(commands.Cog):
                     "SELECT t.* FROM forum_threads t LEFT JOIN forum_cases c ON c.guild_id=t.guild_id AND "
                     "c.thread_id=t.thread_id WHERE t.guild_id=? AND t.last_ts>t.seen_ts AND t.forum_id NOT IN "
                     f"({','.join(str(f) for f in LAW_SECTIONS)}) "
-                    "ORDER BY (c.id IS NOT NULL) DESC, t.last_ts DESC LIMIT ?", g.id, MAX_READS)]
+                    "ORDER BY COALESCE(t.tries, 0), (c.id IS NOT NULL) DESC, t.last_ts DESC LIMIT ?", g.id, MAX_READS)]
                 seen = {r["thread_id"] for _, r in todo}
                 for c in db.all("SELECT * FROM forum_cases WHERE guild_id=? AND status='pending' AND checked_ts<? "
                                 "AND thread_id>0 ORDER BY checked_ts LIMIT 5", g.id, now - CASE_POLL_H * 3600):
                     if c["thread_id"] not in seen:
                         todo.append(("case", c))
                         seen.add(c["thread_id"])
-                for cid in moved:  # дело переехало / сменило статус — читаем тему сразу, чтобы взять итог
+                late = [c["id"] for c in db.all(  # статус сменился, но тему тогда прочитать не вышло — итог ещё не взят
+                    "SELECT id FROM forum_cases WHERE guild_id=? AND thread_id>0 AND status<>'pending' AND "
+                    "','||notified_status||',' NOT LIKE '%,'||status||',%' ORDER BY checked_ts LIMIT 5", g.id)]
+                for cid in [*late, *(i for i in moved if i not in late)]:  # дело переехало / сменило статус — читаем тему сразу, чтобы взять итог
                     c = db.one("SELECT * FROM forum_cases WHERE id=?", cid)
                     if c and c["thread_id"] not in seen:
                         todo.insert(0, ("case", c))
                         seen.add(c["thread_id"])
+                row = 0  # не открылось подряд
                 for kind, r in todo[:MAX_READS + 5]:
                     try:
                         await self.read(g, client, r["thread_id"], r if kind == "thread" else None,
                                         rx, hrx, people, ignore, st)
+                        row = 0
                     except (LoginError, FetchBlocked):
                         raise
                     except LoginRequired:
-                        db.q("UPDATE forum_threads SET seen_ts=last_ts WHERE guild_id=? AND thread_id=?", g.id,
-                             r["thread_id"])  # тема закрыта даже для аккаунта — не долбим
-                    except Exception:  # noqa: BLE001 — одна кривая тема не должна ронять цикл
-                        log.warning("forumwatch: тема %s не разобрана", r["thread_id"], exc_info=True)
-                        db.q("UPDATE forum_threads SET seen_ts=last_ts WHERE guild_id=? AND thread_id=?", g.id,
-                             r["thread_id"])
+                        self.drop_thread(g, r["thread_id"])  # тема закрыта даже для аккаунта — не долбим
+                    except Exception as e:  # noqa: BLE001 — одна кривая тема не должна ронять цикл
+                        net = self.failed(g, r["thread_id"], e)
+                        row = row + 1 if net else 0
+                        if row >= NET_ROW:
+                            raise asyncio.TimeoutError from e
                 if self.bot.feature(g, "lawyer"):
                     await self.harvest(g, client, sticky, st)
             except LoginError as e:
@@ -654,6 +667,9 @@ class ForumWatch(commands.Cog):
                 db.gset(g, "forum:auth_fail", str(e)[:200])
                 await self.drop_client(g.id)
                 await self.alert(g, f"⚖️ Форум-монитор остановлен: {e}.\nПоправь данные: `/форум вход`.")
+            except NET as e:  # форум не ответил — сеть, не баг; непрочитанное осталось в очереди
+                log.warning("forumwatch: форум не ответил (%s)", type(e).__name__)
+                err = "форум не отвечает — непрочитанное проверю в следующий раз"
             except FetchBlocked:
                 err = "форум попросил сбавить обороты (анти-флуд) — продолжу через 30 минут"
                 self.backoff[g.id] = time.time() + 1800
@@ -674,6 +690,36 @@ class ForumWatch(commands.Cog):
         res = (f"Просмотрено разделов: {st['lists']}, тем прочитано: {st['read']}, новых дел: {st['new']}, "
                f"обновлений: {st['upd']}." + (f" Для юриста: {st['kb']}." if st.get("kb") else ""))
         return res + (f"\n⚠️ {err}" if err else "")
+
+    def drop_thread(self, g, tid, practice=False):
+        """Больше не брать тему (пока в ней не напишут): закрыта для аккаунта или попытки кончились."""
+        db = self.bot.db
+        if practice:  # это был сбор практики для юриста — слежка за делом ни при чём
+            db.q("UPDATE forum_threads SET harvested=1, tries=0 WHERE guild_id=? AND thread_id=?", g.id, tid)
+            return
+        db.q("UPDATE forum_threads SET seen_ts=last_ts, tries=0 WHERE guild_id=? AND thread_id=?", g.id, tid)
+        db.q("UPDATE forum_cases SET checked_ts=?, notified_status=CASE WHEN ','||notified_status||',' LIKE '%,'||status||',%' "
+             "THEN notified_status ELSE notified_status||','||status END WHERE guild_id=? AND thread_id=?", int(time.time()),
+             g.id, tid)
+
+    def failed(self, g, tid, e, practice=False):
+        """Тему не прочитали: остаётся в очереди, но не вечно (READ_TRIES; если не отвечал сервер — NET_TRIES).
+        → виновата ли связь."""
+        net = isinstance(e, NET) or (isinstance(e, SiteError) and e.status >= 500)
+        db = self.bot.db
+        t = db.one("SELECT COALESCE(tries, 0)+1 AS n FROM forum_threads WHERE guild_id=? AND thread_id=?", g.id, tid)
+        n = t["n"] if t else 1
+        if net:
+            log.info("forumwatch: тема %s не открылась (%s), попытка %s", tid, type(e).__name__, n)
+        else:
+            log.warning("forumwatch: тема %s не разобрана, попытка %s", tid, n, exc_info=e)
+            db.q("UPDATE forum_cases SET checked_ts=? WHERE guild_id=? AND thread_id=?", int(time.time()), g.id, tid)
+        if n >= (NET_TRIES if net else READ_TRIES):
+            log.warning("forumwatch: тему %s больше не беру — %s попыток", tid, n)
+            self.drop_thread(g, tid, practice)
+        else:
+            db.q("UPDATE forum_threads SET tries=? WHERE guild_id=? AND thread_id=?", n, g.id, tid)
+        return net
 
     # ---------- для юриста: судебная практика, формы документов, законы ----------
     def kb_doc_by_thread(self, g, tid, shared=False):
@@ -735,16 +781,22 @@ class ForumWatch(commands.Cog):
         # 1) судебная практика: рассмотренные/отклонённые темы — по 3 за цикл, каждую один раз
         closed = [f for f, s in SECTIONS.items() if s[2] != "pending"]
         for r in db.all(f"SELECT * FROM forum_threads WHERE guild_id=? AND harvested=0 AND forum_id IN "
-                        f"({','.join('?' * len(closed))}) ORDER BY last_ts DESC LIMIT 3", g.id, *closed):
-            db.q("UPDATE forum_threads SET harvested=1 WHERE guild_id=? AND thread_id=?", g.id, r["thread_id"])
+                        f"({','.join('?' * len(closed))}) ORDER BY COALESCE(tries, 0), last_ts DESC LIMIT 3", g.id, *closed):
             try:
                 meta, posts = await client.thread(r["thread_id"])
                 if meta["pages"] > 1:
                     posts = posts[:1] + (await client.thread(r["thread_id"], latest=True))[1]
             except (LoginError, FetchBlocked):
                 raise
-            except Exception:  # noqa: BLE001
+            except LoginRequired:
+                self.drop_thread(g, r["thread_id"], practice=True)
                 continue
+            except Exception as e:  # noqa: BLE001
+                self.failed(g, r["thread_id"], e, practice=True)
+                if isinstance(e, NET):
+                    raise
+                continue
+            db.q("UPDATE forum_threads SET harvested=1, tries=0 WHERE guild_id=? AND thread_id=?", g.id, r["thread_id"])
             if posts and posts[0]["text"]:
                 fid = meta["forum_id"] or r["forum_id"]
                 if fid not in SECTIONS:  # тему успели унести в другой раздел
@@ -769,8 +821,8 @@ class ForumWatch(commands.Cog):
                         continue
                     try:
                         title, content = await client.document(it["id"], max_pages=1)
-                    except (LoginError, FetchBlocked):
-                        raise
+                    except (LoginError, FetchBlocked, *NET):
+                        raise  # отметку «за неделю сделано» не ставим — формы возьмём в следующий раз
                     except Exception:  # noqa: BLE001
                         continue
                     if len(content) > 40:
@@ -793,16 +845,23 @@ class ForumWatch(commands.Cog):
         init = not db.gget(g, "forum:laws_init")  # первая загрузка — без отчёта «что изменилось»
         changed, added = [], []
         rows = db.all(f"SELECT * FROM forum_threads WHERE guild_id=? AND forum_id IN "
-                      f"({','.join(str(f) for f in LAW_SECTIONS)}) AND last_ts>seen_ts ORDER BY last_ts DESC LIMIT 8",
+                      f"({','.join(str(f) for f in LAW_SECTIONS)}) AND last_ts>seen_ts ORDER BY COALESCE(tries, 0), "
+                      "last_ts DESC LIMIT 8",
                       g.id)
         for r in rows:
-            db.q("UPDATE forum_threads SET seen_ts=last_ts WHERE guild_id=? AND thread_id=?", g.id, r["thread_id"])
             try:
                 title, content = await client.document(r["thread_id"])
             except (LoginError, FetchBlocked):
                 raise
-            except Exception:  # noqa: BLE001
+            except LoginRequired:
+                self.drop_thread(g, r["thread_id"])
                 continue
+            except Exception as e:  # noqa: BLE001
+                self.failed(g, r["thread_id"], e)
+                if isinstance(e, NET):
+                    raise
+                continue
+            db.q("UPDATE forum_threads SET seen_ts=last_ts, tries=0 WHERE guild_id=? AND thread_id=?", g.id, r["thread_id"])
             if len(content) < 50:
                 continue
             prefix = LAW_SECTIONS.get(r["forum_id"], "")
@@ -1228,7 +1287,7 @@ class ForumWatch(commands.Cog):
             db.q("UPDATE forum_cases SET last_post_ts=?, status=?, forum_id=COALESCE(?, forum_id), decision=?, "
                  "notified_status=?, checked_ts=?, updated_ts=? WHERE id=?", top, status, meta["forum_id"], decision,
                  ",".join(sorted(told)), now, now, c["id"])
-            db.q("UPDATE forum_threads SET seen_ts=last_ts WHERE guild_id=? AND thread_id=?", g.id, tid)
+            db.q("UPDATE forum_threads SET seen_ts=last_ts, tries=0 WHERE guild_id=? AND thread_id=?", g.id, tid)
             if c["role"] != "defendant":
                 return
             if not c["message_id"]:
@@ -1270,12 +1329,13 @@ class ForumWatch(commands.Cog):
         st["read"] += 1
         if again:
             posts = [p for p in posts if p["ts"] > trow["seen_ts"]]
-        db.q("UPDATE forum_threads SET seen_ts=last_ts WHERE guild_id=? AND thread_id=?", g.id, tid)
+        done = ("UPDATE forum_threads SET seen_ts=last_ts, tries=0 WHERE guild_id=? AND thread_id=?", g.id, tid)
         title = meta["title"] or (trow["title"] if trow else "")
         author = trow["author"] if trow else (posts[0]["author"] if posts else "")
         text = "\n\n".join(p["text"] for p in posts[:10])
         res = analyze(title, text, author, rx, people, hrx, ignore)
         if not res:
+            db.q(*done)
             return
         fid = meta["forum_id"] or (trow["forum_id"] if trow else None)
         sec, kind = SECTIONS.get(fid, ("раздел форума", "жалоба", ""))[:2]
@@ -1293,6 +1353,7 @@ class ForumWatch(commands.Cog):
                    (info.get("summary") or title)[:300], info.get("case_no") or case_number(title),
                    status_from(fid, meta["prefix"], meta["locked"]), text[:4000],
                    max([p["ts"] for p in posts] or [now]), now, now, now)
+        db.q(*done)  # «прочитано» — только когда дело записано: перезапуск посреди разбора тему не теряет
         if info["role"] == "defendant" and cur.lastrowid:
             st["new"] += 1
             status = status_from(fid, meta["prefix"], meta["locked"])

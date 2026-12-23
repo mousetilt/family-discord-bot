@@ -440,6 +440,14 @@ class FetchBlocked(ValueError):
         self.status = status
 
 
+class SiteError(ValueError):
+    """Сайт ответил ошибкой. 5xx — беда на его стороне: документ не виноват, стоит попробовать позже."""
+
+    def __init__(self, status):
+        super().__init__(f"Сайт ответил кодом {status}")
+        self.status = status
+
+
 def _headers(url):
     parts = urlsplit(url)
     referer = LAWS_SECTION if parts.netloc == "forum.russia.online" else f"{parts.scheme}://{parts.netloc}/"
@@ -481,7 +489,7 @@ async def _get(session, url):
                 return await text_limited(r, PAGE_MAX)
             status = r.status
             if status not in RETRY_CODES:
-                raise ValueError(f"Сайт ответил кодом {status}")
+                raise SiteError(status)
             if status == 403 and _is_login_wall(await text_limited(r, PAGE_MAX)):
                 raise LoginRequired("Тема закрыта для гостей (форум просит войти) — владелец сервера может "
                                     "подключить общий аккаунт (/форум вход), или загрузи текст файлом: /база файл")
