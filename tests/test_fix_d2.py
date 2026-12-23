@@ -917,5 +917,95 @@ class WhenWords(unittest.TestCase):
         self.assertEqual(when_note("завтра 20:00"), "")
 
 
+class VoiceTime(unittest.TestCase):
+    """В-25: перезапуск и падение не стирают время в войсе."""
+
+    def setUp(self):
+        from core import stats, voicelog
+        self.db = DB(":memory:")
+        stats.ensure(self.db)
+        voicelog.ensure(self.db)
+        self.t = 1_800_000_000
+        self.vc = MagicMock(id=30, members=[])
+        self.g = MagicMock(spec=discord.Guild, id=GID, voice_channels=[self.vc])
+        self.m = MagicMock(id=2, bot=False, guild=self.g)
+        self.g.get_member.return_value = self.m
+
+    def boot(self):
+        """Новый процесс: свежая память, та же база."""
+        from cogs.activity import Activity
+        bot = MagicMock(db=self.db, voice_sessions={}, home_guilds=[self.g])
+        bot.ch.return_value = None
+        bot.is_family.return_value = True
+        bot.get_guild.return_value = self.g
+        cog = object.__new__(Activity)
+        cog.bot, cog.chan, cog.backfilled, cog.recovered = bot, {}, set(), set()
+        cog.weekly = cog.snapshots = cog.alive = MagicMock()
+        return cog
+
+    def at(self, sec):
+        return patch("cogs.activity.now", lambda: dt.datetime.fromtimestamp(self.t + sec, dt.timezone.utc))
+
+    def step(self, sec, fn, *a):
+        from core import voicelog
+        with self.at(sec), patch.object(voicelog.time, "time", lambda: self.t + sec):
+            r = fn(*a)
+            if asyncio.iscoroutine(r):
+                asyncio.run(r)
+
+    def join(self, cog, sec):
+        self.vc.members, self.m.voice = [self.m], MagicMock(channel=self.vc)
+        self.step(sec, cog.on_voice_state_update, self.m, MagicMock(channel=None), MagicMock(channel=self.vc))
+
+    def total(self):
+        a = self.db.one("SELECT voice_seconds v FROM activity WHERE user_id=2")
+        s = self.db.one("SELECT COALESCE(SUM(end-start),0) v FROM voice_sess WHERE user_id=2")
+        return (a["v"] if a else 0), s["v"]
+
+    def test_restart(self):
+        cog = self.boot()
+        self.step(0, cog.on_ready)
+        self.join(cog, 10)
+        self.step(3610, cog.cog_unload)
+        self.assertEqual(self.total(), (3600, 3600))
+        cog = self.boot()  # через минуту бот снова в сети, человек так и сидит
+        self.step(3670, cog.on_ready)
+        self.step(4270, cog.cog_unload)
+        self.assertEqual(self.total(), (4200, 4200))
+
+    def test_crash(self):
+        cog = self.boot()
+        self.step(0, cog.on_ready)
+        self.join(cog, 10)
+        self.step(1810, cog.flush_all, self.g)  # /топ посреди сессии — уже записанное второй раз не считаем
+        self.step(3610, cog.beat)
+        cog = self.boot()  # упал: cog_unload не было; простой час
+        self.step(7200, cog.on_ready)
+        self.assertEqual(self.total(), (3600, 3600))
+        self.step(7260, cog.on_ready)  # переподключение к Discord — без двойного счёта
+        self.step(7800, cog.beat)
+        cog = self.boot()  # упал ещё раз: час простоя между запусками войсом не считается
+        self.step(9000, cog.on_ready)
+        self.assertEqual(self.total(), (4200, 4200))
+
+    def test_left_before_crash(self):
+        cog = self.boot()
+        self.step(0, cog.on_ready)
+        self.join(cog, 10)
+        self.vc.members = []
+        self.step(110, cog.on_voice_state_update, self.m, MagicMock(channel=self.vc), MagicMock(channel=None))
+        self.step(3610, cog.beat)
+        self.step(7200, self.boot().on_ready)
+        self.assertEqual(self.total(), (100, 100))
+
+    def test_one_visit_is_one_row(self):
+        cog = self.boot()
+        self.join(cog, 10)
+        for s in (100, 200, 300):
+            self.step(s, cog.flush_all, self.g)
+        self.assertEqual(self.db.one("SELECT COUNT(*) n, MAX(end-start) d FROM voice_sess")["n"], 1)
+        self.assertEqual(self.total(), (290, 290))
+
+
 if __name__ == "__main__":
     unittest.main()

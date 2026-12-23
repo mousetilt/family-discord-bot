@@ -70,12 +70,73 @@ class Activity(commands.Cog):
                 voicelog.prune(bot.db)
             except Exception:  # noqa: BLE001
                 log.exception("Статистика: таблицы")
+        self.recovered = set()  # семьи, где уже проверили незаписанное с прошлого запуска
         self.weekly.start()
         self.snapshots.start()
+        self.alive.start()
+
+    async def cog_load(self):
+        if self.bot.is_ready():  # перезагрузка модуля на ходу: on_ready уже не придёт
+            await self.on_ready()
 
     def cog_unload(self):
+        """Модуль выгружают (в том числе при остановке бота — bot.close) — записать всех, кто сидит в войсе."""
         self.weekly.cancel()
         self.snapshots.cancel()
+        self.alive.cancel()
+        for gid, uid in list(self.bot.voice_sessions):
+            self.save(gid, uid)
+
+    # ---------- перезапуски ----------
+    @tasks.loop(minutes=1)
+    @guarded
+    async def alive(self):
+        self.beat()
+
+    @alive.before_loop
+    async def _alive_wait(self):
+        await self.bot.wait_until_ready()
+
+    def beat(self):
+        """Признак жизни: до этого момента после падения досчитываем войс (recover)."""
+        for g in list(self.bot.home_guilds):
+            if g.id not in self.recovered:  # семью подключили уже на ходу
+                self.recovered.add(g.id)
+                self.recover(g)
+            self.bot.db.gset(g.id, "voice:alive", int(now().timestamp()))
+
+    def recover(self, g):
+        """Бот упал, не записав идущие сессии: досчитать их по записи войса до последнего признака жизни."""
+        db = self.bot.db
+        run, alive = int(db.gget(g.id, "voice:run") or 0), int(db.gget(g.id, "voice:alive") or 0)
+        afk = self.bot.ch(g, "afk")
+        for uid, ch, start in voicelog.unfinished(db, g.id, run, alive) if run and alive > run else ():
+            m = g.get_member(uid)
+            if m is None or m.bot or (afk and ch == afk.id) or (g.id, uid) in self.bot.voice_sessions:
+                continue
+            last = db.one("SELECT MAX(end) t FROM voice_sess WHERE guild_id=? AND user_id=? AND start>=?", g.id, uid,
+                          run - 86400)  # уже записанное (/топ, профиль) второй раз не считаем
+            start = max(int(start), last["t"] or 0)
+            if alive - start < 5:
+                continue
+            seen = dt.datetime.fromtimestamp(alive, dt.timezone.utc).isoformat()
+            db.q("INSERT INTO activity(guild_id, user_id, voice_seconds, week_voice, last_seen) VALUES(?,?,?,?,?) "
+                 "ON CONFLICT(guild_id, user_id) DO UPDATE SET voice_seconds=voice_seconds+excluded.voice_seconds, "
+                 "week_voice=week_voice+excluded.week_voice, last_seen=MAX(COALESCE(last_seen, ''), excluded.last_seen)",
+                 g.id, uid, alive - start, alive - start, seen)
+            self.add_sess(g.id, uid, ch, start, alive)
+        t = int(now().timestamp())
+        db.gset(g.id, "voice:run", t)
+        db.gset(g.id, "voice:alive", t)
+
+    def add_sess(self, gid, uid, ch, start, end):
+        """Сессия для статистики сайта. Продолжение только что записанной (/топ, профиль) — той же строкой."""
+        last = self.bot.db.one("SELECT id, end FROM voice_sess WHERE guild_id=? AND user_id=? AND channel_id IS ? AND start>? "
+                               "ORDER BY start DESC LIMIT 1", gid, uid, ch, int(start) - 2 * 86400)
+        if last and 0 <= int(start) - last["end"] <= 1:
+            self.bot.db.q("UPDATE voice_sess SET end=? WHERE id=?", int(end), last["id"])
+        else:
+            stats.add_voice(self.bot.db, gid, uid, ch, start, end)
 
     @tasks.loop(minutes=30)
     async def snapshots(self):
@@ -110,18 +171,20 @@ class Activity(commands.Cog):
         return channel is not None and (not afk or channel.id != afk.id)
 
     def flush(self, member):
-        key = (member.guild.id, member.id)
-        start = self.bot.voice_sessions.pop(key, None)
-        ch = self.chan.pop(key, None)
+        self.save(member.guild.id, member.id, member)
+
+    def save(self, gid, uid, member=None):
+        """Записать идущую сессию войса и забыть её (member — чтобы узнать канал, если он не запомнен)."""
+        start, ch = self.bot.voice_sessions.pop((gid, uid), None), self.chan.pop((gid, uid), None)
         if start:
             end = now()
             sec = int((end - start).total_seconds())
             if sec > 0:
-                self.bot.db.touch(member.guild, member.id, voice=sec)
-                if ch is None and member.voice and member.voice.channel:
+                self.bot.db.touch(gid, uid, voice=sec)
+                if ch is None and member is not None and member.voice and member.voice.channel:
                     ch = member.voice.channel.id
                 try:
-                    stats.add_voice(self.bot.db, member.guild.id, member.id, ch, start.timestamp(), end.timestamp())
+                    self.add_sess(gid, uid, ch, start.timestamp(), end.timestamp())
                 except Exception:  # noqa: BLE001 — статистика сайта не должна ломать учёт
                     log.exception("Статистика: сессия войса")
 
@@ -140,6 +203,12 @@ class Activity(commands.Cog):
     @commands.Cog.listener()
     async def on_ready(self):
         for g in self.bot.home_guilds:
+            if g.id not in self.recovered:
+                self.recovered.add(g.id)
+                try:
+                    self.recover(g)
+                except Exception:  # noqa: BLE001 — не досчитали прошлое — новое всё равно считаем
+                    log.exception("Войс: незаписанное с прошлого запуска")
             for vc in g.voice_channels:
                 if self.counted(g, vc):
                     for m in vc.members:
