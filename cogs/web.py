@@ -33,6 +33,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from core import secret, uploads
+from core.botcore import safe_dm
 from core.webpub import PublicPages
 from core.webvoice import VoicePages
 from core import webstyle
@@ -126,12 +127,19 @@ def safe_path(to):
     return to if to.startswith("/") and not to.startswith("//") and "\\" not in to and len(to) < 200 else "/"
 
 
+def host_of(url):
+    """«https://Сайт:443/путь» или заголовок Host → «сайт» (стандартный порт не важен)."""
+    h = str(url or "").split("//")[-1].split("/")[0].lower()
+    return re.sub(r":(80|443)$", "", h)
+
+
 def magic_link(base, member, to=None):
-    """Одноразовая ссылка входа (из /семья сайт, /помощник кабинет): Discord уже знает, кто нажал."""
+    """Одноразовая ссылка входа (из /семья сайт, /помощник кабинет): Discord уже знает, кто нажал.
+    Помнит адрес, для которого выпущена («h»): на другом известном адресе сайта не сработает."""
     av = getattr(getattr(member, "display_avatar", None), "url", None)
     tok = sign({"k": "m", "u": member.id, "n": str(getattr(member, "display_name", ""))[:40],
                 "a": str(av) if av else None, "j": pysecrets.token_hex(8), "e": int(time.time()) + MAGIC_MIN * 60,
-                "r": safe_path(to)})
+                "r": safe_path(to), "h": host_of(base)})
     return f"{base}/magic?t={tok}"
 
 
@@ -583,6 +591,16 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
     def base_url(self):
         return (self.bot.db.get("web:url") or os.getenv("WEB_URL") or DEFAULT_URL).rstrip("/")
 
+    def known_hosts(self):
+        """Адреса, на которых сайт точно бывает: стандартный, из окружения хоста и заданный командой."""
+        return {host_of(u) for u in (DEFAULT_URL, os.getenv("WEB_URL"), self.bot.db.get("web:url")) if u}
+
+    def wrong_host(self, request, d):
+        """Ссылка выпущена для другого адреса сайта (её могли увести на чужой домен). За прокси Host бывает
+        внутренним, нам незнакомым — тогда судить не по чему и вход не ломаем."""
+        here = host_of(request.host)
+        return bool(d.get("h")) and here in self.known_hosts() and d["h"] != here
+
     def redirect_uri(self):
         return self.base_url() + "/callback"
 
@@ -616,6 +634,10 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
     async def h_magic(self, request):
         """Вход по ссылке из /семья сайт: одноразовая, 10 минут. Токен из адреса сразу меняем на куку."""
         d = unsign(request.query.get("t", ""))
+        if d and d.get("k") == "m" and self.wrong_host(request, d):
+            log.warning("Сайт: ссылка входа %s выпущена для %s, а открыта на %s — не пускаю", d.get("u"), d["h"],
+                        request.host)
+            d = None
         if not d or d.get("k") != "m" or d.get("j") in self.used:
             return self.html(page("Вход", '<div class="card"><h2>Ссылка не подошла</h2><p class="muted">Она '
                                   f'одноразовая и живёт {MAGIC_MIN} минут. Возьми новую в Discord: '
@@ -2459,6 +2481,18 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
             "🎩 Личная ссылка — работает 10 минут и один раз, никому не пересылай. Дальше сайт помнит тебя неделю.\n"
             f"Сайт: {self.base_url()}", view=v, ephemeral=True)
 
+    async def url_changed(self, was, by):
+        """Сменился адрес сайта — каждому владельцу бота в ЛС: по этому адресу бот раздаёт ссылки входа."""
+        now = self.base_url()
+        if now == was:
+            return
+        log.warning("Сайт: адрес изменён %s → %s (%s)", was, now, by)
+        for uid in self.owner_ids():
+            u = self.bot.get_user(uid)
+            if u:
+                await safe_dm(u, f"🌐 Адрес сайта бота изменён: {was} → **{now}**\nКто: {by} (`/бот сайт`). Если это "
+                                 "не ты — верни прежний: `/бот сайт адрес:сброс`.")
+
     # ---------- /бот сайт ----------
     @app_commands.command(name="сайт", description="Сайт-панель бота: адрес, вход через Discord, настройка (владелец)")
     @app_commands.describe(адрес="Свой адрес сайта (https://…); «сброс» — стандартный")
@@ -2468,14 +2502,18 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
                 inter.user.id in self.owner_ids() or self.bot.has(inter.user, ["leader", "deputy"]))):
             return await inter.response.send_message("⛔ Только руководство главного сервера бота.", ephemeral=True)
         note = ""
-        if адрес:
-            a = адрес.strip().rstrip("/")
+        if адрес and inter.user.id not in self.owner_ids():
+            note = "⛔ Адрес сайта меняет только владелец бота — на нём держатся личные ссылки входа.\n"
+        elif адрес:
+            a, was = адрес.strip().rstrip("/"), self.base_url()
             if a.lower() in ("сброс", "reset"):
                 self.bot.db.q("DELETE FROM settings WHERE key='web:url'")
                 note = "↩️ Адрес — стандартный.\n"
-            elif a.startswith(("https://", "http://")) and " " not in a and len(a) < 200:
+                await self.url_changed(was, inter.user)
+            elif a.lower().startswith("https://") and host_of(a) and not re.search(r"\s", a) and len(a) < 200:
                 self.bot.db.set("web:url", a)
                 note = "✅ Адрес сохранён.\n"
+                await self.url_changed(was, inter.user)
             else:
                 return await inter.response.send_message("❌ Адрес должен начинаться с https://", ephemeral=True)
         has = bool(self.client_secret())
