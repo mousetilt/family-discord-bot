@@ -1025,5 +1025,48 @@ class WholePictures(unittest.TestCase):
         self.assertEqual(asyncio.run(go()), data)
 
 
+class Missed(unittest.TestCase):
+    """В-16: «что я пропустил» — объявления и сборы всегда, из живого чата — последнее, а не самое старое."""
+
+    def ask(self, **channels):
+        """channels — {ключ канала: [тексты от старых к новым]} → что ушло в ИИ."""
+        def channel(key, texts):
+            async def history(after=None, limit=100, oldest_first=None):
+                msgs = [SimpleNamespace(content=t, embeds=[], author=SimpleNamespace(id=2, bot=False, display_name="Петя"))
+                        for t in texts]
+                first = after is not None if oldest_first is None else oldest_first
+                for m in (msgs[:limit] if first else msgs[::-1][:limit]):
+                    yield m
+            ch = MagicMock(spec=discord.TextChannel, history=history)
+            ch.name = key
+            return ch
+        chans = {k: channel(k, v) for k, v in channels.items()}
+        ai = SimpleNamespace(on=True, ask=AsyncMock(return_value="сводка"))
+        cog = au.Automation.__new__(au.Automation)
+        db = DB(":memory:")
+        cog.bot = MagicMock(db=db, ch=lambda g, k: chans.get(k), brand=lambda g, t: t, ai_for=lambda g: ai)
+        cog.on = lambda g, k: True
+        member = MagicMock(id=1, guild=MagicMock(spec=discord.Guild, id=5))
+        asyncio.run(cog.missed(member, 24))
+        return ai.ask.await_args.args[1]
+
+    def test_busy_family(self):
+        long = "разговор ни о чём, который занимает место в сводке " * 4
+        blob = self.ask(news=["ОБЪЯВЛЕНИЕ: в субботу война"], gather=["СБОР сегодня в 20:00"],
+                        chat=[f"чат{i} {long}" for i in range(300)], flood=[f"флуд{i} {long}" for i in range(60)],
+                        market=[f"рынок{i} {long}" for i in range(60)], ideas=["ИДЕЯ одна"])
+        self.assertLessEqual(len(blob), 9500)
+        for must in ("ОБЪЯВЛЕНИЕ: в субботу война", "СБОР сегодня в 20:00", "ИДЕЯ одна", "чат299", "флуд59", "рынок59"):
+            self.assertIn(must, blob)
+        self.assertNotIn("чат0 ", blob)
+        self.assertLess(blob.index("чат298"), blob.index("чат299"))  # порядок — как писали
+
+    def test_many_announcements_keep_the_last(self):
+        blob = self.ask(news=[f"новость{i} " + "подробности " * 40 for i in range(50)], gather=["СБОР сегодня"],
+                        chat=["привет"])
+        for must in ("новость49", "СБОР сегодня", "привет"):
+            self.assertIn(must, blob)
+
+
 if __name__ == "__main__":
     unittest.main()

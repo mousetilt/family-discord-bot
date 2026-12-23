@@ -35,6 +35,9 @@ DRAFT_KINDS = {"announce": "объявление для семьи", "event": "�
 MISSED_CHANNELS = ["news", "chat", "gather", "ideas", "achievements", "flood", "treaties", "market", "market_chat",
                    "friends_chat", "guides", "newbie_q"]
 
+MISSED_MUST = ("news", "gather")  # объявления и сборы попадают в сводку всегда, сколько бы ни болтали в остальных каналах
+MISSED_CHARS, MUST_CHARS = 9000, 4500  # всего текста для ИИ; из них — не больше на объявления и сборы
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS scheduled(
     id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, author_id INTEGER, title TEXT, text TEXT,
@@ -264,6 +267,22 @@ def feed_id(guid):
     return -int(hashlib.md5(guid.encode("utf-8")).hexdigest()[:15], 16)
 
 
+def share_out(groups, budget):
+    """Поделить место между каналами: groups — [[строки от старых к новым], …] → то же, но в сумме не длиннее budget.
+    Каналу, где мало пишут, хватает его доли, остаток достаётся шумным; из каждого берём последние строки."""
+    out = [[] for _ in groups]
+    order = sorted(range(len(groups)), key=lambda i: sum(len(x) + 1 for x in groups[i]))
+    for n, i in enumerate(order):
+        room = share = budget // (len(order) - n)
+        for line in reversed(groups[i]):
+            if len(line) + 1 > room:
+                break
+            out[i].insert(0, line)
+            room -= len(line) + 1
+        budget -= share - room
+    return out
+
+
 RELAY_LOOK = {"pub": ("Опубликовать", "📰", discord.ButtonStyle.success),
               "skip": ("Пропустить", "✖️", discord.ButtonStyle.secondary),
               "redo": ("Всё равно сделать новость", "📰", discord.ButtonStyle.primary)}
@@ -405,29 +424,36 @@ class Automation(commands.Cog):
             return "Сводка «что пропустил» у семьи выключена (`/настройки` → «Автоматизация»)."
         hours = max(1, min(72, int(hours or 12)))
         since = discord.utils.utcnow() - dt.timedelta(hours=hours)
-        lines = []
+        must, rest = [], []
         for key in MISSED_CHANNELS:
             ch = self.bot.ch(g, key)
             if not isinstance(ch, discord.TextChannel) or not ch.permissions_for(member).read_message_history:
                 continue
+            lines = []
             try:
-                async for m in ch.history(after=since, limit=60, oldest_first=True):
+                async for m in ch.history(after=since, limit=60, oldest_first=False):  # последние 60, а не первые
                     text = m.content or ""
                     if m.embeds:
                         e = m.embeds[0]
                         text = f"{e.title or ''} {e.description or ''} {text}"
-                    text = " ".join(text.split())[:220]
+                    text = " ".join(text.split())[:350 if key in MISSED_MUST else 220]
                     if text and m.author.id != member.id:
                         who = "бот" if m.author.bot else m.author.display_name
-                        lines.append(f"[#{ch.name}] {who}: {text}")
+                        lines.insert(0, f"[#{ch.name}] {who}: {text}")
             except discord.HTTPException:
-                continue
-        for r in self.bot.db.all("SELECT text FROM chronicle WHERE guild_id=? AND created_at>? ORDER BY id DESC LIMIT 10",
-                                 g.id, since.isoformat()):
-            lines.append(f"[летопись] {str(r['text'])[:200]}")
+                pass  # что успели прочитать — в сводку
+            if lines:
+                (must if key in MISSED_MUST else rest).append(lines)
+        rows = self.bot.db.all("SELECT text FROM chronicle WHERE guild_id=? AND created_at>? ORDER BY id DESC LIMIT 10",
+                               g.id, since.isoformat())
+        if rows:
+            rest.append([f"[летопись] {str(r['text'])[:200]}" for r in reversed(rows)])
+        lines = [x for part in must + rest for x in part]
         if not lines:
             return f"😴 За {hours} ч ничего не было. Тишина, как на кладбище."
-        blob = "\n".join(lines)[-9000:]
+        top = "\n".join(x for part in share_out(must, MUST_CHARS) for x in part)
+        low = "\n".join(x for part in share_out(rest, MISSED_CHARS - len(top)) for x in part)
+        blob = "\n\n".join(x for x in (top and "ОБЪЯВЛЕНИЯ И СБОРЫ:\n" + top, low and "ОСТАЛЬНОЕ:\n" + low) if x)
         ai = self.bot.ai_for(g)
         if not ai.on:
             return f"За {hours} ч: {len(lines)} сообщений. ИИ не подключён — сводку сделать не могу."
