@@ -509,6 +509,27 @@ class PrivateResponse(discord.InteractionResponse):
             return await super().defer(ephemeral=ephemeral)  # «правлю сообщение кнопки» — нового сообщения нет
         return await super().defer(ephemeral=True, thinking=thinking)
 
+    async def send_modal(self, modal, /):
+        """Из отправленного окна Discord не даёт открыть другое (400, код 50035) — открываем его кнопкой."""
+        if self._parent.type is not discord.InteractionType.modal_submit:
+            return await super().send_modal(modal)
+        return await self.send_message(f"👉 Остался один шаг — «{modal.title}».", view=NextWindow(modal))
+
+
+class NextWindow(discord.ui.View):
+    """Кнопка «Продолжить»: открывает второе окно команды, запущенной из окна панели."""
+
+    def __init__(self, modal):
+        super().__init__(timeout=840)  # дальше личное сообщение уже не поправить
+        self.modal = modal
+
+    @discord.ui.button(label="Продолжить", emoji="▶️", style=discord.ButtonStyle.success)
+    async def go(self, inter: discord.Interaction, _button: discord.ui.Button):
+        if self.modal.is_finished():  # окно уже отправляли: второй раз Discord его не примет
+            return await inter.response.send_message("Это уже отправлено. Нужно ещё раз — нажми кнопку на панели.",
+                                                     ephemeral=True)
+        await inter.response.send_modal(self.modal)  # закрыл окно случайно — кнопку можно нажать снова
+
 
 def make_private(inter):
     """Подменить inter.response до первого обращения (Interaction хранит его в слоте _cs_response)."""
@@ -703,6 +724,8 @@ async def start_action(bot, inter: discord.Interaction, key):
     if not await can_run(bot, inter, cmd):
         return
     title = f"{emoji} {label}"
+    if key == "mk_sell":  # категория, тип и само объявление — сразу одним окном
+        return await cmd.binding.sell_window(inter)
     if (plan.users or plan.choices) and len(plan.users) + len(plan.choices) + len(plan.texts) <= 5:
         try:  # одно окно вместо «выбор → Дальше → модалка»
             return await inter.response.send_modal(OneModal(bot, plan, title))
