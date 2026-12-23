@@ -859,13 +859,17 @@ class Hub(commands.Cog):
     # ---------- каналы панелей: только сама панель, остальное убираем ----------
     CLEAN = {"panel": "hub_member", "lead_panel": "hub_lead"}  # канал → ключ панели в нём
 
+    def _ours(self, g, key):
+        """Чистим только канал, который создал сам бот. Привязанный семьёй (chmap) — живой канал с перепиской."""
+        return not self.bot.db.gget(g, f"chmap:{key}")
+
     def _panel_channel(self, msg):
         g = msg.guild
         if not g or not self.bot.is_family(g):
             return None
         for key, pk in self.CLEAN.items():
             c = self.bot.ch(g, key)
-            if c and c.id == msg.channel.id:
+            if c and c.id == msg.channel.id and self._ours(g, key):
                 return pk
         return None
 
@@ -878,7 +882,7 @@ class Hub(commands.Cog):
         # человек написал — убираем сразу; сообщение бота — через 30 с, если оно не стало панелью (id панели
         # записывается уже после отправки)
         await asyncio.sleep(30 if mine else 2)
-        if str(msg.id) == str(self.bot.db.gget(msg.guild, f"panel:{pk}") or ""):
+        if str(msg.id) == str(self.bot.db.gget(msg.guild, f"panel:{pk}") or "") or not self._panel_channel(msg):
             return
         try:
             await msg.delete()
@@ -891,7 +895,7 @@ class Hub(commands.Cog):
         for key, pk in self.CLEAN.items():
             c = self.bot.ch(guild, key)
             keep = str(self.bot.db.gget(guild, f"panel:{pk}") or "")
-            if not c or not keep:
+            if not c or not keep or not self._ours(guild, key):
                 continue
             try:
                 async for m in c.history(limit=100):

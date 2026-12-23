@@ -435,5 +435,42 @@ class RoleWithTwoKeys(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await S.hide_voices_from_friends(bot, g), 0)
 
 
+class PanelChannel(unittest.IsolatedAsyncioTestCase):
+    """В-20: в канале семьи, привязанном как «панель», чужие сообщения не трогаем."""
+
+    async def asyncSetUp(self):
+        from cogs import hub as H
+        self.bot, self.g = make_bot()
+        self.g.guild.id = 5
+        self.hub = H.Hub(self.bot)
+        self.msgs = [MagicMock(id=i, delete=AsyncMock()) for i in (1, 2, 3)]
+        self.ch = MagicMock(id=50)
+
+        def history(limit=None):
+            async def gen():
+                for m in self.msgs:
+                    yield m
+            return gen()
+        self.ch.history.side_effect = history
+        self.bot.ch.side_effect = lambda g, k: self.ch if k == "panel" else None
+        self.bot.db.gset(5, "panel:hub_member", 2)
+        self.new = MagicMock(id=9, guild=self.g, channel=self.ch, delete=AsyncMock())
+        p = patch.object(H.asyncio, "sleep", AsyncMock())
+        p.start()
+        self.addCleanup(p.stop)
+
+    async def run_both(self):
+        await self.hub.sweep(self.g)
+        await self.hub.on_message(self.new)
+        return [m.id for m in self.msgs + [self.new] if m.delete.await_count]
+
+    async def test_own_channel_untouched(self):
+        self.bot.db.gset(5, "chmap:panel", 1)
+        self.assertEqual(await self.run_both(), [])
+
+    async def test_bot_channel_cleaned(self):
+        self.assertEqual(await self.run_both(), [1, 3, 9])
+
+
 if __name__ == "__main__":
     unittest.main()
