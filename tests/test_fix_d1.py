@@ -472,5 +472,43 @@ class PanelChannel(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.run_both(), [1, 3, 9])
 
 
+class PanelButtons(unittest.IsolatedAsyncioTestCase):
+    """В-54: ни одна кнопка панели участника не отказывает рядовому из-за прав Discord."""
+
+    async def test_member_buttons(self):
+        import logging
+
+        from cogs import hub as H
+        from core import config
+        from core.botcore import FamilyBot
+        logging.disable(logging.CRITICAL)
+        self.addCleanup(logging.disable, logging.NOTSET)
+        bot = FamilyBot(presences=False)
+        self.addAsyncCleanup(bot.close)
+        for ext in config.EXTENSIONS:
+            await bot.load_extension(ext)
+        member = MagicMock(guild_permissions=discord.Permissions(send_messages=True, view_channel=True))
+        denied = []
+        for _, title, _, acts in H.MEMBER_SECTIONS.values():
+            for a in acts:
+                cmd = H.find_command(bot, H.ACTIONS[a][2])
+                self.assertIsNotNone(cmd, a)
+                it = MagicMock(user=member)
+                it.response.is_done.return_value = False
+                it.response.send_message = AsyncMock()
+                with patch.object(bot, "is_family", return_value=True), \
+                        patch.object(type(cmd), "_check_can_run", AsyncMock(return_value=True)):
+                    if not await H.can_run(bot, it, cmd):
+                        denied.append(f"{title}: {cmd.qualified_name}")
+        self.assertEqual(denied, [])
+        admin_only = H.find_command(bot, "бот статус")  # служебная группа — по-прежнему только админам
+        with patch.object(bot, "is_family", return_value=True), \
+                patch.object(admin_only, "checks", []):
+            it = MagicMock(user=member)
+            it.response.send_message = AsyncMock()
+            it.response.is_done.return_value = False
+            self.assertFalse(await H.can_run(bot, it, admin_only))
+
+
 if __name__ == "__main__":
     unittest.main()
