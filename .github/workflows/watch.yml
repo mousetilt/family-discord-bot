@@ -1,0 +1,33 @@
+# Внешний сторож: раз в 10 минут спрашивает у сайта бота, жив ли он (tools/watch_host.py). Лежит — открывает задачу
+# с меткой bot-down (GitHub пришлёт владельцу письмо), ожил — пишет, сколько лежал, и закрывает.
+# По желанию: секрет WATCH_WEBHOOK — вебхук канала Discord, туда придёт то же сообщение;
+# переменная WATCH_URL — другой адрес, если сайт переехал. Бесплатно: репозиторий публичный.
+name: Сторож хостинга
+
+on:
+  schedule:
+    - cron: "3-53/10 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: watch-host
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Жив ли Швейцар
+        run: python3 tools/watch_host.py
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          WATCH_WEBHOOK: ${{ secrets.WATCH_WEBHOOK }}
+          WATCH_URL: ${{ vars.WATCH_URL }}

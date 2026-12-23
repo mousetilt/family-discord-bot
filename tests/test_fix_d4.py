@@ -783,5 +783,95 @@ class OrderWorkflow(unittest.TestCase):
         self.assertEqual(dr.branch("${{ github.event.issue.number }}"), re.search(r"BRANCH: (.+)", self.text).group(1))
 
 
+class HostWatch(unittest.TestCase):
+    """В-3: внешний сторож — одна задача на простой, без ложных тревог и повторов."""
+
+    def setUp(self):
+        self.W = importlib.import_module("tools.watch_host")
+        self.issues, self.calls, self.hooks, self.now = [], [], [], 1_800_000_000
+
+    def api(self, method, path, payload=None):
+        self.calls.append((method, path, payload))
+        if method == "GET":
+            return [i for i in self.issues if i["state"] == "open"]
+        if path == "/issues":
+            self.issues.append({"number": len(self.issues) + 1, "state": "open", **payload})
+            return self.issues[-1]
+        n = int(path.split("/")[2])
+        if method == "PATCH":
+            self.issues[n - 1].update(payload)
+        return {}
+
+    def run_(self, *answers):
+        """answers — итоги проверок по порядку: "" — жив, иначе причина."""
+        left = list(answers)
+        out = self.W.run(lambda: left.pop(0), self.api, self.hooks.append, clock=lambda: self.now,
+                         sleep=lambda s: setattr(self, "now", self.now + s))
+        self.assertFalse(left, "проверок меньше, чем ожидали")
+        return out
+
+    def test_story(self):
+        self.run_("")
+        self.run_("таймаут", "")  # моргнул — не тревожим
+        self.assertFalse(self.issues)
+        self.run_("таймаут", "ошибка 502")
+        self.assertEqual(len(self.issues), 1)
+        i = self.issues[0]
+        self.assertRegex(i["title"], r"^Швейцар не отвечает с \d\d\.\d\d \d\d:\d\d МСК$")
+        self.assertEqual(i["labels"], ["bot-down"])
+        self.assertIn("502", i["body"])
+        self.now += 600
+        self.run_("ошибка 502")  # всё ещё лежит — второй задачи нет
+        self.assertEqual((len(self.issues), len(self.hooks)), (1, 1))
+        self.now += 3600
+        self.run_("")
+        self.assertEqual(i["state"], "closed")
+        note = [p for m, u, p in self.calls if u == "/issues/1/comments"][0]["body"]
+        self.assertIn("1 ч 14 мин", note)
+        self.assertEqual(len(self.hooks), 2)
+        self.run_("")
+        self.assertEqual(len(self.hooks), 2)
+        self.run_("таймаут", "таймаут")
+        self.assertEqual(len(self.issues), 2)
+
+    def test_check(self):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        replies, hits = [], []
+
+        class H(BaseHTTPRequestHandler):
+            def do_GET(self):
+                hits.append(self.path)
+                code, body = replies.pop(0) if len(replies) > 1 else replies[0]
+                self.send_response(code)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                """Тишина в выводе тестов."""
+        srv = HTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        url, ok = f"http://127.0.0.1:{srv.server_port}/health", (200, b'{"ok": true, "ready": true}')
+
+        def check(*r):
+            replies[:] = r
+            return self.W.check(url, sleep=lambda s: None)
+        self.assertEqual(check(ok), "")
+        self.assertEqual(check((502, b""), (502, b""), ok), "")
+        self.assertIn("502", check((502, b"")))
+        self.assertIn("не Швейцар", check((200, b"<html>Server is offline</html>")))
+        self.assertIn("Discord", check((200, b'{"ok": true, "ready": false}')))
+        self.assertEqual(len(hits), 1 + 3 * 4)
+        srv.shutdown()
+
+    def test_workflow(self):
+        t = workflow("watch.yml")
+        for s in ("schedule:", "workflow_dispatch:", "issues: write", "contents: read", "tools/watch_host.py",
+                  "WATCH_WEBHOOK: ${{ secrets.WATCH_WEBHOOK }}"):
+            self.assertIn(s, t)
+        self.assertNotIn("contents: write", t)
+
+
 if __name__ == "__main__":
     unittest.main()
