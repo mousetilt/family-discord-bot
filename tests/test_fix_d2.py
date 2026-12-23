@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Исправления аудита, участок d2: помощник, семья, заявки, сборы, войс. Без сети и Discord."""
 import asyncio
+import datetime as dt
 import json
 import os
 import types
@@ -773,6 +774,106 @@ class GatherBonus(unittest.TestCase):
         self.assertEqual(self.paid(), 2)
         self.assertEqual([r["status"] for r in self.f.bot.db.all("SELECT status FROM treasury_pending ORDER BY id")],
                          ["no", "expired"])
+
+
+class GatherCancel(unittest.TestCase):
+    """В-41: сбор можно отменить кнопкой или удалением карточки — и он больше никого не зовёт."""
+
+    def setUp(self):
+        from cogs import automation, gatherings
+        self.gm, self.f = gatherings, Family(events=8)
+        f, self.tasks = self.f, []
+        f.bot.db.c.executescript(automation.SCHEMA)
+        self.ch = MagicMock(send=AsyncMock(return_value=MagicMock(id=50)))
+        self.card = MagicMock(id=50, edit=AsyncMock(), reply=AsyncMock(), fetch=AsyncMock(), jump_url="x")
+        self.ch.get_partial_message.return_value = self.card
+        f.bot.ch = MagicMock(side_effect=lambda g, k: self.ch if k == "gather" else None)
+        f.bot.get_guild = MagicMock(return_value=f.g)
+        f.bot.spawn = MagicMock(side_effect=lambda c, name=None: self.tasks.append(c))
+        auto = object.__new__(automation.Automation)
+        auto.bot = f.bot
+        music = MagicMock(voice_targets=MagicMock(return_value=[]))
+        f.bot.get_cog = MagicMock(side_effect=lambda n: {"Automation": auto, "Music": music}.get(n))
+        self.ds = MagicMock(id=70, delete=AsyncMock())
+        f.g.create_scheduled_event, f.g.get_scheduled_event = AsyncMock(return_value=self.ds), MagicMock(return_value=self.ds)
+        self.author, self.a, self.b = f.member(1, "events"), f.member(2, "member"), f.member(3, "member")
+        f.g.get_member.side_effect = {1: self.author, 2: self.a, 3: self.b}.get
+        self.cog = object.__new__(gatherings.Gatherings)
+        self.cog.bot = f.bot
+        asyncio.run(self.cog.create(f.g, self.author, "МП", "через 2 часа", "порт", remind=90))
+        d = self.data()
+        d.update(yes=[1, 2], maybe=[3], made=1)
+        f.bot.db.q("UPDATE events SET data=?", json.dumps(d))
+        [t.close() for t in self.tasks if hasattr(t, "close")]
+        self.tasks.clear()
+
+    def data(self):
+        return json.loads(self.f.bot.db.one("SELECT data FROM events")["data"])
+
+    def finish(self):
+        async def go():
+            with patch("asyncio.sleep", AsyncMock()):
+                while self.tasks:
+                    await self.tasks.pop(0)
+        asyncio.run(go())
+
+    def check_dead(self):
+        self.finish()
+        for m in (self.a, self.b):
+            m.send.assert_awaited_once()
+            self.assertIn("отмен", m.send.await_args.args[0])
+        self.ds.delete.assert_awaited_once()
+        self.assertEqual(self.f.bot.db.one("SELECT status FROM reminders")["status"], "cancelled")
+        self.f.bot.db.q("UPDATE events SET created_at=?", "2999-01-01")
+        with patch.object(self.gm, "now", lambda: discord.utils.utcnow() + dt.timedelta(hours=1.5)):
+            asyncio.run(type(self.cog).tick.coro(self.cog))
+        self.finish()
+        self.assertEqual(self.a.send.await_count, 1)  # ни «через час», ни повторного «отменён»
+        self.card.reply.assert_not_awaited()
+        self.assertEqual(self.cog.upcoming(self.f.g), [])
+        self.assertEqual(self.cog.attendance(self.a), (0, 0))
+
+    def test_deleted_card(self):
+        ev = MagicMock(guild_id=GID, message_id=50)
+        asyncio.run(self.cog.on_raw_message_delete(ev))
+        asyncio.run(self.cog.on_raw_message_delete(ev))
+        self.check_dead()
+
+    def press(self, who):
+        inter = MagicMock(user=who, guild=self.f.g, client=self.f.bot, response=AsyncMock(), followup=AsyncMock(),
+                          message=MagicMock(id=50))
+        self.f.bot.get_cog = MagicMock(side_effect=lambda n: self.cog if n == "Gatherings" else None)
+        asyncio.run(self.gm.CancelGather().callback(inter))
+        return inter.response.send_message.await_args.kwargs.get("view"), inter
+
+    def test_button(self):
+        self.assertIn("gcancel", str([c.to_components() if hasattr(c, "to_components") else c
+                                      for c in [self.ch.send.await_args.kwargs["view"]]]))
+        self.assertIsNone(self.press(self.a)[0])
+        view, _ = self.press(self.author)
+        yes = MagicMock(user=self.author, guild=self.f.g, client=self.f.bot, response=AsyncMock(),
+                        edit_original_response=AsyncMock())
+        asyncio.run(view.children[0].callback(yes))
+        self.check_dead()
+        self.assertIn("ОТМЕНЁН", self.card.edit.await_args.kwargs["embed"].title)
+        self.author.send.assert_not_awaited()
+
+    def test_deleted_while_offline(self):
+        self.f.bot.db.q("UPDATE events SET created_at=?", "2999-01-01")
+        self.card.fetch.side_effect = discord.NotFound(MagicMock(status=404, reason="x"), "Unknown Message")
+        with patch.object(self.gm, "now", lambda: discord.utils.utcnow() + dt.timedelta(hours=1.2)):
+            asyncio.run(type(self.cog).tick.coro(self.cog))
+        self.check_dead()
+
+    def test_past_is_quiet(self):
+        """Чистят старые карточки — людям ничего не приходит, явка не портится."""
+        d = self.data()
+        d.update(checked=True, came=[2])
+        self.f.bot.db.q("UPDATE events SET data=?", json.dumps(d))
+        asyncio.run(self.cog.on_raw_message_delete(MagicMock(guild_id=GID, message_id=50)))
+        self.finish()
+        self.a.send.assert_not_awaited()
+        self.assertEqual(self.cog.attendance(self.a), (1, 1))
 
 
 if __name__ == "__main__":

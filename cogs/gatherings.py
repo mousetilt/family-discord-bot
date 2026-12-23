@@ -5,6 +5,8 @@
 • events:results — через 10 минут после начала: итоги (кто пришёл) ответом на карточку + кнопка «Премия пришедшим»
   (выплата из казны, только TREASURY).
 • events:dm — за час до начала: ЛС отметившимся «Иду»/«Возможно» с кнопками «Приду» / «Не смогу» (меняют карточку).
+• Отмена (cancel): кнопка «Отменить сбор» (автор, руководство) или удаление карточки. checked="cancelled", ts=None (был в
+  was) — поэтому напоминания, сводки и явка такой сбор не видят; записавшимся — одно ЛС «отменён».
 • upcoming() — ближайшие сборы строками (речь «какие сборы на неделе», утренняя сводка)."""
 import asyncio
 import datetime as dt
@@ -17,13 +19,14 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from core import config
-from core.botcore import ONLY_USERS, guarded, now, now_iso, safe_dm, staff_only
+from core.botcore import ONLY_USERS, guarded, mail_out, now, now_iso, safe_dm, staff_only
 from core.parse import parse_when as _parse_when
 
 log = logging.getLogger("family-bot.gather")
 REMIND_BEFORE = 15 * 60   # за сколько до начала пинговать тех, кто отметился «Иду»
 DM_BEFORE = 60 * 60       # за сколько до начала — ЛС с кнопками «Приду / Не смогу»
 EVENT_LEN = 2 * 3600      # событие Discord «снаружи» обязано иметь конец — считаем, что сбор идёт 2 часа
+CANCEL_TELL = 24 * 3600   # отменён сбор без точного времени: старше суток — уже прошёл, людям не пишем
 CHECK_AFTER = 10 * 60     # через сколько после начала отмечать, кто реально пришёл в войс
 
 
@@ -39,9 +42,10 @@ RSVP = {"yes": ("Иду", "✅", discord.ButtonStyle.success),
 
 
 def event_embed(bot, d, guild):
-    ts = d.get("ts")
+    off = d.get("checked") == "cancelled"
+    ts = d.get("ts") or d.get("was")
     exact = f" — <t:{ts}:F> (<t:{ts}:R>)" if ts else ""
-    e = bot.embed(f"📣 СБОР: {d['what']}",
+    e = bot.embed(f"❌ СБОР ОТМЕНЁН: {d['what']}" if off else f"📣 СБОР: {d['what']}",
                   f"🕐 **Когда:** {d['when']}{exact}\n📍 **Где:** {d.get('where') or 'уточнится'}\n"
                   f"👤 **Организатор:** <@{d['author']}>", config.COLOR, guild)
     lim = d.get("limit") or 0
@@ -72,6 +76,8 @@ class RsvpButton(discord.ui.DynamicItem[discord.ui.Button], template=r"rsvp:(?P<
         if not row:
             return await inter.response.send_message("Сбор не найден.", ephemeral=True)
         d = json.loads(row["data"])
+        if d.get("checked") == "cancelled":
+            return await inter.response.send_message("Этот сбор отменён.", ephemeral=True)
         err = mark(d, inter.user.id, self.k)
         if err:
             return await inter.response.send_message(err, ephemeral=True)
@@ -109,6 +115,8 @@ class DmRsvp(discord.ui.DynamicItem[discord.ui.Button], template=r"gdm:(?P<mid>\
         if not row:
             return await inter.response.send_message("Сбор уже не найден.", ephemeral=True)
         d = json.loads(row["data"])
+        if d.get("checked") == "cancelled":
+            return await inter.response.edit_message(content="Этот сбор отменён.", view=None)
         if d.get("checked") or (d.get("ts") and now().timestamp() > d["ts"] + CHECK_AFTER):
             return await inter.response.edit_message(content="Сбор уже прошёл.", view=None)
         err = mark(d, inter.user.id, self.k)
@@ -126,6 +134,44 @@ class DmRsvp(discord.ui.DynamicItem[discord.ui.Button], template=r"gdm:(?P<mid>\
                 await ch.get_partial_message(self.mid).edit(embed=event_embed(bot, d, g))
             except discord.HTTPException:
                 pass
+
+
+class CancelGather(discord.ui.DynamicItem[discord.ui.Button], template=r"gcancel"):
+    """На карточке: отменить сбор (организатор и руководство)."""
+
+    def __init__(self):
+        super().__init__(discord.ui.Button(label="Отменить сбор", emoji="🗑", style=discord.ButtonStyle.secondary,
+                                           custom_id="gcancel"))
+
+    @classmethod
+    async def from_custom_id(cls, inter, item, match):
+        return cls()
+
+    async def callback(self, inter: discord.Interaction):
+        bot: Any = inter.client
+        mid = inter.message.id if inter.message else 0
+        row = bot.db.one("SELECT data FROM events WHERE message_id=?", mid)
+        d = json.loads(row["data"]) if row else {}
+        if inter.user.id != d.get("author") and not bot.has(inter.user, config.LEAD):
+            return await inter.response.send_message("⛔ Отменить сбор может организатор или руководство.", ephemeral=True)
+        if not row or d.get("checked"):
+            return await inter.response.send_message("Этот сбор уже прошёл или отменён.", ephemeral=True)
+        await inter.response.send_message(f"Отменить сбор «{d['what']}»? Записавшимся придёт сообщение.", ephemeral=True,
+                                          view=CancelConfirm(mid))
+
+
+class CancelConfirm(discord.ui.View):
+    def __init__(self, mid):
+        super().__init__(timeout=180)
+        self.mid = mid
+
+    @discord.ui.button(label="Да, отменить", emoji="🗑", style=discord.ButtonStyle.danger)
+    async def yes(self, inter: discord.Interaction, _):
+        self.stop()
+        bot: Any = inter.client
+        await inter.response.edit_message(content="Отменяю…", view=None)
+        done = await bot.get_cog("Gatherings").cancel(inter.guild, self.mid, inter.user)
+        await inter.edit_original_response(content="🗑 Сбор отменён." if done else "Этот сбор уже прошёл или отменён.")
 
 
 class BonusButton(discord.ui.DynamicItem[discord.ui.Button], template=r"gbonus:(?P<mid>\d+)"):
@@ -202,6 +248,68 @@ class Gatherings(commands.Cog):
                 came += uid in (d.get("came") or [])
         return came, total
 
+    async def cancel(self, g, mid, by=None, deleted=False):
+        """Отменить сбор: больше ни напоминаний, ни явки; событие Discord убрать, записавшимся — одно ЛС.
+        → False, если отменять нечего (не сбор, уже прошёл или отменён)."""
+        db, t = self.bot.db, now().timestamp()
+        row = db.one("SELECT data, created_at FROM events WHERE message_id=? AND guild_id=?", mid, g.id)
+        d = json.loads(row["data"]) if row else {}
+        if not row or d.get("checked"):
+            return False
+        ts = d.get("ts")
+        fresh = ts + CHECK_AFTER > t if ts else row["created_at"] > (now() - dt.timedelta(seconds=CANCEL_TELL)).isoformat()
+        d["checked"], d["was"], d["ts"] = "cancelled", ts, None
+        db.q("UPDATE events SET data=? WHERE message_id=?", json.dumps(d), mid)  # до первого await — второй раз не отменят
+        if d.get("reminder"):
+            db.q("UPDATE reminders SET status='cancelled' WHERE id=? AND guild_id=? AND status='wait'", d["reminder"], g.id)
+        if d.get("event_id"):
+            try:
+                ev = g.get_scheduled_event(d["event_id"]) or await g.fetch_scheduled_event(d["event_id"])
+                await ev.delete()
+            except discord.HTTPException as e:
+                log.info("Отмена сбора %s: событие сервера не удалено — %s", mid, e)
+        ch = self.bot.ch(g, "gather")
+        if ch and not deleted:
+            try:
+                await ch.get_partial_message(mid).edit(embed=event_embed(self.bot, d, g), view=None)
+            except discord.HTTPException as e:
+                log.info("Отмена сбора %s: карточка не обновлена — %s", mid, e)
+        if fresh:
+            skip = by.id if by else d.get("author")
+            people = [m for u in dict.fromkeys((d.get("yes") or []) + (d.get("maybe") or []))
+                      if u != skip and (m := g.get_member(u)) and not m.bot]
+            when = f"<t:{ts}:f>" if ts else str(d.get("when") or "")
+            text = self.bot.brand(g, f"🗑 Сбор семьи {config.FAMILY} **{d['what']}** ({when}) отменён.")
+            if people:
+                self.bot.spawn(mail_out(people, lambda m: m.send(text)), name="gather-cancel")
+        await self.bot.log(g, f"🗑 Сбор «{d['what']}» отменён ({by.mention if by else 'карточка удалена'})")
+        return True
+
+    @commands.Cog.listener()
+    async def on_raw_message_delete(self, payload):
+        g = self.bot.get_guild(payload.guild_id or 0)
+        if g:
+            await self.cancel(g, payload.message_id, deleted=True)
+
+    @commands.Cog.listener()
+    async def on_raw_bulk_message_delete(self, payload):
+        g = self.bot.get_guild(payload.guild_id or 0)
+        for mid in payload.message_ids if g else ():
+            await self.cancel(g, mid, deleted=True)
+
+    async def gone(self, g, msg, d, t):
+        """Карточку удалили, пока бот не работал, — перед напоминанием проверяем. → True, если сбор отменили."""
+        due = (not d.get("dm_reminded") and t >= d["ts"] - DM_BEFORE) or (not d.get("reminded") and t >= d["ts"] - REMIND_BEFORE)
+        if not msg or not (due or t >= d["ts"] + CHECK_AFTER):
+            return False
+        try:
+            await msg.fetch()
+        except discord.NotFound:
+            return await self.cancel(g, msg.id, deleted=True)
+        except discord.HTTPException as e:
+            log.info("Сбор: карточка не прочиталась — %s", e)
+        return False
+
     @tasks.loop(minutes=1)
     @guarded
     async def tick(self):
@@ -220,6 +328,8 @@ class Gatherings(commands.Cog):
             for g in filter(None, [self.bot.get_guild(row["guild_id"])]):
                 ch = self.bot.ch(g, "gather")
                 msg = ch.get_partial_message(row["message_id"]) if ch else None
+                if await self.gone(g, msg, d, t):
+                    break
                 if not d.get("dm_reminded") and t >= ts - DM_BEFORE:
                     d["dm_reminded"], changed = True, True
                     if t < ts - REMIND_BEFORE and ts - d.get("made", 0) > DM_BEFORE + 120 and \
@@ -252,6 +362,8 @@ class Gatherings(commands.Cog):
             if changed:
                 # кнопки могли поменять списки, пока мы работали — обновляем только свои поля
                 fresh = json.loads(db.one("SELECT data FROM events WHERE message_id=?", row["message_id"])["data"])
+                if fresh.get("checked") == "cancelled":
+                    continue  # отменили, пока напоминали
                 for k in ("reminded", "dm_reminded", "checked", "came"):
                     if k in d:
                         fresh[k] = d[k]
@@ -401,6 +513,7 @@ class Gatherings(commands.Cog):
         v = discord.ui.View(timeout=None)
         for k in RSVP:
             v.add_item(RsvpButton(k))
+        v.add_item(CancelGather())
         ping = self.bot.role(guild, "n_gather")
         msg = await c.send(content=ping.mention if ping else None, embed=event_embed(self.bot, d, guild), view=v,
                            allowed_mentions=discord.AllowedMentions(roles=True))
@@ -416,9 +529,15 @@ class Gatherings(commands.Cog):
             if remind and auto:  # в базу — переживёт перезапуск бота
                 auto.remind_later(guild, "gather", now().timestamp() + remind * 60,
                                   text=f"Сбор семьи начинается! {what}.{place} Все, кто отметился, — на выход!")
+                last = self.bot.db.one("SELECT MAX(id) m FROM reminders WHERE guild_id=? AND kind='gather'", guild.id)
+                d["reminder"] = last["m"]  # отменят сбор — не позовёт и голос
+                self.bot.db.q("UPDATE events SET data=? WHERE message_id=?", json.dumps(d), msg.id)
             elif remind:
                 async def later():
                     await asyncio.sleep(remind * 60)
+                    r = self.bot.db.one("SELECT data FROM events WHERE message_id=?", msg.id)
+                    if r and json.loads(r["data"]).get("checked") == "cancelled":
+                        return
                     targets = [c.id for c in music.voice_targets(guild)]
                     await music.announce(guild, targets, siren=False,
                                          text=f"Сбор семьи начинается! {what}.{place} Все, кто отметился, — на выход!")
@@ -427,5 +546,5 @@ class Gatherings(commands.Cog):
 
 
 async def setup(bot):
-    bot.add_dynamic_items(RsvpButton, BonusButton, DmRsvp)
+    bot.add_dynamic_items(RsvpButton, BonusButton, DmRsvp, CancelGather)
     await bot.add_cog(Gatherings(bot))

@@ -144,7 +144,7 @@ class Mentorship(commands.Cog):
             try:
                 d = json.loads(ev["data"])
                 # реальная явка (бот проверил войс), а не «нажал Иду»; явку ещё не проверяли — считаем отметку
-                came = d.get("came") if d.get("checked") is True else d.get("yes", [])
+                came = d.get("came") if d.get("checked") is True else [] if d.get("checked") == "cancelled" else d.get("yes", [])
                 if row["newbie_id"] in (came or []):
                     gatherings += 1
             except (ValueError, TypeError, AttributeError):

@@ -352,7 +352,7 @@ class Space:
                 d = json.loads(r["data"])
             except (TypeError, ValueError):
                 continue
-            if isinstance(d, dict):
+            if isinstance(d, dict) and d.get("checked") != "cancelled":  # отменённый сбор — не сбор
                 yield r["message_id"], d, r["created_at"]
 
     def l_events(self):
