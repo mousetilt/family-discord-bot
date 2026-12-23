@@ -10,7 +10,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from core import config, quest, sensor
-from core.botcore import fmt_hours, now, now_iso, parse_dt, safe_dm
+from core.botcore import RoleError, fmt_hours, now, now_iso, parse_dt, role_why
 
 STAFF = config.LEAD + ["hr_head"]
 CHIEFS = ["leader", "deputy"]
@@ -209,8 +209,11 @@ class ContextMenus(commands.Cog):
             if not role:
                 return await inter.response.send_message("Роль не найдена — запусти /настройка.", ephemeral=True)
             await inter.response.defer(ephemeral=True)
-            added = role not in target.roles
-            await (target.add_roles(role) if added else target.remove_roles(role))
+            added = not bot.key_roles(target, [arg])
+            try:
+                await bot.set_post(target, arg, added)
+            except (RoleError, discord.HTTPException) as e:
+                return await inter.followup.send(f"❌ Не вышло: {role_why(e)}", ephemeral=True)
             await bot.log(g, f"🎖 {target.mention} — {'назначен' if added else 'снята должность'} **{role.name}** "
                              f"({inter.user.mention})", "hrlog", 0x8E24AA)
             bot.emit(g, "post", member=target, post=arg, added=added, by=inter.user)

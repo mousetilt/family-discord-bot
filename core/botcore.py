@@ -159,6 +159,17 @@ def event_guild_id(args):
     return None
 
 
+class RoleError(Exception):
+    """Роль не выдать и не снять — причина словами для человека. Поднимается ДО любых изменений."""
+
+
+def role_why(e):
+    """Почему не вышло с ролью — словами: своя причина или отказ Discord."""
+    if isinstance(e, discord.Forbidden):
+        return "Discord не дал: роль бота ниже нужной или нет права «Управлять ролями» — подними роль бота выше"
+    return str(e)[:300] if isinstance(e, RoleError) else f"Discord ответил ошибкой: {str(e)[:150]}"
+
+
 class FamilyTree(app_commands.CommandTree):
     async def interaction_check(self, inter: discord.Interaction) -> bool:
         bot = inter.client
@@ -462,6 +473,14 @@ class FamilyBot(commands.Bot):
         if isinstance(error, app_commands.CheckFailure):
             return
         orig = getattr(error, "original", error)
+        if isinstance(orig, RoleError):  # не сбой бота, а настройка сервера — причину говорим как есть
+            log.info("Команда /%s: %s", inter.command.name if inter.command else "?", orig)
+            text = f"❌ {orig}"
+            try:
+                await (inter.followup.send if inter.response.is_done() else inter.response.send_message)(text, ephemeral=True)
+            except discord.HTTPException as e:
+                log.info("Команда: ответ не дошёл — %s", e)
+            return
         log.exception("Ошибка команды /%s", inter.command.name if inter.command else "?", exc_info=orig)
         if isinstance(orig, discord.Forbidden):
             text = "❌ Боту не хватает прав. Перетащи роль бота на самый верх списка ролей."
@@ -617,10 +636,35 @@ class FamilyBot(commands.Bot):
         """Событие семьи → летопись, наставничество и т.д."""
         self.dispatch("family_event", guild, kind, data)
 
+    def key_roles(self, member, keys):
+        """Роли человека, дающие ему эти ключи: основные (role:) и дополнительные (rolex:, сайт → «Роли»)."""
+        ids = self.role_ids(member.guild, keys) | {r.id for r in (self.role(member.guild, k) for k in keys) if r}
+        return [r for r in member.roles if r.id in ids]
+
+    async def set_post(self, member, key, added, reason=None):
+        """Выдать должность или снять её целиком — вместе с дополнительными ролями. → роли, которые изменились."""
+        g = member.guild
+        if added:
+            role = self.role(g, key)
+            if role is None:
+                raise RoleError(f"у семьи нет роли «{config.ROLE_NAMES.get(key, key)}» — назначь её: сайт → «Роли»")
+            roles = [role] if role not in member.roles else []
+        else:
+            roles = self.key_roles(member, [key])
+            ranks = {r.id for r in self.key_roles(member, list(config.BASE_RANKS))}
+            shared = [r.name for r in roles if r.id in ranks]
+            if shared:  # одна роль — и ранг, и должность: сняли бы — человек вылетел бы из семьи
+                raise RoleError(f"должность даёт роль «{shared[0]}», а она же — ранг в семье. "
+                                "Смени ранг или раздели роли: сайт → «Роли»")
+        if roles:
+            await (member.add_roles if added else member.remove_roles)(*roles, reason=reason)
+        return roles
+
     async def set_rank(self, member, key, by, reason=None, silent=False):
         g = member.guild
-        remove = [self.role(g, k) for k in config.BASE_RANKS if k != key] + [self.role(g, "guest")]
-        remove = [r for r in remove if r and r in member.roles]
+        keep = {r.id for r in self.key_roles(member, [key])}  # одна роль может стоять у двух рангов — свою не снимаем
+        remove = [r for r in self.key_roles(member, [k for k in config.BASE_RANKS if k != key] + ["guest"])
+                  if r.id not in keep]
         if remove:
             await member.remove_roles(*remove, reason=reason)
         role = self.role(g, key)
@@ -635,8 +679,7 @@ class FamilyBot(commands.Bot):
 
     async def expel(self, member, by, reason):
         g = member.guild
-        roles = [self.role(g, k) for k in config.FAMILY_RANKS + ["vacation"]]
-        roles = [r for r in roles if r and r in member.roles]
+        roles = self.key_roles(member, config.FAMILY_RANKS + ["vacation"])
         if roles:
             await member.remove_roles(*roles, reason=reason)
         guest = self.role(g, "guest")

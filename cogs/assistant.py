@@ -1820,9 +1820,10 @@ class Assistant(commands.Cog):
                             out.append("❌ Не понял, какая должность.")
                         else:
                             add = a.get("add", True) is not False
-                            await (m.add_roles(role) if add else m.remove_roles(role))
-                            self.undo_push(g, me, f"{'выдача' if add else 'снятие'} должности {role.name} у {m.display_name}",
-                                           lambda m=m, role=role, add=add: m.remove_roles(role) if add else m.add_roles(role))
+                            moved = await bot.set_post(m, a["post"], add)
+                            if moved:
+                                self.undo_push(g, me, f"{'выдача' if add else 'снятие'} должности {role.name} у {m.display_name}",
+                                               lambda m=m, moved=moved, add=add: (m.remove_roles if add else m.add_roles)(*moved))
                             await bot.log(g, f"🎖 {m.mention} — {'назначен' if add else 'снята должность'} "
                                              f"**{role.name}** ({me.mention})", "hrlog", 0x8E24AA)
                             bot.emit(g, "post", member=m, post=a["post"], added=add, by=me)

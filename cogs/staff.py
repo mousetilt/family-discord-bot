@@ -199,12 +199,9 @@ class Staff(commands.Cog):
         if not role:
             return await inter.response.send_message("Роль не найдена — запусти /настройка.", ephemeral=True)
         await inter.response.defer(ephemeral=True)
-        if role in member.roles:
-            await member.remove_roles(role)
-            act, added = "снята должность", False
-        else:
-            await member.add_roles(role)
-            act, added = "назначен на должность", True
+        added = not self.bot.key_roles(member, [post.value])
+        await self.bot.set_post(member, post.value, added)
+        act = "назначен на должность" if added else "снята должность"
         await self.bot.log(inter.guild, f"🎖 {member.mention} — {act} **{post.name}** ({inter.user.mention})", "hrlog",
                            0x8E24AA)
         self.bot.emit(inter.guild, "post", member=member, post=post.value, added=added, by=inter.user)

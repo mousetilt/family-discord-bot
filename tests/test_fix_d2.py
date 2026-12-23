@@ -12,7 +12,7 @@ import discord  # noqa: E402
 
 from cogs.assistant import Assistant, Confirm  # noqa: E402
 from core import config  # noqa: E402
-from core.botcore import FamilyBot  # noqa: E402
+from core.botcore import FamilyBot, RoleError  # noqa: E402
 from core.db import DB  # noqa: E402
 
 GID = 5
@@ -144,6 +144,96 @@ class ClosedVoice(unittest.TestCase):
         self.assertNotIn("Совет семьи", text)
         self.lead = True
         self.assertIn("Совет семьи", self.cog.context(self.ctx))
+
+
+class Role:
+    """Роль сервера: id, имя, место в списке."""
+    def __init__(self, rid, name, position):
+        self.id, self.name, self.position, self.managed, self.mention = rid, name, position, False, f"<@&{rid}>"
+
+    def __ge__(self, other):
+        return self.position >= other.position
+
+
+class Family:
+    """Сервер с ролями family-ключей на настоящем FamilyBot (база в памяти)."""
+
+    def __init__(self, **keys):
+        self.bot = bot = offline_bot()
+        bot.families.add(GID)
+        bot.log, bot.dispatch = AsyncMock(), MagicMock()
+        self.by_key, roles = {}, []
+        for i, (key, pos) in enumerate({"guest": 1, "newbie": 2, "member": 3, "senior": 4, "recruiter": 5,
+                                        "leader": 9, "extra": 4, **keys}.items(), 100):
+            r = self.by_key[key] = Role(i, key, pos)
+            roles.append(r)
+            if key != "extra":
+                bot.db.gset(GID, f"role:{key}", i)
+        self.g = MagicMock(id=GID, guild=None, guild_id=GID, roles=roles, owner_id=0)
+        self.g.get_role.side_effect = lambda i: next((r for r in roles if r.id == i), None)
+        self.g.me.top_role = Role(1, "bot", 50)
+        self.calls = []
+
+    def member(self, uid, *keys):
+        m = MagicMock(spec=discord.Member, id=uid, guild=self.g, bot=False, mention=f"<@{uid}>", display_name=f"u{uid}",
+                      roles=[self.by_key[k] for k in keys])
+        m.guild_permissions = discord.Permissions.none()
+
+        async def add(*roles, reason=None):
+            self.calls.append(("add", {r.name for r in roles}))
+            m.roles = m.roles + [r for r in roles if r not in m.roles]
+
+        async def remove(*roles, reason=None):
+            self.calls.append(("remove", {r.name for r in roles}))
+            m.roles = [r for r in m.roles if r not in roles]
+        m.add_roles, m.remove_roles, m.send = AsyncMock(side_effect=add), AsyncMock(side_effect=remove), AsyncMock()
+        return m
+
+    def events(self):
+        return [c.args[2] for c in self.bot.dispatch.call_args_list if c.args[0] == "family_event"]
+
+
+class ExtraRoles(unittest.TestCase):
+    """В-7: дополнительные роли (rolex) снимаются вместе с основной."""
+
+    def setUp(self):
+        self.f = Family()
+        self.boss = self.f.member(1, "leader")
+
+    def test_expel(self):
+        self.f.bot.db.gset(GID, "rolex:senior", self.f.by_key["extra"].id)
+        m = self.f.member(2, "senior", "extra")
+        asyncio.run(self.f.bot.expel(m, self.boss, "тест"))
+        self.assertEqual([r.name for r in m.roles], ["guest"])
+        self.assertFalse(self.f.bot.in_family(m))
+
+    def test_rank(self):
+        self.f.bot.db.gset(GID, "rolex:senior", self.f.by_key["extra"].id)
+        m = self.f.member(2, "extra")
+        asyncio.run(self.f.bot.set_rank(m, "member", self.boss))
+        self.assertEqual([r.name for r in m.roles], ["member"])
+
+    def test_post(self):
+        self.f.bot.db.gset(GID, "rolex:recruiter", self.f.by_key["extra"].id)
+        cog = Assistant(self.f.bot)
+        for have in (("member", "recruiter", "extra"), ("member", "extra")):
+            m = self.f.member(2, *have)
+            self.f.g.get_member.side_effect = {2: m}.get
+            self.f.bot.get_cog = MagicMock(return_value=None)
+            ctx = MagicMock(guild=self.f.g, author=self.boss)
+            res = asyncio.run(cog.run(ctx, [{"type": "post", "user": 2, "post": "recruiter", "add": False}]))
+            self.assertIn("снята", res[0])
+            self.assertEqual([r.name for r in m.roles], ["member"])
+            asyncio.run(cog.undo_last(self.f.g, self.boss))
+            self.assertEqual({r.name for r in m.roles}, set(have))
+
+    def test_post_on_rank_role(self):
+        """Одна роль сервера — и ранг, и должность: снимать её как должность нельзя, человек вылетел бы из семьи."""
+        self.f.bot.db.gset(GID, "rolex:recruiter", self.f.by_key["senior"].id)
+        m = self.f.member(2, "senior")
+        with self.assertRaises(RoleError):
+            asyncio.run(self.f.bot.set_post(m, "recruiter", False))
+        self.assertEqual([r.name for r in m.roles], ["senior"])
 
 
 if __name__ == "__main__":
