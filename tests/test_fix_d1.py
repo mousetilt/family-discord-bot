@@ -510,5 +510,39 @@ class PanelButtons(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(await H.can_run(bot, it, admin_only))
 
 
+class SettingsFit(unittest.TestCase):
+    """В-45: /настройки влезает в сообщение Discord (2000 знаков) при любых настройках."""
+
+    def test_lengths(self):
+        from cogs import control as C
+        from core import family as F
+        bot, g = make_bot()
+        for state in (None, True, False):
+            if state is not None:
+                for m, (_, acts) in F.MODULES.items():
+                    F.set_module(bot.db, 5, m, state)
+                    for a in acts:
+                        F.set_action(bot.db, 5, m, a, state)
+            text = C.render(bot, g)
+            self.assertLessEqual(len(text), 1900, state)
+            for m, (title, acts) in F.MODULES.items():
+                self.assertIn(title, text)
+                card = C.render(bot, g, m)
+                self.assertLessEqual(len(card), 1900, m)
+                self.assertEqual(sum(ln[:1] in "🟢⚫" for ln in card.splitlines() if ln), len(acts), m)
+        self.assertLessEqual(len(C.numbers_text(bot, g)), 1950)
+
+    def test_many_modules_and_long_names(self):
+        from cogs import control as C
+        bot, g = make_bot()
+        big = {f"m{i}": ("Очень длинное название модуля " * 4, {f"a{j}": "Длинное действие " + "и ещё " * 40 for j in range(25)})
+               for i in range(25)}
+        with patch.object(C, "MODULES", big):
+            self.assertLessEqual(len(C.render(bot, g)), 1900)
+            card = C.render(bot, g, "m1")
+        self.assertLessEqual(len(card), 1900)
+        self.assertEqual(card.count("Длинное действие"), 25)  # короче, но все на месте
+
+
 if __name__ == "__main__":
     unittest.main()
