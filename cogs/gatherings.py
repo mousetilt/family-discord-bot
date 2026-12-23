@@ -36,6 +36,13 @@ def parse_when(text, base=None):
     return _parse_when(text, base, max_days=30, grace_min=5)
 
 
+def when_note(when):
+    """Время не разобрали — организатор должен знать: сбор есть, а напоминаний и явки не будет."""
+    return "" if "сейчас" in str(when).lower() or parse_when(when) else (
+        f"\n⚠️ Не понял время «{str(when)[:60]}» — напоминаний, события и отметки явки не будет. Удали карточку и создай "
+        "сбор заново, например: «завтра 20:00», «31 декабря в 21:00», «через неделю в 20:00».")
+
+
 RSVP = {"yes": ("Иду", "✅", discord.ButtonStyle.success),
         "maybe": ("Возможно", "🤔", discord.ButtonStyle.secondary),
         "no": ("Не смогу", "❌", discord.ButtonStyle.danger)}
@@ -486,7 +493,7 @@ class Gatherings(commands.Cog):
     @app_commands.default_permissions(create_events=True)
     @app_commands.command(name="сбор", description="Объявить сбор семьи")
     @app_commands.rename(what="что", when="когда", where="где", limit="мест", remind="напомнить_через")
-    @app_commands.describe(what="Что делаем", when="По Москве: «сегодня 20:00», «завтра 19:30», «суббота 21:00», «через 40 минут»", where="Место сбора",
+    @app_commands.describe(what="Что делаем", when="По Москве: «сегодня 20:00», «31 декабря в 21:00», «суббота 21:00», «через 40 минут»", where="Место сбора",
                            limit="Сколько людей нужно (0 — без лимита)",
                            remind="Через сколько минут бот голосом позовёт всех на сбор (0 — только сразу)")
     @staff_only(config.ORGANIZERS)
@@ -494,7 +501,7 @@ class Gatherings(commands.Cog):
                      limit: app_commands.Range[int, 0, 100] = 0, remind: app_commands.Range[int, 0, 240] = 0):
         await inter.response.defer(ephemeral=True)
         msg = await self.create(inter.guild, inter.user, what, when, where, limit, remind, inter.channel)
-        await inter.followup.send(f"✅ Сбор создан: {msg.jump_url}" +
+        await inter.followup.send(f"✅ Сбор создан: {msg.jump_url}" + when_note(when) +
                                   (f"\n🔊 Через {remind} мин бот позовёт всех голосом." if remind else ""),
                                   ephemeral=True)
 

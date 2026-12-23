@@ -80,59 +80,206 @@ def _weekday(s):
     return None
 
 
+_NUM = {"один": 1, "одну": 1, "пару": 2, "два": 2, "две": 2, "три": 3, "четыре": 4, "пять": 5, "шесть": 6, "семь": 7,
+        "восемь": 8, "девять": 9, "десять": 10, "одиннадцать": 11, "двенадцать": 12}
+_N = r"(\d+|" + "|".join(_NUM) + ")"
+_MONTHS = ["янв", "фев", "мар", "апр", "ма[йя]", "июн", "июл", "авг", "сен", "окт", "ноя", "дек"]
+_MONTH = (r"(янв(?:ар[ьяе])?|фев(?:рал[ьяе])?|мар(?:та?|те)?|апр(?:ел[ьяе])?|ма[йяе]|июн[ьяе]?|июл[ьяе]?|авг(?:уста?|усте)?|"
+          r"сент?(?:ябр[ьяе])?|окт(?:ябр[ьяе])?|ноя(?:б|бр[ьяе])?|дек(?:абр[ьяе])?)\b\.?")
+_IN = re.compile(rf"\bчерез\s+(?:{_N}\s*)?(минут\w*|мин|час\w*|ч|дн\w*|день|сут\w*|недел\w*|нед|месяц\w*|мес)\b\.?")
+_HALF = re.compile(r"\bчерез\s+(полчаса|пол\s+часа|полтора\s+часа)\b")
+_CLOCK = re.compile(r"(?<![\d.])([01]?\d|2[0-3]):([0-5]\d)(?!\d)")
+_DATE = re.compile(r"(?<!\d)(\d{1,2})([./])(\d{1,2})(?:[./](\d{2,4}))?(?!\d)")
+_DATE_WORD = re.compile(rf"(?<!\d)(\d{{1,2}})(?:-?го)?\s+{_MONTH}(?:\s+(\d{{4}})(?:\s*г(?:ода|од)?\b\.?)?)?")
+_DATE_DAY = re.compile(r"(?<!\d)(\d{1,2})(?:-?го(?:\s+числа)?|\s+числа)\b")
+_PART = r"(утра|утром|дня|днем|вечера|вечером|ночи|ночью)"
+_HOUR = re.compile(rf"\b(?:(?:в|к|с)\s+{_N}(?:\s*(?:часов|часа|час|ч)\b\.?)?(?:\s+{_PART})?|{_N}\s+(?:часов\s+|часа\s+)?{_PART})(?!\w)")
+_TILL = re.compile(r"^\s*(?:[-–—]|до)\s*(?:[01]?\d|2[0-3])(?:[:.][0-5]\d)?(?!\d)")  # «20:00–22:00»: нам нужно начало
+# что осталось неразобранным и похоже на дату или время — повод переспросить, а не взять остальное
+_SUSPECT = re.compile(rf"\d|\bчерез\b|\b{_MONTH}|\b(?:сегодня|завтра|послезавтра|вчера|позавчера)\b|недел|месяц|выходн|"
+                      r"полчас|\bчас(?:а|ов|ик\w*)?\b|минут|полдень|полдня|полноч|половин|\bпол\w+ого\b|\bчисл[ао]\b|"
+                      r"следующ|нов(?:ый|ом|ого)\s+год|\bназад\b|\bбез\s+(?:четверти|пят)")
+
+
+def _num(raw, default=1):
+    return default if raw is None else int(raw) if raw.isdigit() else _NUM[raw]
+
+
+def _hour(h, part):
+    """Час с учётом «утра / дня / вечера / ночи» → 0…24 (24 — полночь в конце дня) или None, если так не говорят."""
+    if part is None:
+        return h if h <= 23 else None
+    if h > 12:
+        return h if h <= 23 else None  # «20 вечера»
+    if part.startswith("утр"):
+        return h if 1 <= h <= 11 else None
+    if part.startswith("дн"):
+        return h if h in (10, 11, 12) else h + 12 if 1 <= h <= 6 else None
+    if part.startswith("вечер"):
+        return h + 12 if 3 <= h <= 11 else None
+    return 24 if h == 12 else h + 12 if h >= 9 else h if h <= 5 else None
+
+
 def parse_when(text, base=None, max_days=60, grace_min=0):
-    """«20:00», «20.30», «в 9», «завтра 18:30», «послезавтра в 7», «25.11 19:00», «через 40 минут / 2 часа / 3 дня»,
-    «суббота 21:00», «в пятницу 20:00», «следующий понедельник 20:00»
-    (время семьи, по умолчанию Москва) → datetime в UTC или None.
+    """«20:00», «20.30», «в 9», «в 8 вечера», «в час ночи», «в полночь», «завтра 18:30», «послезавтра в 7», «25.11 19:00»,
+    «31 декабря в 23:00», «5 числа в 19:00», «через 40 минут / 2 часа / 3 дня», «через неделю в 20:00», «суббота 21:00»,
+    «в пятницу 20:00», «следующий понедельник 20:00» (время семьи, по умолчанию Москва) → datetime в UTC или None.
     grace_min — сколько минут «в прошлом» ещё считать этим временем (сбор, который только что начался);
-    уже прошедшее сегодня время без «сегодня» — это завтра, прошедшая дата без года — следующий год."""
+    уже прошедшее сегодня время без «сегодня» — это завтра, прошедшая дата без года — следующий год.
+    Осталось непонятое слово, похожее на дату или время («в выходные», второе время), — None: лучше переспросить."""
     s = " ".join(str(text or "").lower().replace("ё", "е").split())
     base = (base or dt.datetime.now(dt.timezone.utc)).astimezone(MSK)
     grace = dt.timedelta(minutes=grace_min)
-    m = re.search(r"через\s+(\d+)?\s*(мин|час|ден|дня|дней|сут)", s)
-    if m:
-        n = int(m.group(1) or 1)
-        unit = {"мин": "minutes", "час": "hours"}.get(m.group(2), "days")
-        t = base + dt.timedelta(**{unit: n})
-    else:
-        tm = re.search(r"(?<!\d)([01]?\d|2[0-3]):([0-5]\d)(?!\d)", s)
-        date = re.search(r"(?<!\d)(\d{1,2})\.(\d{1,2})(?:\.(\d{2,4}))?(?!\d)", s)
-        if date and not tm and not date.group(3) and int(date.group(1)) <= 23 and int(date.group(2)) <= 59 \
-                and len(date.group(2)) == 2:
-            tm, date = date, None  # «20.30» без другого времени — это время, а не дата
-        if tm:
-            hh, mm = int(tm.group(1)), int(tm.group(2))
-        else:
-            h = re.search(r"\bв\s+(\d{1,2})\b", s)
-            if not h:
-                return None
-            hh, mm = int(h.group(1)), 0
-        if hh > 23 or mm > 59:
+
+    def take(rx):
+        """Найти и вырезать кусок фразы → match или None."""
+        nonlocal s
+        m = re.search(rx, s)
+        if m:
+            s = s[:m.start()] + " | " + s[m.end():]
+        return m
+    next_wd = bool(NEXT_WEEK.search(s)) and not re.search(r"через\s+неделю", s)
+    # 1) «через …»
+    ahead, exact = dt.timedelta(0), None  # на сколько дней вперёд · точный момент (минуты и часы)
+    weeks = months = 0
+    if m := take(_HALF):
+        exact = base + dt.timedelta(minutes=90 if m.group(1).startswith("полтора") else 30)
+    elif m := take(_IN):
+        n, unit = _num(m.group(1)), m.group(2)
+        if n > 10 ** 5:
             return None
+        if unit.startswith("мин"):
+            exact = base + dt.timedelta(minutes=n)
+        elif unit.startswith("ч"):
+            extra = take(r"\|\s*(?:и\s+)?(\d{1,3})\s*мин\w*")  # «через 1 час 20 минут»
+            exact = base + dt.timedelta(hours=n, minutes=int(extra.group(1)) if extra else 0)
+        elif unit.startswith("нед"):
+            weeks = n
+        elif unit.startswith("мес"):
+            months = n
+        else:
+            ahead = dt.timedelta(days=n)
+    # 2) время суток; «20.30» без другого времени — это время, а не дата
+    tm, hh, mm = take(_CLOCK), None, 0
+    if tm:
+        i = s.find(" | ", tm.start()) + 3
+        if till := _TILL.match(s[i:]):
+            s = s[:i] + s[i + till.end():]
+    date = _DATE.search(s)
+    if date and not tm and date.group(2) == "." and not date.group(4) and int(date.group(1)) <= 23 \
+            and int(date.group(3)) <= 59 and len(date.group(3)) == 2 and not re.search(_HOUR, s[:date.start()] + s[date.end():]):
+        tm, date = take(_DATE), None
+        hh, mm = int(tm.group(1)), int(tm.group(3))
+    elif tm:
+        hh, mm = int(tm.group(1)), int(tm.group(2))
+    # 3) дата
+    day = None  # (год или None, месяц или None, число)
+    if date:
+        take(_DATE)
+        y = date.group(4)
+        day = ((int(y) + 2000 if len(y) == 2 else int(y)) if y else None, int(date.group(3)), int(date.group(1)))
+    elif m := take(_DATE_WORD):
+        mon = next(i for i, p in enumerate(_MONTHS, 1) if re.match(p if p != "ма[йя]" else "ма[йяе]", m.group(2)))
+        day = (int(m.group(3)) if m.group(3) else None, mon, int(m.group(1)))
+    elif m := take(_DATE_DAY):
+        day = (None, None, int(m.group(1)))
+    # 4) «в 9», «в 8 вечера», «в час ночи», «в полночь»
+    part = None
+    if hh is None:
+        if m := take(r"\b(?:в\s+)?(полночь|полдень)\b"):
+            hh = 24 if m.group(1) == "полночь" else 12
+        elif m := take(r"\bв\s+час\s+(ночи|дня)\b"):
+            hh = 1 if m.group(1) == "ночи" else 13
+        elif m := take(_HOUR):
+            hh, part = _num(m.group(1) or m.group(3)), m.group(2) or m.group(4)
+            part = part or ((p := take(rf"\b{_PART}\b")) and p.group(1))  # «завтра вечером в 8»
+            hh = _hour(hh, part)
+            if hh is None:
+                return None
+    elif p := take(rf"\b{_PART}\b"):  # «8:30 вечера»
+        part = p.group(1)
+        hh = _hour(hh, part) if hh else hh
+        if hh is None:
+            return None
+    # 5) день недели и «сегодня / завтра»
+    words = [w for w in ("послезавтра", "завтра", "сегодня") if take(rf"\b{w}\b")]
+    wd = _weekday(s)
+    if wd is not None:
+        for rx, n in WEEKDAY_RX:
+            if n == wd:
+                take(rx)
+    cal_week = bool(take(r"\bна\s+следующ\w*\s+недел\w*"))
+    take(r"\bследующ\w*") if next_wd and wd is not None else None
+    if _SUSPECT.search(s) or _weekday(s) is not None or len(words) > 1 or (cal_week and wd is None):
+        return None
+    if exact is not None:  # «через 2 часа» — остальное (день, время) противоречит
+        if hh is not None or day or wd is not None or words:
+            return None
+        t = exact
+    else:
+        if hh is None:
+            if not (ahead or weeks or months) or day or wd is not None or words:
+                return None
+            t = base
+        else:
+            t = base.replace(hour=hh % 24, minute=mm, second=0, microsecond=0) + dt.timedelta(days=hh // 24)
         try:
-            if date:
-                y = date.group(3)
-                y = (int(y) + 2000 if len(y) == 2 else int(y)) if y else base.year
-                t = dt.datetime(y, int(date.group(2)), int(date.group(1)), hh, mm, tzinfo=MSK)
-                if not date.group(3) and t < base - grace:
-                    t = t.replace(year=t.year + 1)
-            elif (wd := _weekday(s)) is not None:
+            if day:
+                if ahead or weeks or months:
+                    return None
+                t = _on_date(day, hh, mm, base, grace)
+            elif wd is not None:
+                if ahead or months or (words and (base + dt.timedelta(days=_DAY_WORDS[words[0]])).weekday() != wd):
+                    return None
                 delta = (wd - base.weekday()) % 7
-                t = (base + dt.timedelta(days=delta)).replace(hour=hh, minute=mm, second=0, microsecond=0)
-                if delta == 0 and t < base - grace:
+                t += dt.timedelta(days=delta)
+                if cal_week:  # «на следующей неделе в понедельник» — по календарю
+                    t += dt.timedelta(days=wd - base.weekday() + 7 - delta)
+                elif delta == 0 and t < base - grace:
                     t += dt.timedelta(days=7)  # «во вторник 9:00», а сегодня вторник и уже 21:00
-                if NEXT_WEEK.search(s):
-                    t += dt.timedelta(days=7)  # «следующую субботу», «через неделю в субботу»
+                if next_wd or weeks:
+                    t += dt.timedelta(days=7 * max(1, weeks))  # «следующую субботу», «через неделю в субботу»
+            elif ahead or weeks or months:
+                if words:
+                    return None
+                t += ahead + dt.timedelta(days=7 * weeks)
+                if months:
+                    y, mo = divmod(t.month - 1 + months, 12)
+                    t = t.replace(year=t.year + y, month=mo + 1)
             else:
-                day = 2 if "послезавтра" in s else 1 if "завтра" in s else 0
-                t = (base + dt.timedelta(days=day)).replace(hour=hh, minute=mm, second=0, microsecond=0)
-                if day == 0 and t < base - grace and "сегодня" not in s:
-                    t += dt.timedelta(days=1)  # «в 20:00», а уже 21:00 — значит завтра
-        except ValueError:
+                shift = _DAY_WORDS[words[0]] if words else 0
+                t += dt.timedelta(days=shift)
+                if not shift and t < base - grace and (not words or (part or "").startswith("ноч")):
+                    t += dt.timedelta(days=1)  # «в 20:00», а уже 21:00 — значит завтра; «сегодня в 2 ночи» — тоже
+        except (ValueError, OverflowError):
             return None
     if t < base - grace or t - base > dt.timedelta(days=max_days):
         return None
     return t.astimezone(dt.timezone.utc)
+
+
+_DAY_WORDS = {"сегодня": 0, "завтра": 1, "послезавтра": 2}
+
+
+def _on_date(day, hh, mm, base, grace):
+    """Дата (год и месяц могут быть не названы — ближайшая будущая) + время → datetime МСК. Нет такой даты — ValueError."""
+    y, mo, d = day
+    tail = dt.timedelta(days=hh // 24)  # «31 декабря в полночь» — конец этого дня
+
+    def make(year, month):
+        return dt.datetime(year, month, d, hh % 24, mm, tzinfo=MSK) + tail
+    if mo is None:  # «5 числа»: этот месяц или ближайший, где такое число есть
+        for i in range(12):
+            k = base.month - 1 + i
+            try:
+                t = make(base.year + k // 12, k % 12 + 1)
+            except ValueError:
+                continue
+            if t >= base - grace:
+                return t
+        raise ValueError(d)
+    t = make(y or base.year, mo)
+    return make(t.year + 1, mo) if y is None and t < base - grace else t
 
 
 # ─────────────────────────────── срок (отпуск и т.п.) ───────────────────────────────

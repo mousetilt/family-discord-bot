@@ -2091,7 +2091,8 @@ class Assistant(commands.Cog):
                     msg = await gc.create(g, me, str(a.get("what", "Сбор"))[:200], str(a.get("when", "сейчас"))[:100],
                                           (str(a.get("where"))[:100] if a.get("where") else None), 0, 0,
                                           message.channel)
-                    out.append(f"📣 Сбор создан: {msg.jump_url}")
+                    from cogs.gatherings import when_note
+                    out.append(f"📣 Сбор создан: {msg.jump_url}" + when_note(a.get("when", "сейчас")))
                 elif t == "announce" and a.get("at") and bot.get_cog("Automation"):
                     out.append(bot.get_cog("Automation").schedule(g, me, str(a.get("title") or "Объявление"),
                                                                   str(a.get("text", "")), a.get("at"),
