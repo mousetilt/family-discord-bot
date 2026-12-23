@@ -12,9 +12,9 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from core import config
+from core import config, projects
 from core.ai import AIUnavailable
-from core.kb import FetchBlocked, LoginRequired, NoAccess, fetch_url, new_session, read_file
+from core.kb import SHARED_PROJECT, FetchBlocked, LoginRequired, NoAccess, fetch_url, new_session, read_file
 from core.forum import SECTIONS, thread_id
 from core.family import text as family_text
 from core.vision import read_images
@@ -263,8 +263,8 @@ class Lawyer(commands.Cog):
         report = change_report(old, content) if old and old != content else []
         if not report:
             return False
-        # общий документ (guild_id=0) меняется у всех семей — каждой в её канал юриста
-        targets = [g.id for g in self.bot.home_guilds] if not r["guild_id"] else [r["guild_id"]]
+        # общий документ (guild_id=0) меняется у всех семей этого проекта — каждой в её канал юриста
+        targets = [g.id for g in self.bot.home_guilds if projects.key_of(self.bot.db, g.id) == SHARED_PROJECT] if not r["guild_id"] else [r["guild_id"]]
         for gid in targets:
             self.bot.db.q("INSERT INTO kb_changes(guild_id, doc_id, title, url, report, ts) VALUES(?,?,?,?,?,?)",
                           gid, r["id"], r["title"], r["url"], "\n".join(report), int(time.time()))
@@ -744,7 +744,6 @@ class Lawyer(commands.Cog):
     async def kb_project(self, inter: discord.Interaction):
         if not self.bot.has(inter.user, KB_STAFF):
             return await inter.response.send_message("⛔ Недостаточно прав.", ephemeral=True)
-        from core import projects
         proj = projects.info(self.bot.db, inter.guild.id)
         urls = proj["rules"]
         if not urls:
@@ -823,7 +822,7 @@ class Lawyer(commands.Cog):
     @kb.command(name="список", description="Документы в базе знаний")
     async def kb_list(self, inter: discord.Interaction):
         rows = self.bot.db.all("SELECT id, title, url, category, LENGTH(content) n, updated_at FROM kb_docs "
-                               "WHERE guild_id IN (0, ?) ORDER BY category, id", inter.guild.id)
+                               "WHERE guild_id IN (?, ?) ORDER BY category, id", *self.bot.kb.gids(inter.guild.id))
         lines = [f"`{r['id']}` {config.KB_CATEGORIES.get(r['category'], r['category'])[:2]} "
                  f"{'[' + r['title'][:70] + '](' + r['url'] + ')' if r['url'] else r['title'][:70]} · "
                  f"{r['n'] // 1000} тыс. · {r['updated_at'][:10]}" for r in rows]
@@ -854,8 +853,8 @@ class Lawyer(commands.Cog):
         if g.id in self.refreshing:
             return await inter.response.send_message("⏳ Обновление уже идёт — ход и отчёт приходят в ЛС тому, кто "
                                                      "его запустил.", ephemeral=True)
-        rows = self.bot.db.all(f"SELECT *, {PRACTICE_BROKEN} AS broken FROM kb_docs WHERE guild_id IN (0, ?) "
-                               "AND url IS NOT NULL ORDER BY id", g.id)
+        rows = self.bot.db.all(f"SELECT *, {PRACTICE_BROKEN} AS broken FROM kb_docs WHERE guild_id IN (?, ?) "
+                               "AND url IS NOT NULL ORDER BY id", *self.bot.kb.gids(g.id))
         # «Практику» (жалобы + решения) ведёт форум-монитор — перекачиваем только повреждённую
         rows = [r for r in rows if r["category"] != "practice" or r["broken"]]
         fresh = (discord.utils.utcnow() - dt.timedelta(hours=REFRESH_SKIP_H)).isoformat()

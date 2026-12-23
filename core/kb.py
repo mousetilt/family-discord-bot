@@ -15,7 +15,7 @@ import aiohttp
 import discord
 from bs4 import BeautifulSoup
 
-from . import config
+from . import config, projects
 from .family import brand, text as family_text
 from .net import TooBig, check_public_url, open_public, public_session, text_limited
 
@@ -38,6 +38,7 @@ CREATE TABLE IF NOT EXISTS kb_vec(guild_id INTEGER NOT NULL, hash TEXT NOT NULL,
 INDEX_BATCH = 300   # за один вопрос доиндексируем не больше стольких кусков (остальное — со следующими вопросами)
 SMART_CHARS = 10000  # смысловой поиск точнее — ИИ хватает в 2 раза меньше текста, чем при поиске по словам
 SMART_CHARS_CLAUDE = 18000  # у Claude длинный контекст: больше найденных фрагментов — полнее ответ юриста
+SHARED_PROJECT = "ro"     # чьи общие документы (guild_id=0): правила и законы «России Онлайн»
 PAGE_MAX = 5_000_000      # байт одной страницы в распакованном виде
 PAGE_TYPES = ("text/html", "text/plain", "application/xhtml+xml")
 DOC_MAX = 1_000_000       # знаков в одном документе
@@ -107,6 +108,7 @@ class KnowledgeBase:
     def __init__(self, db):
         self.db = db
         self._chunks = {}  # guild_id -> (chunks, df, avg)
+        self._seen = {}    # guild_id -> чьи документы вошли в куски (gids)
         self._vec = {}     # (guild_id куска, hash) -> вектор (array): кэш смыслового поиска
         self._pruned = set()  # guild_id, у которых после пересборки уже почищены векторы удалённых кусков
         try:
@@ -124,9 +126,14 @@ class KnowledgeBase:
         return {"id": 0, "title": brand(self.db, gid, f"Правила семьи {config.FAMILY}"), "url": None, "category": "family",
                 "content": text}
 
+    def gids(self, gid):
+        """Чьи документы видит семья: свои и общие (guild_id=0). Общие — правила и законы «России Онлайн», семьям других
+        проектов они не нужны: юрист и квиз учили бы их чужим правилам."""
+        return (0 if projects.key_of(self.db, gid) == SHARED_PROJECT else gid, gid)
+
     def docs(self, gid, cats=None):
-        """Документы семьи + общие для всех (guild_id=0, правила проекта)."""
-        rows = [dict(r) for r in self.db.all("SELECT * FROM kb_docs WHERE guild_id IN (0, ?) ORDER BY id", gid)]
+        """Документы семьи + общие (guild_id=0, правила проекта) — если проект тот же."""
+        rows = [dict(r) for r in self.db.all("SELECT * FROM kb_docs WHERE guild_id IN (?, ?) ORDER BY id", *self.gids(gid))]
         rows.append({**self.family_doc(gid), "guild_id": gid})
         if cats:
             rows = [r for r in rows if r["category"] in cats]
@@ -187,11 +194,18 @@ class KnowledgeBase:
             df.update(set(ch["tf"]))
         avg = sum(c["len"] for c in chunks) / max(len(chunks), 1)
         self._chunks[gid] = (chunks, df, avg)
+        self._seen[gid] = self.gids(gid)
         return self._chunks[gid]
+
+    def _ready(self, gid):
+        """Куски базы семьи — из памяти; семья сменила проект (общие документы появились или ушли) — собрать заново."""
+        if gid in self._chunks and self._seen.get(gid) == self.gids(gid):
+            return self._chunks[gid]
+        return self._build(gid)
 
     def search(self, gid, query, k=10, cats=None):
         from .legal import asked_refs, exists, expand_query, title_fits
-        chunks, df, avg = self._chunks.get(gid) or self._build(gid)
+        chunks, df, avg = self._ready(gid)
         refs = asked_refs(query)  # «ст. 12.3 УК» — кусок с этой статьёй должен быть первым
         query = expand_query(query)  # «УК», «ДМ», «ВС» → слова, которые есть в документах
         q = tokens(query)
@@ -253,9 +267,9 @@ class KnowledgeBase:
     def prune(self, gid):
         """Удалить векторы кусков, которых больше нет (документ обновили/удалили). Вектор привязан к хэшу текста
         куска, так что изменённый кусок просто получит новый вектор, а старый тут уйдёт. → сколько удалено."""
-        chunks = (self._chunks.get(gid) or self._build(gid))[0]
+        chunks = self._ready(gid)[0]
         removed = 0
-        for g in {gid, 0}:  # общие документы (guild_id=0) входят в базу любой семьи целиком
+        for g in set(self.gids(gid)):  # общие документы (guild_id=0) входят в базу семьи целиком — или не входят вовсе
             alive = {c["hash"] for c in chunks if c["gid"] == g}
             for r in self.db.all("SELECT hash FROM kb_vec WHERE guild_id=?", g):
                 if r["hash"] not in alive:
@@ -267,7 +281,7 @@ class KnowledgeBase:
 
     def missing(self, gid):
         """Сколько кусков базы семьи ещё без вектора."""
-        chunks = (self._chunks.get(gid) or self._build(gid))[0]
+        chunks = self._ready(gid)[0]
         self._load_vecs(chunks)
         return sum(1 for c in chunks if (c["gid"], c["hash"]) not in self._vec)
 
@@ -278,7 +292,7 @@ class KnowledgeBase:
             return 0
         if gid not in self._pruned:
             self.prune(gid)
-        chunks = (self._chunks.get(gid) or self._build(gid))[0]
+        chunks = self._ready(gid)[0]
         before = self.missing(gid)
         done = 0
         while done < limit:
@@ -309,7 +323,7 @@ class KnowledgeBase:
         """Ближайшие по смыслу куски. Нет ключа Gemini / ошибка — None (тогда работает поиск по словам)."""
         if ai is None or not getattr(ai, "keys", {}).get("gemini"):
             return None
-        chunks = (self._chunks.get(gid) or self._build(gid))[0]
+        chunks = self._ready(gid)[0]
         if cats:
             chunks = [c for c in chunks if c["category"] in cats]
         if not chunks:
@@ -366,7 +380,7 @@ class KnowledgeBase:
     def sample(self, gid, cats=None, max_chars=20000):
         """Кусок базы для генерации вопросов экзамена."""
         import random
-        built = self._chunks.get(gid) or self._build(gid)
+        built = self._ready(gid)
         chunks = [c for c in built[0] if not cats or c["category"] in cats]
         random.shuffle(chunks)
         out, used = [], 0

@@ -907,5 +907,49 @@ class BrokenDocs(unittest.TestCase):
         self.assertEqual(len(self.asked), 8)  # анти-флуд — не вина документов: в следующий заход берём все
 
 
+class OtherProject(unittest.TestCase):
+    """В-23: правила «России Онлайн» — только семьям этого проекта."""
+
+    def setUp(self):
+        self.db = DB(":memory:")
+        self.kb = kb = kbm.KnowledgeBase(self.db)
+        kb.add(0, "Основные правила проекта", None, "ooc", "Запрещён DM, наказание — деморган. " * 20, 0)
+        kb.add(5, "Свои правила", None, "ooc", "У нас всё по-своему, запрещено опаздывать. " * 20, 0)
+        self.db.gset(5, "family:project", "Majestic RP")
+
+    def titles(self, gid):
+        return [d["title"] for d in self.kb.docs(gid, ["ooc"])]
+
+    def test_docs_search_and_quiz(self):
+        self.assertEqual(self.titles(5), ["Свои правила"])
+        self.assertEqual(self.titles(6), ["Основные правила проекта"])  # проект не указан — «Россия Онлайн», как и раньше
+        self.assertNotIn("деморган", self.kb.sample(5, ["ooc"]))
+        self.assertFalse(any(c["doc_id"] == 1 for c in self.kb.search(5, "наказание DM деморган")))
+        self.assertTrue(self.kb.search(6, "наказание DM деморган"))
+
+    def test_project_change_is_seen_at_once(self):
+        self.kb.search(5, "правила")
+        self.db.gset(5, "family:project", "Россия Онлайн")
+        self.assertIn("деморган", self.kb.sample(5, ["ooc"]))
+
+    def test_other_project_keeps_shared_vectors(self):
+        self.db.q("INSERT INTO kb_vec(guild_id, hash, vec) VALUES(0, ?, x'00000000')", self.kb._build(6)[0][0]["hash"])
+        self.kb.prune(5)
+        self.assertEqual(self.db.one("SELECT COUNT(*) FROM kb_vec")[0], 1)
+
+    def test_list_and_change_report(self):
+        bot = MagicMock(db=self.db, kb=self.kb, home_guilds=[MagicMock(id=5), MagicMock(id=6)])
+        cog = lw.Lawyer(bot)
+        inter = MagicMock()
+        inter.guild.id = 5
+        inter.response.send_message = AsyncMock()
+        asyncio.run(cog.kb_list.callback(cog, inter))
+        self.assertNotIn("Основные правила", bot.embed.call_args.args[1])
+        old = "Статья 1. Убийство — 10 лет лишения свободы.\nСтатья 2. Кража — штраф 50 000 рублей."
+        self.db.q("UPDATE kb_docs SET content=? WHERE id=1", old)
+        cog.save_fetched(self.db.one("SELECT * FROM kb_docs WHERE id=1"), old.replace("10 лет", "12 лет"))
+        self.assertEqual([r["guild_id"] for r in self.db.all("SELECT guild_id FROM kb_changes")], [6])
+
+
 if __name__ == "__main__":
     unittest.main()

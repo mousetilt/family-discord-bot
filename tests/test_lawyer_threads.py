@@ -95,6 +95,7 @@ class Refresh(unittest.TestCase):
     def test_resume_skips_fresh(self):
         cog, bot = make_cog()
         bot.db = DB(":memory:")
+        bot.kb.gids = lambda gid: (0, gid)
         bot.has.return_value = True
         now = discord.utils.utcnow()
         for i, ts in enumerate([now, now - dt.timedelta(hours=30), None], 1):
