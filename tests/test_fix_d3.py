@@ -2,6 +2,7 @@
 """Исправления аудита, участок d3: ленты новостей, скачивание документов, копия базы, форум, юрист, «что пропустил»."""
 import asyncio
 import contextlib
+import datetime as dt
 import gzip
 import io
 import json
@@ -22,6 +23,7 @@ from cogs import automation as au
 from cogs import daily, journal
 from cogs import forumwatch as fw_mod
 from cogs import lawyer as lw
+from cogs import quiz as quiz_mod
 from core import kb as kbm
 from core import gameapi, net
 from core.db import DB
@@ -809,6 +811,22 @@ class GuestLawyer(unittest.TestCase):
         asyncio.run(self.cog.lawyer_cmd.callback(self.cog, inter, "что во внутреннем регламенте?"))
         self.cog.safe_full.assert_not_awaited()
         self.assertEqual(asyncio.run(self.cog.case_ac(inter, "")), [])
+
+
+class ManualQuiz(unittest.TestCase):
+    """В-40: итоги квиза подводятся, даже если автоматический выпуск выключен."""
+
+    def test_results_without_the_switch(self):
+        cog = quiz_mod.Quiz.__new__(quiz_mod.Quiz)
+        g = MagicMock(id=5)
+        on = {"lawyer:quiz": False}
+        cog.bot = MagicMock(home_guilds=[g], db=DB(":memory:"), feature=lambda g, k: on.get(k, True))
+        cog.close_due, cog.make = AsyncMock(), AsyncMock(return_value=(True, ""))
+        today = dt.datetime.now(dt.timezone.utc).weekday()
+        with patch.object(quiz_mod, "WEEKDAY", today), patch.object(quiz_mod, "HOUR_UTC", 0):  # как будто суббота, вечер
+            asyncio.run(quiz_mod.Quiz.loop.coro(cog))
+        cog.close_due.assert_awaited_once()
+        cog.make.assert_not_awaited()  # сам квиз без тумблера не выходит
 
 
 if __name__ == "__main__":
