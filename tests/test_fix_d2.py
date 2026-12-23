@@ -407,5 +407,67 @@ class AnonymousAnswer(unittest.TestCase):
         stranger.response.send_modal.assert_not_awaited()
 
 
+class Mailing(unittest.TestCase):
+    """В-30, В-42: письмо всей семье доходит до всех, итог честный."""
+
+    def setUp(self):
+        bot = self.bot = MagicMock(db=DB(":memory:"))
+        bot.has.return_value, bot.log = True, AsyncMock()
+        bot.family.return_value = {"name": "Тест"}
+        bot.get_cog.return_value = None
+        bot.spawn.side_effect = lambda c, name=None: self.tasks.append(c)
+        self.tasks = []
+        self.people = [MagicMock(id=i, display_name=f"Ч{i}", bot=False, mention=f"<@{i}>", voice=None,
+                                 send=AsyncMock(return_value=MagicMock(id=1000 + i))) for i in range(1, 77)]
+        for i in (5, 60):
+            self.people[i - 1].send.side_effect = discord.HTTPException(MagicMock(status=403, reason="x"), "closed")
+        bot.family_members.side_effect = lambda g: list(self.people)
+        self.g = types.SimpleNamespace(id=GID, guild_id=GID, voice_channels=[], members=self.people, me=None,
+                                       get_member=lambda u: self.people[u - 1])
+        self.ctx = MagicMock(guild=self.g, author=self.people[0], mentions=[], voice=False, channel=MagicMock(send=AsyncMock()))
+
+    def finish(self):
+        async def go():
+            with patch("asyncio.sleep", AsyncMock()):
+                for c in self.tasks:
+                    await c
+        asyncio.run(go())
+
+    def test_everyone(self):
+        cog = Assistant(self.bot)
+        a = {"type": "dm", "source": "family", "text": "Сбор перенесён"}
+        self.assertIn("76 чел", cog.describe(self.g, a))
+        for act in (a, {**a, "_ids": [m.id for m in self.people], "_group": "все"}):
+            self.tasks.clear()
+            [m.send.reset_mock() for m in self.people]
+            self.bot.embed.reset_mock()
+            self.assertIn("76", asyncio.run(cog.run(self.ctx, [act]))[0])
+            self.finish()
+            self.assertTrue(all(m.send.await_count for m in self.people))
+            said = str(self.bot.embed.call_args_list[-1])
+            self.assertIn("74 из 76", said)
+            self.assertIn("Ч5, Ч60", said)
+
+    def test_few_at_once(self):
+        cog = Assistant(self.bot)
+        with patch("asyncio.sleep", AsyncMock()):
+            res = asyncio.run(cog.run(self.ctx, [{"type": "dm", "users": [5, 6], "text": "Привет"}]))
+        self.assertIn("1 из 2", res[0])
+        self.assertIn("Ч5", res[0])
+        self.assertEqual(self.tasks, [])
+
+    def test_question(self):
+        from cogs.asks import Asks
+        for s in ("0", "1"):  # без ответа и повторно — считаем от всех, а не от первых 60
+            self.tasks.clear()
+            cog = Asks(self.bot)
+            res = asyncio.run(cog.send(self.g, self.people[0], "Готовы?" + s, self.people, "вся семья"))
+            self.assertIn("76", res)
+            n = self.bot.db.one("SELECT COUNT(*) n FROM dm_ask_answers WHERE ask_id=(SELECT MAX(id) FROM dm_asks)")["n"]
+            self.assertEqual(n, 76)  # записаны все сразу: итоги видят и тех, до кого письмо ещё идёт
+            self.finish()
+            self.assertIn("**74** из 76", str(self.bot.embed.call_args_list[-1]))
+
+
 if __name__ == "__main__":
     unittest.main()

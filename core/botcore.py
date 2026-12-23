@@ -114,6 +114,31 @@ async def safe_dm(user, *args, **kwargs):
         return False
 
 
+MAIL_MAX, MAIL_NOW, MAIL_PAUSE = 300, 5, 1.0  # рассылка в ЛС: предел за раз · столько шлём сразу · пауза между письмами
+
+
+async def mail_out(people, send_one):
+    """Разослать ЛС по одному с паузой (Discord не любит пачки). → те, до кого не дошло."""
+    failed = []
+    for i, m in enumerate(people):
+        if i:
+            await asyncio.sleep(MAIL_PAUSE)
+        try:
+            await send_one(m)
+        except (discord.DiscordException, OSError) as e:
+            log.info("Рассылка: %s не получил — %s", getattr(m, "id", "?"), str(e)[:120])
+            failed.append(m)
+    return failed
+
+
+def not_reached(failed):
+    """Кому не дошло — именами (до 15)."""
+    if not failed:
+        return ""
+    more = f" и ещё {len(failed) - 15}" if len(failed) > 15 else ""
+    return f"Не дошло до {len(failed)}: " + ", ".join(m.display_name for m in failed[:15]) + more + " — закрыта личка."
+
+
 IMAGE_MAX = 10 * 1024 * 1024
 
 

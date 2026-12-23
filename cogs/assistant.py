@@ -30,7 +30,8 @@ def site_intent(text):
     t = str(text or "")
     return bool(SITE_RX.search(t)) and "форум" not in t.lower()
 from core.names import forms, similarity
-from core.botcore import ONLY_USERS, RoleError, fmt_hours, now, now_iso, parse_dt, role_why, safe_dm
+from core.botcore import (MAIL_MAX, MAIL_NOW, ONLY_USERS, RoleError, fmt_hours, mail_out, not_reached, now, now_iso,
+                          parse_dt, role_why, safe_dm)
 
 log = logging.getLogger("family-bot.assistant")
 USERS = config.ORGANIZERS + config.HR + ["senior", "treasurer"]
@@ -1395,8 +1396,8 @@ class Assistant(commands.Cog):
                     f"ответ в ЛС → {rep.display_name if rep else 'автору'}")
         if a.get("_ids"):
             ids = a["_ids"]
-            names = ", ".join(self.name(g, i) for i in ids[:40])
-            more = f" Напишу первым 40 из {len(ids)}." if len(ids) > 40 else ""
+            names = ", ".join(self.name(g, i) for i in ids[:40]) + (f" и ещё {len(ids) - 40}" if len(ids) > 40 else "")
+            more = f" Напишу первым {MAIL_MAX} из {len(ids)}." if len(ids) > MAIL_MAX else ""
             return (f"{LABEL[t]} — {a['_group']}, {len(ids)} чел.: «{str(a.get('text', ''))[:200]}»\n"
                     f"**Кому:** {names[:1800]}.{more}")
         if t == "ask_yesno":
@@ -1404,7 +1405,7 @@ class Assistant(commands.Cog):
             return f"{LABEL[t]}: {whom} — «{str(a.get('text', ''))[:200]}» (ответы и причины «нет» — тебе в ЛС)"
         if t == "dm":
             n = len(self.bot.family_members(g)) if a.get("source") == "family" else 0
-            whom = who or (f"**ВСЕЙ СЕМЬЕ** ({min(n, 40)} чел.)" if n else "всем, кто в войсах" if a.get("source") == "all"
+            whom = who or (f"**ВСЕЙ СЕМЬЕ** ({n} чел.)" if n else "всем, кто в войсах" if a.get("source") == "all"
                            else "?")
             return f"{LABEL[t]} {whom}: «{str(a.get('text', ''))[:200]}»"
         tail = a.get("text") or a.get("query") or a.get("percent") or a.get("nick") or a.get("reason") or ""
@@ -1455,6 +1456,36 @@ class Assistant(commands.Cog):
         return self.bot.has(target, config.MOD_EXEMPT) and not self.bot.has(actor, ["leader", "deputy"])
 
     # ---------- выполнение ----------
+    async def mail(self, message, g, me, people, text):
+        """ЛС от имени руководства. Немногим — сразу, большой группе — в фоне с паузами и итогом автору в ЛС."""
+        bot, total = self.bot, len(people)
+        people = people[:MAIL_MAX]
+        cut = f" Всего подходит {total}, за раз пишу первым {MAIL_MAX}." if total > MAIL_MAX else ""
+
+        async def one(m):
+            e = bot.embed(f"✉️ Сообщение от руководства семьи {bot.family(g)['name']}",
+                          text + f"\n\n— {me.display_name}", config.COLOR, g)
+            e.add_field(name="💬 Ответ", value=f"Напиши ответ прямо сюда — передам {me.display_name}.", inline=False)
+            sent = await m.send(embed=e)
+            if m.id != me.id:
+                self.relay_add(sent.id, g.id, m.id, me.id, text)
+
+        def report(failed):
+            return (f"Доставлено в ЛС: {len(people) - len(failed)} из {len(people)}.{cut} Ответы перешлю тебе в ЛС."
+                    + (f" {not_reached(failed)}" if failed else ""))
+        if len(people) <= MAIL_NOW:
+            return "✉️ " + report(await mail_out(people, one))
+
+        async def later():
+            said = report(await mail_out(people, one))
+            if not await safe_dm(me, embed=bot.embed("✉️ Рассылка закончена", f"«{text[:200]}»\n\n{said}", config.COLOR, g)):
+                ch = getattr(message, "channel", None)
+                if ch:
+                    await ch.send(f"✉️ {me.display_name}, рассылка закончена. {said}"[:1900],
+                                  allowed_mentions=discord.AllowedMentions.none())
+        bot.spawn(later(), name="dm-group")
+        return f"✉️ Отправляю в ЛС {len(people)} чел. — примерно {max(1, round(len(people) / 60))} мин.{cut} Итог пришлю тебе в ЛС."
+
     def one(self, g, a):
         return next(iter(self.find_members(g, a)), None)
 
@@ -1930,11 +1961,11 @@ class Assistant(commands.Cog):
                     # Без этого НЕ подставляем автора/его войс по умолчанию — иначе пишем не тому.
                     src_ok = str(a.get("source") or "") in ("family", "all") or str(a.get("source") or "").startswith("channel:")
                     if a.get("_ids"):
-                        people = [m for m in map(g.get_member, a["_ids"][:40]) if m and not m.bot]
+                        people = [m for m in map(g.get_member, a["_ids"]) if m and not m.bot]
                     elif a.get("users") or a.get("names"):
-                        people = [m for m in self.find_members(g, a) if not m.bot][:40]
+                        people = [m for m in self.find_members(g, a) if not m.bot]
                     elif src_ok:
-                        people = [m for m in self.targets(message, a) if not m.bot][:40]
+                        people = [m for m in self.targets(message, a) if not m.bot]
                     else:
                         people = []
                     if not text:
@@ -1945,20 +1976,7 @@ class Assistant(commands.Cog):
                         who = ", ".join(str(x) for x in nm) or "кому"
                         out.append(f"❌ ЛС: не нашёл, {('кому — назови точный ник' if who=='кому' else f'кто такой «{who}» — напиши точный ник или тегни')}.")
                     else:
-                        ok = 0
-                        for m in people:
-                            e = bot.embed(f"✉️ Сообщение от руководства семьи {bot.family(g)['name']}",
-                                          text + f"\n\n— {me.display_name}", config.COLOR, g)
-                            e.add_field(name="💬 Ответ", value=f"Напиши ответ прямо сюда — передам "
-                                                                 f"{me.display_name}.", inline=False)
-                            try:
-                                sent = await m.send(embed=e)
-                            except discord.HTTPException:
-                                continue
-                            ok += 1
-                            if m.id != me.id:
-                                self.relay_add(sent.id, g.id, m.id, me.id, text)
-                        out.append(f"✉️ Доставлено в ЛС: {ok} из {len(people)}. Ответы перешлю тебе в ЛС.")
+                        out.append(await self.mail(message, g, me, people, text))
                 elif t == "chronicle":
                     ch = bot.get_cog("Chronicle")
                     text = str(a.get("text") or "").strip()[:800]
@@ -2186,7 +2204,7 @@ class Assistant(commands.Cog):
                     if not ak:
                         out.append("❌ Модуль вопросов не загружен.")
                     elif a.get("_ids"):
-                        people = [m for m in map(g.get_member, a["_ids"][:40]) if m and not m.bot]
+                        people = [m for m in map(g.get_member, a["_ids"]) if m and not m.bot]
                         out.append(await ak.send(g, me, a.get("text"), people, a["_group"]))
                     elif a.get("users") or a.get("names"):
                         people = [m for m in self.find_members(g, a) if not m.bot]
