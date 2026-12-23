@@ -913,6 +913,7 @@ class Applications(commands.Cog):
                                 allowed_mentions=discord.AllowedMentions(roles=True))
         db.q("UPDATE applications SET message_id=? WHERE id=?", msg.id, app_id)
         self.refresh_panel(g)
+        self.next_interview(g)
         if bot.ai_for(g).on:
             self.bot.spawn(self.ai_review(g, app_id, msg, g.get_member(a["user_id"]) or user))
         return True
@@ -1150,6 +1151,7 @@ class Applications(commands.Cog):
                                   f"Зайди в голосовой канал **{waiting.name if waiting else 'Ожидание собеседования'}**"
                                   f" — тебя заберёт {inter.user.display_name}.")
         self.refresh_panel(inter.guild)
+        self.next_interview(inter.guild)
 
     async def accept_listed(self, inter, app_id, card):
         """Второе подтверждение: принять человека из чёрного списка (только руководство)."""
@@ -1269,6 +1271,12 @@ class Applications(commands.Cog):
         rec = self.bot.get_cog("Recruit")
         if rec:
             rec.record(g, app_id, reviewer_id, outcome)
+
+    def next_interview(self, g):
+        """Кандидат мог уже сидеть в ожидании — пересмотреть очередь на собеседование."""
+        iv = self.bot.get_cog("Interviews")
+        if iv:
+            iv.next_soon(g)
 
     def refresh_panel(self, g):
         """Счётчики заявок на закреплённой панели канала заявок."""

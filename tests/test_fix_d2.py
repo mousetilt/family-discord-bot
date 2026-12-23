@@ -618,5 +618,93 @@ class Blacklisted(unittest.TestCase):
         self.assertIn("чёрном списке", text)
 
 
+class InterviewQueue(unittest.TestCase):
+    """В-29: рекрутёр освободился — следующего из «Ожидания» бот приводит сам."""
+
+    def setUp(self):
+        from cogs.interviews import Interviews
+        self.f = f = Family()
+        self.wait, self.r1, self.r2 = self.room(20), self.room(21), self.room(22)
+        f.bot.ch = MagicMock(side_effect=lambda g, k: {"waiting": self.wait, "interview1": self.r1, "interview2": self.r2}.get(k))
+        f.bot.get_cog = MagicMock(return_value=None)
+        f.bot.spawn = MagicMock(side_effect=lambda c, name=None: self.tasks.append(c))
+        self.tasks = []
+        self.cog = Interviews(f.bot)
+        self.rec, self.a, self.b, self.c = f.member(1, "recruiter"), f.member(2), f.member(3), f.member(4)
+        for m in (self.a, self.b, self.c):
+            f.bot.db.q("INSERT INTO applications(guild_id,user_id,status,created_at) VALUES(?,?,'new','x')", GID, m.id)
+
+            async def to(ch, reason=None, m=m):
+                await self.put(m, ch)
+            m.move_to = AsyncMock(side_effect=to)
+
+    def room(self, cid):
+        return MagicMock(spec=discord.VoiceChannel, id=cid, members=[], user_limit=0, mention=f"<#{cid}>", guild=self.f.g)
+
+    async def put(self, m, ch):
+        old = getattr(m, "at", None)
+        if old:
+            old.members.remove(m)
+        if ch:
+            ch.members.append(m)
+        m.at, m.voice = ch, MagicMock(channel=ch) if ch else None
+        self.later.append((m, MagicMock(channel=old), MagicMock(channel=ch)))
+
+    def go(self, *moves):
+        """Перемещения по одному; события — после них, как шлёт Discord."""
+        async def run():
+            with patch("asyncio.sleep", AsyncMock()):
+                for m, ch in moves:
+                    self.later = []
+                    await self.put(m, ch)
+                    while self.later or self.tasks:
+                        if self.later:
+                            await self.cog.on_voice_state_update(*self.later.pop(0))
+                        else:
+                            await self.tasks.pop(0)
+        asyncio.run(run())
+
+    def test_next(self):
+        self.go((self.rec, self.r1), (self.a, self.wait))
+        self.assertIs(self.a.at, self.r1)
+        self.go((self.b, self.wait), (self.c, self.wait))
+        self.assertIs(self.b.at, self.wait)  # идёт чужое собеседование — не дёргаем
+        self.go((self.a, None))
+        self.assertIs(self.b.at, self.r1)
+        self.assertIs(self.c.at, self.wait)
+        self.go((self.b, None))
+        self.assertIs(self.c.at, self.r1)
+
+    def test_dropped_connection(self):
+        """Кандидат вылетел и сразу вернулся — его место не занимаем."""
+        self.go((self.rec, self.r1), (self.a, self.wait), (self.b, self.wait))
+
+        async def run():
+            self.later = []
+            await self.put(self.a, None)
+            await self.cog.on_voice_state_update(*self.later.pop(0))
+            await self.put(self.a, self.r1)
+            with patch("asyncio.sleep", AsyncMock()):
+                for t in self.tasks:
+                    await t
+        asyncio.run(run())
+        self.assertIs(self.b.at, self.wait)
+
+    def test_after_restart_and_button(self):
+        for m, ch in ((self.rec, self.r1), (self.b, self.wait)):
+            self.later = []
+            asyncio.run(self.put(m, ch))
+        self.later = []
+
+        async def run():
+            with patch.object(type(self.f.bot), "home_guilds", [self.f.g]):
+                await self.cog.on_ready()
+            with patch("asyncio.sleep", AsyncMock()):
+                for t in self.tasks:
+                    await t
+        asyncio.run(run())
+        self.assertIs(self.b.at, self.r1)
+
+
 if __name__ == "__main__":
     unittest.main()
