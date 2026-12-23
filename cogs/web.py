@@ -32,7 +32,8 @@ from aiohttp import web
 from discord import app_commands
 from discord.ext import commands
 
-from core import secret, uploads
+from core import layout, secret, uploads
+from core.botcore import safe_dm
 from core.webpub import PublicPages
 from core.webvoice import VoicePages
 from core import webstyle
@@ -126,12 +127,19 @@ def safe_path(to):
     return to if to.startswith("/") and not to.startswith("//") and "\\" not in to and len(to) < 200 else "/"
 
 
+def host_of(url):
+    """«https://Сайт:443/путь» или заголовок Host → «сайт» (стандартный порт не важен)."""
+    h = str(url or "").split("//")[-1].split("/")[0].lower()
+    return re.sub(r":(80|443)$", "", h)
+
+
 def magic_link(base, member, to=None):
-    """Одноразовая ссылка входа (из /семья сайт, /помощник кабинет): Discord уже знает, кто нажал."""
+    """Одноразовая ссылка входа (из /семья сайт, /помощник кабинет): Discord уже знает, кто нажал.
+    Помнит адрес, для которого выпущена («h»): на другом известном адресе сайта не сработает."""
     av = getattr(getattr(member, "display_avatar", None), "url", None)
     tok = sign({"k": "m", "u": member.id, "n": str(getattr(member, "display_name", ""))[:40],
                 "a": str(av) if av else None, "j": pysecrets.token_hex(8), "e": int(time.time()) + MAGIC_MIN * 60,
-                "r": safe_path(to)})
+                "r": safe_path(to), "h": host_of(base)})
     return f"{base}/magic?t={tok}"
 
 
@@ -431,6 +439,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         self.fail = None
         self.uguilds = {}  # uid → {"t": время, "list": [серверы, где человек админ]} — из входа через Discord
         self.used = {}
+        self.sends = {}  # отправленные формы «Сообщения»: (сервер, кто, что) → (когда, ответ) — защита от двойного клика
         self.q = {}
         self.ticket_ts = {}
         self.dm_human = {}  # uid → когда владелец бота писал ему с сайта (ИИ в этой личке молчит)
@@ -583,6 +592,16 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
     def base_url(self):
         return (self.bot.db.get("web:url") or os.getenv("WEB_URL") or DEFAULT_URL).rstrip("/")
 
+    def known_hosts(self):
+        """Адреса, на которых сайт точно бывает: стандартный, из окружения хоста и заданный командой."""
+        return {host_of(u) for u in (DEFAULT_URL, os.getenv("WEB_URL"), self.bot.db.get("web:url")) if u}
+
+    def wrong_host(self, request, d):
+        """Ссылка выпущена для другого адреса сайта (её могли увести на чужой домен). За прокси Host бывает
+        внутренним, нам незнакомым — тогда судить не по чему и вход не ломаем."""
+        here = host_of(request.host)
+        return bool(d.get("h")) and here in self.known_hosts() and d["h"] != here
+
     def redirect_uri(self):
         return self.base_url() + "/callback"
 
@@ -616,6 +635,10 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
     async def h_magic(self, request):
         """Вход по ссылке из /семья сайт: одноразовая, 10 минут. Токен из адреса сразу меняем на куку."""
         d = unsign(request.query.get("t", ""))
+        if d and d.get("k") == "m" and self.wrong_host(request, d):
+            log.warning("Сайт: ссылка входа %s выпущена для %s, а открыта на %s — не пускаю", d.get("u"), d["h"],
+                        request.host)
+            d = None
         if not d or d.get("k") != "m" or d.get("j") in self.used:
             return self.html(page("Вход", '<div class="card"><h2>Ссылка не подошла</h2><p class="muted">Она '
                                   f'одноразовая и живёт {MAGIC_MIN} минут. Возьми новую в Discord: '
@@ -987,7 +1010,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         if not ai.on:
             out.append(("🤖 ИИ выключен — Швейцар и юрист молчат. Вставь бесплатный ключ Gemini или Groq.",
                         f'<a class="btn sm" href="/g/{g.id}?tab=ai">Открыть «ИИ»</a>'))
-        sug = self.role_suggestions(g)
+        sug = self.role_suggestions(g, sess["u"])
         if sug:
             names = ", ".join(f"{r.name} → {self.role_label(k)}" for k, r in list(sug.items())[:6])
             out.append((f"🎭 Похоже, у вас уже есть подходящие роли: {names}. Привязать их?",
@@ -1007,14 +1030,17 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         rows = "".join(f'<div class="tip"><div>{esc(t)}</div><div>{b}</div></div>' for t, b in out)
         return f'<div class="card"><h2>💡 Советы</h2>{rows}</div>'
 
-    def role_suggestions(self, g):
-        """Подсказки ролей по названиям — кроме ролей, которые бот уже и так использует (созданные им самим)."""
+    def role_suggestions(self, g, uid=None):
+        """Подсказки ролей по названиям — кроме ролей, которые бот уже и так использует (созданные им самим).
+        uid — кому показываем: роль «Глава» предлагаем только владельцу сервера, привязать её может лишь он."""
         try:
             from cogs.families import suggestions
             sug = suggestions(self.bot, g)
         except Exception:  # noqa: BLE001
             return {}
-        return {k: r for k, r in sug.items() if str(self.bot.db.gget(g.id, f"role:{k}") or "") != str(r.id)}
+        return {k: r for k, r in sug.items() if str(self.bot.db.gget(g.id, f"role:{k}") or "") != str(r.id)
+                and not (k == "leader" and uid is not None and uid != g.owner_id)
+                and not layout.role_off(self.bot.db, g, k)}  # семья отметила «не нужна» — не навязываем
 
     def role_label(self, key):
         from core import config
@@ -1027,9 +1053,8 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         if not hmac.compare_digest(str(data.get("csrf", "")).encode(), csrf_of(sess).encode()):
             raise web.HTTPFound(f"/g/{g.id}")
         done = []
-        for k, role in self.role_suggestions(g).items():
-            self.bot.db.gset(g.id, f"role:{k}", role.id)
-            self.bot.db.gset(g.id, f"rolemap:{k}", 1)
+        for k, role in self.role_suggestions(g, sess["u"]).items():
+            layout.bind_role(self.bot.db, g, k, role.id)
             done.append(f"{self.role_label(k)} → {role.name}")
         if done:
             self.bot.spawn(self.announce(g, sess, done), name="web-announce")
@@ -1364,7 +1389,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         kind, frm, to, label = self.period()
         db = self.bot.db
         live = stats.live_sessions(self.bot, g, frm, to)
-        tot = stats.totals(db, g.id, frm, to, extra=live).get(uid, {"voice": 0, "msgs": 0, "days": 0, "last": 0})
+        tot = stats.totals(db, g.id, frm, to, extra=live, uid=uid).get(uid, {"voice": 0, "msgs": 0, "days": 0, "last": 0})
         name = self.name_of(g, uid)
         back = "" if me else \
             f'<a class="btn ghost" href="/g/{g.id}?tab=stats&p={esc(self.q.get("p", "week"))}">↩️ Ко всем</a>'
@@ -1525,8 +1550,9 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         popts = ('<option value="">Без пинга</option><option value="here">@here — кто в сети</option>'
                  '<option value="everyone">@everyone — все</option>' +
                  "".join(f'<option value="{r.id}">@{esc(r.name)}</option>' for r in roles))
-        form = (f'<form class="card" method="post" action="/g/{g.id}/send" enctype="multipart/form-data"><input type="hidden" name="csrf" '
-                f'value="{csrf_of(sess)}"><h2>✍️ Новое сообщение</h2><div class="grid2"><div>'
+        form = (f'<form class="card" id="postf" method="post" action="/g/{g.id}/send" enctype="multipart/form-data"><input type="hidden" name="csrf" '
+                f'value="{csrf_of(sess)}"><input type="hidden" name="once" value="{pysecrets.token_hex(8)}">'
+                f'<h2>✍️ Новое сообщение</h2><div class="grid2"><div>'
                 f'<label class="f">Канал</label><select name="channel">{copts}</select>'
                 f'<label class="f">Заголовок</label><input type="text" name="title" maxlength="250" id="pt" '
                 f'placeholder="📢 Сбор в 20:00" oninput="pv()">'
@@ -1560,7 +1586,12 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
                 'md(x)||"Текст сообщения";document.getElementById("pvbar").style.background=c;var im=document.'
                 'getElementById("pvi");if(f&&f.length){if(im.dataset.u)URL.revokeObjectURL(im.dataset.u);im.dataset.u='
                 'URL.createObjectURL(f[0]);im.src=im.dataset.u;im.style.display="block"}else if(/^https:\\/\\//.test(i)){im.src=i;im.style.display="block"}else{'
-                'im.style.display="none"}}pv()</script>')
+                'im.style.display="none"}}pv();'
+                # второй клик, пока ИИ рисует обложку, отправил бы то же самое ещё раз
+                '(function(){var f=document.getElementById("postf"),b=f.querySelector("button[type=submit]"),t=b.textContent;'
+                'f.addEventListener("submit",function(){setTimeout(function(){b.disabled=true;b.textContent='
+                '"⏳ Отправляю…"},0)});window.addEventListener("pageshow",function(){b.disabled=false;b.textContent=t})})()'
+                '</script>')
         try:
             rows = self.bot.db.all("SELECT * FROM scheduled WHERE guild_id=? AND status='wait' ORDER BY run_at", g.id)
         except Exception:  # noqa: BLE001 — модуль автоматизации не загружен
@@ -1574,12 +1605,37 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
                        '</div></div>')
 
     async def h_send(self, request):
+        """Отправка формы «Сообщения» — ровно один раз: тот же номер формы (once) с теми же полями — это повторный
+        клик. Он ждёт первую отправку и получает её ответ. Ошибка номер освобождает — можно попробовать снова."""
         sess = self.need(request)
         g = self.guild_for(request, sess)
         back = f"/g/{g.id}?tab=post"
         data = await request.post()
         if not hmac.compare_digest(str(data.get("csrf", "")).encode(), csrf_of(sess).encode()):
             raise web.HTTPFound(back + "&err=" + urllib.parse.quote("Форма устарела — обнови страницу"))
+        now = time.time()
+        for k in [k for k, (t, fut) in self.sends.items() if fut.done() and now - t > 86400]:
+            self.sends.pop(k)
+        fields = sorted((k, v if isinstance(v, str) else getattr(v, "filename", "")) for k, v in data.items())
+        key = (g.id, sess["u"], hashlib.sha256(json.dumps(fields).encode()).hexdigest())
+        if key in self.sends and data.get("once"):
+            raise web.HTTPFound(await asyncio.shield(self.sends[key][1]))
+        done = asyncio.get_running_loop().create_future()
+        self.sends[key] = (now, done)
+        place = back + "&err=" + urllib.parse.quote("Не получилось отправить — попробуй ещё раз")
+        try:
+            place = await self.send_form(g, sess, data, back)
+        except web.HTTPFound as e:
+            place = e.location
+            raise
+        finally:
+            if "&err=" in place:
+                self.sends.pop(key, None)
+            done.set_result(place)
+        raise web.HTTPFound(place)
+
+    async def send_form(self, g, sess, data, back):
+        """Публикует или планирует сообщение из формы → адрес страницы с итогом (ошибка — HTTPFound с err)."""
         title = str(data.get("title") or "").strip()[:250]
         text = str(data.get("text") or "").replace("\r\n", "\n").strip()[:4000]
         if not title and not text:
@@ -1611,7 +1667,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
                           "image) VALUES(?,?,?,?,?,?,?,?,?)", g.id, sess["u"], title or "Объявление", text[:3500],
                           int(ping == "everyone"), 0, ts, int(time.time()), pic)
             self.bot.spawn(self.announce(g, sess, [f"Запланировано объявление «{title[:60]}»"]), name="web-announce")
-            raise web.HTTPFound(back + "&saved=" + urllib.parse.quote("Запланировано"))
+            return back + "&saved=" + urllib.parse.quote("Запланировано")
         cid = str(data.get("channel") or "")
         ch = g.get_channel(int(cid)) if cid.isdigit() else None
         if not ch:
@@ -1638,7 +1694,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
                                                                      "права бота в канале"))
         self.bot.spawn(self.announce(g, sess, [f"Сообщение в #{ch.name}: «{(title or text)[:60]}»"]),
                        name="web-announce")
-        raise web.HTTPFound(back + "&saved=" + urllib.parse.quote(f"Отправлено в #{ch.name}"))
+        return back + "&saved=" + urllib.parse.quote(f"Отправлено в #{ch.name}")
 
     async def h_unschedule(self, request):
         sess = self.need(request)
@@ -1710,11 +1766,11 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
                 if jb and hasattr(jb, "post_panels"):
                     self.bot.spawn(jb.post_panels(g, True), name="web-jobs")  # кнопки поменялись — панель заново
         if "nick" in data:
-            from cogs.nickcheck import compile_template
+            from cogs.nickcheck import BAD_TEMPLATE, compile_template
             t = " ".join(str(data.get("nick") or "").split())[:40]
             if t and t != (db.gget(g.id, "nick:template") or "Имя Фамилия [ID]"):
                 if not compile_template(t):
-                    return out, "В шаблоне ника нужны слова Имя, Фамилия и/или ID"
+                    return out, BAD_TEMPLATE
                 db.gset(g.id, "nick:template", t)
                 out.append(f"Шаблон ника: {t}")
 
@@ -2047,10 +2103,13 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
               "chanmap": self.save_chanmap, "persona": self.save_persona}.get(what)
         if not fn:
             raise web.HTTPFound(f"/g/{g.id}")
-        res = fn(g, data)
-        if inspect.isawaitable(res):
-            res = await res
-        changes, err = res
+        if why := self.leader_block(g, sess["u"], what, data):
+            changes, err = [], why
+        else:
+            res = fn(g, data)
+            if inspect.isawaitable(res):
+                res = await res
+            changes, err = res
         tab = {"rolemap": "roles", "chanmap": "channels"}.get(what, what)
         if err:
             raise web.HTTPFound(f"/g/{g.id}?tab={tab}&err=" + urllib.parse.quote(err))
@@ -2132,8 +2191,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
                 raw = str(data.get(f"r:{k}") or "").strip()
                 if not raw:
                     if own:
-                        db.gdel(g.id, f"role:{k}")
-                        db.gdel(g.id, f"rolemap:{k}")
+                        layout.unbind_role(db, g, k)
                         out.append(f"{name}: привязка снята")
                         cur = None
                 else:
@@ -2141,10 +2199,11 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
                     if not role or role.managed or role.is_default():
                         return out, f"{name}: такую роль привязать нельзя"
                     if not (cur and cur.id == role.id):  # созданную ботом роль не превращаем в «вашу»
-                        db.gset(g.id, f"role:{k}", role.id)
-                        db.gset(g.id, f"rolemap:{k}", 1)
+                        layout.bind_role(db, g, k, role.id)
                         out.append(f"{name} → {role.name}")
                         cur = role
+                    else:
+                        layout.bind_role(db, g, k, role.id, own=False)
             # ещё роли с тем же значением
             if getall is not None:
                 vals = getall(f"rx:{k}", [])
@@ -2159,6 +2218,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
             if f"r:{k}" in data and sorted(want) != sorted(self.extra_ids(g, k)):
                 if want:
                     db.gset(g.id, f"rolex:{k}", ",".join(map(str, want)))
+                    db.gdel(g.id, f"roleoff:{k}")
                 else:
                     db.gdel(g.id, f"rolex:{k}")
                 out.append(f"{name}: ещё ролей — {len(want)}")
@@ -2459,6 +2519,18 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
             "🎩 Личная ссылка — работает 10 минут и один раз, никому не пересылай. Дальше сайт помнит тебя неделю.\n"
             f"Сайт: {self.base_url()}", view=v, ephemeral=True)
 
+    async def url_changed(self, was, by):
+        """Сменился адрес сайта — каждому владельцу бота в ЛС: по этому адресу бот раздаёт ссылки входа."""
+        now = self.base_url()
+        if now == was:
+            return
+        log.warning("Сайт: адрес изменён %s → %s (%s)", was, now, by)
+        for uid in self.owner_ids():
+            u = self.bot.get_user(uid)
+            if u:
+                await safe_dm(u, f"🌐 Адрес сайта бота изменён: {was} → **{now}**\nКто: {by} (`/бот сайт`). Если это "
+                                 "не ты — верни прежний: `/бот сайт адрес:сброс`.")
+
     # ---------- /бот сайт ----------
     @app_commands.command(name="сайт", description="Сайт-панель бота: адрес, вход через Discord, настройка (владелец)")
     @app_commands.describe(адрес="Свой адрес сайта (https://…); «сброс» — стандартный")
@@ -2468,14 +2540,18 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
                 inter.user.id in self.owner_ids() or self.bot.has(inter.user, ["leader", "deputy"]))):
             return await inter.response.send_message("⛔ Только руководство главного сервера бота.", ephemeral=True)
         note = ""
-        if адрес:
-            a = адрес.strip().rstrip("/")
+        if адрес and inter.user.id not in self.owner_ids():
+            note = "⛔ Адрес сайта меняет только владелец бота — на нём держатся личные ссылки входа.\n"
+        elif адрес:
+            a, was = адрес.strip().rstrip("/"), self.base_url()
             if a.lower() in ("сброс", "reset"):
                 self.bot.db.q("DELETE FROM settings WHERE key='web:url'")
                 note = "↩️ Адрес — стандартный.\n"
-            elif a.startswith(("https://", "http://")) and " " not in a and len(a) < 200:
+                await self.url_changed(was, inter.user)
+            elif a.lower().startswith("https://") and host_of(a) and not re.search(r"\s", a) and len(a) < 200:
                 self.bot.db.set("web:url", a)
                 note = "✅ Адрес сохранён.\n"
+                await self.url_changed(was, inter.user)
             else:
                 return await inter.response.send_message("❌ Адрес должен начинаться с https://", ephemeral=True)
         has = bool(self.client_secret())

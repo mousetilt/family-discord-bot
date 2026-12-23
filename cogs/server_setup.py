@@ -8,7 +8,6 @@ from discord import app_commands
 from discord.ext import commands
 
 from core import config, images, layout, uploads
-from core.botcore import safe_dm
 
 log = logging.getLogger("family-bot.setup")
 PO = discord.PermissionOverwrite
@@ -24,6 +23,22 @@ LEGACY = {
 
 def _keys(x):
     return set() if x == "all" else set(x or [])
+
+
+def union(a, b):
+    """Права одной роли, у которой несколько ключей (уровень + доступы): разрешено, если разрешает хотя бы один."""
+    out = PO()
+    for x in (b, a):
+        for name, v in x or ():
+            if v is not None and getattr(out, name) is not True:
+                setattr(out, name, v)
+    return out
+
+
+def only_friends(bot, guild, roles):
+    """Из ролей «Друг семьи» — те, у которых нет другого, семейного значения: им семейные войсы закрываем."""
+    family = {i for k in config.FAMILY_RANKS for i in layout.key_ids(bot.db, guild, k)}
+    return [r for r in roles if r.id not in family]
 
 
 def build_overwrites(guild, R, view, send, kind="text", connect=None, speak=None):
@@ -43,7 +58,7 @@ def build_overwrites(guild, R, view, send, kind="text", connect=None, speak=None
         if not text:
             e.send_messages = conn
     ow = {guild.default_role: e}
-    for k in _keys(view) | _keys(send if text else []) | _keys(connect) | _keys(speak):
+    for k in sorted(_keys(view) | _keys(send if text else []) | _keys(connect) | _keys(speak)):
         po = PO(view_channel=True, read_message_history=True)
         if text:
             can_send = send == "all" or k in _keys(send)
@@ -57,7 +72,7 @@ def build_overwrites(guild, R, view, send, kind="text", connect=None, speak=None
                 po.send_messages = can_conn
         for role in (R.get(k) if isinstance(R.get(k), list) else [R.get(k)]):
             if role is not None:  # роли нет (семье не нужна) — просто без неё
-                ow[role] = po
+                ow[role] = union(ow.get(role), po)
     ow[guild.me] = PO(view_channel=True, send_messages=True, connect=True, speak=True, manage_channels=True,
                       move_members=True, manage_messages=True, embed_links=True, attach_files=True,
                       manage_permissions=True, manage_threads=True, create_private_threads=True,
@@ -150,7 +165,7 @@ async def hide_voices_from_friends(bot, guild):
     """Явный запрет роли «Друг семьи» на войсы из config.FRIEND_HIDDEN_VOICES (в т.ч. привязанные каналы семьи).
     Идемпотентно: трогает только каналы, где запрета ещё нет. Возвращает число исправленных каналов."""
     friend = bot.role(guild, "friend")
-    if not friend:
+    if not friend or not only_friends(bot, guild, [friend]):
         return 0
     fixed = 0
     for key in config.FRIEND_HIDDEN_VOICES:
@@ -258,7 +273,7 @@ async def build_server(bot, guild, progress):
             c_ow = build_overwrites(guild, RR, extra.get("view", cat["view"]), extra.get("send", cat["send"]),
                                    kind=ctype, connect=extra.get("connect"), speak=extra.get("speak"))
             if key in config.FRIEND_HIDDEN_VOICES:
-                for fr in RR.get("friend") or []:
+                for fr in only_friends(bot, guild, RR.get("friend") or []):
                     c_ow[fr] = PO(**FRIEND_DENY)
             # сначала по сохранённому ID (канал могли переименовать или перенести), потом по названию
             ch = bot.ch(guild, key)
@@ -599,9 +614,17 @@ class WizardView(discord.ui.View):
         await self.cog.build(inter)
 
 
+class BuildBusy(Exception):
+    """Этот сервер уже собирают (из Discord или с сайта)."""
+
+
+BUSY_TEXT = "Сборка уже идёт — дождись конца, вторая наделала бы копий каналов и ролей."
+
+
 class ServerSetup(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
+        self.building = set()  # ID серверов, которые собираем прямо сейчас (общий замок Discord и сайта)
         self._ensured = False
 
     @commands.Cog.listener()
@@ -613,6 +636,9 @@ class ServerSetup(commands.Cog):
         hub = self.bot.get_cog("Hub")
         for g in list(self.bot.home_guilds):
             try:
+                healed = layout.heal_bound(self.bot.db, g)
+                if healed:
+                    log.warning("«%s»: привязанные роли снова видны боту: %s", g.name, ", ".join(healed))
                 made = await ensure_new_channels(self.bot, g)
                 if made:
                     log.info("«%s»: созданы каналы %s", g.name, ", ".join(made))
@@ -768,7 +794,17 @@ class ServerSetup(commands.Cog):
         await self.open_wizard(inter)
 
     async def run_build(self, guild, progress, repost=False, branding=False):
-        """Сборка без Discord-окна (её же зовёт сайт): роли, каналы, права, оформление, панели всех модулей."""
+        """Сборка без Discord-окна (её же зовёт сайт): роли, каналы, права, оформление, панели всех модулей.
+        Одна на сервер: пока идёт первая, вторая — BuildBusy."""
+        if guild.id in self.building:
+            raise BuildBusy(BUSY_TEXT)
+        self.building.add(guild.id)
+        try:
+            await self._run_build(guild, progress, repost, branding)
+        finally:
+            self.building.discard(guild.id)
+
+    async def _run_build(self, guild, progress, repost, branding):
         await build_server(self.bot, guild, progress)
         await apply_branding(self.bot, guild, progress, force=branding)
         await self.post_panels(guild, repost)
@@ -782,6 +818,8 @@ class ServerSetup(commands.Cog):
 
     async def build(self, inter: discord.Interaction, repost=False, branding=False):
         """Сборка сервера (роли, каналы, права, оформление, панели) с прогрессом в эфемерном сообщении."""
+        if inter.guild and inter.guild.id in self.building:
+            return await inter.response.send_message(f"⏳ {BUSY_TEXT}", ephemeral=True)
         await inter.response.defer(ephemeral=True, thinking=True)
         lines = []
 
@@ -798,6 +836,8 @@ class ServerSetup(commands.Cog):
                 content="🎉 **Сервер готов!**\n" + "\n".join(lines[-25:]) +
                         "\n\nВыдай себе роль 👑 Глава семьи. Стандартные каналы Discord («основной» и т.п.) можно удалить."
                         "\nДля ИИ-юриста загрузи правила проекта: `/база правила-проекта`")
+        except BuildBusy:
+            await inter.edit_original_response(content=f"⏳ {BUSY_TEXT}")
         except discord.Forbidden:
             await inter.edit_original_response(content="❌ Боту не хватает прав. Дай ему роль с правами Администратора "
                                                        "и перетащи её на самый верх списка ролей.")

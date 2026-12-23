@@ -72,6 +72,19 @@ class KeyModal(discord.ui.Modal, title="Ключи ИИ семьи"):
 
 
 # ─────────────── дерево модулей (/настройки и шаг «Модули» мастера) ───────────────
+TEXT_MAX = 1900  # у Discord сообщение — до 2000 знаков, длиннее он не принимает вовсе
+
+
+def fit(head, rows):
+    """Заголовок + строки в одно сообщение: не влезли — укорачиваем самые длинные строки, ни одну не теряем."""
+    head = list(head)
+    room = TEXT_MAX - sum(len(x) + 1 for x in head)
+    width = max((len(r) for r in rows), default=0)
+    while width > 20 and sum(min(len(r), width) + 1 for r in rows) > room:
+        width -= 1
+    return "\n".join(head + [r if len(r) <= width else r[:width - 1].rstrip() + "…" for r in rows])
+
+
 def render(bot, guild, mod=None):
     if mod:
         title, acts = MODULES[mod]
@@ -79,20 +92,15 @@ def render(bot, guild, mod=None):
         lines = [f"**{title}** — модуль {'🟢 включён' if on else '⚫ выключен целиком'}",
                  "Отметь в списке, какие действия должны работать:" if on else
                  "Включи модуль кнопкой, чтобы настроить его действия.", ""]
-        for a, label in acts.items():
-            mark = "🟢" if on and action_on(bot.db, guild.id, mod, a) else "⚫"
-            lines.append(f"{mark} {label}")
-        return "\n".join(lines)
-    lines = ["**⚙️ Настройки семьи** — выбери модуль в списке, чтобы включить или выключить его действия.", ""]
+        return fit(lines, [f"{'🟢' if on and action_on(bot.db, guild.id, mod, a) else '⚫'} {label}"
+                           for a, label in acts.items()])
+    lines = ["**⚙️ Настройки семьи** — выбери модуль в списке: там его действия, их можно включать по одному.", ""]
+    rows = []
     for m, (title, acts) in MODULES.items():
-        if not module_on(bot.db, guild.id, m):
-            lines.append(f"⚫ **{title}** — выключен")
-            continue
-        n = sum(action_on(bot.db, guild.id, m, a) for a in acts)
-        lines.append(f"{'🟢' if n == len(acts) else '🟡' if n else '⚫'} **{title}** — {n}/{len(acts)}: "
-                     + ", ".join(label.split(" (")[0] for a, label in acts.items()
-                                 if action_on(bot.db, guild.id, m, a))[:150])
-    return "\n".join(lines)
+        n = sum(action_on(bot.db, guild.id, m, a) for a in acts) if module_on(bot.db, guild.id, m) else None
+        rows.append(f"⚫ {title} — выключен" if n is None else
+                    f"{'🟢' if n == len(acts) else '🟡' if n else '⚫'} {title} — {n}/{len(acts)}")
+    return fit(lines, rows)
 
 
 def module_changed(bot, guild, mod):

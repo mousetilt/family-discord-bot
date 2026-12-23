@@ -37,6 +37,10 @@ ACCESS = [
     ("events", "🎉 Мероприятия", "сборы, мероприятия, пинг всех"),
 ]
 ACCESS_NAME = {k: n for k, n, _ in ACCESS}
+# роли без уровня и доступа: их бот раздаёт сам или по кнопке (отметка «не нужна» — как у остальных)
+SERVICE = [("live", "🔴 В эфире", "бот выдаёт на время эфира")] + [
+    (k, n, "пинг по кнопке в «выбор уведомлений»") for k, n, *_ in config.ROLES if k.startswith("n_")]
+SERVICE_NAME = {k: n for k, n, _ in SERVICE}
 KEYS = list(dict.fromkeys([key for _, _, key, _ in LEVELS] + [k for k, _, _ in ACCESS]))
 # права Discord для новой роли
 PERM_PRESETS = {
@@ -68,6 +72,30 @@ def chan_off(db, g, key):
 
 def bind_only(db, g):
     return (db.gget(gid(g), "build:roles") or "create") == "bind"
+
+
+def bind_role(db, g, key, role_id, own=True):
+    """Единственный способ привязать роль сервера к значению бота: заодно снимает «не нужна» (roleoff), иначе bot.role
+    роль не увидит и ранг молча не выдастся. own — своя роль семьи: права и порядок бот не трогает."""
+    db.gset(gid(g), f"role:{key}", role_id)
+    if own:
+        db.gset(gid(g), f"rolemap:{key}", 1)
+    db.gdel(gid(g), f"roleoff:{key}")
+
+
+def unbind_role(db, g, key):
+    """Снять привязку: сборка сервера снова может создать свою роль."""
+    for k in ("role", "rolemap", "roleoff"):
+        db.gdel(gid(g), f"{k}:{key}")
+
+
+def heal_bound(db, g):
+    """Старые записи: семья привязала роль, а «не нужна» осталась — бот эту роль не видел. → исправленные ключи."""
+    bad = [k for k, *_ in config.ROLES if role_off(db, g, k) and db.gget(gid(g), f"rolemap:{k}")
+           and any(g.get_role(x) for x in _ids(db.gget(gid(g), f"role:{k}")))]
+    for k in bad:
+        db.gdel(gid(g), f"roleoff:{k}")
+    return bad
 
 
 def key_ids(db, g, key):
@@ -127,11 +155,8 @@ def apply_roles(db, g, mapping, roles, names=None, mark_off=True):
             if mark_off and not db.gget(G, f"roleoff:{key}"):
                 db.gset(G, f"roleoff:{key}", 1)  # ни одной роли этого значения — сборка её не создаёт
             continue
-        db.gdel(G, f"roleoff:{key}")
         main = cur if cur in allids else max(allids, key=lambda r: roles.get(r, -1))
-        if main != cur:
-            db.gset(G, f"role:{key}", main)
-            db.gset(G, f"rolemap:{key}", 1)  # своя роль семьи — права и порядок бот не трогает
+        bind_role(db, G, key, main, own=main != cur)
         rest = [r for r in allids if r != main]
         if rest:
             db.gset(G, f"rolex:{key}", ",".join(map(str, rest)))

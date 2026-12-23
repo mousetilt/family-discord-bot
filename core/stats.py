@@ -2,11 +2,14 @@
 """Подробная статистика для сайта: сессии войса (кто, в каком канале, с какого по какое время) и сообщения по дням и
 каналам. Пишет её cogs/activity.py, читает сайт (вкладки «Статистика» и «Человек»). Хранится STATS_DAYS дней.
 Отсюда же «с кем был в войсе»: пересечение сессий в одном канале."""
+import bisect
 import datetime as dt
+import functools
 import time
 
 STATS_DAYS = 400
 MSK = dt.timezone(dt.timedelta(hours=3))
+EPOCH = dt.date(1970, 1, 1).toordinal()
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS voice_sess(
@@ -24,8 +27,13 @@ def ensure(db):
     db.c.executescript(SCHEMA)
 
 
+@functools.lru_cache(maxsize=1024)
+def _day(n):
+    return dt.date.fromordinal(EPOCH + n).isoformat()
+
+
 def day_of(ts):
-    return dt.datetime.fromtimestamp(ts, MSK).strftime("%Y-%m-%d")
+    return _day(int((ts + 3 * 3600) // 86400))  # МСК; вызывается на каждую сессию — strftime здесь слишком дорог
 
 
 def add_voice(db, gid, uid, channel_id, start, end):
@@ -102,19 +110,24 @@ def sessions(db, gid, frm, to, uid=None, extra=()):
     return rows
 
 
-def totals(db, gid, frm, to, extra=()):
-    """{uid: {"voice": сек, "msgs": n, "days": активных дней, "last": последний unix}}."""
+def totals(db, gid, frm, to, extra=(), uid=None):
+    """{uid: {"voice": сек, "msgs": n, "days": активных дней, "last": последний unix}}. uid — только этот человек."""
     out = {}
-    for s in sessions(db, gid, frm, to, extra=extra):
-        sec = _clip(s["start"], s["end"], frm, to)
-        if sec <= 0:
-            continue
-        d = out.setdefault(s["user_id"], {"voice": 0, "msgs": 0, "days": set(), "last": 0})
+    who = uid or 0  # 0 — все
+    # складывает сама база (человек × день): год сессий большой семьи в Python — это уже заметная пауза бота
+    rows = [tuple(r) for r in db.all(
+        "SELECT user_id, SUM(MIN(end, ?) - MAX(start, ?)), CAST((MAX(start, ?) + 10800) / 86400 AS INTEGER) d, "
+        "MAX(MIN(end, ?)) FROM voice_sess WHERE guild_id=? AND end>? AND start<? AND end>start AND (?=0 OR user_id=?) "
+        "GROUP BY user_id, d", to, frm, frm, to, gid, frm, to, who, who)]
+    rows += [(s["user_id"], sec, int((max(s["start"], frm) + 10800) // 86400), min(s["end"], to)) for s in extra
+             if (not uid or s["user_id"] == uid) and (sec := _clip(s["start"], s["end"], frm, to)) > 0]
+    for u, sec, n, last in rows:
+        d = out.setdefault(u, {"voice": 0, "msgs": 0, "days": set(), "last": 0})
         d["voice"] += sec
-        d["days"].add(day_of(max(s["start"], frm)))
-        d["last"] = max(d["last"], min(s["end"], to))
-    for r in db.all("SELECT user_id, day, SUM(n) n FROM msg_day WHERE guild_id=? AND day>=? AND day<=? "
-                    "GROUP BY user_id, day", gid, day_of(frm), day_of(max(frm, to - 1))):
+        d["days"].add(_day(n))
+        d["last"] = max(d["last"], last)
+    for r in db.all("SELECT user_id, day, SUM(n) n FROM msg_day WHERE guild_id=? AND day>=? AND day<=? AND "
+                    "(?=0 OR user_id=?) GROUP BY user_id, day", gid, day_of(frm), day_of(max(frm, to - 1)), who, who):
         d = out.setdefault(r["user_id"], {"voice": 0, "msgs": 0, "days": set(), "last": 0})
         d["msgs"] += r["n"]
         d["days"].add(r["day"])
@@ -123,21 +136,48 @@ def totals(db, gid, frm, to, extra=()):
     return out
 
 
+def _timeline(spans):
+    """[(начало, конец)] → функция «сколько секунд человек пробыл в канале к моменту t» (сессии внахлёст считаются
+    каждая). Точки по порядку + накопленная сумма: ответ — двоичным поиском, без перебора сессий."""
+    marks = {}
+    for a, b in spans:
+        marks[a] = marks.get(a, 0) + 1
+        marks[b] = marks.get(b, 0) - 1
+    ts = sorted(marks)
+    acc, live, total = [], [], 0
+    n = 0
+    for i, t in enumerate(ts):
+        total += n * (t - ts[i - 1]) if i else 0
+        n += marks[t]
+        acc.append(total)
+        live.append(n)
+
+    def at(t):
+        i = bisect.bisect_right(ts, t) - 1
+        return acc[i] + live[i] * (t - ts[i]) if i >= 0 else 0
+    return at
+
+
 def together(db, gid, uid, frm, to, extra=()):
-    """С кем человек был в одном войсе: [(uid, сек)] по убыванию."""
-    mine = sessions(db, gid, frm, to, uid=uid, extra=extra)
-    if not mine:
-        return []
-    others = [s for s in sessions(db, gid, frm, to, extra=extra) if s["user_id"] != uid]
-    acc = {}
-    for a in mine:
+    """С кем человек был в одном войсе: [(uid, сек)] по убыванию. Чужую сессию сверяем не с каждой своей, а с готовой
+    временной шкалой канала — год истории большой семьи считается за доли секунды."""
+    mine = {}
+    for a in sessions(db, gid, frm, to, uid=uid, extra=extra):
         lo, hi = max(a["start"], frm), min(a["end"], to)
-        for b in others:
-            if b["channel_id"] != a["channel_id"] or a["channel_id"] is None:
-                continue
-            sec = _clip(b["start"], b["end"], lo, hi)
-            if sec > 0:
-                acc[b["user_id"]] = acc.get(b["user_id"], 0) + sec
+        if a["channel_id"] is not None and hi > lo:
+            mine.setdefault(a["channel_id"], []).append((lo, hi))
+    acc = {}
+    for ch, spans in mine.items():
+        at = _timeline(spans)
+        lo, hi = min(a for a, _ in spans), max(b for _, b in spans)
+        rows = db.all("SELECT user_id, start, end FROM voice_sess WHERE guild_id=? AND channel_id=? AND end>? AND "
+                      "start<?", gid, ch, lo, hi)
+        rows += [(x["user_id"], x["start"], x["end"]) for x in extra if x["channel_id"] == ch]
+        for who, a, b in rows:
+            if who != uid and b > a:
+                sec = at(b) - at(a)
+                if sec > 0:
+                    acc[who] = acc.get(who, 0) + sec
     return sorted(acc.items(), key=lambda x: -x[1])
 
 

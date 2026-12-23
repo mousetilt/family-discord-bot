@@ -339,8 +339,8 @@ SECTIONS = {**LEAD_SECTIONS, **MEMBER_SECTIONS, "game": ("🎮", "Данные �
 # Команды, скрытые из списка «/» у рядовых участников (default_permissions) — они заменены кнопками и речью.
 # Право Discord у них только прячет команду; сама команда проверяет доступ внутри, поэтому кнопки панели работают.
 # Админ сервера может вернуть любую из них ролям: Настройки сервера → Интеграции → бот.
-HIDDEN_FOR_MEMBERS = {"спросить", "отпуск", "вернулся", "выговоры", "профиль", "топ", "досье", "забудь_меня", "любимчики",
-                      "эфир", "эфиры", "цена", "продать", "юрист", "спросить", "прозвище", "экзамен", "буст",
+HIDDEN_FOR_MEMBERS = {"спросить", "отпуск", "вернулся", "выговоры", "профиль", "топ",
+                      "эфир", "эфиры", "цена", "продать", "юрист", "экзамен", "буст",
                       "комната", "собрание", "распределение", "казна", "база", "журнал", "кто", "перевести-новичков", "выгрузка", "форум"}
 TEXTY = {"text", "question", "note", "reason", "what"}  # такие поля — многострочные
 
@@ -479,8 +479,10 @@ async def can_run(bot, inter, cmd):
     if not inter.guild or not bot.is_family(inter.guild):
         await deny(inter, "Семья на этом сервере не подключена.")
         return False
+    # право Discord действует только у корня: у команды внутри группы (/помощник досье) оно ничего не значит —
+    # набрать её руками может каждый, доступ проверяет сама команда. Кнопка не должна быть строже.
     root = cmd.root_parent or cmd
-    perms = cmd.default_permissions or (cmd.root_parent.default_permissions if cmd.root_parent else None)
+    perms = root.default_permissions
     if perms and not cmd.checks and root.name not in HIDDEN_FOR_MEMBERS \
             and not perms.is_subset(inter.user.guild_permissions):
         await deny(inter)
@@ -859,13 +861,17 @@ class Hub(commands.Cog):
     # ---------- каналы панелей: только сама панель, остальное убираем ----------
     CLEAN = {"panel": "hub_member", "lead_panel": "hub_lead"}  # канал → ключ панели в нём
 
+    def _ours(self, g, key):
+        """Чистим только канал, который создал сам бот. Привязанный семьёй (chmap) — живой канал с перепиской."""
+        return not self.bot.db.gget(g, f"chmap:{key}")
+
     def _panel_channel(self, msg):
         g = msg.guild
         if not g or not self.bot.is_family(g):
             return None
         for key, pk in self.CLEAN.items():
             c = self.bot.ch(g, key)
-            if c and c.id == msg.channel.id:
+            if c and c.id == msg.channel.id and self._ours(g, key):
                 return pk
         return None
 
@@ -878,7 +884,7 @@ class Hub(commands.Cog):
         # человек написал — убираем сразу; сообщение бота — через 30 с, если оно не стало панелью (id панели
         # записывается уже после отправки)
         await asyncio.sleep(30 if mine else 2)
-        if str(msg.id) == str(self.bot.db.gget(msg.guild, f"panel:{pk}") or ""):
+        if str(msg.id) == str(self.bot.db.gget(msg.guild, f"panel:{pk}") or "") or not self._panel_channel(msg):
             return
         try:
             await msg.delete()
@@ -891,7 +897,7 @@ class Hub(commands.Cog):
         for key, pk in self.CLEAN.items():
             c = self.bot.ch(guild, key)
             keep = str(self.bot.db.gget(guild, f"panel:{pk}") or "")
-            if not c or not keep:
+            if not c or not keep or not self._ours(guild, key):
                 continue
             try:
                 async for m in c.history(limit=100):

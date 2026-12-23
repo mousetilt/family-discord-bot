@@ -15,6 +15,7 @@ import urllib.parse
 from aiohttp import web
 
 from . import layout, setupwiz
+from .webmanage import is_admin
 
 log = logging.getLogger("family-bot.web")
 
@@ -283,6 +284,8 @@ class SetupPages:
                 f'них не трогаю. Сверху — панели бота (правила, заявки, панель участника).</p>')
         running = bool(st and st.get("state") == "run")
         btn = ("" if running else
+               '<p class="flash err">Собрать сервер может только владелец или администратор сервера — попроси его '
+               'открыть эту страницу.</p>' if not is_admin(g, g.get_member(sess["u"])) else
                f'<form method="post" action="/g/{g.id}/build"><input type="hidden" name="csrf" value="{csrf_of(sess)}">'
                f'<button class="btn" type="submit">🏗 {"Собрать ещё раз" if st else "Собрать сервер"}</button></form>')
         logbox = (f'<div class="blog" id="blog">{esc(chr(10).join((st or {}).get("lines", [])))}</div>'
@@ -309,9 +312,15 @@ class SetupPages:
         back = f"/g/{g.id}?tab=setup&step=build"
         if not hmac.compare_digest(str(data.get("csrf", "")).encode(), csrf_of(sess).encode()):
             raise web.HTTPFound(back)
+        if not is_admin(g, g.get_member(sess["u"])):  # сборка создаёт роли с правами — как в /настройка
+            raise web.HTTPFound(back + "&err=" + urllib.parse.quote("Собрать сервер может только владелец или "
+                                                                    "администратор сервера"))
         builds = self.__dict__.setdefault("builds", {})
         if builds.get(g.id, {}).get("state") == "run":
             raise web.HTTPFound(back)
+        cog = self.bot.get_cog("ServerSetup")
+        if cog is not None and g.id in cog.building:  # собирают из Discord
+            raise web.HTTPFound(back + "&err=" + urllib.parse.quote("Сборка уже идёт в Discord — дождись конца"))
         builds[g.id] = {"state": "run", "lines": [], "ts": time.time()}
         self.bot.spawn(self.run_site_build(g, sess), name="web-build")
         raise web.HTTPFound(back)
@@ -331,8 +340,11 @@ class SetupPages:
             await self.announce(g, sess, ["сервер собран с сайта"])
         except Exception as e:  # noqa: BLE001 — ход и причину видно на странице
             import discord
+
+            from cogs.server_setup import BuildBusy
             st["state"] = "err"
-            st["err"] = ("Боту не хватает прав: дай роли бота «Администратор» и перетащи её наверх."
+            st["err"] = (str(e) if isinstance(e, BuildBusy) else
+                         "Боту не хватает прав: дай роли бота «Администратор» и перетащи её наверх."
                          if isinstance(e, discord.Forbidden) else f"{type(e).__name__}: {e}"[:200])
             log.exception("Сборка с сайта «%s»", g.name)
 

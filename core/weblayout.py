@@ -82,8 +82,34 @@ def is_text(c):
     return getattr(c, "type", None) in (discord.ChannelType.text, discord.ChannelType.news)
 
 
+LEADER_ONLY = "Роль «Глава» назначает, меняет и снимает только владелец сервера — остальное сохрани без неё"
+
+
 class LayoutPages:
     # ---------- роли ----------
+    def leader_block(self, g, uid, what, data):
+        """Роль «Глава» привязывает, меняет и отвязывает только владелец сервера: зам не поднимет себя до Главы и не
+        снимет права с него. Форма, где «Глава» не тронут, проходит. → причина отказа или None."""
+        if uid == g.owner_id:
+            return None
+        db = self.bot.db
+        have = [x for x in layout.key_ids(db, g, "leader") if g.get_role(x)]
+        if what == "rolemap":
+            shown = {r.id for r in self.server_roles(g)}
+            listed = [x for x in ids(data.get("rids")) if x in shown]
+            same = not listed or {x for x in listed if str(data.get(f"lv:{x}") or "") == "leader"} == \
+                {x for x in have if x in shown}
+        elif what == "roles" and "r:leader" in data:
+            main = have[0] if have and str(have[0]) == str(db.gget(g.id, "role:leader")) else None
+            raw = str(data.get("r:leader") or "").strip()
+            # пусто у роли, созданной ботом, — «не менять» (так же понимает save_roles)
+            new = int(raw) if raw.isdigit() else (None if raw or db.gget(g.id, "rolemap:leader") else main)
+            more = {int(x) for x in vals(data, "rx:leader") if str(x).isdigit() and g.get_role(int(x))} - {new}
+            same = new == main and more == set(have) - {main}
+        else:
+            same = True
+        return None if same else LEADER_ONLY
+
     def server_roles(self, g):
         return [r for r in sorted(getattr(g, "roles", []) or [], key=lambda r: -r.position)
                 if not r.managed and not r.is_default()]
@@ -148,6 +174,8 @@ class LayoutPages:
         for k, name, about in layout.ACCESS:
             if not any(g.get_role(x) for x in layout.key_ids(db, g, k)):
                 missing.append((k, name, about))
+        service = [x for x in layout.SERVICE if not any(g.get_role(i) for i in layout.key_ids(db, g, x[0]))]
+        missing += service
         mk = "".join(f'<label><input type="checkbox" name="mk" value="{k}"'
                      f'{"" if layout.role_off(db, g, k) else " checked"}><span><b>{esc(n)}</b><br><span class="muted '
                      f'small">{esc(a)}</span></span></label>' for k, n, a in missing)
@@ -155,7 +183,8 @@ class LayoutPages:
         build = (f'<div class="card"><h2>🏗 «Собрать сервер» и роли</h2><label class="f small">Недостающие роли бота'
                  f'</label><select name="mode"><option value="create"{" selected" if mode == "create" else ""}>'
                  f'Создавать только отмеченные ниже</option><option value="bind"{" selected" if mode == "bind" else ""}>'
-                 f'Не создавать ни одной — у нас свои роли</option></select>'
+                 f'Не создавать ни одной — у нас свои роли</option></select><input type="hidden" name="mks" '
+                 f'value="{",".join(k for k, *_ in service)}">'
                  + (f'<p class="muted small" style="margin-top:12px">Этих уровней и доступов у вас пока нет. Отмеченные '
                     f'бот создаст при «Собрать сервер», неотмеченные — не нужны:</p><div class="need">{mk}</div>'
                     if missing else '<p class="muted small" style="margin-top:12px">Все уровни и доступы уже на ваших '
@@ -219,7 +248,9 @@ class LayoutPages:
             db.gset(g.id, "build:roles", mode)
             changes.append("сборка: " + ("свои роли, ничего не создавать" if mode == "bind" else "создавать отмеченные"))
         want = set(vals(data, "mk"))
-        for key in layout.KEYS:
+        # служебные (эфир, уведомления) — только те, что были в форме
+        extra = [k for k in str(data.get("mks") or "").split(",") if k in layout.SERVICE_NAME]
+        for key in layout.KEYS + extra:
             if any(g.get_role(x) for x in layout.key_ids(db, g, key)):
                 continue
             off = key not in want
@@ -229,7 +260,7 @@ class LayoutPages:
                 else:
                     db.gdel(g.id, f"roleoff:{key}")
                 name = layout.LEVEL_NAME.get(next((lv for lv, _, k, _ in layout.LEVELS if k == key), ""), "") \
-                    or layout.ACCESS_NAME.get(key, key)
+                    or layout.ACCESS_NAME.get(key) or layout.SERVICE_NAME.get(key, key)
                 changes.append(f"{name}: " + ("не нужна" if off else "создать при сборке"))
         return changes, None
 
@@ -268,6 +299,9 @@ class LayoutPages:
             raise web.HTTPFound(back + "&err=" + urllib.parse.quote("Нужно название роли"))
         lv = str(data.get("lv") or "")
         lv = lv if lv in layout.LEVEL_KEY else ""
+        if lv == "leader" and sess["u"] != g.owner_id:
+            raise web.HTTPFound(back + "&err=" + urllib.parse.quote("Роль уровня «Глава» создаёт только владелец "
+                                                                    "сервера"))
         acc = [a for a in vals(data, "ac") if a in layout.ACCESS_NAME]
         col = str(data.get("color") or "")
         colour = discord.Colour(int(col[1:], 16)) if re.fullmatch(r"#[0-9a-fA-F]{6}", col) else discord.Colour.default()
