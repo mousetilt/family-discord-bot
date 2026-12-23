@@ -4,13 +4,14 @@
 import datetime as dt
 import json
 import time
+from typing import Any
 
 import discord
 from discord import app_commands
 from discord.ext import commands
 
 from core import config, quest, sensor
-from core.botcore import fmt_hours, now, now_iso, parse_dt, safe_dm
+from core.botcore import RoleError, fmt_hours, now, now_iso, parse_dt, role_why
 
 STAFF = config.LEAD + ["hr_head"]
 CHIEFS = ["leader", "deputy"]
@@ -32,6 +33,9 @@ class ReasonModal(discord.ui.Modal):
         await self.on_done(inter, self.reason.value)
 
 
+REPORT = "Жалоба участника"
+
+
 class ReportModal(discord.ui.Modal, title="Жалоба на сообщение"):
     comment = discord.ui.TextInput(label="Что не так? (необязательно)", style=discord.TextStyle.paragraph,
                                    max_length=400, required=False)
@@ -41,11 +45,16 @@ class ReportModal(discord.ui.Modal, title="Жалоба на сообщение"
         self.message = message
 
     async def on_submit(self, inter: discord.Interaction):
-        mod = inter.client.get_cog("Moderation")
-        await inter.response.send_message("✅ Жалоба отправлена руководству. Спасибо!", ephemeral=True)
-        if mod:
-            await mod.flag(self.message, "Жалоба участника", "medium",
-                           f"Пожаловался {inter.user.mention}: {self.comment.value or 'без комментария'}", False)
+        bot: Any = inter.client
+        mod, m = bot.get_cog("Moderation"), self.message
+        if not mod:
+            return await inter.response.send_message("❌ Жалобы сейчас не принимаются — напиши руководству.", ephemeral=True)
+        await inter.response.send_message("✅ Жалоба отправлена руководству. Кто пожаловался, видит только оно.", ephemeral=True)
+        # low — только в очередь руководства: ни в канал, ни в ЛС автору (это ещё не нарушение, а жалоба)
+        await mod.flag(m, REPORT, "low", f"Пожаловался {inter.user.mention}: {self.comment.value or 'без комментария'}", False)
+        # из базы причина попадает в выговор и ЛС нарушителю — там жалобщика и его слов быть не должно
+        bot.db.q("UPDATE flags SET reason='жалоба на сообщение' WHERE guild_id=? AND message_id=? AND category=?",
+                 m.guild.id, m.id, REPORT)
 
 
 # ─────────────────────────────── меню управления ───────────────────────────────
@@ -202,15 +211,21 @@ class ContextMenus(commands.Cog):
             if why := quest.rank_block(bot, target, arg):
                 return await inter.response.send_message(why, ephemeral=True)
             await inter.response.defer(ephemeral=True)
-            await bot.set_rank(target, arg, inter.user)
+            try:
+                await bot.set_rank(target, arg, inter.user)
+            except (RoleError, discord.HTTPException) as e:
+                return await inter.followup.send(f"❌ Ранг не изменён: {role_why(e)}", ephemeral=True)
             return await inter.followup.send(f"✅ {target.mention} → {config.BASE_RANKS[arg]}", ephemeral=True)
         if kind == "post":
             role = bot.role(g, arg)
             if not role:
                 return await inter.response.send_message("Роль не найдена — запусти /настройка.", ephemeral=True)
             await inter.response.defer(ephemeral=True)
-            added = role not in target.roles
-            await (target.add_roles(role) if added else target.remove_roles(role))
+            added = not bot.key_roles(target, [arg])
+            try:
+                await bot.set_post(target, arg, added)
+            except (RoleError, discord.HTTPException) as e:
+                return await inter.followup.send(f"❌ Не вышло: {role_why(e)}", ephemeral=True)
             await bot.log(g, f"🎖 {target.mention} — {'назначен' if added else 'снята должность'} **{role.name}** "
                              f"({inter.user.mention})", "hrlog", 0x8E24AA)
             bot.emit(g, "post", member=target, post=arg, added=added, by=inter.user)
@@ -257,13 +272,17 @@ class ContextMenus(commands.Cog):
                 bot.db.q("INSERT INTO blacklist(guild_id, discord_id, static_id, nick, reason, added_by, created_at) "
                          "VALUES(?,?,?,?,?,?,?)", g.id, target.id, app["static_id"] if app else None, app["nick"] if app else None, reason, i.user.id,
                          now_iso())
+                note = ""
                 if bot.in_family(target):
-                    await bot.expel(target, i.user, f"Чёрный список: {reason}")
+                    try:
+                        await bot.expel(target, i.user, f"Чёрный список: {reason}")
+                    except (RoleError, discord.HTTPException) as e:
+                        note = f"\n⚠️ Но из семьи не исключён: {role_why(e)}"
                 c = bot.ch(g, "blacklist_ch")
                 if c:
                     await c.send(embed=bot.embed("⛔ Внесён в чёрный список", f"{target.mention} — {reason}\n\nВнёс: "
                                                                             f"{i.user.mention}", 0x212121, g))
-                await i.followup.send("✅ Внесён в ЧС.", ephemeral=True)
+                await i.followup.send("✅ Внесён в ЧС." + note, ephemeral=True)
             return await inter.response.send_modal(ReasonModal(f"ЧС: {target.display_name}", done))
         if kind == "fine":
             tr = bot.get_cog("Treasury")
@@ -284,7 +303,10 @@ class ContextMenus(commands.Cog):
         if kind == "expel":
             async def done(i, reason):
                 await i.response.defer(ephemeral=True)
-                await bot.expel(target, i.user, reason)
+                try:
+                    await bot.expel(target, i.user, reason)
+                except (RoleError, discord.HTTPException) as e:
+                    return await i.followup.send(f"❌ Не исключён: {role_why(e)}", ephemeral=True)
                 await i.followup.send("✅ Исключён.", ephemeral=True)
             return await inter.response.send_modal(ReasonModal(f"Исключить: {target.display_name}", done))
 

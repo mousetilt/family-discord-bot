@@ -1,11 +1,15 @@
 # -*- coding: utf-8 -*-
 """Обращения к руководству: кнопка в 📬・руководству → приватная ветка «автор + руководство».
 Анонимно: текст уходит в совет без имени, руководство отвечает через бота — автор получает ответ в ЛС."""
+import logging
+import time
+from typing import Any
+
 import discord
 from discord import app_commands
 from discord.ext import commands
 
-from core import config
+from core import addressing, config
 from core.botcore import now, now_iso, parse_dt, safe_dm
 
 KINDS = {
@@ -16,6 +20,25 @@ KINDS = {
     "anon": ("🕶", "Анонимно", discord.ButtonStyle.secondary, "Руководство не увидит, кто ты. Ответ придёт в ЛС от бота"),
 }
 COOLDOWN = 600
+log = logging.getLogger("family-bot.appeals")
+ANSWER_SEC = 24 * 3600  # столько после ответа руководства ЛС автора не считаем ответом «от имени» кому-то другому
+ANSWERS_MAX = 3         # сколько раз можно ответить анонимно на один ответ руководства
+# ответы руководства анониму: на какое ЛС он отвечает. Автора здесь не храним — он в appeals (стирается из копий базы)
+SCHEMA = """CREATE TABLE IF NOT EXISTS appeal_replies(
+    msg_id INTEGER PRIMARY KEY, guild_id INTEGER NOT NULL, appeal_id INTEGER NOT NULL, ts INTEGER,
+    told INTEGER DEFAULT 0, answers INTEGER DEFAULT 0);"""
+
+
+def recent_reply(db, user_id):
+    """Последний ответ руководства на анонимное обращение этого человека за сутки или None."""
+    db.c.executescript(SCHEMA)
+    return db.one("SELECT r.* FROM appeal_replies r JOIN appeals a ON a.id=r.appeal_id WHERE a.user_id=? AND a.anon=1 "
+                  "AND r.ts>? ORDER BY r.ts DESC LIMIT 1", user_id, int(time.time()) - ANSWER_SEC)
+
+
+def about_title(aid):
+    """Заголовок служебных ЛС анониму — тот же, что у ответа: переписка скрыта на пульте (core/webdm.ANON)."""
+    return f"✉️ Ответ руководства на твоё обращение №{aid}"
 
 
 def lead_mentions(bot, guild):
@@ -95,6 +118,41 @@ class AppealAction(discord.ui.DynamicItem[discord.ui.Button], template=r"appeal:
                         pass
 
 
+class AnonAnswer(discord.ui.DynamicItem[discord.ui.Button], template=r"appealans:(?P<id>\d+)"):
+    """Под ответом руководства в ЛС: ответить, не называя себя."""
+
+    def __init__(self, aid):
+        super().__init__(discord.ui.Button(label="Ответить анонимно", emoji="🕶", style=discord.ButtonStyle.primary,
+                                           custom_id=f"appealans:{aid}"))
+        self.aid = aid
+
+    @classmethod
+    async def from_custom_id(cls, inter, item, match):
+        return cls(int(match["id"]))
+
+    async def callback(self, inter: discord.Interaction):
+        bot: Any = inter.client
+        row = bot.db.one("SELECT * FROM appeals WHERE id=? AND user_id=? AND anon=1", self.aid, inter.user.id)
+        if not row:
+            return await inter.response.send_message("Обращение не найдено.", ephemeral=True)
+        await inter.response.send_modal(AnonAnswerModal(self.aid))
+
+
+class AnonAnswerModal(discord.ui.Modal, title="🕶 Ответ руководству без имени"):
+    text: discord.ui.TextInput = discord.ui.TextInput(label="Что передать (имя не указывается)", style=discord.TextStyle.paragraph,
+                                                      max_length=1800)
+
+    def __init__(self, aid):
+        super().__init__()
+        self.aid = aid
+
+    async def on_submit(self, inter: discord.Interaction):
+        await inter.response.defer(ephemeral=True)
+        bot: Any = inter.client
+        said = await bot.get_cog("Appeals").pass_on(self.aid, inter.user.id, str(self.text))
+        await inter.followup.send(said, ephemeral=True)
+
+
 class ReplyModal(discord.ui.Modal, title="✉️ Ответ на анонимное обращение"):
     text = discord.ui.TextInput(label="Ответ (придёт автору в ЛС от бота)", style=discord.TextStyle.paragraph,
                                 max_length=1800)
@@ -104,7 +162,7 @@ class ReplyModal(discord.ui.Modal, title="✉️ Ответ на анонимн�
         self.aid = aid
 
     async def on_submit(self, inter: discord.Interaction):
-        bot = inter.client
+        bot: Any = inter.client
         row = bot.db.one("SELECT * FROM appeals WHERE id=?", self.aid)
         if not row:
             return await inter.response.send_message("Обращение не найдено.", ephemeral=True)
@@ -117,7 +175,18 @@ class ReplyModal(discord.ui.Modal, title="✉️ Ответ на анонимн�
         e = bot.embed(f"✉️ Ответ руководства на твоё обращение №{self.aid}",
                       f"**Тема:** {row['topic']}\n\n{self.text}", config.COLOR, inter.guild)
         e.set_footer(text=f"Семья {bot.family(inter.guild)['name']} · ответ от руководства (кто именно — не указывается)")
-        ok = await safe_dm(user, embed=e) if user else False
+        e.add_field(name="Хочешь ответить?", value="Нажми «🕶 Ответить анонимно» — передам руководству без имени.")
+        v = discord.ui.View(timeout=None)
+        v.add_item(AnonAnswer(self.aid))
+        ok = False
+        try:
+            if user:
+                sent = await user.send(embed=e, view=v)
+                ok = True
+                bot.db.q("INSERT OR REPLACE INTO appeal_replies(msg_id, guild_id, appeal_id, ts) VALUES(?,?,?,?)",
+                         sent.id, row["guild_id"], self.aid, int(time.time()))
+        except discord.HTTPException as err:
+            log.info("Ответ на анонимное обращение №%s не доставлен: %s", self.aid, err)
         await inter.response.send_message(
             embed=bot.embed(None, f"✉️ **Ответ отправлен** ({inter.user.mention}):\n>>> {self.text}", config.GREEN)
             if ok else bot.embed(None, "⚠️ Не удалось доставить: у автора закрыты ЛС.", 0xFB8C00))
@@ -126,6 +195,52 @@ class ReplyModal(discord.ui.Modal, title="✉️ Ответ на анонимн�
 class Appeals(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
+        bot.db.c.executescript(SCHEMA)
+
+    async def pass_on(self, aid, user_id, text):
+        """Анонимный ответ автора — в совет, без имени. → что сказать автору."""
+        bot, db = self.bot, self.bot.db
+        row = db.one("SELECT * FROM appeals WHERE id=? AND user_id=? AND anon=1", aid, user_id)
+        last = row and db.one("SELECT * FROM appeal_replies WHERE appeal_id=? ORDER BY ts DESC LIMIT 1", aid)
+        g = bot.get_guild(row["guild_id"]) if row else None
+        desk = bot.ch(g, "council_chat") if g else None
+        if not last or not desk:
+            return "❌ Не могу передать: обращение или канал совета не найдены."
+        if last["answers"] >= ANSWERS_MAX:
+            return "Я уже передал несколько твоих ответов. Подожди, пока руководство ответит, или напиши новое обращение."
+        try:
+            await desk.send(embed=bot.embed(f"🕶 Автор анонимного обращения №{aid} ответил",
+                                            f"**Тема:** {row['topic']}\n\n>>> {text[:1800]}", 0x546E7A, g),
+                            view=self.controls(row, row["status"] == "closed"))
+        except discord.HTTPException as err:
+            log.warning("Анонимный ответ по обращению №%s не ушёл в совет: %s", aid, err)
+            return "❌ Не вышло передать — попробуй чуть позже."
+        db.q("UPDATE appeal_replies SET answers=answers+1, told=1 WHERE msg_id=?", last["msg_id"])
+        return f"🕶 Передал руководству по обращению №{aid}. Имя не указано."
+
+    async def dm_answer(self, message, text):
+        """ЛС автора анонимного обращения. Reply на ответ руководства — передаём без имени; просто текст — один раз
+        объясняем, как ответить анонимно. → True, если сообщение на этом разобрано."""
+        db, uid = self.bot.db, message.author.id
+        ref = getattr(getattr(message, "reference", None), "message_id", None)
+        if ref:
+            r = db.one("SELECT r.* FROM appeal_replies r JOIN appeals a ON a.id=r.appeal_id WHERE r.msg_id=? AND "
+                       "a.user_id=? AND a.anon=1", ref, uid)
+            if not r:
+                return False
+            said = await self.pass_on(r["appeal_id"], uid, text)
+        else:
+            r = recent_reply(db, uid)
+            if not r or r["told"] or addressing.called(text):
+                return False
+            db.q("UPDATE appeal_replies SET told=1 WHERE msg_id=?", r["msg_id"])
+            said = ("Это сообщение я **никому не передал**. Если это ответ на анонимное обращение — нажми «🕶 Ответить "
+                    "анонимно»: руководство получит текст без имени. Отвечаешь на другое письмо — ответь прямо на него "
+                    "(Reply). А если ты мне — просто напиши ещё раз.")
+        v = discord.ui.View(timeout=None)
+        v.add_item(AnonAnswer(r["appeal_id"]))
+        await message.channel.send(embed=self.bot.embed(about_title(r["appeal_id"]), said, 0x546E7A), view=v)
+        return True
 
     def controls(self, row, closed):
         v = discord.ui.View(timeout=None)
@@ -237,5 +352,5 @@ class Appeals(commands.Cog):
 
 
 async def setup(bot):
-    bot.add_dynamic_items(AppealButton, AppealAction)
+    bot.add_dynamic_items(AppealButton, AppealAction, AnonAnswer)
     await bot.add_cog(Appeals(bot))

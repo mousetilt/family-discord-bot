@@ -5,7 +5,6 @@
 ЛС; у автора — сводка с кнопкой «📊 Итоги» (готовы · не могут и почему · молчат). Передумал — жмёт другую кнопку.
 Кому: названные люди · выбравшие вариант в последнем распределении («армия») · отметившиеся в «кто где работает»
 («МВД») · вся семья. Кнопки постоянные (переживают перезапуск), всё — по guild_id."""
-import asyncio
 import json
 import logging
 import re
@@ -16,7 +15,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from core import config
-from core.botcore import safe_dm, staff_only
+from core.botcore import MAIL_NOW, mail_out, not_reached, safe_dm, staff_only
 
 log = logging.getLogger("family-bot.asks")
 
@@ -28,7 +27,6 @@ CREATE TABLE IF NOT EXISTS dm_ask_answers(
     ask_id INTEGER NOT NULL, guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL, answer TEXT, reason TEXT,
     ts INTEGER, PRIMARY KEY(ask_id, user_id));
 """
-MAX_PEOPLE = 60
 FAMILY_WORDS = {"все", "всем", "всех", "семья", "семье", "вся семья", "всей семье", "family"}
 
 
@@ -152,9 +150,9 @@ class Asks(commands.Cog):
 
     # ---------- рассылка ----------
     async def send(self, guild, author, question, people, target=""):
-        """Разослать вопрос. → текст отчёта автору."""
+        """Разослать вопрос. Немногим — сразу, большой группе — в фоне с паузами. → текст отчёта автору."""
         question = " ".join(str(question or "").split())[:1500]
-        people = [m for m in dict.fromkeys(people) if m and not m.bot][:MAX_PEOPLE]
+        people = [m for m in dict.fromkeys(people) if m and not m.bot]
         if not question:
             return "❌ Не понял, что спросить."
         if not people:
@@ -163,21 +161,29 @@ class Asks(commands.Cog):
         db.q("INSERT INTO dm_asks(guild_id, author_id, question, target, created) VALUES(?,?,?,?,?)",
              guild.id, author.id, question, target[:200], int(time.time()))
         ask_id = db.one("SELECT MAX(id) m FROM dm_asks WHERE guild_id=?", guild.id)["m"]
-        ok, closed = 0, []
-        for m in people:
+        for m in people:  # записываем всех сразу: в итогах видно и тех, до кого письмо ещё идёт
             db.q("INSERT OR IGNORE INTO dm_ask_answers(ask_id, guild_id, user_id, ts) VALUES(?,?,?,?)",
                  ask_id, guild.id, m.id, int(time.time()))
+        if len(people) <= MAIL_NOW:
+            return await self.deliver(guild, author, question, people, target, ask_id)
+        self.bot.spawn(self.deliver(guild, author, question, people, target, ask_id), name="ask-group")
+        return (f"❓ Отправляю вопрос в ЛС {len(people)} чел. ({target or 'выбранные'}) — примерно "
+                f"{max(1, round(len(people) / 60))} мин. Ответы и итог рассылки пришлю тебе в ЛС.")
+
+    async def deliver(self, guild, author, question, people, target, ask_id):
+        """Сама рассылка и сводка автору: сколько дошло и до кого нет."""
+        db = self.bot.db
+
+        async def one(m):
             e = self.bot.embed(f"❓ Вопрос от руководства семьи {self.bot.family(guild)['name']}", question,
                                config.COLOR, guild)
             e.set_author(name=author.display_name, icon_url=author.display_avatar.url)
             e.set_footer(text="Ответь кнопкой ниже · передумаешь — нажми другую")
-            try:
-                await m.send(embed=e, view=answer_view(ask_id))
-                ok += 1
-            except discord.HTTPException:
-                closed.append(m)
-                db.q("UPDATE dm_ask_answers SET answer='closed' WHERE ask_id=? AND user_id=?", ask_id, m.id)
-            await asyncio.sleep(0.7)  # не пачкой — Discord не любит
+            await m.send(embed=e, view=answer_view(ask_id))
+        closed = await mail_out(people, one)
+        for m in closed:
+            db.q("UPDATE dm_ask_answers SET answer='closed' WHERE ask_id=? AND user_id=?", ask_id, m.id)
+        ok = len(people) - len(closed)
         e = self.bot.embed("❓ Вопрос разослан", f"**{question[:500]}**\n\nКому: {target or 'выбранным'} · "
                                                  f"доставлено **{ok}** из {len(people)}.\n"
                                                  "Каждый ответ пришлю сюда в ЛС. Все сразу — кнопка «📊 Итоги».",
@@ -187,7 +193,7 @@ class Asks(commands.Cog):
                         inline=False)
         await safe_dm(author, embed=e, view=results_view(ask_id))
         return (f"❓ Спросил {ok} из {len(people)} ({target or 'выбранные'}). Ответы буду присылать тебе в ЛС, "
-                "итоги — кнопкой «📊 Итоги» там же." + (f" У {len(closed)} закрыта личка." if closed else ""))
+                "итоги — кнопкой «📊 Итоги» там же." + (f" {not_reached(closed)}" if closed else ""))
 
     # ---------- ответы ----------
     async def answer(self, inter, ask_id, ans, reason=None):

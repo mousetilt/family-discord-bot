@@ -8,7 +8,8 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from core import config, quest, warnlist
-from core.botcore import answer_after, attach_image, guarded, image_error, now, now_iso, safe_dm, staff_only
+from core.botcore import (RoleError, answer_after, attach_image, guarded, image_error, now, now_iso, role_why, safe_dm,
+                          staff_only)
 
 
 LIMIT_ACTS = {"expel": ("Исключить", "🚪", discord.ButtonStyle.danger),
@@ -40,7 +41,10 @@ class ExpelReason(discord.ui.Modal, title="Исключение из семьи"
 
     async def on_submit(self, inter: discord.Interaction):
         await inter.response.defer()
-        await self.cog.bot.expel(self.member, inter.user, self.reason.value)
+        try:
+            await self.cog.bot.expel(self.member, inter.user, self.reason.value)
+        except (RoleError, discord.HTTPException) as e:  # кнопки решения остаются
+            return await inter.followup.send(f"❌ Не исключён: {role_why(e)}", ephemeral=True)
         await self.cog.limit_close(inter, f"🚪 Исключён ({inter.user.mention}): {self.reason.value}")
 
 
@@ -199,12 +203,9 @@ class Staff(commands.Cog):
         if not role:
             return await inter.response.send_message("Роль не найдена — запусти /настройка.", ephemeral=True)
         await inter.response.defer(ephemeral=True)
-        if role in member.roles:
-            await member.remove_roles(role)
-            act, added = "снята должность", False
-        else:
-            await member.add_roles(role)
-            act, added = "назначен на должность", True
+        added = not self.bot.key_roles(member, [post.value])
+        await self.bot.set_post(member, post.value, added)
+        act = "назначен на должность" if added else "снята должность"
         await self.bot.log(inter.guild, f"🎖 {member.mention} — {act} **{post.name}** ({inter.user.mention})", "hrlog",
                            0x8E24AA)
         self.bot.emit(inter.guild, "post", member=member, post=post.value, added=added, by=inter.user)

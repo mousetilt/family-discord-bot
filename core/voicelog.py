@@ -104,6 +104,17 @@ def state_at(db, gid, ts):
     return state
 
 
+def unfinished(db, gid, start, end):
+    """Кто сидел в войсе в момент end (бот упал и не записал) → [(uid, channel_id, с какого времени)]: от входа в канал,
+    но не раньше start — запуска бота, при котором это записано."""
+    out = []
+    for uid, (ch, _) in state_at(db, gid, end).items():
+        j = db.one("SELECT MAX(ts) t FROM voice_ev WHERE guild_id=? AND user_id=? AND channel_id=? AND kind='join' AND "
+                   "ts>=? AND ts<=?", gid, uid, ch, start, end)
+        out.append((uid, ch, max(start, (j["t"] if j else None) or start)))
+    return out
+
+
 def replay(db, gid, start, end, limit=20000):
     """Для проигрывателя: начальное состояние + события отрезка (снимки — только как поправка состояния)."""
     init = state_at(db, gid, start)

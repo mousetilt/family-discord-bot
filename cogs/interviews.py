@@ -6,6 +6,8 @@
     – заявку ещё никто не взял → перенос к первому свободному рекрутеру, заявка закрепляется за ним;
     – иначе бот здоровается голосом и зовёт рекрутера.
 • Рекрутер заходит в комнату собеседования → бот подтягивает к нему его кандидата (или первого свободного) из ожидания.
+• Кандидат ушёл из комнаты → через несколько секунд бот приводит следующего. В комнату, где идёт чужое собеседование,
+  никого не переносим.
 • Своих (семья, друзья семьи) бот в ожидании не трогает. Гостю без заявки подсказывает подать заявку."""
 import asyncio
 import logging
@@ -15,11 +17,12 @@ import discord
 from discord.ext import commands
 
 from core import config
-from core.botcore import now_iso
 
 log = logging.getLogger("family-bot.interviews")
 OPEN = ("new", "taken", "interview")
 GREET_COOLDOWN = 600
+NEXT_PAUSE = 5  # сек после ухода кандидата: вдруг просто моргнула связь; рекрутёру — выдохнуть
+FLY_SEC = 10    # сколько ждём, пока Discord подтвердит перенос
 
 
 class Interviews(commands.Cog):
@@ -27,6 +30,7 @@ class Interviews(commands.Cog):
         self.bot = bot
         self.greeted = {}
         self.lock = asyncio.Lock()
+        self.flying = {}  # (guild_id, user_id) → (комната, когда): перенос отправлен, а Discord его ещё не показал
         self.queued = {}  # (guild_id, user_id) → когда кандидат зашёл в ожидание (для номера в очереди)
 
     def position(self, member):
@@ -57,19 +61,31 @@ class Interviews(commands.Cog):
     def has_space(room, extra=1):
         return not room.user_limit or len(room.members) + extra <= room.user_limit
 
+    def on_way(self, guild_id):
+        """{id человека: id комнаты} — кого переносим прямо сейчас."""
+        t = time.monotonic()
+        return {u: room for (g, u), (room, at) in self.flying.items() if g == guild_id and t - at < FLY_SEC}
+
+    def busy(self, room):
+        """В комнате уже идёт (или вот-вот начнётся) собеседование, либо нет места."""
+        return any(self.candidate(m) for m in room.members) or not self.has_space(room) \
+            or room.id in self.on_way(room.guild.id).values()
+
     def free_room(self, guild):
         """Комната, где сидит рекрутер и нет кандидата."""
         for room in self.rooms(guild):
             people = [m for m in room.members if not m.bot]
             st = [m for m in people if self.staff(m)]
-            if st and len(st) == len(people) and self.has_space(room):
+            if st and len(st) == len(people) and not self.busy(room):
                 return room, st[0]
         return None, None
 
     async def move(self, cand, room, recruiter, app):
         try:
+            self.flying[(cand.guild.id, cand.id)] = (room.id, time.monotonic())
             await cand.move_to(room, reason=f"Собеседование у {recruiter.display_name}")
         except discord.HTTPException as e:
+            self.flying.pop((cand.guild.id, cand.id), None)
             log.warning("Перенос на собеседование: %s", e)
             return False
         db = self.bot.db
@@ -133,7 +149,7 @@ class Interviews(commands.Cog):
             return
         reviewer = g.get_member(app["reviewer_id"]) if app["reviewer_id"] else None
         rooms = self.rooms(g)
-        if reviewer and reviewer.voice and reviewer.voice.channel in rooms and self.has_space(reviewer.voice.channel):
+        if reviewer and reviewer.voice and reviewer.voice.channel in rooms and not self.busy(reviewer.voice.channel):
             if await self.move(member, reviewer.voice.channel, reviewer, app):
                 return
         if not reviewer:
@@ -143,12 +159,14 @@ class Interviews(commands.Cog):
         self.bot.spawn(self.greet(member, app, reviewer))
 
     async def on_staff_room(self, staff, room):
+        """Привести к рекрутёру его кандидата (или первого свободного) из ожидания. → True, если перенесли."""
+        gid = staff.guild.id
         waiting = self.bot.ch(staff.guild, "waiting")
-        if not waiting:
-            return
-        if any(self.candidate(m) for m in room.members) or not self.has_space(room):
-            return  # в комнате уже идёт собеседование
-        queue = [m for m in waiting.members if self.candidate(m)]
+        if not waiting or self.busy(room):
+            return False
+        gone = self.on_way(gid)
+        queue = sorted((m for m in waiting.members if self.candidate(m) and m.id not in gone),
+                       key=lambda m: self.queued.get((gid, m.id), 0))  # кто раньше пришёл
         mine, free = None, None
         for m in queue:
             a = self.app(m)
@@ -160,17 +178,44 @@ class Interviews(commands.Cog):
             if not a["reviewer_id"] and not free:
                 free = (m, a)
         pick = mine or free
-        if pick:
-            await self.move(pick[0], room, staff, pick[1])
+        return bool(pick) and await self.move(pick[0], room, staff, pick[1])
+
+    async def next_up(self, guild, delay=0):
+        """Пересмотреть очередь сервера: к каждому свободному рекрутёру в комнате — следующего из ожидания."""
+        if delay:
+            await asyncio.sleep(delay)
+        async with self.lock:
+            for room in self.rooms(guild):
+                for s in [m for m in room.members if self.staff(m)]:
+                    if await self.on_staff_room(s, room):
+                        break
+
+    def next_soon(self, guild, delay=NEXT_PAUSE):
+        self.bot.spawn(self.next_up(guild, delay), name="interview-next")
+
+    @commands.Cog.listener()
+    async def on_ready(self):
+        """После перезапуска: кто ждал — тот и ждёт."""
+        for g in list(self.bot.home_guilds):
+            waiting = self.bot.ch(g, "waiting")
+            for m in waiting.members if waiting else []:
+                self.queued.setdefault((g.id, m.id), time.monotonic())
+            if waiting and waiting.members:
+                self.next_soon(g)
 
     @commands.Cog.listener()
     async def on_voice_state_update(self, member, before, after):
-        if member.bot or before.channel == after.channel or not after.channel:
+        if member.bot or before.channel == after.channel:
             return
         g = member.guild
+        self.flying.pop((g.id, member.id), None)
         waiting = self.bot.ch(g, "waiting")
         if waiting and before.channel and before.channel.id == waiting.id:
             self.queued.pop((g.id, member.id), None)
+        if before.channel and before.channel in self.rooms(g):  # кто-то вышел из комнаты — рекрутёр мог освободиться
+            self.next_soon(g)
+        if not after.channel:
+            return
         async with self.lock:
             if waiting and after.channel.id == waiting.id and self.candidate(member):
                 self.queued.setdefault((g.id, member.id), time.monotonic())

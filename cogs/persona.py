@@ -11,6 +11,7 @@ import datetime as dt
 import json
 import logging
 import random
+import sys
 import time
 import types
 
@@ -29,6 +30,7 @@ GREET_GAP = 120             # и вообще не чаще, чем раз в 2 
 GREET_CHANCE = 0.7
 ALONE_MIN = 20 * 60         # столько человек должен просидеть один, чтобы Швейцар зашёл проведать
 VISIT_EVERY = 6 * 3600      # к одному человеку — не чаще
+VISIT_FAIL = 60 * 60        # не вышло зайти (голос не поднялся, нет прав) — пауза, а не попытка каждые 2 минуты
 VISIT_GAP = 45 * 60         # и вообще не чаще
 VISIT_HOURS = (8, 2)        # по Москве: с 08:00 до 02:00, ночью людей не дёргаем
 VISIT_WAIT = 150            # сек ждём ответа, потом уходим
@@ -96,6 +98,7 @@ class Persona(commands.Cog):
         self.alone = {}         # user_id -> (channel_id, с какого момента один)
         self.visited = {}       # user_id -> monotonic
         self.last_visit = {}    # guild_id -> monotonic
+        self.no_go = {}         # guild_id -> когда в последний раз не вышло зайти
         self.why = {}           # user_id -> почему не зашли (пишем в журнал один раз на причину)
         self.lonely.start()
 
@@ -231,7 +234,9 @@ class Persona(commands.Cog):
                           "он не в семье и не друг семьи" if not self.bot.has(m, config.FAMILY_PLUS) else
                           "сам попросил не заходить" if self.novisit(g, m.id) else
                           "к нему уже заходил меньше 6 часов назад" if t - self.visited.get(m.id, -1e9) < VISIT_EVERY else
-                          "недавно заходил к другому (пауза 45 минут)" if t - self.last_visit.get(g.id, -1e9) < VISIT_GAP else None)
+                          "недавно заходил к другому (пауза 45 минут)" if t - self.last_visit.get(g.id, -1e9) < VISIT_GAP else
+                          self.cant_enter(g, ch, jv, music) or
+                          ("в прошлый раз зайти не вышло — пауза час" if t - self.no_go.get(g.id, -1e9) < VISIT_FAIL else None))
                 if reason:
                     if self.why.get(m.id) != reason:  # в журнал — один раз на причину, чтобы было видно, почему не зашёл
                         self.why[m.id] = reason
@@ -250,6 +255,20 @@ class Persona(commands.Cog):
     async def _before(self):
         await self.bot.wait_until_ready()
 
+    @staticmethod
+    def cant_enter(g, ch, jv, music):
+        """Есть ли чем говорить и слышать — ДО запроса к ИИ: без этого реплика не прозвучит, а лимит потратится."""
+        if not getattr(sys.modules.get(type(jv).__module__), "READY", True):
+            return "на хостинге нет модулей для приёма звука"
+        if not music.dn or not music.dn.is_ready():
+            return "голосовой модуль не готов"
+        if not jv.whisper_key(g):
+            return "нет ключа Groq — человека не услышу (/ии ключ)"
+        if g.id in jv.asking:
+            return "пошёл спрашивать человека в войсе"
+        p = ch.permissions_for(g.me)
+        return None if p.connect and p.speak else "нет права зайти или говорить в этом канале"
+
     async def visit(self, guild, member, channel):
         try:
             await self._visit(guild, member, channel)
@@ -267,8 +286,8 @@ class Persona(commands.Cog):
         if not (member.voice and member.voice.channel and member.voice.channel.id == channel.id):
             return
         hint = f"persona:visit_hint:{member.id}"
-        if not self.bot.db.gget(guild, hint):  # в первый раз — подсказка, как от этого отказаться
-            self.bot.db.gset(guild, hint, 1)
+        first = not self.bot.db.gget(guild, hint)
+        if first:  # в первый раз — подсказка, как от этого отказаться
             text = f"{text} Если не хочешь, чтобы я заходил, — так и скажи: «не заходи»."
         res = await jv.start(guild, member, hello=text)
         li = jv.listeners.get(guild.id)
@@ -276,7 +295,10 @@ class Persona(commands.Cog):
             log.warning("Проведать: к %s зайти не вышло — %s", member.display_name, res)
             self.visited.pop(member.id, None)   # не засчитываем неудачную попытку
             self.last_visit.pop(guild.id, None)
+            self.no_go[guild.id] = time.monotonic()
             return
+        if first:  # подсказку человек услышал — больше не повторяем
+            self.bot.db.gset(guild, hint, 1)
         li.chatty_until = time.monotonic() + VISIT_WAIT   # отвечать можно без «Швейцар»
         li.idle_stop = VISIT_IDLE
         if asst:  # чтобы ИИ помнил, что сам спросил и предложил позвать

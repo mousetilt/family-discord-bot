@@ -30,7 +30,8 @@ def site_intent(text):
     t = str(text or "")
     return bool(SITE_RX.search(t)) and "форум" not in t.lower()
 from core.names import forms, similarity
-from core.botcore import fmt_hours, now, now_iso, parse_dt, safe_dm
+from core.botcore import (MAIL_MAX, MAIL_NOW, ONLY_USERS, RoleError, fmt_hours, mail_out, not_reached, now, now_iso,
+                          parse_dt, role_why, safe_dm)
 
 log = logging.getLogger("family-bot.assistant")
 USERS = config.ORGANIZERS + config.HR + ["senior", "treasurer"]
@@ -49,6 +50,8 @@ ASK = {"law", "profile", "top", "inactive", "people", "warns", "bl_check", "mark
 PART_RX = re.compile(r"\b(?:тем|тех|всем|всех)\b,?\s+кто\b|"
                      r"\b(?:напиши|спроси|скажи|разошли|узнай|передай)\w*\W+(?:в\s+лс\W+)?(?:у\W+)?(?:вс\w+\W+)?"
                      r"(?:неактив|новичк|должник|рекрут|старш|наставник|отпускник)", re.I)
+# ответ на сообщение с картинкой: спрашивают о самой картинке, а не просто отвечают под ней
+REPLIED_PICTURE = re.compile(r"скрин|картин|фото|изображ|что\s+(?:тут|здесь|на\s+н[её]м)", re.I)
 BY_DATA = (alive.TYPES - {"queue", "bl_check"}) | {"data"}
 TREASURY_ACTS = {"treasury_in", "treasury_out", "treasury_due", "treasury_balance", "treasury_debtors", "dues_set",
                  "salary_rates", "salary_rate_set", "salary_ranks", "salary_role", "salary_pay",
@@ -404,7 +407,8 @@ class Confirm(discord.ui.View):
     async def ok(self, inter: discord.Interaction, _):
         await inter.response.edit_message(view=None)
         res = await self.cog.run(self.message, self.plan)
-        await inter.followup.send(("\n".join(r.lstrip(INFO) for r in res) or "Готово.")[:1900])
+        await inter.followup.send(("\n".join(r.lstrip(INFO) for r in res) or "Готово.")[:1900],
+                                  allowed_mentions=ONLY_USERS)
         self.stop()
 
     @discord.ui.button(label="Отмена", emoji="✖️", style=discord.ButtonStyle.secondary)
@@ -483,6 +487,14 @@ class Assistant(commands.Cog):
             return True
         return self.bot.has(member, PERMS[action])
 
+    def can_enter(self, member, channel, connect=True):
+        """Мог бы человек сам зайти в этот войс (connect=False — хотя бы видит его). Руководству открыто всё:
+        бот — администратор, и через него нельзя попасть туда, куда не пускают самого."""
+        if self.bot.has(member, config.LEAD):
+            return True
+        p = channel.permissions_for(member)
+        return bool(p.view_channel and (p.connect or not connect))
+
     def context(self, message):
         g, me = message.guild, message.author
         if not self.bot.has(me, USERS):
@@ -510,13 +522,14 @@ class Assistant(commands.Cog):
                  "", "Голосовые каналы (id | название | кто внутри):"]
         lines[-1] = "Голосовые каналы (id | название | кто внутри | ещё называют):"
         hints = self.hints(g)
-        for c in g.voice_channels:
+        opened = [c for c in g.voice_channels if self.can_enter(me, c, connect=False)]  # закрытые от автора — не называем
+        for c in opened:
             if afk and c.id == afk.id:
                 continue
             ppl = [m.display_name for m in c.members if not m.bot][:12]
             lines.append(f"{c.id} | {c.name} | {', '.join(ppl) or '—'} | {hints.get(c.id, '—')}")
         seen, people = set(), []
-        for m in list(getattr(message, "mentions", [])) + [m for c in g.voice_channels for m in c.members] + \
+        for m in list(getattr(message, "mentions", [])) + [m for c in opened for m in c.members] + \
                 self.bot.family_members(g):
             if m.bot or m.id in seen:
                 continue
@@ -524,7 +537,7 @@ class Assistant(commands.Cog):
             nick = self.bot.db.gget(g, f"alias:{m.id}")
             people.append(f"{m.id} | {m.display_name}" + (f" ({m.name})" if m.name != m.display_name else "") +
                           (f" | прозвища: {nick}" if nick else "") +
-                          (" | сейчас в войсе" if m.voice and m.voice.channel else ""))
+                          (" | сейчас в войсе" if m.voice and m.voice.channel in opened else ""))
             if len(people) >= 50:
                 break
         lines += ["", "Участники (id | имя | прозвища):"] + people
@@ -649,16 +662,20 @@ class Assistant(commands.Cog):
         if q["users"] or q["user"] or q["names"]:
             found = [m for m in self.find_members(g, q) if not m.bot]
             inv = next((m for m in found if m.voice and m.voice.channel), None)
+            if inv and not self.can_enter(author, inv.voice.channel):
+                return [], f"{inv.display_name} сейчас в войсе, который для тебя закрыт, — туда не пойду"
             if inv:
                 return [inv.voice.channel.id], f"к {inv.display_name} в {inv.voice.channel.mention}"
             if found:
                 return [], f"{found[0].display_name} сейчас не в войсе — некуда идти"
         if a.get("to") or a.get("to_name"):
             c = self.find_voice(g, a.get("to"), a.get("to_name"))
+            if c and not self.can_enter(author, c):
+                return [], f"войс «{c.name}» для тебя закрыт — туда не пойду"
             if c:
                 return [c.id], f"в {c.mention}"
         if a.get("all"):
-            chans = music.voice_targets(g, limit=5)
+            chans = [c for c in music.voice_targets(g, limit=5) if self.can_enter(author, c)]
             if chans:
                 return [c.id for c in chans], "во все войсы, где есть люди (" + ", ".join(c.mention for c in chans) + ")"
             return [], "в войсе сейчас пусто — некому передавать"
@@ -666,12 +683,12 @@ class Assistant(commands.Cog):
         vc = music.vc(g) if music.dn else None
         bot_ch = g.get_channel(li.channel_id if li else
                                (vc.channel.id if vc and vc.is_connected() and vc.channel else 0))
-        if people(bot_ch):
+        if people(bot_ch) and self.can_enter(author, bot_ch):
             return [bot_ch.id], f"тут, в {bot_ch.mention}"
         mem = g.get_member(author.id)
         if mem and mem.voice and mem.voice.channel:
             return [mem.voice.channel.id], f"в твой войс {mem.voice.channel.mention}"
-        chans = music.voice_targets(g, limit=1)
+        chans = [c for c in music.voice_targets(g, limit=5) if self.can_enter(author, c)]
         if chans:
             return [chans[0].id], f"в {chans[0].mention}, где больше всего народу"
         return [], "в войсе сейчас пусто — некому передавать"
@@ -783,13 +800,15 @@ class Assistant(commands.Cog):
 
     def relay_for(self, message):
         """Чьё сообщение «от руководства» ждёт ответа от автора этой ЛС: ответ-reply на него, иначе — последнее
-        неотвеченное за сутки. Только первый ответ — дальше человек говорит уже со Швейцаром."""
+        неотвеченное за сутки. Только первый ответ — дальше человек говорит уже со Швейцаром.
+        Ответил на другое сообщение или недавно получил ответ на АНОНИМНОЕ обращение — не угадываем: имя не выдаём."""
+        from cogs.appeals import recent_reply
         db = self.bot.db
         ref = getattr(getattr(message, "reference", None), "message_id", None)
         if ref:
-            r = db.one("SELECT * FROM dm_relay WHERE msg_id=? AND recipient_id=?", ref, message.author.id)
-            if r:
-                return r
+            return db.one("SELECT * FROM dm_relay WHERE msg_id=? AND recipient_id=?", ref, message.author.id)
+        if recent_reply(db, message.author.id):
+            return None
         return db.one("SELECT * FROM dm_relay WHERE recipient_id=? AND answered=0 AND ts>? ORDER BY ts DESC LIMIT 1",
                       message.author.id, int(time.time()) - RELAY_SEC)
 
@@ -827,6 +846,9 @@ class Assistant(commands.Cog):
         site = self.bot.get_cog("Web")
         if site and not getattr(message, "reference", None) and site.dm_paused(message.author.id) is True:
             return  # разговор ведёт владелец бота с сайта (core/webdm) — не влезаем
+        appeals = self.bot.get_cog("Appeals")
+        if text and appeals and await appeals.dm_answer(message, text):
+            return  # автор анонимного обращения — передали без имени или объяснили, как
         if text and await self.relay_answer(message, text):
             return  # это ответ на сообщение «от руководства» — переслали отправителю
         member = self.dm_home(message.author)
@@ -855,7 +877,7 @@ class Assistant(commands.Cog):
                                     attachments=message.attachments)
 
         async def send(**kw):
-            sent = await message.channel.send(**kw)
+            sent = await message.channel.send(**{"allowed_mentions": ONLY_USERS, **kw})
             self.mine[sent.id] = member.id
             while len(self.mine) > 300:
                 self.mine.pop(next(iter(self.mine)))
@@ -885,7 +907,7 @@ class Assistant(commands.Cog):
             if not heard:
                 return
             request = addressing.strip_call(heard, self.names(message.guild)) or heard
-        if not request and vision.has_images(message) and self.bot.ai_for(message.guild).is_claude:
+        if not request and vision.has_images(message) and self.bot.ai_for(message.guild).on:
             request = "Что на картинке? Разбери и предложи, что с этим сделать."
         if not request:
             return await message.reply("Слушаю 🎩 Например: «Швейцар, перенеси нас всех в балкон».",
@@ -900,7 +922,7 @@ class Assistant(commands.Cog):
             return
 
         async def send(**kw):
-            sent = await message.reply(mention_author=False, **kw)
+            sent = await message.reply(mention_author=False, **{"allowed_mentions": ONLY_USERS, **kw})
             self.mine[sent.id] = message.author.id
             while len(self.mine) > 300:
                 self.mine.pop(next(iter(self.mine)))
@@ -948,9 +970,17 @@ class Assistant(commands.Cog):
         from cogs.pictures import find_picture
         pic = await find_picture(ctx) if fi is None else None
         redraw = pic is not None and imagine.wants_edit(request)  # «поменяй…» рядом с картинкой
-        if fi is None and not redraw and not ai.vision and vision.has_images(ctx) and vision.ABOUT_PICTURE.search(request or ""):
-            await send(content="Картинки мой ИИ сейчас не видит — перескажи суть текстом.")
-            return "Картинки не вижу, перескажи текстом"
+        blind = False  # картинка есть, но её содержимого ИИ не знает — молчать об этом нельзя
+        if pic is not None and not redraw:
+            own = vision.has_images(ctx)
+            about = bool((vision.ABOUT_PICTURE if own else REPLIED_PICTURE).search(request or ""))
+            if about or own:  # ответ на чужое сообщение с картинкой — смотрим, только если спросили о ней
+                seen = await self.look(ctx, ai, request, pic) if ai.vision else None
+                blind = seen is None
+            if blind and about:
+                await send(content="Картинку я сейчас не вижу — перескажи суть текстом." if not ai.vision else
+                           "Картинку разобрать не вышло, а гадать не буду — перескажи суть текстом.")
+                return "Картинку не вижу, перескажи текстом"
         if fi is None and site_intent(request):
             return await self.site_link(ctx, send)
         if fi is not None:
@@ -966,12 +996,13 @@ class Assistant(commands.Cog):
                     system = system[:-len(TAIL)] + ACT_GAME + TAIL
                 if ai.is_claude:  # многошаговые цепочки и зрение — только на Claude (бесплатным промпт прежний)
                     system = system[:-len(TAIL)] + agent.PROMPT + vision.PROMPT + TAIL
-                    seen = None if redraw else await self.look(ctx, ai, request, send)
                 nsfw = bool(getattr(getattr(ctx, "channel", None), "is_nsfw", lambda: False)())
                 system = self.bot.brand(ctx.author.guild,
                                         character.apply(system, self.bot.db, ctx.author.guild.id, nsfw))
                 prompt = (f"{self.context(ctx)}\n\n{card}{self.chat(ctx)}{self.history(ctx)}"
                           + (vision.to_prompt(seen) + "\n\n" if seen else "")
+                          + ("[К сообщению приложена картинка, но ты её НЕ ВИДИШЬ: не описывай её и не ссылайся на неё.]\n"
+                             if blind else "")
                           + ("[Автор приложил картинку или отвечает на сообщение с картинкой. Просит её изменить — это "
                              "image_edit.]\n" if pic else "") +
                           f"Сообщение от {ctx.author.display_name}: {request}")
@@ -1000,6 +1031,8 @@ class Assistant(commands.Cog):
             plan = [vision.case_action(seen)]  # жалоба на скрине — предложить завести дело (через «Выполнить»)
             data["reply"] = (str(data.get("reply") or "") + "\nЗавести это дело в список дел семьи?").strip()
         reply = str(data.get("reply") or "")[:agent.REPLY_CHARS if data.get("_agent") else 1300]
+        if blind:
+            reply = (reply + "\n-# Картинку я не вижу — учёл только текст.").strip()
         if not plan:
             reply = reply or random.choice(HUH)
             self.remember(ctx, request, reply, ask="?" in reply)
@@ -1086,18 +1119,18 @@ class Assistant(commands.Cog):
                 await send(content=doc[i:i + 1900])
         return {**data, "actions": reads + agent.merge(pending, muts), "_agent": True}
 
-    async def look(self, ctx, ai, request, send):
-        """Картинки к обращению (Claude) → распознанное (core.vision) или None. Нет зрения/лимит — без картинки,
-        а если человек явно про картинку — честно просим текстом."""
-        if not vision.has_images(ctx):
-            return None
+    async def look(self, ctx, ai, request, pic):
+        """Картинки к обращению (или к сообщению, на которое ответили, — pic) → распознанное (core.vision) или None:
+        не скачалась, лимит, ИИ не ответил. Что сказать человеку — решает handle()."""
         try:
-            images = await vision.read_images(ctx)
+            if vision.has_images(ctx):
+                images = await vision.read_images(ctx)
+            else:
+                mime = (getattr(pic.att, "content_type", None) or "image/png").split(";")[0].strip().lower()
+                images = [(mime, await pic.read(self.bot))]
             return await vision.extract(ai, images, request) if images else None
         except Exception as e:  # noqa: BLE001
             log.info("Швейцар: картинку не разобрал — %s", str(e)[:150])
-            if vision.ABOUT_PICTURE.search(request or ""):
-                await send(content="Картинку разобрать не вышло — перескажи суть текстом.")
             return None
 
     @staticmethod
@@ -1376,8 +1409,8 @@ class Assistant(commands.Cog):
                     f"ответ в ЛС → {rep.display_name if rep else 'автору'}")
         if a.get("_ids"):
             ids = a["_ids"]
-            names = ", ".join(self.name(g, i) for i in ids[:40])
-            more = f" Напишу первым 40 из {len(ids)}." if len(ids) > 40 else ""
+            names = ", ".join(self.name(g, i) for i in ids[:40]) + (f" и ещё {len(ids) - 40}" if len(ids) > 40 else "")
+            more = f" Напишу первым {MAIL_MAX} из {len(ids)}." if len(ids) > MAIL_MAX else ""
             return (f"{LABEL[t]} — {a['_group']}, {len(ids)} чел.: «{str(a.get('text', ''))[:200]}»\n"
                     f"**Кому:** {names[:1800]}.{more}")
         if t == "ask_yesno":
@@ -1385,7 +1418,7 @@ class Assistant(commands.Cog):
             return f"{LABEL[t]}: {whom} — «{str(a.get('text', ''))[:200]}» (ответы и причины «нет» — тебе в ЛС)"
         if t == "dm":
             n = len(self.bot.family_members(g)) if a.get("source") == "family" else 0
-            whom = who or (f"**ВСЕЙ СЕМЬЕ** ({min(n, 40)} чел.)" if n else "всем, кто в войсах" if a.get("source") == "all"
+            whom = who or (f"**ВСЕЙ СЕМЬЕ** ({n} чел.)" if n else "всем, кто в войсах" if a.get("source") == "all"
                            else "?")
             return f"{LABEL[t]} {whom}: «{str(a.get('text', ''))[:200]}»"
         tail = a.get("text") or a.get("query") or a.get("percent") or a.get("nick") or a.get("reason") or ""
@@ -1436,6 +1469,36 @@ class Assistant(commands.Cog):
         return self.bot.has(target, config.MOD_EXEMPT) and not self.bot.has(actor, ["leader", "deputy"])
 
     # ---------- выполнение ----------
+    async def mail(self, message, g, me, people, text):
+        """ЛС от имени руководства. Немногим — сразу, большой группе — в фоне с паузами и итогом автору в ЛС."""
+        bot, total = self.bot, len(people)
+        people = people[:MAIL_MAX]
+        cut = f" Всего подходит {total}, за раз пишу первым {MAIL_MAX}." if total > MAIL_MAX else ""
+
+        async def one(m):
+            e = bot.embed(f"✉️ Сообщение от руководства семьи {bot.family(g)['name']}",
+                          text + f"\n\n— {me.display_name}", config.COLOR, g)
+            e.add_field(name="💬 Ответ", value=f"Напиши ответ прямо сюда — передам {me.display_name}.", inline=False)
+            sent = await m.send(embed=e)
+            if m.id != me.id:
+                self.relay_add(sent.id, g.id, m.id, me.id, text)
+
+        def report(failed):
+            return (f"Доставлено в ЛС: {len(people) - len(failed)} из {len(people)}.{cut} Ответы перешлю тебе в ЛС."
+                    + (f" {not_reached(failed)}" if failed else ""))
+        if len(people) <= MAIL_NOW:
+            return "✉️ " + report(await mail_out(people, one))
+
+        async def later():
+            said = report(await mail_out(people, one))
+            if not await safe_dm(me, embed=bot.embed("✉️ Рассылка закончена", f"«{text[:200]}»\n\n{said}", config.COLOR, g)):
+                ch = getattr(message, "channel", None)
+                if ch:
+                    await ch.send(f"✉️ {me.display_name}, рассылка закончена. {said}"[:1900],
+                                  allowed_mentions=discord.AllowedMentions.none())
+        bot.spawn(later(), name="dm-group")
+        return f"✉️ Отправляю в ЛС {len(people)} чел. — примерно {max(1, round(len(people) / 60))} мин.{cut} Итог пришлю тебе в ЛС."
+
     def one(self, g, a):
         return next(iter(self.find_members(g, a)), None)
 
@@ -1785,7 +1848,7 @@ class Assistant(commands.Cog):
                         await asyncio.sleep(mins * 60)
                         try:
                             await ch.send(f"⏰ {who.mention}, напоминаю: {text}",
-                                          allowed_mentions=discord.AllowedMentions(users=[who]))
+                                          allowed_mentions=discord.AllowedMentions(users=[who], roles=False))
                         except discord.HTTPException:
                             pass
                         if music and who.voice and who.voice.channel:
@@ -1806,9 +1869,10 @@ class Assistant(commands.Cog):
                             out.append("❌ Не понял, какая должность.")
                         else:
                             add = a.get("add", True) is not False
-                            await (m.add_roles(role) if add else m.remove_roles(role))
-                            self.undo_push(g, me, f"{'выдача' if add else 'снятие'} должности {role.name} у {m.display_name}",
-                                           lambda m=m, role=role, add=add: m.remove_roles(role) if add else m.add_roles(role))
+                            moved = await bot.set_post(m, a["post"], add)
+                            if moved:
+                                self.undo_push(g, me, f"{'выдача' if add else 'снятие'} должности {role.name} у {m.display_name}",
+                                               lambda m=m, moved=moved, add=add: (m.remove_roles if add else m.add_roles)(*moved))
                             await bot.log(g, f"🎖 {m.mention} — {'назначен' if add else 'снята должность'} "
                                              f"**{role.name}** ({me.mention})", "hrlog", 0x8E24AA)
                             bot.emit(g, "post", member=m, post=a["post"], added=add, by=me)
@@ -1867,7 +1931,10 @@ class Assistant(commands.Cog):
                                        reason, me.id, now_iso(),
                                        (now() + dt.timedelta(days=days)).isoformat() if days else None)
                         if m and bot.in_family(m):
-                            await bot.expel(m, me, f"Чёрный список: {reason}")
+                            try:
+                                await bot.expel(m, me, f"Чёрный список: {reason}")
+                            except (RoleError, discord.HTTPException) as err:
+                                out.append(f"⚠️ {m.display_name}: в ЧС внесён, но из семьи не исключён — {role_why(err)}")
                         await bot.log(g, f"⛔ ЧС №{cur.lastrowid}: {m.mention if m else nick or static} — {reason} "
                                          f"({me.mention})", "hrlog", 0x212121)
                         c = bot.ch(g, "blacklist_ch")
@@ -1907,11 +1974,11 @@ class Assistant(commands.Cog):
                     # Без этого НЕ подставляем автора/его войс по умолчанию — иначе пишем не тому.
                     src_ok = str(a.get("source") or "") in ("family", "all") or str(a.get("source") or "").startswith("channel:")
                     if a.get("_ids"):
-                        people = [m for m in map(g.get_member, a["_ids"][:40]) if m and not m.bot]
+                        people = [m for m in map(g.get_member, a["_ids"]) if m and not m.bot]
                     elif a.get("users") or a.get("names"):
-                        people = [m for m in self.find_members(g, a) if not m.bot][:40]
+                        people = [m for m in self.find_members(g, a) if not m.bot]
                     elif src_ok:
-                        people = [m for m in self.targets(message, a) if not m.bot][:40]
+                        people = [m for m in self.targets(message, a) if not m.bot]
                     else:
                         people = []
                     if not text:
@@ -1922,20 +1989,7 @@ class Assistant(commands.Cog):
                         who = ", ".join(str(x) for x in nm) or "кому"
                         out.append(f"❌ ЛС: не нашёл, {('кому — назови точный ник' if who=='кому' else f'кто такой «{who}» — напиши точный ник или тегни')}.")
                     else:
-                        ok = 0
-                        for m in people:
-                            e = bot.embed(f"✉️ Сообщение от руководства семьи {bot.family(g)['name']}",
-                                          text + f"\n\n— {me.display_name}", config.COLOR, g)
-                            e.add_field(name="💬 Ответ", value=f"Напиши ответ прямо сюда — передам "
-                                                                 f"{me.display_name}.", inline=False)
-                            try:
-                                sent = await m.send(embed=e)
-                            except discord.HTTPException:
-                                continue
-                            ok += 1
-                            if m.id != me.id:
-                                self.relay_add(sent.id, g.id, m.id, me.id, text)
-                        out.append(f"✉️ Доставлено в ЛС: {ok} из {len(people)}. Ответы перешлю тебе в ЛС.")
+                        out.append(await self.mail(message, g, me, people, text))
                 elif t == "chronicle":
                     ch = bot.get_cog("Chronicle")
                     text = str(a.get("text") or "").strip()[:800]
@@ -1950,6 +2004,9 @@ class Assistant(commands.Cog):
                         to = self.find_voice(g, a.get("to"), a.get("to_name"))
                         if not to:
                             out.append("❌ Не нашёл такой голосовой канал.")
+                            continue
+                        if not self.can_enter(me, to):
+                            out.append(f"⛔ В «{to.name}» тебе входа нет — и других туда по твоей просьбе не переношу.")
                             continue
                     people = [m for m in self.targets(message, a) if m.voice and m.voice.channel != to]
                     # себя — можно, старших по иерархии — нельзя (иначе рекрутёр мог бы выкинуть Главу из войса)
@@ -2034,7 +2091,8 @@ class Assistant(commands.Cog):
                     msg = await gc.create(g, me, str(a.get("what", "Сбор"))[:200], str(a.get("when", "сейчас"))[:100],
                                           (str(a.get("where"))[:100] if a.get("where") else None), 0, 0,
                                           message.channel)
-                    out.append(f"📣 Сбор создан: {msg.jump_url}")
+                    from cogs.gatherings import when_note
+                    out.append(f"📣 Сбор создан: {msg.jump_url}" + when_note(a.get("when", "сейчас")))
                 elif t == "announce" and a.get("at") and bot.get_cog("Automation"):
                     out.append(bot.get_cog("Automation").schedule(g, me, str(a.get("title") or "Объявление"),
                                                                   str(a.get("text", "")), a.get("at"),
@@ -2160,7 +2218,7 @@ class Assistant(commands.Cog):
                     if not ak:
                         out.append("❌ Модуль вопросов не загружен.")
                     elif a.get("_ids"):
-                        people = [m for m in map(g.get_member, a["_ids"][:40]) if m and not m.bot]
+                        people = [m for m in map(g.get_member, a["_ids"]) if m and not m.bot]
                         out.append(await ak.send(g, me, a.get("text"), people, a["_group"]))
                     elif a.get("users") or a.get("names"):
                         people = [m for m in self.find_members(g, a) if not m.bot]
@@ -2218,7 +2276,7 @@ class Assistant(commands.Cog):
                         chat = bot.ch(g, "chat") or getattr(message, "channel", None)
                         note = " ".join(str(a.get("text") or "").split())[:200] or "Ему там скучно. Не хочешь зайти поговорить?"
                         await chat.send(f"{who.mention}, тебя зовёт {me.display_name} — сидит в {vch.mention}. {note} 🎩",
-                                        allowed_mentions=discord.AllowedMentions(users=[who]))
+                                        allowed_mentions=discord.AllowedMentions(users=[who], roles=False))
                         out.append(f"📨 Позвал {who.display_name} в общем чате.")
                 elif t == "leave":
                     jv, music = bot.get_cog("Jarvis"), bot.get_cog("Music")
@@ -2254,7 +2312,8 @@ class Assistant(commands.Cog):
                     out.append(f"🧹 Удалил {max(0, len(deleted) - 1)} сообщений.")
             except Exception as e:
                 log.warning("Помощник: %s — %s", t, e)
-                out.append(f"⚠️ {LABEL.get(t, t)}: не получилось ({str(e)[:100]})")
+                why = role_why(e) if isinstance(e, (RoleError, discord.Forbidden)) else str(e)[:100]
+                out.append(f"⚠️ {LABEL.get(t, t)}: не получилось ({why})")
         if cut:
             out.append(f"⚠️ Слишком много за раз: ещё {cut} не сделал — повтори для остальных.")
         acts = [o for o in out if not o.startswith(INFO)]

@@ -14,7 +14,7 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from core import config, images, sensor, uploads
-from core.botcore import guarded, now, now_iso, parse_dt, safe_dm, staff_only
+from core.botcore import RoleError, guarded, now, now_iso, parse_dt, role_why, safe_dm, staff_only
 
 log = logging.getLogger("family-bot.apps")
 LETTERS = ["🇦", "🇧", "🇨", "🇩"]
@@ -131,7 +131,8 @@ def app_embed(bot, a, user, guild):
         e.add_field(name="🛂 Принят вручную", value="минуя экзамен — решение руководства", inline=False)
     if a["ai_review"]:
         e.add_field(name="🤖 ИИ-оценка", value=a["ai_review"][:1024], inline=False)
-    e.add_field(name="⛔ Чёрный список", value="чисто", inline=True)
+    bl = bot.blacklist_find(guild, discord_id=a["user_id"], static=a["static_id"], nick=a["nick"])
+    e.add_field(name="⛔ Чёрный список", value=f"⚠️ **В ЧС** — №{bl['id']}: {bl['reason']}"[:1024] if bl else "чисто", inline=True)
     if bot.feature(guild, sensor.FEATURE) or col(a, "sensor"):
         e.add_field(name="🛡 Серверы Discord", value=sensor.verdict(col(a, "sensor")) or "не подтвердил (это по желанию)", inline=False)
     if a["reviewer_id"]:
@@ -397,6 +398,19 @@ class AppAction(discord.ui.DynamicItem[discord.ui.Button], template=r"app:(?P<ac
 
     async def callback(self, inter: discord.Interaction):
         await inter.client.get_cog("Applications").act(inter, self.action, self.app_id)
+
+
+class BlacklistConfirm(discord.ui.View):
+    """Кандидат в чёрном списке: принять можно только вторым, явным нажатием руководства."""
+
+    def __init__(self, cog, app_id, card):
+        super().__init__(timeout=180)
+        self.cog, self.app_id, self.card = cog, app_id, card
+
+    @discord.ui.button(label="Всё равно принять", emoji="⚠️", style=discord.ButtonStyle.danger)
+    async def yes(self, inter: discord.Interaction, _):
+        self.stop()
+        await self.cog.accept_listed(inter, self.app_id, self.card)
 
 
 class DenyModal(discord.ui.Modal, title="Отклонить заявку"):
@@ -899,6 +913,7 @@ class Applications(commands.Cog):
                                 allowed_mentions=discord.AllowedMentions(roles=True))
         db.q("UPDATE applications SET message_id=? WHERE id=?", msg.id, app_id)
         self.refresh_panel(g)
+        self.next_interview(g)
         if bot.ai_for(g).on:
             self.bot.spawn(self.ai_review(g, app_id, msg, g.get_member(a["user_id"]) or user))
         return True
@@ -1108,15 +1123,22 @@ class Applications(commands.Cog):
         elif action == "accept":
             if not member:
                 return await inter.response.send_message("Игрок уже покинул сервер.", ephemeral=True)
-            # статус — ДО первого await: второй рекрутёр, нажавший одновременно, увидит «закрыта»
-            db.q("UPDATE applications SET status='accepted', reviewer_id=?, decided_at=? WHERE id=?",
-                 inter.user.id, now_iso(), app_id)
-            await inter.response.defer()
-            self.stat(inter.guild, app_id, inter.user.id, "accepted")
-            await self.accept(inter.guild, inter.user, a, member)
-            a = db.one("SELECT * FROM applications WHERE id=?", app_id)
-            await inter.edit_original_response(embed=app_embed(bot, a, member, inter.guild), view=app_view(app_id, True))
-            return self.to_archive(inter.guild, app_id)
+            bl = bot.blacklist_find(inter.guild, discord_id=member.id, static=a["static_id"], nick=a["nick"])
+            if bl:  # внесли уже после подачи заявки
+                text = f"⛔ {member.display_name} в чёрном списке (№{bl['id']}: {bl['reason']}). "
+                if bot.has(inter.user, config.LEAD):
+                    await inter.response.send_message(text + "Точно принять?", ephemeral=True,
+                                                      view=BlacklistConfirm(self, app_id, inter.message))
+                else:
+                    await inter.response.send_message(text + "Принять может только руководство — или сначала уберите из ЧС.",
+                                                      ephemeral=True)
+                try:  # на карточке могло остаться старое «чисто»
+                    if inter.message is not None:
+                        await inter.message.edit(embed=app_embed(bot, a, member, inter.guild))
+                except discord.HTTPException as e:
+                    log.info("Заявка №%s: карточка не обновлена — %s", app_id, e)
+                return
+            return await self.finish_accept(inter, a, member)
         a = db.one("SELECT * FROM applications WHERE id=?", app_id)
         try:  # сначала ответить на нажатие (у Discord на это 3 секунды), ЛС — потом
             await inter.response.edit_message(embed=app_embed(bot, a, member, inter.guild),
@@ -1129,13 +1151,49 @@ class Applications(commands.Cog):
                                   f"Зайди в голосовой канал **{waiting.name if waiting else 'Ожидание собеседования'}**"
                                   f" — тебя заберёт {inter.user.display_name}.")
         self.refresh_panel(inter.guild)
+        self.next_interview(inter.guild)
+
+    async def accept_listed(self, inter, app_id, card):
+        """Второе подтверждение: принять человека из чёрного списка (только руководство)."""
+        bot, g = self.bot, inter.guild
+        a = bot.db.one("SELECT * FROM applications WHERE id=? AND guild_id=?", app_id, g.id)
+        member = g.get_member(a["user_id"]) if a else None
+        if not bot.has(inter.user, config.LEAD) or not member or a["status"] not in OPEN:
+            return await inter.response.edit_message(content="Заявка уже закрыта, человек ушёл или нет прав.", view=None)
+        if await self.finish_accept(inter, a, member, card):
+            await bot.log(g, f"⚠️ {member.mention} принят, хотя он в чёрном списке — решение {inter.user.mention} "
+                             f"(заявка №{app_id})", "hrlog", 0xFB8C00)
+
+    async def finish_accept(self, inter, a, member, card=None):
+        """Принять по карточке заявки (card — её сообщение, если нажали не на ней самой). → True, если принят."""
+        bot, db, app_id = self.bot, self.bot.db, a["id"]
+        # статус — ДО первого await: второй рекрутёр, нажавший одновременно, увидит «закрыта»
+        db.q("UPDATE applications SET status='accepted', reviewer_id=?, decided_at=? WHERE id=?",
+             inter.user.id, now_iso(), app_id)
+        if card is None:
+            await inter.response.defer()
+        else:
+            await inter.response.edit_message(content=f"Принимаю {member.display_name}…", view=None)
+        if why := await self.accept(inter.guild, inter.user, a, member):
+            db.q("UPDATE applications SET status=?, reviewer_id=?, decided_at=? WHERE id=?",
+                 a["status"], a["reviewer_id"], a["decided_at"], app_id)  # не приняли — заявка снова открыта
+            await inter.followup.send(why, ephemeral=True)
+            return False
+        self.stat(inter.guild, app_id, inter.user.id, "accepted")
+        a = db.one("SELECT * FROM applications WHERE id=?", app_id)
+        await (card.edit if card is not None else inter.edit_original_response)(
+            embed=app_embed(bot, a, member, inter.guild), view=app_view(app_id, True))
+        self.to_archive(inter.guild, app_id)
+        return True
 
     async def accept(self, g, by, a, member):
+        """Роль новичка, ник, поздравления. → None или почему не принят (тогда ничего не сделано)."""
         bot = self.bot
         try:
             await bot.set_rank(member, "newbie", by, reason=f"Заявка №{a['id']}", silent=True)
-        except discord.HTTPException:
-            pass
+        except (RoleError, discord.HTTPException) as e:
+            log.warning("Заявка №%s: роль новичка не выдана — %s", a["id"], e)
+            return f"❌ {member.display_name} не принят — роль новичка не выдалась: {role_why(e)}. Исправь и прими ещё раз."
         if a["nick"]:
             # своя форма ника у семьи (/ник шаблон) — ник собираем по ней, чтобы новичку не прилетело «поправь ник»
             nick = None
@@ -1214,6 +1272,12 @@ class Applications(commands.Cog):
         if rec:
             rec.record(g, app_id, reviewer_id, outcome)
 
+    def next_interview(self, g):
+        """Кандидат мог уже сидеть в ожидании — пересмотреть очередь на собеседование."""
+        iv = self.bot.get_cog("Interviews")
+        if iv:
+            iv.next_soon(g)
+
     def refresh_panel(self, g):
         """Счётчики заявок на закреплённой панели канала заявок."""
         hub = self.bot.get_cog("Hub")
@@ -1230,13 +1294,14 @@ class Applications(commands.Cog):
             return False, f"{member.display_name} уже в семье."
         static = "".join(ch for ch in str(static or "") if ch.isdigit())[:10] or None
         nick = str(nick or "").strip()[:32] or None
-        bl = bot.blacklist_find(g, discord_id=member.id, static=static, nick=nick)
-        if bl:
-            return False, (f"⛔ {member.display_name} в чёрном списке (№{bl['id']}: {bl['reason']}). "
-                           "Сначала убери из ЧС.")
         # незакрытую заявку (в т.ч. «тест не сдан») закрываем приёмом, иначе заводим новую запись
         a = db.one("SELECT * FROM applications WHERE guild_id=? AND user_id=? AND status IN "
                    "('exam','exam_failed','verify','new','taken','interview') ORDER BY id DESC LIMIT 1", g.id, member.id)
+        bl = bot.blacklist_find(g, discord_id=member.id, static=static, nick=nick) or \
+            (a and bot.blacklist_find(g, static=a["static_id"], nick=a["nick"]))  # Static и ник могли назвать только в заявке
+        if bl:
+            return False, (f"⛔ {member.display_name} в чёрном списке (№{bl['id']}: {bl['reason']}). "
+                           "Сначала убери из ЧС.")
         if a:
             db.q("UPDATE applications SET status='accepted', manual=1, reviewer_id=?, decided_at=?, "
                  "nick=COALESCE(?, nick), static_id=COALESCE(?, static_id) WHERE id=?",
@@ -1246,9 +1311,15 @@ class Applications(commands.Cog):
             app_id = db.q("INSERT INTO applications(guild_id,user_id,nick,static_id,status,manual,reviewer_id,"
                           "created_at,decided_at) VALUES(?,?,?,?,'accepted',1,?,?,?)", g.id, member.id, nick, static,
                           by.id, now_iso(), now_iso()).lastrowid
-        a = db.one("SELECT * FROM applications WHERE id=?", app_id)
+        old, a = a, db.one("SELECT * FROM applications WHERE id=?", app_id)
+        if why := await self.accept(g, by, a, member):
+            if old:  # вернуть заявку, какой была
+                db.q("UPDATE applications SET status=?, manual=?, reviewer_id=?, decided_at=?, nick=?, static_id=? WHERE id=?",
+                     old["status"], old["manual"], old["reviewer_id"], old["decided_at"], old["nick"], old["static_id"], app_id)
+            else:
+                db.q("DELETE FROM applications WHERE id=?", app_id)
+            return False, why
         self.stat(g, app_id, by.id, "accepted")
-        await self.accept(g, by, a, member)
         review = bot.ch(g, "review")
         if a["message_id"] and review:  # карточка в канале заявок — закрыть кнопки
             try:

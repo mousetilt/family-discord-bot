@@ -97,6 +97,10 @@ async def answer_after(inter, coro, ephemeral=True, **kwargs):
         pass
 
 
+# для текста, который написал человек или ИИ: зовём только людей — ни ролей, ни @everyone
+ONLY_USERS = discord.AllowedMentions(everyone=False, roles=False, users=True, replied_user=False)
+
+
 async def safe_dm(user, *args, **kwargs):
     try:
         if _BRAND and isinstance(user, discord.Member):
@@ -108,6 +112,31 @@ async def safe_dm(user, *args, **kwargs):
         return True
     except (discord.HTTPException, AttributeError):
         return False
+
+
+MAIL_MAX, MAIL_NOW, MAIL_PAUSE = 300, 5, 1.0  # рассылка в ЛС: предел за раз · столько шлём сразу · пауза между письмами
+
+
+async def mail_out(people, send_one):
+    """Разослать ЛС по одному с паузой (Discord не любит пачки). → те, до кого не дошло."""
+    failed = []
+    for i, m in enumerate(people):
+        if i:
+            await asyncio.sleep(MAIL_PAUSE)
+        try:
+            await send_one(m)
+        except (discord.DiscordException, OSError) as e:
+            log.info("Рассылка: %s не получил — %s", getattr(m, "id", "?"), str(e)[:120])
+            failed.append(m)
+    return failed
+
+
+def not_reached(failed):
+    """Кому не дошло — именами (до 15)."""
+    if not failed:
+        return ""
+    more = f" и ещё {len(failed) - 15}" if len(failed) > 15 else ""
+    return f"Не дошло до {len(failed)}: " + ", ".join(m.display_name for m in failed[:15]) + more + " — закрыта личка."
 
 
 IMAGE_MAX = 10 * 1024 * 1024
@@ -155,6 +184,17 @@ def event_guild_id(args):
     return None
 
 
+class RoleError(Exception):
+    """Роль не выдать и не снять — причина словами для человека. Поднимается ДО любых изменений."""
+
+
+def role_why(e):
+    """Почему не вышло с ролью — словами: своя причина или отказ Discord."""
+    if isinstance(e, discord.Forbidden):
+        return "Discord не дал: роль бота ниже нужной или нет права «Управлять ролями» — подними роль бота выше"
+    return str(e)[:300] if isinstance(e, RoleError) else f"Discord ответил ошибкой: {str(e)[:150]}"
+
+
 class FamilyTree(app_commands.CommandTree):
     async def interaction_check(self, inter: discord.Interaction) -> bool:
         bot = inter.client
@@ -177,7 +217,10 @@ class FamilyBot(commands.Bot):
         intents.presences = presences  # статус «Стримит» для анонсов эфиров
         intents.voice_states = True
         intents.message_content = True
-        super().__init__(command_prefix="!!ulyanov!!", intents=intents, help_command=None, tree_cls=FamilyTree)
+        # @everyone/@here — только там, где это явно разрешено в самой отправке (объявления с «пинг всех»)
+        super().__init__(command_prefix="!!ulyanov!!", intents=intents, help_command=None, tree_cls=FamilyTree,
+                         allowed_mentions=discord.AllowedMentions(everyone=False, roles=True, users=True,
+                                                                  replied_user=False))
         self.presences_on = presences
         self.db = DB(config.DB_PATH, config.GUILD_ID)
         self.ai = AI(self.db)
@@ -455,6 +498,14 @@ class FamilyBot(commands.Bot):
         if isinstance(error, app_commands.CheckFailure):
             return
         orig = getattr(error, "original", error)
+        if isinstance(orig, RoleError):  # не сбой бота, а настройка сервера — причину говорим как есть
+            log.info("Команда /%s: %s", inter.command.name if inter.command else "?", orig)
+            text = f"❌ {orig}"
+            try:
+                await (inter.followup.send if inter.response.is_done() else inter.response.send_message)(text, ephemeral=True)
+            except discord.HTTPException as e:
+                log.info("Команда: ответ не дошёл — %s", e)
+            return
         log.exception("Ошибка команды /%s", inter.command.name if inter.command else "?", exc_info=orig)
         if isinstance(orig, discord.Forbidden):
             text = "❌ Боту не хватает прав. Перетащи роль бота на самый верх списка ролей."
@@ -610,16 +661,53 @@ class FamilyBot(commands.Bot):
         """Событие семьи → летопись, наставничество и т.д."""
         self.dispatch("family_event", guild, kind, data)
 
-    async def set_rank(self, member, key, by, reason=None, silent=False):
+    def key_roles(self, member, keys):
+        """Роли человека, дающие ему эти ключи: основные (role:) и дополнительные (rolex:, сайт → «Роли»)."""
+        ids = self.role_ids(member.guild, keys) | {r.id for r in (self.role(member.guild, k) for k in keys) if r}
+        return [r for r in member.roles if r.id in ids]
+
+    async def set_post(self, member, key, added, reason=None):
+        """Выдать должность или снять её целиком — вместе с дополнительными ролями. → роли, которые изменились."""
         g = member.guild
-        remove = [self.role(g, k) for k in config.BASE_RANKS if k != key] + [self.role(g, "guest")]
-        remove = [r for r in remove if r and r in member.roles]
+        if added:
+            role = self.role(g, key)
+            if role is None:
+                raise RoleError(f"у семьи нет роли «{config.ROLE_NAMES.get(key, key)}» — назначь её: сайт → «Роли»")
+            roles = [role] if role not in member.roles else []
+        else:
+            roles = self.key_roles(member, [key])
+            ranks = {r.id for r in self.key_roles(member, list(config.BASE_RANKS))}
+            shared = [r.name for r in roles if r.id in ranks]
+            if shared:  # одна роль — и ранг, и должность: сняли бы — человек вылетел бы из семьи
+                raise RoleError(f"должность даёт роль «{shared[0]}», а она же — ранг в семье. "
+                                "Смени ранг или раздели роли: сайт → «Роли»")
+        if roles:
+            self.role_check(g, roles)
+            await (member.add_roles if added else member.remove_roles)(*roles, reason=reason)
+        return roles
+
+    def role_check(self, guild, roles):
+        """Сможет ли бот выдать/снять эти роли; нет — RoleError, пока ничего не тронуто."""
+        high = [r.name for r in roles if r.managed or r >= guild.me.top_role]
+        if high:
+            raise RoleError(f"роль «{high[0]}» боту не подчиняется — подними роль бота выше неё в настройках сервера")
+
+    async def set_rank(self, member, key, by, reason=None, silent=False):
+        """Сменить ранг: сначала выдаём новую роль, потом снимаем старые — при сбое человек остаётся в семье.
+        Не вышло — RoleError (ничего не тронуто) или ошибка Discord; журнала, ЛС и события тогда нет."""
+        g, name = member.guild, config.BASE_RANKS.get(key, key)
+        role = self.role(g, key)
+        if role is None:
+            raise RoleError(f"у семьи нет роли «{name}» — назначь её: сайт → «Роли» или `/семья роли`")
+        keep = {role.id} | {r.id for r in self.key_roles(member, [key])}  # одна роль может стоять у двух рангов — свою не снимаем
+        remove = [r for r in self.key_roles(member, [k for k in config.BASE_RANKS if k != key] + ["guest"])
+                  if r.id not in keep]
+        new = [role] if role not in member.roles else []
+        self.role_check(g, new + remove)
+        if new:
+            await member.add_roles(role, reason=reason)
         if remove:
             await member.remove_roles(*remove, reason=reason)
-        role = self.role(g, key)
-        if role and role not in member.roles:
-            await member.add_roles(role, reason=reason)
-        name = config.BASE_RANKS.get(key, key)
         if not silent:
             await self.log(g, f"🔁 {member.mention} → **{name}** ({by.mention if by else 'бот'})"
                               f"{' · ' + reason if reason else ''}", "hrlog", 0x1E88E5)
@@ -628,14 +716,18 @@ class FamilyBot(commands.Bot):
 
     async def expel(self, member, by, reason):
         g = member.guild
-        roles = [self.role(g, k) for k in config.FAMILY_RANKS + ["vacation"]]
-        roles = [r for r in roles if r and r in member.roles]
+        roles = self.key_roles(member, config.FAMILY_RANKS + ["vacation"])
+        self.role_check(g, roles)
         if roles:
             await member.remove_roles(*roles, reason=reason)
-        guest = self.role(g, "guest")
+        guest, note = self.role(g, "guest"), ""
         if guest:
-            await member.add_roles(guest)
-        await self.log(g, f"🚪 {member.mention} исключён из семьи ({by.mention if by else 'бот'}): {reason}",
+            try:
+                await member.add_roles(guest)
+            except discord.HTTPException as e:  # из семьи уже исключён — доводим до журнала и события
+                log.warning("Исключение: роль гостя не выдана — %s", e)
+                note = f"\n⚠️ Роль «{guest.name}» выдать не вышло: {role_why(e)}"
+        await self.log(g, f"🚪 {member.mention} исключён из семьи ({by.mention if by else 'бот'}): {reason}{note}",
                        "hrlog", config.RED)
         await safe_dm(member, f"🚪 Ты исключён из семьи {config.FAMILY}. Причина: {reason}")
         self.emit(g, "expelled", member=member, by=by, reason=reason)
