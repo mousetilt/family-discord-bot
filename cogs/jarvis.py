@@ -51,8 +51,13 @@ except Exception:  # pragma: no cover
 WAKE = re.compile(r"^\W*(швейц(?!ари[яиюейх]|арск)\w*|швец\w*|швайц\w*|швейцер\w*)\W*", re.I)
 # обращение не в начале фразы: человек говорил без паузы или позвал в конце («включи музыку, швейцар»)
 WAKE_ANY = re.compile(r"(?<![а-яёa-z])(швейц(?!ари[яиюейх]|арск)\w*|швец\w*|швайц\w*)\W*", re.I)
-YES = re.compile(r"\b(да|подтвер\w*|выполн\w*|давай|делай|ок|окей)\b", re.I)
-NO = re.compile(r"\b(нет|отмен\w*|не надо|стоп)\b", re.I)
+# ответ на «Точно делаем?»: отказ ищем первым и в любом месте фразы, согласие — только короткая фраза из этих слов целиком
+YES = re.compile(r"да|ага|угу|подтвер(?:жда\w*|ди\w*)|выполн(?:яй|яем|и|ить)|давай(?:те)?|делай|делаем|сделай|ок|окей|хорошо|"
+                 r"согласен|согласна|разрешаю", re.I)
+FILLER = {"ну", "точно", "конечно", "уже", "можно", "это", "пожалуйста"}  # рядом с согласием смысла не меняют
+NO = re.compile(r"\b(?:нет|неа|отмен\w*|отбой|стоп|передума\w*|(?:не|ни)\s+(?:надо|нужно|стоит|выполн\w*|дела\w*|"
+                r"подтвер\w*|буд\w*|хочу|сейчас|соглас\w*|разреша\w*|вздума\w*|смей))\b", re.I)
+AGAIN = "Не понял, делаем или нет? Скажи коротко: «Швейцар, да» или «Швейцар, нет»."
 # «не заходи ко мне» — человек не хочет визитов «проведать одинокого» (persona), запоминаем навсегда
 NOVISIT = re.compile(r"\bне\s+(?:надо\s+)?(?:заход\w*|приход\w*|беспоко\w*|навеща\w*)|\bбольше\s+не\s+(?:заход|приход)\w*", re.I)
 _WORDS = re.compile(r"[a-zа-яё]+", re.I)
@@ -94,6 +99,17 @@ try:  # детектор речи — необязательный (pip webrtcva
     _VAD = _webrtcvad.Vad(2)
 except Exception:  # noqa: BLE001
     _VAD = None
+
+
+def verdict(text):
+    """Ответ на «Точно делаем?»: "yes" · "no" · "" — непонятно (значит, не выполняем, а переспрашиваем)."""
+    if NO.search(text):
+        return "no"
+    words = _WORDS.findall(text.lower())
+    if 0 < len(words) <= 4 and any(YES.fullmatch(w) for w in words) \
+            and all(YES.fullmatch(w) or w in FILLER for w in words):
+        return "yes"
+    return ""
 
 
 def _voice_name(word):
@@ -660,16 +676,21 @@ class Listener:
             self.last_cmd = time.monotonic()
             await self.private(member, content=f"🗣 Услышал: «{text[:300]}»")
             if self.pending and time.monotonic() - self.pending[2] < 45 and self.pending[1].author.id == uid:
-                plan, pctx, _ = self.pending
-                if YES.search(cmd):
+                plan, pctx, *_ = self.pending
+                asked, reply = len(self.pending) > 3, verdict(cmd)
+                if reply == "yes":
                     self.pending = None
                     asst = self.bot.get_cog("Assistant")
                     res = await asst.run(pctx, plan) if asst else []
                     await self.private(member, content=("\n".join(r.lstrip("\u200b") for r in res) or "Готово.")[:1900])
                     return await self.cog.say(self.guild, random.choice(DONE))
-                if NO.search(cmd):
+                if reply == "no":
                     self.pending = None
                     return await self.cog.say(self.guild, random.choice(NOPE))
+                if not asked and not STOP.search(cmd):  # не ответ — ничего не выполняем, один раз переспрашиваем
+                    self.pending = (plan, pctx, time.monotonic(), True)
+                    return await self.cog.say(self.guild, AGAIN)
+                self.pending = None  # опять о другом: прошлый план забыт, это новая просьба
             if not cmd:
                 return await self.cog.say(self.guild, random.choice(WHAT))
             if NOVISIT.search(cmd) and len(cmd) < 60:

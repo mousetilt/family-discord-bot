@@ -365,5 +365,50 @@ class StayAtMeeting(JarvisCase):
         self.assertEqual((li.meeting_id, li.channel_id), (mid, 10))
 
 
+class VoiceConfirm(JarvisCase):
+    """В-9: голосовое «нет» главнее «да», согласие — только короткая фраза целиком."""
+
+    def test_words(self):
+        for t in ("да", "Да, выполняй", "давай", "подтверждаю", "ок", "да-да", "ну давай", "да, делай", "окей", "выполняй",
+                  "да, подтверждаю", "да конечно"):
+            self.assertEqual(self.J.verdict(t), "yes", t)
+        for t in ("нет", "нет, не выполняй", "нет, не делай", "не надо, давай потом", "отмена", "стоп", "не выполняй",
+                  "да нет", "да, хотя нет, отмени", "не нужно", "не делай этого", "ок, отбой", "давай не будем", "погоди, не надо"):
+            self.assertEqual(self.J.verdict(t), "no", t)
+        for t in ("давай включи музыку", "да кто его знает", "", "давай", "что ты сказал", "ну"):
+            self.assertEqual(self.J.verdict(t), "yes" if t == "давай" else "", t)
+
+    async def test_dialog(self):
+        li = self.listen()
+        said = []
+        self.jv.say = AsyncMock(side_effect=lambda g, t: said.append(t))
+        self.asst.run = AsyncMock(return_value=["ок"])
+        self.asst.handle = AsyncMock(return_value="включил")
+        plan = ("план", NS(author=NS(id=1)))
+
+        async def tell(text):
+            self.hears("Швейцар, " + text)
+            await li.phrase(1, b"\0" * 1000)
+        li.pending = (*plan, time.monotonic())
+        await tell("нет, не выполняй")
+        self.asst.run.assert_not_awaited()
+        self.assertIsNone(li.pending)
+        li.pending = (*plan, time.monotonic())
+        await tell("давай включи музыку")  # не согласие и не отказ — переспрашиваем
+        self.asst.run.assert_not_awaited()
+        self.asst.handle.assert_not_awaited()
+        self.assertEqual(said[-1], self.J.AGAIN)
+        await tell("да, выполняй")
+        self.asst.run.assert_awaited_once()
+        self.assertIsNone(li.pending)
+        li.pending = (*plan, time.monotonic())
+        await tell("включи музыку")
+        await tell("включи музыку")  # второй раз не о том — старый план забыт, это новая просьба
+        self.asst.handle.assert_awaited_once()
+        self.assertIsNone(li.pending)
+        await tell("да")
+        self.asst.run.assert_awaited_once()
+
+
 if __name__ == "__main__":
     unittest.main()
