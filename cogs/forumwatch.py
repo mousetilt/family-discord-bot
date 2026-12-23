@@ -25,8 +25,8 @@ from core import config, projects
 from core.botcore import guarded
 from core.family import set_module
 from core.forum import (BASE, HEAD_TITLES, KIND_ICON, LAW_SECTIONS, ROLE_RANK, SECTIONS, STATUS, ForumClient,
-                        LoginError, analyze, case_number, find_person, norm, status_from, surname_rx, surname_stem,
-                        thread_id, thread_url, titles_rx)
+                        LoginError, analyze, case_number, beside, find_person, norm, same_name, status_from,
+                        surname_rx, surname_stem, thread_id, thread_url, titles_rx)
 from core.kb import FetchBlocked, LoginRequired, NoAccess, SiteError
 from core.secret import PREFIX, decrypt, encrypt
 from core.legal import SECTION_TEMPLATE, diff_line
@@ -489,7 +489,9 @@ class ForumWatch(commands.Cog):
         link = thread_url(tid) if tid else (url or None)
         if tid is None or self.not_a_case(g, tid):
             tid = self.free_id(g)
-        who = find_person(self.people(g), defendant.lower()) if defendant else None
+        srx = surname_rx(self.stem(g))
+        ours = len(defendant.split()) < 2 or bool(srx and srx.search(norm(defendant))) or bool(static)
+        who = find_person(self.people(g), f"{defendant} {static}", srx) if ours else None  # «Ваня Мавроди» — не наш Ваня
         kind = str(a.get("kind") or "жалоба").lower()[:20]
         title = str(a.get("title") or f"{kind.capitalize()} на {defendant}")[:200]
         now = int(time.time())
@@ -997,7 +999,7 @@ class ForumWatch(commands.Cog):
                 target = c
                 break
         if target is None:
-            p = find_person(self.people(g), q)
+            p = find_person(self.people(g), q, surname_rx(self.stem(g)))
             if p:
                 mine = [c for c in rows if (p["user_id"] and c["member_id"] == p["user_id"]) or
                         norm(p["name"]).lower() in norm(c["defendant"]).lower() or (p["head"] and c["head"])]
@@ -1085,11 +1087,9 @@ class ForumWatch(commands.Cog):
         """«Имя Фамилия» (в любом падеже, латиницей) в тексте: фамилия + имя рядом с ней."""
         last = name.split()[-1].lower()
         rx = surname_rx(re.sub(r"(а|ой|ая|ий)$", "", last) if len(last) > 5 else last)
-        for m in (rx.finditer(text) if rx else []):
-            zone = text[max(0, m.start() - 40):m.end() + 15]
-            if find_person([{"name": name, "static": None}], zone, zone):
-                return True
-        return False
+        first = name.split()[0].lower()
+        return any(same_name(first, w.lower()) for m in (rx.finditer(text) if rx else [])
+                   for w in beside(text, m.start(), m.end()))
 
     def person_hits(self, g, member, names, statics, cases=None, heads=None):
         """Дела форума, где фигурирует человек. → [(дело, роль)]: роль относительно ЭТОГО человека.
@@ -1446,9 +1446,11 @@ class ForumWatch(commands.Cog):
         fid = meta["forum_id"] or (trow["forum_id"] if trow else None)
         sec, kind = SECTIONS.get(fid, ("раздел форума", "жалоба", ""))[:2]
         info = await self.classify(g, title, text, author, sec, res, people)
-        who = res["who"] or find_person(people, info.get("who") or "")
+        who = res["who"] or (None if res["unsure"] else find_person(people, info.get("who") or "", rx))
         head = bool(res["head"] or info.get("head") or (who and who.get("head")))
         defendant = (who["name"] if who else info.get("who") or res["name"]) or "—"
+        if res["unsure"] and not who:  # «Алекс Ульянов», а в семье и Александр, и Алексей — не гадаем
+            defendant = f"{defendant[:110]} — уточните, кто это"
         if head and not who:
             defendant = f"{defendant} (Глава семьи)"
         cur = db.q("INSERT OR IGNORE INTO forum_cases(guild_id, thread_id, forum_id, title, url, kind, role, defendant, "

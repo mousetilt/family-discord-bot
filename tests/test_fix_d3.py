@@ -25,7 +25,7 @@ from cogs import lawyer as lw
 from core import kb as kbm
 from core import gameapi, net
 from core.db import DB
-from core.forum import SECTIONS, ForumClient
+from core.forum import SECTIONS, ForumClient, analyze, find_person, surname_rx
 
 
 def rss(title="Новость", body="Текст", n=1):
@@ -309,7 +309,7 @@ class ForumBase(unittest.TestCase):
     def guild(self, gid):
         g = MagicMock(spec=discord.Guild, id=gid)
         g.name = f"s{gid}"
-        g.get_member.return_value = g.owner = g.owner_id = None
+        g.get_member.return_value = g.get_thread.return_value = g.get_channel.return_value = g.owner = g.owner_id = None
         return g
 
     def kb_doc(self, gid, title, content, url=RULES_URL, cat="ooc"):
@@ -691,6 +691,79 @@ class ArchivedThread(ForumBase):
             asyncio.run(self.fw.resend_notes(self.g))
         self.assertEqual(self.thread.send.await_count, 1)  # дошло со второй попытки и ровно один раз
         self.assertIn("штраф 50к", self.thread.send.await_args.args[0])
+
+
+def folk(*names, **statics):
+    return [{"name": f"{n} Ульянов", "static": statics.get(n), "user_id": i} for i, n in enumerate(names, 1)]
+
+
+class WhoIsIt(Cycle):
+    """В-19: разные полные имена — разные люди; непонятно, кто, — «уточните», а не первый попавшийся."""
+    ALL = folk("Александр", "Алексей", "Иван", "Пётр", "Мария", "Марина", Алексей="22222")
+
+    def who(self, text, people=None, title="Жалоба"):
+        r = analyze(title, text, "Вася", surname_rx("Ульянов"), self.ALL if people is None else people)
+        return r["who"] and r["who"]["name"].split()[0]
+
+    def test_full_names_differ(self):
+        for text, want in {"Ник нарушителя: Алексей Ульянов": "Алексей", "Ник нарушителя: Александра Ульянова": "Александр",
+                           "Ник нарушителя: Марина Ульянова": "Марина", "Жалоба на Марию Ульянову": "Мария",
+                           "Ник нарушителя: Alexander_Ulyanov": "Александр", "Ник нарушителя: Aleksey_Ulyanov": "Алексей",
+                           "Ник нарушителя: Ульянов Алексей": "Алексей", "Прошу наказать Петра Ульянова": "Пётр",
+                           "Ник нарушителя: Сергей Ульянов\nСвидетель: Иван Ульянов": None}.items():
+            self.assertEqual(self.who(text), want, text)
+        for one, text in (("Александр", "Алексей"), ("Мария", "Марина"), ("Владимир", "Владислав"), ("Никита", "Николай"),
+                          ("Иван", "Иванна"), ("Евгения", "Евгений"), ("Сергей", "Alexey")):
+            self.assertIsNone(self.who(f"Ник нарушителя: {text} Ульянов", folk(one)), f"{text} — не {one}")
+
+    def test_cases_latin_and_short_names_still_work(self):
+        for name, forms in {"Ваня": "Ваня Ваню Вани Vanya Vanyu", "Феликс": "Феликса Феликсу Felix Feliks",
+                            "Алексей": "Алексея Алексею Алексеем Alexei Alexey", "Игорь": "Игоря Игорем Igor",
+                            "Илья": "Илью Ильи Ильёй Ilya", "Павел": "Павла Павлу Pavel", "Юлиан": "Юлиана Julian Yulian",
+                            "Даниил": "Данил Данила Daniil", "Наталья": "Наталию Natalya", "Дмитрий": "Дмитрия Dmitry",
+                            "Vanya": "Ваня Ваню Vanya", "Alexey": "Алексей Алексея Aleksei", "Андрей": "Андрюха Andrey",
+                            "Кирилл": "Кирила Kirill", "Артём": "Артема Artem Artyom"}.items():
+            for f in forms.split():
+                self.assertEqual(self.who(f"Ник нарушителя: {f} Ульянов", folk(name)), name, f"{f} — это {name}")
+        self.assertEqual(self.who("Ник нарушителя: Алекс Ульянов", folk("Александр", "Иван")), "Александр")
+        self.assertEqual(self.who("Ник нарушителя: Алекс Ульянов\nСтатик нарушителя: 22222"), "Алексей")
+        self.assertIsNone(self.who("Ник нарушителя: Алекс Ульянов"))  # и Александр, и Алексей
+
+    def test_neighbours_are_not_the_defendant(self):
+        for text in ("Ответчик: Ульянов\nСвидетель: Иван Кротов", "Истец Иван Мавроди подаёт на Ульянова",
+                     "Ник нарушителя: Сергей Ульянов\nОн стоял рядом с Иваном Ульяновым"):
+            self.assertIsNone(self.who(text), text)
+        self.assertEqual(self.who("Ваш ник: Иван Мавроди\nНик нарушителя: Пётр Ульянов"), "Пётр")
+        self.assertEqual(self.who("Подробности: Пётр Ульянов меня сбил", title="Мавроди vs Ульянов"), "Пётр")
+
+    def test_same_person_twice_is_not_ambiguous(self):
+        two = [{"name": "Ваня Ульянов", "static": "64524", "user_id": None}, {"name": "Vanya Ulyanov", "static": None, "user_id": 7}]
+        self.assertEqual(find_person(two, "Ваня Ульянов")["user_id"], 7)
+
+    def test_unsure_case_is_marked(self):
+        self.db.q("DELETE FROM forum_people")
+        for i, n in enumerate(("Александр", "Алексей"), 1):
+            self.db.q("INSERT INTO forum_people(guild_id, name, user_id) VALUES(5, ?, ?)", f"{n} Ульянов", i)
+        self.check(FakeForum({1513: [item(100, "Жалоба", self.now)]},
+                             {100: (meta("Жалоба"), [post(1, "Вася", "Ник нарушителя: Алекс Ульянов", self.now)])}))
+        c = self.db.one("SELECT * FROM forum_cases")
+        self.assertIsNone(c["member_id"])
+        self.assertIn("Алекс Ульянов", c["defendant"])
+        self.assertIn("уточните", c["defendant"])
+
+    def test_manual_case_on_a_stranger(self):
+        a = {"defendant": "Ваня Мавроди", "kind": "жалоба"}
+        asyncio.run(self.fw.add_manual_case(self.g, a, SimpleNamespace(display_name="С")))
+        self.assertIsNone(self.db.one("SELECT member_id FROM forum_cases")[0])
+        asyncio.run(self.fw.add_manual_case(self.g, {**a, "defendant": "Ваня Ульянов"}, SimpleNamespace(display_name="С")))
+        self.assertEqual(self.db.one("SELECT member_id FROM forum_cases ORDER BY id DESC")[0], 11)
+
+    def test_person_check(self):
+        """«Проверь меня»: дело Алексея не показываем Александру."""
+        self.assertFalse(self.fw._names_in("Ник нарушителя: Алексей Ульянов", "Александр Ульянов"))
+        self.assertFalse(self.fw._names_in("Ваш ник: Иван Мавроди\nНарушитель: Пётр Ульянов", "Иван Ульянов"))
+        self.assertTrue(self.fw._names_in("на Алексея Ульянова", "Алексей Ульянов"))
+        self.assertTrue(self.fw._names_in("нарушитель Petrov Petya", "Петя Петров"))
 
 
 if __name__ == "__main__":

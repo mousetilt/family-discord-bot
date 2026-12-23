@@ -3,6 +3,7 @@
 Бот на форуме ТОЛЬКО читает. Сеть — через core.kb (одна сессия на клиента, браузерные заголовки, повторы при
 анти-флуде) плюс своя пауза между любыми двумя запросами. Разбор и поиск фамилии — чистые функции (есть тесты)."""
 import asyncio
+import functools
 import random
 import re
 import time
@@ -194,7 +195,7 @@ def titles_rx(titles):
 # метки в строке «Ник нарушителя: …» / «Ответчик: …» и слова перед именем — кто есть кто
 DEF_LABEL = re.compile(r"ответчик|обвиняем|нарушител|на кого|в отношении|подозреваем|ник сотрудника|"
                        r"ник игрока, на|ник лидера|ник администратора|обжалу|чьи действия|лицо, на|кого обвиня", re.I)
-PLA_LABEL = re.compile(r"истец|заявител|ваш ник|ваш игровой|ваше имя|от кого|податель|потерпевш", re.I)
+PLA_LABEL = re.compile(r"истец|заявител|ваш ник|ваш игровой|ваш ста|ваш id|ваше имя|от кого|податель|потерпевш", re.I)
 WIT_LABEL = re.compile(r"свидетел|очевид|третьи лица|присутствовал", re.I)
 DEF_WORDS = re.compile(r"(?<!\w)(?:против|vs\.?|в отношении|обвиня\w*|обжал\w*|действия|иск к|сотрудника|игрока|"
                        r"проверить|привлечь|наказать|на)(?!\w)", re.I)
@@ -237,26 +238,159 @@ def _role_at(text, start, end):
 ROLE_RANK = {"defendant": 3, "plaintiff": 2, "witness": 1, "mention": 0}
 
 
-def find_person(people, text, around=None):
-    """Кто из семьи упомянут: по статику в тексте, иначе по имени рядом с фамилией. people — [{name, static, …}]."""
-    t = norm(text)
-    for p in people:
-        st = str(p.get("static") or "").strip()
-        if st and re.search(rf"(?<!\d){re.escape(st)}(?!\d)", t):
-            return p
-    zone = norm(around if around is not None else text).lower()
-    raw = re.findall(r"[a-zа-я]+", zone)
-    words, lats = {stem(w) for w in raw}, {lat_key(w) for w in raw if len(w) >= 3}
+# ---------- имена: разные полные имена — разные люди ----------
+FULL_NAMES = """александр алексей анатолий андрей антон аркадий арсений артем артур богдан борис вадим валентин валерий василий
+виктор виталий владимир владислав вячеслав геннадий георгий герман глеб григорий давид данила даниил денис дмитрий евгений егор
+иван игорь илья кирилл константин лев леонид макар максим марат марк матвей мирон михаил никита николай олег павел петр платон
+роман руслан святослав семен сергей станислав степан тимофей тимур федор филипп эдуард юрий ян ярослав феликс юлиан александра
+алена алина алиса алла анастасия ангелина анна антонина валентина валерия варвара вера вероника виктория галина дарья диана ева
+евгения екатерина елена елизавета жанна злата инна ирина иванна карина кира кристина ксения лариса лидия любовь людмила маргарита
+марина мария милана надежда наталья нина оксана олеся ольга полина раиса светлана софья таисия тамара татьяна ульяна юлия яна
+яника""".split()
+_FLEETING = {"павел": "павл", "лев": "льв"}
+_CYR = [("shch", "щ"), ("sch", "щ"), ("zh", "ж"), ("kh", "х"), ("ts", "ц"), ("ch", "ч"), ("sh", "ш"), ("ph", "ф"), ("yo", "е"),
+        ("ya", "я"), ("ia", "ия"), ("yu", "ю"), ("ju", "ю"), ("ja", "я"), ("ye", "е"), ("ck", "к"), ("x", "кс"),
+        *zip("abvgdeziyjklmnoprstufhcwq", "абвгдезиийклмнопрстуфхквк", strict=True)]
+
+
+def _simple(w):
+    """Написание без мелочей: Даниил = Данил, Наталья = Наталия, Кирилл = Кирил."""
+    w = re.sub(r"ь(?=[аеиюя])", "и", str(w or "").lower().replace("ё", "е"))
+    return re.sub(r"и+", "и", w).replace("лл", "л")
+
+
+def _is_lat(w):
+    return bool(re.search(r"[a-z]", w))
+
+
+def _to_cyr(w):
+    """Имя латиницей → кириллицей, приблизительно: Alexey → алексей, Vanya → ваня, Dmitry → дмитрий."""
+    w = re.sub(r"([aeou])[yi]$", r"\1й", w)
+    w = re.sub(r"(?<=[^aeiouyй])(?:iy|ii|y)$", "ий", w)
+    for a, b in _CYR:
+        w = w.replace(a, b)
+    return w
+
+
+def name_key(w):
+    """Имя целиком — для сравнения кириллицы с латиницей: Алексей = Alexey = Aleksei, Артём = Artyom."""
+    w = "".join(LAT1.get(ch, ch) for ch in _simple(w)).replace("ck", "k").replace("ph", "f").replace("w", "v")
+    w = w.replace("y", "i").replace("j", "i").replace("ks", "x").replace("kh", "h").replace("ts", "c")
+    w = w.replace("io", "e").replace("ie", "e").replace("ander", "andr").replace("ll", "l")
+    return re.sub(r"i+", "i", w)
+
+
+@functools.lru_cache(maxsize=4096)
+def name_forms(name):
+    """Имя во всех падежах: «ваня» → {ваня, вани, ване, ваню, ваней}, «игорь» → {игорь, игоря, …}."""
+    n = _to_cyr(name) if _is_lat(name) else str(name).lower().replace("ё", "е")
+    b, end = n[:-1], n[-1:]
+    if end == "а":
+        ends = ("ы", "и", "е", "у", "ой", "ою", "ей")
+    elif end == "я":
+        ends = ("и", "е", "ю", "ей", "ею")
+    elif end == "й":
+        ends = ("я", "ю", "ем", "е", "и")
+    elif end == "ь":
+        ends = ("я", "ю", "ем", "е", "и", "ью")
+    elif end in "оеиуэыю":
+        ends = ()
+    else:
+        b, ends = _FLEETING.get(n, n), ("а", "у", "ом", "ем", "е")
+    return frozenset(_simple(x) for x in (n, *(b + e for e in ends)))
+
+
+@functools.lru_cache(maxsize=4096)
+def _form_keys(name):
+    return frozenset(name_key(f) for f in name_forms(name)) | {name_key(name)}
+
+
+def _exact(name, word):
+    if _is_lat(name) or _is_lat(word):
+        return name_key(word) in _form_keys(name)
+    return _simple(word) in name_forms(name)
+
+
+@functools.lru_cache(maxsize=4096)
+def _full_name(word):
+    return any(_exact(n, word) for n in FULL_NAMES)
+
+
+@functools.lru_cache(maxsize=20000)
+def same_name(name, word):
+    """Имя человека и слово из текста (оба строчными) → 2 — то же имя (падеж, латиница), 1 — похоже на сокращение или
+    прозвище от него («Алекс», «Андрюха»), 0 — другое. Алексей и Александр, Мария и Марина — другое."""
+    if len(name) < 3 or len(word) < 3:
+        return 0
+    if _exact(name, word):
+        return 2
+    if stem(name) != stem(word) and lat_key(name) != lat_key(word):
+        return 0
+    if not _full_name(word):
+        return 1
+    return int(not _full_name(name) and name_key(word).startswith(name_key(name)))  # в списке «Алекс», на форуме «Алексей»
+
+
+def _one_human(a, b):
+    """Две записи об одном человеке (ручной список без статика + ростер)?"""
+    fa, fb = (norm(p.get("name")).lower().split() for p in (a, b))
+    differ = any(a.get(k) and b.get(k) and str(a[k]) != str(b[k]) for k in ("static", "user_id"))
+    return not differ and bool(fa and fb) and same_name(fa[0], fb[0]) == 2
+
+
+def match_name(people, words, rx=None):
+    """Чьё имя среди слов. → (человек или None, подходило ли сразу несколько — тогда не гадаем)."""
+    best, top = 1, []
     for p in people:
         first = norm(p.get("name")).lower().split()
-        if first and len(first[0]) >= 3 and (stem(first[0]) in words or lat_key(first[0]) in lats):
+        if rx and len(first) > 1 and rx.search(first[0]):
+            first = first[1:]  # в списке «Фамилия Имя»
+        level = max((same_name(first[0], w) for w in words), default=0) if first else 0
+        if level > best:
+            best, top = level, []
+        if level == best:
+            top.append(p)
+    if len(top) > 1 and all(_one_human(top[0], p) for p in top[1:]):
+        top = [next((p for p in top if p.get("user_id")), top[0])]
+    return (top[0], False) if len(top) == 1 else (None, bool(top))
+
+
+def _by_static(people, text):
+    for p in people:
+        st = str(p.get("static") or "").strip()
+        if st and re.search(rf"(?<!\d){re.escape(st)}(?!\d)", text):
             return p
     return None
 
 
+def beside(full, start, end):
+    """Слова вплотную к фамилии в той же строке — там стоит имя: «Ваня Ульянов», «Ульянов Ваня», «Ваня Петрович Ульянов».
+    Чужое имя рядом («Истец Иван Мавроди подаёт на Ульянова») сюда не попадает. → [слово, …], как написаны."""
+    left = full[full.rfind("\n", 0, start) + 1:start]
+    right = full[end:].split("\n", 1)[0]
+    m = re.search(r"([A-Za-zА-Яа-я]{2,})(?:\s+[А-Яа-я]+(?:вич|вн)[а-я]{0,2})?\s+$", left)
+    n = re.match(r"\s+([A-Za-zА-Яа-я]{2,})", right)
+    return [x.group(1) for x in (m, n) if x]
+
+
+def find_person(people, text, rx=None):
+    """Кто из семьи назван в коротком тексте: по статику, иначе по имени. people — [{name, static, …}]. rx — фамилия семьи:
+    если она в тексте есть, имя берём только рядом с ней. Подходит несколько — None (не гадаем)."""
+    t = norm(text)
+    p = _by_static(people, t)
+    if p:
+        return p
+    marks = list(rx.finditer(t)) if rx else []
+    if not marks:
+        return match_name(people, re.findall(r"[a-zа-я]+", t.lower()), rx)[0]
+    found = [match_name(people, [w.lower()], rx)[0] for m in marks for w in beside(t, m.start(), m.end())]
+    found = [p for i, p in enumerate(found) if p and p not in found[:i]]
+    return found[0] if len(found) == 1 else None
+
+
 def analyze(title, text, author, rx, people=(), head_rx=None, ignore=()):
-    """Есть ли в теме член семьи и в какой роли. → None (нет) или
-    {role, who (запись из people или None), name (как написано), head (дело против Главы по должности/имени)}."""
+    """Есть ли в теме член семьи и в какой роли. → None (нет) или {role, who (запись из people или None), name (как написано),
+    head (дело против Главы по должности/имени), unsure (под имя подходят несколько — надо уточнить)}."""
     full = norm(title) + "\n" + norm(text)
     low = full.lower()
     if any(w and norm(w).lower() in low for w in ignore):
@@ -273,21 +407,33 @@ def analyze(title, text, author, rx, people=(), head_rx=None, ignore=()):
                 hits.append((m.start(), m.end(), False, p))
     if not hits:
         return None
-    best = None
+    cands = []
     for s, e, by_title, preset in hits:
-        role = _role_at(full, s, e)
-        zone = full[max(0, s - 40):e + 10]
-        who = preset or (None if by_title else find_person(people, zone, zone))
+        near = [] if by_title or preset else beside(full, s, e)
+        who, unsure = preset, False
+        for w in near:
+            if not who:
+                who, many = match_name(people, [w.lower()], rx)
+                unsure = unsure or many
         name = full[max(0, s - 25):e].split("\n")[-1].split(":")[-1].strip()
-        cand = {"role": role, "who": who, "name": name, "head": by_title or bool(who and who.get("head"))}
-        if best is None or ROLE_RANK[role] > ROLE_RANK[best["role"]]:
-            best = cand
+        if near and near[-1][:1].isupper() and full[e:].lstrip().startswith(near[-1]):
+            name += " " + near[-1]  # «Ульянов Сергей»
+        cands.append({"role": _role_at(full, s, e), "who": who, "name": name, "head": by_title or bool(who and who.get("head")),
+                      "unsure": unsure and not who, "static": bool(preset),
+                      "named": not who and any(w[:1].isupper() for w in near)})  # рядом чьё-то имя, но не из наших
+    rank = max(ROLE_RANK[c["role"]] for c in cands)
+    top = [c for c in cands if ROLE_RANK[c["role"]] == rank]
+    # точнее всего статик, потом узнанное имя, потом — первое упоминание
+    best = next((c for c in top if c["static"]), None) or next((c for c in top if c["who"]), None) or top[0]
     if best["role"] != "defendant" and author and rx and rx.search(norm(author)):
         best["role"] = "plaintiff" if best["role"] == "mention" else best["role"]  # тему подал сам член семьи
     if best["who"] is None and not best["head"]:
-        best["who"] = find_person(people, full)
-        best["head"] = bool(best["who"] and best["who"].get("head"))
-    return best
+        # «Мавроди vs Ульянов», а в тексте просто «Ваня Ульянов»: он там один — значит, о нём и речь
+        others = [c["who"] for c in cands if c["who"] and c["role"] == "mention" and (c["static"] or not best["named"])]
+        others = [p for i, p in enumerate(others) if p not in others[:i]]
+        if len(others) == 1:
+            best.update(who=others[0], head=bool(others[0].get("head")), unsure=False)
+    return {k: best[k] for k in ("role", "who", "name", "head", "unsure")}
 
 
 SELF_WORDS = {"я", "меня", "мне", "себя", "самого себя"}
