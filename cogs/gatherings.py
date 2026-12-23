@@ -16,7 +16,7 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from core import config
-from core.botcore import ONLY_USERS, guarded, now, now_iso, staff_only
+from core.botcore import ONLY_USERS, guarded, now, now_iso, safe_dm, staff_only
 from core.parse import parse_when as _parse_when
 
 log = logging.getLogger("family-bot.gather")
@@ -217,7 +217,7 @@ class Gatherings(commands.Cog):
                     d["dm_reminded"], changed = True, True
                     if t < ts - REMIND_BEFORE and ts - d.get("made", 0) > DM_BEFORE + 120 and \
                             self.bot.feature(g, "events:dm"):
-                        await self.dm_remind(g, row["message_id"], d, msg)
+                        self.bot.spawn(self.dm_remind(g, row["message_id"], d, msg), name="gather-dm")  # людей может быть много
                 if not d.get("reminded") and t >= ts - REMIND_BEFORE:
                     d["reminded"], changed = True, True
                     if t < ts and d["yes"] and msg and ts - d.get("made", 0) > REMIND_BEFORE + 120:
@@ -252,12 +252,11 @@ class Gatherings(commands.Cog):
 
     async def dm_remind(self, g, mid, d, msg):
         """За час: ЛС тем, кто отметился «Иду» или «Возможно», — с кнопками «Приду» / «Не смогу»."""
-        from core.botcore import safe_dm
         v = discord.ui.View(timeout=None)
         v.add_item(DmRsvp(mid, "yes"))
         v.add_item(DmRsvp(mid, "no"))
         link = f"\n{msg.jump_url}" if msg else ""
-        for uid in list(dict.fromkeys((d.get("yes") or []) + (d.get("maybe") or [])))[:60]:
+        for uid in dict.fromkeys((d.get("yes") or []) + (d.get("maybe") or [])):
             m = g.get_member(uid)
             if not m or m.bot:
                 continue

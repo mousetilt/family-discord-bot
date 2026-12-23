@@ -58,12 +58,12 @@ class Flow(unittest.TestCase):
         return i
 
     def test_send_answer_results(self):
-        ak.asyncio.sleep, real = AsyncMock(), ak.asyncio.sleep
+        asyncio.sleep, real = AsyncMock(), asyncio.sleep
         try:
             people, label = ak.group_members(self.bot, self.guild, "армия")
             res = asyncio.run(self.cog.send(self.guild, self.people[1], "Готовы 1 декабря в 20:00?", people, label))
         finally:
-            ak.asyncio.sleep = real
+            asyncio.sleep = real
         self.assertIn("2 из 2", res)
         self.assertTrue(self.people[2].send.called and self.people[3].send.called)
         self.assertFalse(self.people[4].send.called)
