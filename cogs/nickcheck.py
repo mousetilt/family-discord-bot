@@ -26,31 +26,42 @@ DEFAULT = "Имя Фамилия [ID]"
 PRESETS = ["Имя Фамилия [ID]", "Имя_Фамилия [ID]", "Имя Фамилия | ID", "Имя_Фамилия"]
 ASK_EVERY = 3 * 86400  # повторная просьба — не чаще раза в 3 дня
 SETTERS = config.LEAD + ["hr_head"]
+BAD_TEMPLATE = ("В шаблоне ника нужны слова Имя, Фамилия и/или ID: каждое — один раз, между ними пробел или знак. "
+                "Например: Имя Фамилия [ID]")
 
 
 def compile_template(t):
-    """«Имя Фамилия [ID]» → регэксп. Без частей Имя/Фамилия/ID — None."""
+    """«Имя Фамилия [ID]» → регэксп. None — шаблон негодный: нет частей Имя/Фамилия/ID, часть повторяется или соседние
+    части без разделителя (склеенные «ИмяИмяИмя» Python сверяет с ником минутами, и всё это время бот стоит)."""
     parts = re.split(r"(Имя|Фамилия|ID)", str(t or ""))
-    if not any(p in TOKENS for p in parts):
+    used = parts[1::2]  # split с группой: разделитель, часть, разделитель, часть…
+    if not used or len(set(used)) != len(used) or not all(parts[2:-1:2]):
         return None
     rx = ""
-    for p in parts:
-        if p in TOKENS:
+    for i, p in enumerate(parts):
+        if i % 2:
             rx += TOKENS[p]
             continue
         if p and not p.strip(" _"):  # между частями только пробел/«_» — он обязателен (Имя Фамилия)
             rx += "[ _]+"
             continue
-        for ch in p.strip(" _"):  # «[», «|», «(» — пробелы вокруг не важны
-            rx += r"[ _]*" + re.escape(ch) + r"[ _]*"
+        # «[», «|», «(» — пробелы вокруг не важны; пробелов подряд — одна группа, чтобы перебор не рос лавиной
+        bits = re.findall(r"[ _]+|[^ _]", p.strip(" _"))
+        for j, ch in enumerate(bits):
+            if ch.strip(" _"):
+                rx += (r"[ _]*" if j == 0 or bits[j - 1].strip(" _") else "") + re.escape(ch)
+            else:
+                rx += "[ _]+"
+        rx += r"[ _]*" if bits else ""
     return re.compile(r"^\s*" + rx + r"\s*$")
 
 
 def build_nick(template, game_nick, static=None):
     """Ник по шаблону семьи из анкеты: «Ivan_Ivanov» + 123456 + «Имя Фамилия [ID]» → «Ivan Ivanov [123456]».
-    Не хватает частей (нет фамилии, нет Static) или результат не проходит шаблон — None."""
+    Не хватает частей (нет фамилии, нет Static), шаблон негодный или результат его не проходит — None."""
     words = [w for w in re.split(r"[ _]+", str(game_nick or "").strip()) if w]
-    if not words:
+    rx = compile_template(template or DEFAULT)
+    if not words or rx is None:
         return None
     vals = {"Имя": words[0], "Фамилия": words[1] if len(words) > 1 else None,
             "ID": str(static).strip() if static and str(static).strip().isdigit() else None}
@@ -58,8 +69,7 @@ def build_nick(template, game_nick, static=None):
     if any(p in vals and not vals[p] for p in parts):
         return None
     nick = "".join(vals[p] if p in vals else p for p in parts).strip()[:32]
-    rx = compile_template(template)
-    return nick if rx is None or rx.match(nick) else None
+    return nick if rx.match(nick) else None
 
 
 def example(t):
@@ -152,14 +162,16 @@ class NickCheck(commands.Cog):
 
     # ---------- проверка ----------
     def template(self, guild):
-        return self.bot.db.gget(guild, "nick:template") or DEFAULT
+        """Шаблон семьи; не задан или негодный (старая запись) — стандартный."""
+        t = self.bot.db.gget(guild, "nick:template")
+        return t if t and compile_template(t) else DEFAULT
 
     def on(self, guild):
         return self.bot.feature(guild, "hr:nick")
 
     def ok(self, guild, nick):
-        rx = compile_template(self.template(guild))
-        return rx is None or bool(rx.match(nick or ""))
+        rx = compile_template(self.bot.db.gget(guild, "nick:template") or DEFAULT)
+        return rx is None or bool(rx.match(nick or ""))  # негодный шаблон — ни к кому не придираемся
 
     def waiting(self, user_id):
         """Просили ли этого человека поправить ник (тогда его короткий ответ в ЛС — это ник)."""
@@ -290,8 +302,7 @@ class NickCheck(commands.Cog):
                 f"проверка {'🟢 включена' if self.on(inter.guild) else '⚫ выключена'}. Выбери готовый или впиши свой.",
                 ephemeral=True)
         if not compile_template(t):
-            return await inter.response.send_message("❌ В шаблоне нужны слова **Имя**, **Фамилия** и/или **ID** — "
-                                                     "например `Имя Фамилия [ID]`.", ephemeral=True)
+            return await inter.response.send_message(f"❌ {BAD_TEMPLATE}", ephemeral=True)
         g = inter.guild
         self.bot.db.gset(g, "nick:template", t)
         self.bot.db.gset(g, "mod:hr", "1")
@@ -307,6 +318,10 @@ class NickCheck(commands.Cog):
     @staff_only(config.HR)
     async def c_check(self, inter: discord.Interaction):
         g = inter.guild
+        raw = self.bot.db.gget(g, "nick:template")
+        if raw and compile_template(raw) is None:
+            return await inter.response.send_message(f"⚠️ Шаблон `{raw}` негодный, проверка стоит. {BAD_TEMPLATE}\n"
+                                                     "Задай заново: `/ник шаблон`.", ephemeral=True)
         bad = self.wrong(g)
         t = self.template(g)
         if not bad:

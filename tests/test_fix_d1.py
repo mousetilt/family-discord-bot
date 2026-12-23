@@ -200,5 +200,52 @@ class Deputy(SiteCase):
         self.assertEqual(self.leader()[0], "700")
 
 
+class NickTemplate(unittest.IsolatedAsyncioTestCase):
+    """К-3: шаблон ника не может подвесить бота."""
+
+    def cog(self):
+        from cogs.nickcheck import NickCheck
+        self.bot, self.g = make_bot()
+        self.g.guild.id = 5
+        self.g.me.guild = self.g
+        c = NickCheck.__new__(NickCheck)
+        c.bot = self.bot
+        return c
+
+    def test_each_part_once_and_separated(self):
+        from cogs.nickcheck import build_nick, compile_template
+        for bad in ("Имя" * 7, "Имя Имя", "ID ID", "ИмяФамилия", "Имя Фамилия Имя", "ИмяID", "привет", "", None):
+            self.assertIsNone(compile_template(bad), bad)
+        self.assertIsNone(build_nick("ИмяИмяИмя", "Ivan Ivanov", 1))  # из плохого шаблона ник не собираем
+        for t in ("Имя Фамилия [ID]", "Имя_Фамилия [ID]", "Имя Фамилия | ID", "Имя_Фамилия", "[ID] Имя", "Имя", "ID"):
+            self.assertIsNotNone(compile_template(t), t)
+
+    def test_hard_nick_is_fast(self):
+        from cogs.nickcheck import compile_template
+        t = time.perf_counter()
+        for tpl, nick in (("Имя" * 9, "а" * 31 + "1"), ("Имя|" + "_" * 15 + "|", "а|" + "_" * 28 + "x"),
+                          ("Имя|" + "| " * 15, "а" + "| " * 15 + "x"), ("Имя-Фамилия ID", "а-" * 15 + "1")):
+            rx = compile_template(tpl)
+            if rx:
+                rx.match(nick)
+        self.assertLess(time.perf_counter() - t, 0.3)
+
+    async def test_bad_template_in_base(self):
+        c = self.cog()
+        self.bot.db.gset(5, "nick:template", "Имя" * 13)
+        m = types.SimpleNamespace(id=9, bot=False, guild=self.g, display_name="а" * 31 + "1",
+                                  guild_permissions=discord.Permissions.none())
+        self.bot.family_members.return_value = [m]
+        self.assertEqual(c.wrong(self.g), [])
+        self.assertIsNone(c.suggest(m))
+
+    async def test_import_skips_bad_template(self):
+        from core import portable
+        bot, _ = make_bot()
+        self.assertEqual(portable.apply(bot.db, 5, {"nick:template": "ИмяИмя", "dues:amount": "5"}), 1)
+        self.assertIsNone(bot.db.gget(5, "nick:template"))
+        self.assertEqual(portable.apply(bot.db, 5, {"nick:template": "Имя ID"}), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

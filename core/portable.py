@@ -57,10 +57,11 @@ def parse(raw: bytes):
 
 
 def apply(db, gid, data):
-    """Записывает настройки (поверх текущих). Возвращает число записанных."""
+    """Записывает настройки (поверх текущих). Возвращает число записанных. Негодный шаблон ника не берём."""
+    from cogs.nickcheck import compile_template
     n = 0
     for k, v in data.items():
-        if portable(k):
+        if portable(k) and not (k == "nick:template" and compile_template(v) is None):
             db.gset(gid, k, v)
             n += 1
     return n

@@ -1734,11 +1734,11 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
                 if jb and hasattr(jb, "post_panels"):
                     self.bot.spawn(jb.post_panels(g, True), name="web-jobs")  # кнопки поменялись — панель заново
         if "nick" in data:
-            from cogs.nickcheck import compile_template
+            from cogs.nickcheck import BAD_TEMPLATE, compile_template
             t = " ".join(str(data.get("nick") or "").split())[:40]
             if t and t != (db.gget(g.id, "nick:template") or "Имя Фамилия [ID]"):
                 if not compile_template(t):
-                    return out, "В шаблоне ника нужны слова Имя, Фамилия и/или ID"
+                    return out, BAD_TEMPLATE
                 db.gset(g.id, "nick:template", t)
                 out.append(f"Шаблон ника: {t}")
 

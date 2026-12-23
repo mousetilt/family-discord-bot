@@ -93,8 +93,13 @@ def check(bot, guild):
             out.append(Item(WARN, "База юриста пустая — загрузите правила и законы: /база"))
     if feat("treasury") and not bot.role(guild, "treasurer"):
         out.append(Item(WARN, "Казна включена, но нет роли казначея", "roles"))
-    if feat("hr:nick") and not db.gget(guild, "nick:template"):
-        out.append(Item(WARN, "Контроль ника включён, но шаблон не задан: /ник шаблон"))
+    if feat("hr:nick"):
+        from cogs.nickcheck import compile_template
+        tpl = db.gget(guild, "nick:template")
+        if not tpl:
+            out.append(Item(WARN, "Контроль ника включён, но шаблон не задан: /ник шаблон"))
+        elif compile_template(tpl) is None:
+            out.append(Item(WARN, "Шаблон ника негодный, проверка стоит — задайте заново: /ник шаблон"))
     return out
 
 
