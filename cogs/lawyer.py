@@ -136,7 +136,11 @@ class TextDocModal(discord.ui.Modal, title="Добавить текст в ба�
         self.cat = cat
 
     async def on_submit(self, inter: discord.Interaction):
-        doc_id, _ = inter.client.kb.add(inter.guild.id, self.name.value, None, self.cat, self.body.value, inter.user.id)
+        try:
+            doc_id, _ = inter.client.kb.add(inter.guild.id, self.name.value, None, self.cat, self.body.value,
+                                            inter.user.id)
+        except ValueError as e:  # база заполнена
+            return await inter.response.send_message(f"❌ Не добавил: {e}", ephemeral=True)
         await inter.response.send_message(f"✅ Документ №{doc_id} «{self.name.value}» добавлен.", ephemeral=True)
 
 
@@ -232,6 +236,12 @@ class Lawyer(commands.Cog):
             log.info("Юрист: «%s» пришёл подозрительно коротким (%s из %s знаков) — не затираю", r["title"],
                      len(content), len(old))
             self.bot.db.q("UPDATE kb_docs SET updated_at=? WHERE id=?", now, r["id"])  # проверен — дальше по кругу
+            return False
+        try:
+            self.bot.kb.check_size(r["guild_id"], content, r["id"])
+        except ValueError as e:
+            log.info("Юрист: «%s» не обновлён — %s", r["title"], e)
+            self.bot.db.q("UPDATE kb_docs SET updated_at=? WHERE id=?", now, r["id"])
             return False
         self.bot.db.q("UPDATE kb_docs SET content=?, updated_at=? WHERE id=?", content, now, r["id"])
         if r["category"] == "practice":
@@ -725,7 +735,10 @@ class Lawyer(commands.Cog):
         except Exception as e:
             return await inter.followup.send(f"❌ Не получилось скачать: {e}\nМожно добавить текстом: `/база текст` "
                                              "или файлом: `/база файл`.", ephemeral=True)
-        doc_id, new = self.bot.kb.add(inter.guild.id, title or t, url2, cat.value, content, inter.user.id)
+        try:
+            doc_id, new = self.bot.kb.add(inter.guild.id, title or t, url2, cat.value, content, inter.user.id)
+        except ValueError as e:  # слишком длинный или база заполнена
+            return await inter.followup.send(f"❌ Не добавил: {e}", ephemeral=True)
         await inter.followup.send(f"✅ {'Добавлен' if new else 'Обновлён'} документ №{doc_id} «{title or t}» — "
                                   f"{len(content)} знаков.", ephemeral=True)
 
@@ -745,8 +758,11 @@ class Lawyer(commands.Cog):
             return await inter.followup.send(f"❌ Не смог прочитать файл: {e}", ephemeral=True)
         if len(content) < 20:
             return await inter.followup.send("В файле почти нет текста.", ephemeral=True)
-        doc_id, _ = self.bot.kb.add(inter.guild.id, title or file.filename.rsplit(".", 1)[0], None, cat.value, content,
-                                    inter.user.id)
+        try:
+            doc_id, _ = self.bot.kb.add(inter.guild.id, title or file.filename.rsplit(".", 1)[0], None, cat.value,
+                                        content, inter.user.id)
+        except ValueError as e:  # слишком длинный или база заполнена
+            return await inter.followup.send(f"❌ Не добавил: {e}", ephemeral=True)
         await inter.followup.send(f"✅ Документ №{doc_id} добавлен — {len(content)} знаков.", ephemeral=True)
 
     @kb.command(name="текст", description="Добавить документ, вставив текст")

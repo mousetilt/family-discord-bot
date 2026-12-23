@@ -17,6 +17,7 @@ from bs4 import BeautifulSoup
 
 from . import config
 from .family import brand, text as family_text
+from .net import TooBig, text_limited
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
       "Chrome/130.0 Safari/537.36")
@@ -37,6 +38,10 @@ CREATE TABLE IF NOT EXISTS kb_vec(guild_id INTEGER NOT NULL, hash TEXT NOT NULL,
 INDEX_BATCH = 300   # за один вопрос доиндексируем не больше стольких кусков (остальное — со следующими вопросами)
 SMART_CHARS = 10000  # смысловой поиск точнее — ИИ хватает в 2 раза меньше текста, чем при поиске по словам
 SMART_CHARS_CLAUDE = 18000  # у Claude длинный контекст: больше найденных фрагментов — полнее ответ юриста
+PAGE_MAX = 5_000_000      # байт одной страницы в распакованном виде
+PAGE_TYPES = ("text/html", "text/plain", "application/xhtml+xml")
+DOC_MAX = 1_000_000       # знаков в одном документе
+FAMILY_MAX = 30_000_000   # знаков во всей базе подключённой семьи (главная — без предела): память у всех семей общая
 WARM_BATCH = 400    # фоновая доиндексация за один заход (эмбеддинги Gemini бесплатны, но с лимитом в минуту)
 
 
@@ -127,15 +132,30 @@ class KnowledgeBase:
             rows = [r for r in rows if r["category"] in cats]
         return rows
 
+    def check_size(self, gid, content, doc_id=None):
+        """Поместится ли документ (doc_id — вместо этого старого). Нет — ValueError с объяснением для человека."""
+        if len(content or "") > DOC_MAX:
+            raise ValueError(f"документ слишком длинный — {len(content):,} знаков, а можно до {DOC_MAX:,}. Раздели его на "
+                             "части.".replace(",", " "))
+        if not gid or str(self.db.get("home_guild") or "") == str(gid):
+            return
+        used = self.db.one("SELECT COALESCE(SUM(LENGTH(content)), 0) AS n FROM kb_docs WHERE guild_id=? AND id<>?", gid,
+                           doc_id or 0)["n"]
+        if used + len(content or "") > FAMILY_MAX:
+            raise ValueError("база юриста заполнена — удали ненужные документы: /база список, /база удалить")
+
     def add(self, gid, title, url, category, content, by):
+        """Новый документ (или замена по той же ссылке) → (id, новый ли). Не помещается — ValueError (check_size)."""
         now = discord.utils.utcnow().isoformat()
         if url:
             old = self.db.one("SELECT id FROM kb_docs WHERE guild_id=? AND url=?", gid, url)
             if old:
+                self.check_size(gid, content, old["id"])
                 self.db.q("UPDATE kb_docs SET title=?, category=?, content=?, updated_at=? WHERE id=?",
                           title, category, content, now, old["id"])
                 self.invalidate()
                 return old["id"], False
+        self.check_size(gid, content)
         cur = self.db.q("INSERT INTO kb_docs(guild_id,title,url,category,content,added_by,added_at,updated_at) "
                         "VALUES(?,?,?,?,?,?,?,?)", gid, title, url, category, content, by, now, now)
         self.invalidate()
@@ -455,11 +475,14 @@ async def _get(session, url):
             await asyncio.sleep(RETRY_DELAYS[attempt - 1] + random.uniform(0, 1.5))
         async with session.get(url, allow_redirects=True, headers=_headers(url)) as r:
             if r.status == 200:
-                return await r.text(errors="replace")
+                kind = r.headers.get("Content-Type", "").split(";")[0].strip().lower()
+                if kind and kind not in PAGE_TYPES:
+                    raise ValueError(f"по ссылке не страница с текстом ({kind[:60]}) — загрузи документ файлом: /база файл")
+                return await text_limited(r, PAGE_MAX)
             status = r.status
             if status not in RETRY_CODES:
                 raise ValueError(f"Сайт ответил кодом {status}")
-            if status == 403 and _is_login_wall(await r.text(errors="replace")):
+            if status == 403 and _is_login_wall(await text_limited(r, PAGE_MAX)):
                 raise LoginRequired("Тема закрыта для гостей (форум просит войти) — владелец сервера может "
                                     "подключить общий аккаунт (/форум вход), или загрузи текст файлом: /база файл")
             retry_after = r.headers.get("Retry-After", "")
@@ -479,13 +502,15 @@ async def _fetch(s, url, max_pages):
             try:
                 _, _, more, _ = await asyncio.to_thread(parse_thread, await _get(s, f"{base}page-{p}"), author)
                 posts += more
-            except FetchBlocked:
+            except (FetchBlocked, TooBig):
                 raise  # не сохраняем полдокумента вместо целого — пусть останется старая версия
             except Exception:
                 break
         content = "\n\n".join(posts).strip()
         if not content:
             raise ValueError("Не нашёл текст в теме — возможно, она закрыта для гостей.")
+        if len(content) > DOC_MAX:
+            raise TooBig("тема слишком длинная для одного документа — загрузи нужную часть текстом или файлом")
         return title, content, base
     html = await _get(s, url)
     title, content = await asyncio.to_thread(parse_generic, html)
