@@ -30,7 +30,7 @@ def site_intent(text):
     t = str(text or "")
     return bool(SITE_RX.search(t)) and "форум" not in t.lower()
 from core.names import forms, similarity
-from core.botcore import fmt_hours, now, now_iso, parse_dt, safe_dm
+from core.botcore import ONLY_USERS, fmt_hours, now, now_iso, parse_dt, safe_dm
 
 log = logging.getLogger("family-bot.assistant")
 USERS = config.ORGANIZERS + config.HR + ["senior", "treasurer"]
@@ -404,7 +404,8 @@ class Confirm(discord.ui.View):
     async def ok(self, inter: discord.Interaction, _):
         await inter.response.edit_message(view=None)
         res = await self.cog.run(self.message, self.plan)
-        await inter.followup.send(("\n".join(r.lstrip(INFO) for r in res) or "Готово.")[:1900])
+        await inter.followup.send(("\n".join(r.lstrip(INFO) for r in res) or "Готово.")[:1900],
+                                  allowed_mentions=ONLY_USERS)
         self.stop()
 
     @discord.ui.button(label="Отмена", emoji="✖️", style=discord.ButtonStyle.secondary)
@@ -855,7 +856,7 @@ class Assistant(commands.Cog):
                                     attachments=message.attachments)
 
         async def send(**kw):
-            sent = await message.channel.send(**kw)
+            sent = await message.channel.send(**{"allowed_mentions": ONLY_USERS, **kw})
             self.mine[sent.id] = member.id
             while len(self.mine) > 300:
                 self.mine.pop(next(iter(self.mine)))
@@ -900,7 +901,7 @@ class Assistant(commands.Cog):
             return
 
         async def send(**kw):
-            sent = await message.reply(mention_author=False, **kw)
+            sent = await message.reply(mention_author=False, **{"allowed_mentions": ONLY_USERS, **kw})
             self.mine[sent.id] = message.author.id
             while len(self.mine) > 300:
                 self.mine.pop(next(iter(self.mine)))
@@ -1785,7 +1786,7 @@ class Assistant(commands.Cog):
                         await asyncio.sleep(mins * 60)
                         try:
                             await ch.send(f"⏰ {who.mention}, напоминаю: {text}",
-                                          allowed_mentions=discord.AllowedMentions(users=[who]))
+                                          allowed_mentions=discord.AllowedMentions(users=[who], roles=False))
                         except discord.HTTPException:
                             pass
                         if music and who.voice and who.voice.channel:
@@ -2218,7 +2219,7 @@ class Assistant(commands.Cog):
                         chat = bot.ch(g, "chat") or getattr(message, "channel", None)
                         note = " ".join(str(a.get("text") or "").split())[:200] or "Ему там скучно. Не хочешь зайти поговорить?"
                         await chat.send(f"{who.mention}, тебя зовёт {me.display_name} — сидит в {vch.mention}. {note} 🎩",
-                                        allowed_mentions=discord.AllowedMentions(users=[who]))
+                                        allowed_mentions=discord.AllowedMentions(users=[who], roles=False))
                         out.append(f"📨 Позвал {who.display_name} в общем чате.")
                 elif t == "leave":
                     jv, music = bot.get_cog("Jarvis"), bot.get_cog("Music")

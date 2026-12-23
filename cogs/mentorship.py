@@ -15,7 +15,7 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from core import config, quest
-from core.botcore import answer_after, fmt_hours, guarded, now, now_iso, parse_dt, safe_dm, staff_only
+from core.botcore import ONLY_USERS, fmt_hours, guarded, now, now_iso, parse_dt, safe_dm, staff_only
 from core.people import INACTIVE_DAYS, is_inactive  # noqa: F401 — одна мерка «неактива» (отчёт, people, перевод)
 
 log = logging.getLogger("family-bot.mentor")
@@ -497,7 +497,7 @@ class Mentorship(commands.Cog):
                                 view=view if done else None, allowed_mentions=discord.AllowedMentions.none())
             if flag and row["mentor_id"]:  # важное — наставнику (с упоминанием), решение за ним
                 await message.channel.send(f"⚠️ <@{row['mentor_id']}>, обрати внимание: {flag}",
-                                           allowed_mentions=discord.AllowedMentions(users=True))
+                                           allowed_mentions=ONLY_USERS)
         except discord.HTTPException:
             pass
 

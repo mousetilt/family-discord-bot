@@ -16,7 +16,7 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from core import config
-from core.botcore import guarded, now, now_iso, staff_only
+from core.botcore import ONLY_USERS, guarded, now, now_iso, staff_only
 from core.parse import parse_when as _parse_when
 
 log = logging.getLogger("family-bot.gather")
@@ -224,7 +224,7 @@ class Gatherings(commands.Cog):
                         try:
                             await msg.reply(f"⏰ Сбор **{d['what']}** начнётся <t:{ts}:R>. Ждём: " +
                                             " ".join(f"<@{u}>" for u in d["yes"][:40]),
-                                            allowed_mentions=discord.AllowedMentions(users=True))
+                                            allowed_mentions=ONLY_USERS)
                         except discord.HTTPException:
                             pass
                 if t >= ts + CHECK_AFTER:

@@ -97,6 +97,10 @@ async def answer_after(inter, coro, ephemeral=True, **kwargs):
         pass
 
 
+# для текста, который написал человек или ИИ: зовём только людей — ни ролей, ни @everyone
+ONLY_USERS = discord.AllowedMentions(everyone=False, roles=False, users=True, replied_user=False)
+
+
 async def safe_dm(user, *args, **kwargs):
     try:
         if _BRAND and isinstance(user, discord.Member):
@@ -177,7 +181,10 @@ class FamilyBot(commands.Bot):
         intents.presences = presences  # статус «Стримит» для анонсов эфиров
         intents.voice_states = True
         intents.message_content = True
-        super().__init__(command_prefix="!!ulyanov!!", intents=intents, help_command=None, tree_cls=FamilyTree)
+        # @everyone/@here — только там, где это явно разрешено в самой отправке (объявления с «пинг всех»)
+        super().__init__(command_prefix="!!ulyanov!!", intents=intents, help_command=None, tree_cls=FamilyTree,
+                         allowed_mentions=discord.AllowedMentions(everyone=False, roles=True, users=True,
+                                                                  replied_user=False))
         self.presences_on = presences
         self.db = DB(config.DB_PATH, config.GUILD_ID)
         self.ai = AI(self.db)

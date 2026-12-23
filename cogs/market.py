@@ -10,7 +10,7 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from core import config, pricechat
-from core.botcore import family_only, guarded, now, now_iso, parse_dt
+from core.botcore import ONLY_USERS, family_only, guarded, now, now_iso, parse_dt
 from core.parse import find_amount
 
 def parse_price(s):
@@ -200,7 +200,8 @@ class Market(commands.Cog):
             await th.send(f"🤝 {seller.mention}, {inter.user.mention} интересуется объявлением **№{lid} «{row['title']}»**.\n"
                           "Договаривайтесь здесь. Передавайте имущество только через игровые механики и не платите "
                           "заранее незнакомым. Нужен гарант — позовите руководство семьи.\n"
-                          "⚠️ Сделки за реальные деньги запрещены правилами проекта (PermBan).")
+                          "⚠️ Сделки за реальные деньги запрещены правилами проекта (PermBan).",
+                          allowed_mentions=ONLY_USERS)
             return await inter.followup.send(f"✅ Ветка сделки: {th.mention}", ephemeral=True)
         if not (owner or bot.has(inter.user, config.LEAD)):
             return await inter.response.send_message("Это может сделать только автор объявления.", ephemeral=True)
