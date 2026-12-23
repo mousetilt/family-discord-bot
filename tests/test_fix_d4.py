@@ -500,5 +500,116 @@ class MinutesTail(JarvisCase):
         self.assertTrue(await self.until(lambda: len(self.texts(li.meeting_id)) == 5, 2), "фразы пропали")
 
 
+class WhoDidIt(unittest.IsolatedAsyncioTestCase):
+    """В-27: автор действия в журнале — только наверняка. Discord копит отключения, переносы и удаления в одной записи
+    аудита: время у неё старое, растёт только счётчик."""
+
+    async def asyncSetUp(self):
+        import datetime as dt
+        from core.db import DB
+        self.J = J = importlib.import_module("cogs.journal")
+        self.db = DB(":memory:")
+        bot = self.bot = MagicMock(db=self.db)
+        bot.ch = lambda *a: None
+        bot.has = lambda *a: False
+        bot.wait_until_ready = asyncio.Event().wait  # фоновые циклы в тесте не нужны
+        self.j = J.Journal(bot)
+        self.addCleanup(self.j.cog_unload)
+        self.j.suspect = AsyncMock()
+        self.men = {i: NS(id=i, name=n, display_name=n, mention=f"<@{i}>", bot=False)
+                    for i, n in ((1, "Mod"), (2, "A"), (3, "B"))}
+        self.log = []
+        self.can = True
+
+        async def logs(limit=0, action=None):
+            for e in [x for x in self.log if x.action == action]:
+                yield e
+        self.g = NS(id=10, owner_id=99, audit_logs=logs, get_member=self.men.get, get_channel=lambda i: None,
+                    me=NS(guild_permissions=NS(view_audit_log=True)))
+        bot.get_guild = lambda i: self.g
+        for m in self.men.values():
+            m.guild = self.g
+        self.dt, self.ch = dt, NS(id=50, mention="<#50>")
+        p = patch.object(J, "AUDIT_WAIT", 0.02, create=True)
+        p.start()
+        self.addCleanup(p.stop)
+        if not hasattr(J.Journal, "merged"):  # прежний код ждал ровно 1.5 с
+            p = patch.object(J.asyncio, "sleep", AsyncMock())
+            p.start()
+            self.addCleanup(p.stop)
+
+    def entry(self, action, ago, count=1, target=None, channel=None):
+        e = NS(id=len(self.log) + 1, action=action, user=self.men[1], user_id=1, target=target,
+               created_at=self.dt.datetime.now(self.dt.timezone.utc) - self.dt.timedelta(seconds=ago),
+               extra=NS(count=count, channel=NS(id=channel) if channel else None))
+        self.log.insert(0, e)
+        return e
+
+    def last(self, n=1):
+        return [r["text"] for r in self.db.all("SELECT text FROM member_log ORDER BY id DESC LIMIT ?", n)][::-1]
+
+    @staticmethod
+    def vs(ch):
+        return NS(channel=ch, self_mute=False, self_deaf=False, self_video=False, self_stream=False, mute=False, deaf=False)
+
+    async def move(self, uid, to=None):
+        await self.j.on_voice_state_update(self.men[uid], self.vs(self.ch), self.vs(to))
+        return self.last()[0]
+
+    async def delete(self, uid, cached=True):
+        msg = NS(author=self.men[uid], content="текст", attachments=[], channel=NS(id=60, mention="<#60>"))
+        await self.j.on_raw_message_delete(NS(guild_id=10, channel_id=60, message_id=5, cached_message=msg if cached else None))
+        return (self.last() or [""])[0]
+
+    async def test_disconnect(self):
+        A = self.J.A
+        e = self.entry(A.member_disconnect, 0)
+        self.assertIn("Mod", await self.move(2))
+        self.assertNotIn("Mod", await self.move(3), "вышел сам, а записали на модератора")
+        e.created_at -= self.dt.timedelta(minutes=2)
+        e.extra.count = 2  # снова отключил — запись та же, счётчик вырос
+        self.assertIn("Mod", await self.move(3))
+
+    async def test_disconnect_unclear(self):
+        """Один отключён, другой вышел сам в ту же секунду: кто из них — не знаем, автора не пишем."""
+        self.entry(self.J.A.member_disconnect, 0)
+        await asyncio.gather(self.move(2), self.move(3))
+        self.assertFalse([t for t in self.last(2) if "Mod" in t])
+        self.log[0].extra.count = 3  # а теперь отключил обоих
+        await asyncio.gather(self.move(2), self.move(3))
+        self.assertEqual(len([t for t in self.last(2) if "Mod" in t]), 2)
+
+    async def test_move(self):
+        to = NS(id=51, mention="<#51>")
+        self.entry(self.J.A.member_move, 0, channel=51)
+        self.assertIn("перенёс", await self.move(2, to))
+        self.assertNotIn("перенёс", await self.move(3, to))
+
+    async def test_delete(self):
+        A = self.J.A
+        self.assertIn("(сам)", await self.delete(2))
+        e = self.entry(A.message_delete, 0, target=self.men[2], channel=60)
+        self.assertIn("Mod", await self.delete(2))
+        e.created_at -= self.dt.timedelta(seconds=40)
+        for n in range(2, 7):
+            e.extra.count = n
+            self.assertIn("Mod", await self.delete(2), f"{n}-е удаление модератором")
+        self.assertIn("(сам)", await self.delete(2))  # счётчик не вырос — удалил свой
+        self.assertEqual(self.j.suspect.await_count, 6)
+
+    async def test_delete_unknown(self):
+        self.entry(self.J.A.message_delete, 40, count=6, target=self.men[2], channel=60)  # бот видит запись впервые
+        t = await self.delete(2)
+        self.assertNotIn("(сам)", t)
+        self.assertNotIn("Mod", t)
+        self.assertIn("неизвестно", t)
+        self.assertIn("(сам)", await self.delete(2))
+        await self.delete(2, cached=False)  # чужое удаление прошло мимо журнала — счётчик вырос не из-за нас
+        self.log[0].extra.count = 7
+        self.assertIn("неизвестно", await self.delete(2))
+        self.g.me.guild_permissions.view_audit_log = False
+        self.assertIn("неизвестно", await self.delete(2))
+
+
 if __name__ == "__main__":
     unittest.main()
