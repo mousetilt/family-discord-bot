@@ -465,6 +465,18 @@ class LoginRequired(ValueError):
     """Форум отдал страницу входа: раздел только для зарегистрированных (повторы не помогут)."""
 
 
+class NoAccess(ValueError):
+    """Форум ответил «недостаточно прав»: вход есть, но раздел или тема этому аккаунту закрыты. Повторы не помогут."""
+
+
+NO_RIGHTS = re.compile(r"недостаточно\s+прав|нет\s+прав|not\s+have\s+permission", re.I)
+
+
+def _is_no_rights(html):
+    """403 от XenForo со страницей ошибки о правах (а не анти-флуд и не страница входа)."""
+    return 'data-template="error"' in html[:5000] and bool(NO_RIGHTS.search(html))
+
+
 def _is_login_wall(html):
     """403 от XenForo со страницей входа — это не анти-флуд, повторять бессмысленно."""
     head = html[:5000]
@@ -490,7 +502,10 @@ async def _get(session, url):
             status = r.status
             if status not in RETRY_CODES:
                 raise SiteError(status)
-            if status == 403 and _is_login_wall(await text_limited(r, PAGE_MAX)):
+            page = await text_limited(r, PAGE_MAX) if status == 403 else ""
+            if _is_no_rights(page):
+                raise NoAccess("у аккаунта форума нет прав на этот раздел или тему")
+            if page and _is_login_wall(page):
                 raise LoginRequired("Тема закрыта для гостей (форум просит войти) — владелец сервера может "
                                     "подключить общий аккаунт (/форум вход), или загрузи текст файлом: /база файл")
             retry_after = r.headers.get("Retry-After", "")

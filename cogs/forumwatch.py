@@ -27,7 +27,7 @@ from core.family import set_module
 from core.forum import (BASE, HEAD_TITLES, KIND_ICON, LAW_SECTIONS, ROLE_RANK, SECTIONS, STATUS, ForumClient,
                         LoginError, analyze, case_number, find_person, norm, status_from, surname_rx, surname_stem,
                         thread_id, thread_url, titles_rx)
-from core.kb import FetchBlocked, LoginRequired, SiteError
+from core.kb import FetchBlocked, LoginRequired, NoAccess, SiteError
 from core.secret import PREFIX, decrypt, encrypt
 from core.legal import SECTION_TEMPLATE, diff_line
 
@@ -41,6 +41,7 @@ NET = (aiohttp.ClientError, asyncio.TimeoutError, OSError)  # связь с фо
 READ_TRIES = 3          # тема не разбирается — после стольких попыток больше не берём
 NET_TRIES = 20          # то же, если не отвечает сервер: перебой в пару часов тему не теряет
 NET_ROW = 3             # столько тем подряд не открылось — форум лежит, цикл прекращаем
+TRUST_SEC = 24 * 3600   # проверка старше — «чисто» по ней не говорим
 MANUAL = "Заведено вручную"  # начало текста дела, которое завёл человек, а не монитор
 COLORS = {"pending": 0xF9A825, "reviewed": 0x43A047, "rejected": 0x616161, "closed": 0x455A64}
 ROLE_RU = {"defendant": "ответчик / обвиняемый", "plaintiff": "заявитель", "witness": "свидетель", "mention": "упоминание"}
@@ -210,7 +211,7 @@ class AccountModal(discord.ui.Modal, title="Общий аккаунт форум
             await client.forum_page(next(iter(SECTIONS)))  # видит ли аккаунт закрытые разделы
         except LoginError as e:
             return await inter.followup.send(f"❌ Не вошёл: {e}. Ничего не сохранил.", ephemeral=True)
-        except LoginRequired:
+        except (LoginRequired, NoAccess):
             return await inter.followup.send("❌ Вошёл, но аккаунт не видит разделы жалоб и судов — у него мало прав "
                                              "на форуме. Ничего не сохранил.", ephemeral=True)
         except Exception as e:  # noqa: BLE001 — сеть, анти-флуд
@@ -573,14 +574,31 @@ class ForumWatch(commands.Cog):
                     pass
 
     # ---------- проверка ----------
+    def trust(self, g):
+        """Можно ли верить тому, что бот знает о форуме. → (когда разделы последний раз прочитаны целиком — 0, если ни разу;
+        что мешает сказать «чисто», или пустая строка)."""
+        db = self.bot.db
+        ok = int(db.gget(g, "forum:last_ok") or 0)
+        why = str(db.gget(g, "forum:auth_fail") or db.gget(g, "forum:last_err") or "")
+        if ok and not why and time.time() - ok > TRUST_SEC:
+            why = "с тех пор форум не проверялся"
+        return ok, why[:300]
+
+    def last_try_ok(self, g):
+        """Последняя проверка дошла до конца?"""
+        db = self.bot.db
+        return int(db.gget(g, "forum:last_ok") or 0) >= int(db.gget(g, "forum:last") or 0) > 0
+
     async def check_safe(self, g, manual=False):
         try:
             return await self.check(g, manual)
         except (asyncio.TimeoutError, aiohttp.ClientError) as e:  # форум не ответил — сеть, не баг; следующий цикл повторит
             log.warning("forumwatch: форум не ответил (%s)", type(e).__name__)
+            self.bot.db.gset(g, "forum:last_err", "форум не ответил")
             return "⏳ Форум не ответил вовремя — попробую в следующий раз."
         except Exception:  # noqa: BLE001
             log.exception("forumwatch: проверка упала")
+            self.bot.db.gset(g, "forum:last_err", "проверка упала — ошибка ушла разработчику")
             return "❌ Проверка упала — ошибка ушла разработчику."
 
     async def check(self, g, manual=False):
@@ -600,14 +618,26 @@ class ForumWatch(commands.Cog):
         err = None
         async with self.net_lock:
             try:
-                changes, sticky, hidden = [], {}, []
+                changes, sticky, hidden, bad, row = [], {}, [], [], 0
                 for fid in SECTIONS:
                     for page in range(1, 3 if first else 2):
                         try:
                             items = await client.forum_page(fid, page)
-                        except LoginRequired:
+                        except (LoginRequired, NoAccess):
                             hidden.append(fid)  # этот раздел аккаунту не виден — остальные смотрим
                             break
+                        except (LoginError, FetchBlocked):
+                            raise
+                        except Exception as e:  # noqa: BLE001 — один раздел не открылся: остальные всё равно смотрим
+                            net = isinstance(e, (*NET, SiteError))
+                            log.log(logging.WARNING if net else logging.ERROR, "forumwatch: раздел %s не прочитан (%s)", fid,
+                                    type(e).__name__, exc_info=None if net else e)
+                            bad.append(fid)
+                            row += 1
+                            if row >= NET_ROW:
+                                raise asyncio.TimeoutError from e
+                            break
+                        row = 0
                         st["lists"] += 1
                         sticky.setdefault(fid, []).extend(it for it in items if it.get("sticky"))
                         for it in items:
@@ -619,6 +649,10 @@ class ForumWatch(commands.Cog):
                     raise LoginRequired("ни один раздел не виден")
                 if hidden:
                     err = "аккаунту не видны разделы: " + ", ".join(SECTIONS[f][0] for f in hidden[:5])
+                if bad:
+                    err = "не открылись разделы: " + ", ".join(SECTIONS[f][0] for f in bad[:5]) + (f"; {err}" if err else "")
+                else:
+                    db.gset(g, "forum:last_ok", now)
                 moved = set()
                 for case_id, status, fid in changes:
                     # статус в карточке правим молча; оповещение (один раз) и итог — при чтении темы ниже
@@ -660,6 +694,11 @@ class ForumWatch(commands.Cog):
                         row = row + 1 if net else 0
                         if row >= NET_ROW:
                             raise asyncio.TimeoutError from e
+                left = sum(r["n"] for r in db.all("SELECT forum_id, COUNT(*) AS n FROM forum_threads WHERE guild_id=? AND "
+                                                  "last_ts>seen_ts GROUP BY forum_id", g.id)
+                           if r["forum_id"] not in LAW_SECTIONS)
+                if left:
+                    err = (f"{err}; " if err else "") + f"ещё не прочитано тем: {left} — дочитаю в следующие проверки"
                 if self.bot.feature(g, "lawyer"):
                     await self.harvest(g, client, sticky, st)
             except LoginError as e:
@@ -835,7 +874,7 @@ class ForumWatch(commands.Cog):
                 for page in (1, 2):
                     try:
                         items = await client.forum_page(fid, page)
-                    except LoginRequired:
+                    except (LoginRequired, NoAccess):
                         break
                     for it in items:
                         self.remember(g, fid, it, 0)
@@ -1093,7 +1132,7 @@ class ForumWatch(commands.Cog):
                     f"{'Кто ты' if self_check else 'Кто это'} по игре — Имя Фамилия и статик?")
         hits = [(c, role, self.case_status(g, c)) for c, role in self.person_hits(g, member, names, statics)]
         fit = [h for h in hits if self.status_fits(h[2], status)]
-        last = int(db.gget(g, "forum:last") or 0)
+        last, why = self.trust(g)
         ident = ", ".join(names[:2]) + (f", static {statics[0]}" if statics else "")
         head = f"🔎 Форум по **{label}**" + (f" ({ident})" if ident else "") + \
             (f" — только {WANT_RU[status]}" if status != "all" else "") + ":"
@@ -1119,10 +1158,13 @@ class ForumWatch(commands.Cog):
                 break
         if not last:
             return (head + "\n" + ("\n".join(lines) + "\n" if lines else "") +
-                    "Форум ещё ни разу не проверялся — вход не настроен (владелец сервера: `/форум вход`), "
-                    "так что «чисто» сказать не могу.")
+                    f"{self.never(why)}, так что «чисто» сказать не могу.")
         if lines:
-            body = "\n".join(lines)
+            body = "\n".join(lines) + (f"\n⚠️ Нового могу не знать: {why}." if why else "")
+        elif why:
+            what = f"{WANT_RU[status]} " if status != "all" else ""
+            body = (f"Точно не скажу: {why}. В том, что удалось прочитать, {what}жалоб, исков и обращений против {you} нет — "
+                    f"но целиком форум прочитан <t:{last}:R>.")
         else:
             what = f"{WANT_RU[status]} " if status != "all" else ""
             body = f"Чисто: {what}жалоб, исков и обращений против {you} не вижу."
@@ -1138,17 +1180,21 @@ class ForumWatch(commands.Cog):
             note += " · не из семьи: вижу только темы, где упомянута семья"
         return head + "\n" + body + note
 
+    @staticmethod
+    def never(why):
+        return "Форум ещё ни разу не удалось прочитать — " + (
+            why or "вход не настроен (владелец сервера: `/форум вход`)")
+
     def family_report(self, g, status="all"):
         """«На кого-то из семьи есть не рассмотренные жалобы?» — дела по ВСЕМ отслеживаемым: участники семьи (анкета,
         ник, статик), ручной список форума и дела, которые не удалось привязать к человеку. По людям, только реальное."""
         db = self.bot.db
         status = status if status in WANT_RU else "all"
-        last = int(db.gget(g, "forum:last") or 0)
+        last, why = self.trust(g)
         what = f" — только {WANT_RU[status]}" if status != "all" else ""
         head = f"🔎 Форум по всей семье{what}:"
         if not last:
-            return (head + "\nФорум ещё ни разу не проверялся — вход не настроен (владелец сервера: `/форум вход`), "
-                    "так что «чисто у всех» сказать не могу.")
+            return head + f"\n{self.never(why)}, так что «чисто у всех» сказать не могу."
         cases = db.all("SELECT * FROM forum_cases WHERE guild_id=? ORDER BY (status='pending') DESC, updated_ts DESC",
                        g.id)
         people = self.people(g)
@@ -1208,7 +1254,11 @@ class ForumWatch(commands.Cog):
         if len(order) > shown:
             out.append(f"… и ещё {len(order) - shown} чел. — все дела в канале «суды и жалобы»")
         if out:
-            body = "\n".join(out)
+            body = "\n".join(out) + (f"\n⚠️ Нового могу не знать: {why}." if why else "")
+        elif why:
+            w = f"{WANT_RU[status]} " if status != "all" else ""
+            body = (f"Точно не скажу: {why}. В том, что удалось прочитать, {w}жалоб, исков и обращений ни на кого из семьи "
+                    f"нет — но целиком форум прочитан <t:{last}:R>.")
         else:
             w = f"{WANT_RU[status]} " if status != "all" else ""
             body = f"Чисто у всех: {w}жалоб, исков и обращений ни на кого из семьи не вижу."
@@ -1227,13 +1277,16 @@ class ForumWatch(commands.Cog):
             return "⏳ Форум как раз проверяется — если что-то всплывёт, придёт в канал дел."
         last = int(self.bot.db.gget(g, "forum:last") or 0)
         if time.time() - last < 180:
-            return "-# Форум проверял пару минут назад — данные свежие."
+            return ("-# Форум проверял пару минут назад — данные свежие." if self.last_try_ok(g) else
+                    "-# Пару минут назад форум прочитать не удалось — попробую ещё раз чуть позже.")
 
         async def run():
             await self.check_safe(g, manual=True)
             try:
                 text = report() if report else self.person_report(g, member, game_name, static, self_check, status)
-                await channel.send(("🔄 Свежая проверка:\n" + text)[:1900])
+                top = "🔄 Свежая проверка:" if self.last_try_ok(g) else \
+                    "⚠️ Свежая проверка не удалась, вот что известно с прошлых раз:"
+                await channel.send(f"{top}\n{text}"[:1900])
             except discord.HTTPException:
                 pass
             except Exception:  # noqa: BLE001
@@ -1615,10 +1668,11 @@ class ForumWatch(commands.Cog):
                 lines += ["", "**Тихий лог (не ответчик):**"] + [
                     f"· [{c['title'][:60]}]({c['url']}) — {c['defendant'] or '?'}: {ROLE_RU.get(c['role'], c['role'])}"
                     for c in quiet]
-        last = int(db.gget(g, "forum:last") or 0)
+        last = self.trust(g)[0]
         state = ("🔴 вход не работает: " + db.gget(g, "forum:auth_fail")) if db.gget(g, "forum:auth_fail") else \
             ("🟢 слежу" if self.creds(g) and self.bot.feature(g, "forum:watch") else "⚪ выключено (`/форум вход`)")
-        head = f"{state} · раз в {self.interval(g)} мин" + (f" · последняя проверка <t:{last}:R>" if last else "")
+        head = f"{state} · раз в {self.interval(g)} мин" + (f" · форум прочитан <t:{last}:R>" if last else
+                                                                   " · форум ещё ни разу не прочитан")
         if db.gget(g, "forum:last_err"):
             head += f"\n⚠️ {db.gget(g, 'forum:last_err')}"
         await inter.response.send_message(embed=self.bot.embed("⚖️ Дела на форуме", head + "\n\n" + (

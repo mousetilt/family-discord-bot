@@ -25,6 +25,7 @@ from cogs import lawyer as lw
 from core import kb as kbm
 from core import gameapi, net
 from core.db import DB
+from core.forum import SECTIONS, ForumClient
 
 
 def rss(title="Новость", body="Текст", n=1):
@@ -308,7 +309,7 @@ class ForumBase(unittest.TestCase):
     def guild(self, gid):
         g = MagicMock(spec=discord.Guild, id=gid)
         g.name = f"s{gid}"
-        g.get_member.return_value = None
+        g.get_member.return_value = g.owner = g.owner_id = None
         return g
 
     def kb_doc(self, gid, title, content, url=RULES_URL, cat="ooc"):
@@ -503,6 +504,126 @@ class NetFailures(Cycle):
         self.assertEqual(self.docs(5), [])
         self.check(FakeForum(lists, {200: th}, {300: ("УК", "Статья 1. " * 20)}))
         self.assertEqual(sorted(d[1] for d in self.docs(5)), ["laws", "practice"])
+
+
+class NotClean(Cycle):
+    """В-18: «чисто» — только если форум действительно прочитан."""
+
+    def setUp(self):
+        super().setUp()
+        self.me = SimpleNamespace(id=11, display_name="Ваня Ульянов [64524]", roles=[], bot=False)
+
+    def reports(self):
+        return self.fw.person_report(self.g, self.me), self.fw.family_report(self.g)
+
+    def test_closed_or_down_is_not_clean(self):
+        for err in (kbm.LoginRequired("вход"), asyncio.TimeoutError(), kbm.SiteError(502), kbm.FetchBlocked(429)):
+            self.db.q("DELETE FROM guild_settings WHERE key LIKE 'forum:last%'")
+            self.check(FakeForum({f: err for f in SECTIONS}))
+            for text in self.reports():
+                self.assertNotIn("Чисто", text, err)
+                self.assertIn("ни разу", text, err)
+
+    def test_clean_after_good_check(self):
+        self.check(FakeForum())
+        for text in self.reports():
+            self.assertIn("Чисто", text)
+
+    def test_later_failure_names_the_time(self):
+        self.check(FakeForum())
+        ok = self.now - 5 * 3600
+        self.db.gset(5, "forum:last_ok", ok)
+        self.check(FakeForum({f: asyncio.TimeoutError() for f in SECTIONS}))
+        for text in self.reports():
+            self.assertNotIn("Чисто", text)
+            self.assertIn(f"<t:{ok}:", text)
+        self.db.gset(5, "forum:last_err", "")  # ошибок нет, но и проверок давно нет (модуль выключали)
+        self.db.gset(5, "forum:last_ok", self.now - 3 * 86400)
+        self.assertNotIn("Чисто", self.reports()[0])
+
+    def test_check_crash_is_not_clean(self):
+        self.check(FakeForum())
+        self.check(FakeForum({next(iter(SECTIONS)): RuntimeError("вёрстка поменялась")}))
+        self.assertNotIn("Чисто", self.reports()[0])
+
+    def test_one_bad_section_does_not_stop_the_rest(self):
+        first, *_, last = SECTIONS
+        f = FakeForum({first: kbm.SiteError(404), last: [item(100, "Обращение", self.now)]}, {100: self.complaint()})
+        res = self.check(f)
+        self.assertEqual(self.cases(), [(100, "Ваня Ульянов")])
+        self.assertIn(SECTIONS[first][0], res)
+        self.assertIsNone(self.db.gget(5, "forum:last_ok"))
+
+    def test_down_forum_is_not_knocked_19_times(self):
+        f = FakeForum({f: asyncio.TimeoutError() for f in SECTIONS})
+        asked = []
+        real = f.forum_page
+
+        async def page(fid, page=1):
+            asked.append(fid)
+            return await real(fid, page)
+        f.forum_page = page
+        self.check(f)
+        self.assertEqual(len(asked), 3)
+
+    def test_fresh_check_tells_the_truth(self):
+        ran = []
+        self.bot.spawn = ran.append
+        ch = MagicMock(send=AsyncMock())
+        self.db.gset(5, "forum:last_ok", self.now - 9000)
+        self.fw.client = lambda g, creds: FakeForum({f: asyncio.TimeoutError() for f in SECTIONS})
+        self.fw.fresh_later(self.g, ch, self.me)
+        asyncio.run(ran[0])
+        text = ch.send.await_args.args[0]
+        self.assertNotIn("🔄", text)
+        self.assertIn("не удалась", text)
+        self.assertNotIn("свежие", self.fw.fresh_later(self.g, ch, self.me))  # неудачная минуту назад — не «свежие»
+
+
+class NoRights(unittest.TestCase):
+    """forum-7: «недостаточно прав» — не анти-флуд: без повторов и без остановки всей проверки."""
+    PAGE = '<html data-template="error" data-logged-in="true"><title>Ошибка</title><body>У вас недостаточно прав</body>'
+
+    def test_no_rights_is_not_flood(self):
+        hits = []
+
+        def closed(_):
+            hits.append(1)
+            return web.Response(status=403, text=self.PAGE, content_type="text/html")
+
+        async def go():
+            async with site(x=closed) as url, aiohttp.ClientSession() as s:
+                await kbm._get(s, f"{url}/x")
+        with self.assertRaises(kbm.NoAccess), patch.object(kbm, "RETRY_DELAYS", (0, 0, 0)), \
+                patch.object(kbm.random, "uniform", return_value=0):
+            asyncio.run(go())
+        self.assertEqual(len(hits), 1)
+
+    def test_client_does_not_sign_in_again(self):
+        cl = ForumClient("a", "b", cookies={"xf_user": "1"})
+        cl._pause, cl.sign_in, cl.logged_in, cl._open = AsyncMock(), AsyncMock(), True, lambda: None
+        with patch("core.forum._get", AsyncMock(side_effect=kbm.NoAccess("нет прав"))), self.assertRaises(kbm.NoAccess):
+            asyncio.run(cl.get("https://e.x/"))
+        cl.sign_in.assert_not_awaited()
+
+
+class HiddenSection(Cycle):
+    def test_closed_section_is_skipped_and_named(self):
+        first, *_, last = SECTIONS
+        f = FakeForum({first: kbm.NoAccess("нет прав"), last: [item(100, "Обращение", self.now)]}, {100: self.complaint()})
+        self.assertIn("не видны разделы", self.check(f))
+        self.assertEqual(self.cases(), [(100, "Ваня Ульянов")])
+        me = SimpleNamespace(id=12, display_name="Коля Кольцов [77777]", roles=[], bot=False)
+        text = self.fw.person_report(self.g, me)
+        self.assertNotIn("Чисто", text)
+        self.assertIn(SECTIONS[first][0], text)
+
+    def test_closed_thread_does_not_stop_the_cycle(self):
+        f = FakeForum({1513: [item(101, "Закрыта", self.now + 1), item(100, "Жалоба", self.now)]},
+                      {101: kbm.NoAccess("нет прав"), 100: self.complaint()})
+        for _ in range(5):
+            self.check(f)
+        self.assertEqual((self.cases(), f.asked.count(101)), ([(100, "Ваня Ульянов")], 3))
 
 
 if __name__ == "__main__":

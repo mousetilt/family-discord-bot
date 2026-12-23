@@ -13,7 +13,7 @@ from discord.ext import commands, tasks
 
 from core import config
 from core.ai import AIUnavailable
-from core.kb import FetchBlocked, LoginRequired, fetch_url, new_session, read_file
+from core.kb import FetchBlocked, LoginRequired, NoAccess, fetch_url, new_session, read_file
 from core.forum import SECTIONS, thread_id
 from core.family import text as family_text
 from core.vision import read_images
@@ -362,7 +362,7 @@ class Lawyer(commands.Cog):
         """Документ по ссылке: как гость, а закрытую тему форума — аккаунтом семьи (/форум вход), если он есть."""
         try:
             return await fetch_url(url, session=session)
-        except LoginRequired:
+        except (LoginRequired, NoAccess):
             fw = self.bot.get_cog("ForumWatch")
             got = await fw.fetch_doc(guild, url) if fw else None
             if not got:

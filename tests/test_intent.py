@@ -128,7 +128,7 @@ class PersonCheck(unittest.TestCase):
         self.db.q("INSERT INTO forum_cases(guild_id, thread_id, forum_id, title, url, kind, role, defendant, applicant, "
                   "summary, status, body, updated_ts) VALUES(5, 600, 1513, 'Жалоба на ДМ', 'u2', 'жалоба', 'witness', "
                   "'Феликс Ульянов', 'Кто-то', 's', 'pending', 'Свидетели: Петя Петров, Феликс Ульянов', 2)")
-        self.db.gset(5, "forum:last", int(time.time()) - 60)
+        self.db.gset(5, "forum:last_ok", int(time.time()) - 60)
 
     def test_self_from_application(self):
         """Себя бот узнаёт молча: в Discord он «Ваня», статик и игровое имя — из анкеты."""
@@ -152,7 +152,7 @@ class PersonCheck(unittest.TestCase):
         self.assertIn("Чисто", r)  # данные дал — проверили, без новых вопросов
 
     def test_never_checked_is_not_clean(self):
-        self.db.gdel(5, "forum:last")
+        self.db.gdel(5, "forum:last_ok")
         r = self.fw.person_report(self.g, self.nobody, game_name="Коля Кольцов")
         self.assertNotIn("Чисто", r)
         self.assertIn("/форум вход", r)
@@ -206,7 +206,7 @@ class PersonCheck(unittest.TestCase):
         self.assertIn("⚪ 📝", r)  # на рассмотрении — серый кружок, итога ещё нет
         self.assertIn("на рассмотрении", r)
         self.assertNotIn("Чисто", r)
-        self.db.gdel(5, "forum:last")
+        self.db.gdel(5, "forum:last_ok")
         self.assertNotIn("Чисто", self.fw.family_report(self.g, "open"))  # ни разу не проверяли — «чисто» не говорим
 
 
@@ -249,7 +249,7 @@ class VerdictCache(unittest.TestCase):
         self.db.q("INSERT INTO forum_cases(guild_id, thread_id, forum_id, title, url, kind, role, defendant, member_id, "
                   "applicant, status, decision, updated_ts) VALUES(5, 70, 1491, 'Иск №7', 'u7', 'иск', 'defendant', "
                   "'Ваня Ульянов', 11, 'Истец', 'reviewed', 'Суд решил: виновен, штраф 100к', 1)")
-        self.db.gset(5, "forum:last", int(time.time()) - 60)
+        self.db.gset(5, "forum:last_ok", int(time.time()) - 60)
 
     def test_ai_once_then_cache(self):
         asyncio.run(self.fw.fill_verdicts(self.g))
