@@ -1007,5 +1007,60 @@ class VoiceTime(unittest.TestCase):
         self.assertEqual(self.total(), (290, 290))
 
 
+class AnalystTimeout(unittest.TestCase):
+    """В-35: база закрывается только после того, как поток с запросом отпустил её (иначе падает весь процесс)."""
+
+    def test_close_after_thread(self):
+        import time as t
+        from core import analyst
+        log, tasks = [], []
+        bot = MagicMock(db=DB(":memory:"))
+        bot.has.return_value = bot.feature.return_value = False
+        bot.get_cog.return_value, bot.family_members.return_value = None, []
+        bot.brand.side_effect = lambda g, s: s
+        bot.ai_for.return_value = MagicMock(on=True, ask_json=AsyncMock(return_value={"sql": "SELECT 1"}))
+        bot.spawn.side_effect = lambda c, name=None: tasks.append(asyncio.get_running_loop().create_task(c))
+        real_run, real_close = analyst.Space.run, analyst.Space.close
+
+        def run(space, sql):
+            log.append("начал")
+            t.sleep(0.3)
+            r = real_run(space, sql)
+            log.append("закончил")
+            return r
+
+        def close(space):
+            log.append("закрыл")
+            real_close(space)
+
+        async def go():
+            began = t.monotonic()
+            res = await analyst.ask(bot, MagicMock(id=GID), MagicMock(id=1), "сколько?")
+            log.append("ответил" if t.monotonic() - began < 0.25 else "ждал поток")
+            await asyncio.gather(*tasks)
+            return res
+        with patch.object(analyst, "TOTAL_SEC", 0.05), patch.object(analyst.Space, "run", run), \
+                patch.object(analyst.Space, "close", close), patch.object(analyst.Space, "roster", lambda s: ""):
+            self.assertIsNone(asyncio.run(go()))
+        self.assertEqual(log[-1], "закрыл")
+        self.assertEqual(log[:2], ["начал", "ответил"])
+
+    def test_heavy_query_interrupted(self):
+        import time as t
+        from core import analyst
+        bot = MagicMock(db=DB(":memory:"))
+        bot.has.return_value = bot.feature.return_value = False
+        space = analyst.Space(bot, MagicMock(id=GID), MagicMock(id=1))
+
+        async def go():
+            task = asyncio.create_task(space.query("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n) SELECT COUNT(*) FROM n"))
+            await asyncio.sleep(0.2)
+            task.cancel()
+            began = t.monotonic()
+            await space.finish()
+            return t.monotonic() - began
+        self.assertLess(asyncio.run(go()), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -153,6 +153,7 @@ class Space:
         self.names, self.loaded, self.since = {}, set(), {}
         self.c = sqlite3.connect(":memory:", check_same_thread=False)
         self.locked, self.deadline = False, 0.0
+        self.busy = None  # future запроса, который сейчас выполняет поток
         self.c.create_function("lower", 1, lambda s: s.lower().replace("ё", "е") if isinstance(s, str) else s)
         self.c.create_function("upper", 1, lambda s: s.upper() if isinstance(s, str) else s)
         if hasattr(self.c, "setlimit"):  # Python 3.11+
@@ -165,6 +166,20 @@ class Space:
 
     def close(self):
         self.c.close()
+
+    async def query(self, sql):
+        """run() в отдельном потоке. Нас могут отменить по таймауту — поток при этом ещё работает (busy)."""
+        self.busy = asyncio.get_running_loop().run_in_executor(None, self.run, sql)
+        return await asyncio.shield(self.busy)
+
+    async def finish(self):
+        """Прервать запрос, дождаться потока и только потом закрыть: закрыть базу под запросом — падение процесса."""
+        while self.busy is not None and not self.busy.done():
+            self.c.interrupt()  # запрос мог ещё не начаться — повторяем, пока поток не отпустит базу
+            await asyncio.wait({self.busy}, timeout=0.2)
+        if self.busy is not None and not self.busy.cancelled() and (e := self.busy.exception()):
+            log.info("Аналитик: запрос прерван — %s", e)
+        self.close()
 
     def _may(self, spec):
         who, mod = spec[2], spec[3]
@@ -632,10 +647,10 @@ async def ask(bot, guild, member, question, history="", nsfw=False):
     except Exception as e:  # noqa: BLE001 — запасной путь (готовая справка) есть у вызывающего
         log.warning("Аналитик сорвался: %s", str(e)[:200] or type(e).__name__)
     finally:
-        try:
+        if space.busy is not None and not space.busy.done():  # таймаут посреди запроса — закроем в фоне, бота не держим
+            bot.spawn(space.finish(), name="analyst-close")
+        else:
             space.close()
-        except sqlite3.Error:  # поток ещё дочитывает — закроется сборщиком
-            pass
     return None
 
 
@@ -659,7 +674,7 @@ async def _ask(bot, ai, space, guild, member, question, history, nsfw):
             for sql in list(sqls)[:STEP_SQL]:
                 try:
                     sql = space.prepare(sql)
-                    cols, rows = await asyncio.to_thread(space.run, sql)
+                    cols, rows = await space.query(sql)
                     results.append((cols, rows))
                     used |= _uses(sql, space.loaded)
                     parts.append(f"{sql[:300]}\n" + _show(len(results), sql, cols, rows, space))
