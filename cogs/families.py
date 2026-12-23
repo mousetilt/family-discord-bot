@@ -71,6 +71,10 @@ def can_manage(bot, inter):
     return inter.user.id == inter.guild.owner_id or bot.has(inter.user, ["leader", "deputy"])
 
 
+def server_owner(inter):
+    return inter.guild is not None and inter.user.id == inter.guild.owner_id
+
+
 # ─────────────── профиль ───────────────
 class ProfileModal(discord.ui.Modal, title="Профиль семьи"):
     def __init__(self, bot, guild):
@@ -199,6 +203,10 @@ class RoleMapSelect(discord.ui.RoleSelect):
         if not can_manage(self.bot, inter):
             return await inter.response.send_message("⛔ Только для владельца, Главы или заместителя.", ephemeral=True)
         db, g = self.bot.db, inter.guild
+        if self.key == "leader" and not server_owner(inter):
+            return await inter.response.send_message(
+                "⛔ Роль «Глава семьи» назначает, меняет и снимает только владелец сервера. Остальные роли — можно.",
+                ephemeral=True)
         if self.values:
             role = self.values[0]
             if role.managed or role.is_default():
@@ -243,6 +251,8 @@ class RoleMapView(discord.ui.View):
         g, db = inter.guild, self.bot.db
         n = 0
         for key, role in suggestions(self.bot, g).items():
+            if key == "leader" and not server_owner(inter):
+                continue  # Главу назначает только владелец сервера
             db.gset(g, f"role:{key}", role.id)
             db.gset(g, f"rolemap:{key}", 1)
             n += 1

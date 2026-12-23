@@ -3,10 +3,12 @@ import os
 import time
 import types
 import unittest
-from unittest.mock import AsyncMock, MagicMock
+import urllib.parse
+from unittest.mock import AsyncMock, MagicMock, patch
 
 os.environ.setdefault("DISCORD_TOKEN", "test-token-for-web")
 
+import discord  # noqa: E402
 from aiohttp.test_utils import TestClient, TestServer  # noqa: E402
 
 from cogs import web as w  # noqa: E402
@@ -84,6 +86,118 @@ class SiteUrl(SiteCase):
         self.assertEqual(await go(w.DEFAULT_URL, real), 302)
         self.assertEqual(await go("https://new.example", "new.example"), 302)
         self.assertEqual(await go("https://new.example", "10.0.0.5:26076"), 302)  # прокси скрыл адрес — не мешаем
+
+
+def make_role(rid, name, position=2, **perms):
+    r = MagicMock()
+    r.id, r.name, r.position, r.managed, r.members = rid, name, position, False, []
+    r.permissions = discord.Permissions(**perms)
+    r.colour.value = 0
+    r.mention = f"<@&{rid}>"
+    r.is_default.return_value = False
+    return r
+
+
+def set_roles(g, *roles):
+    g.guild.id = 5  # db.gget(guild, …)
+    g.roles = list(roles)
+    g.get_role.side_effect = lambda rid: {r.id: r for r in roles}.get(rid)
+    g.me.top_role.position = 50
+
+
+class Deputy(SiteCase):
+    """К-2: заместитель без прав администратора не становится администратором и не трогает «Главу»."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.boss, self.dep = make_role(700, "Дон", 40, administrator=True), make_role(701, "Консильери", 30)
+        self.adm, self.fun = make_role(702, "Админка", 3, administrator=True), make_role(703, "Музыкант", 2)
+        self.mod = make_role(704, "Модер", 4, ban_members=True)
+        set_roles(self.g, self.boss, self.dep, self.adm, self.fun, self.mod)
+        self.cog.announce = AsyncMock()
+        m = self.member = MagicMock()
+        m.id, m.display_name, m.bot, m.voice, m.roles = LEAD, "Зам", False, None, [self.dep]
+        m.top_role.position = 30
+        m.guild_permissions = discord.Permissions(manage_roles=True)
+        m.add_roles, m.remove_roles = AsyncMock(), AsyncMock()
+        self.owner = MagicMock(id=OWNER, display_name="Владелец", bot=False, voice=None, roles=[])
+        self.owner.guild_permissions = discord.Permissions.all()
+        self.g.get_member.side_effect = {LEAD: m, OWNER: self.owner}.get
+        self.bot.role.side_effect = lambda guild, k: guild.get_role(int(self.db.gget(5, f"role:{k}") or 0))
+        self.db.gset(5, "role:leader", 700)
+        self.db.gset(5, "rolemap:leader", 1)
+        self.csrf = self.login(LEAD)
+
+    async def post(self, path, **data):
+        r = await self.c.post(path, data={"csrf": self.csrf, **data}, allow_redirects=False)
+        return urllib.parse.unquote(r.headers.get("Location", ""))
+
+    async def test_build_needs_admin(self):
+        self.assertIn("err=", await self.post("/g/5/build"))
+        self.assertFalse(getattr(self.cog, "builds", {}))
+        self.member.guild_permissions = discord.Permissions(administrator=True)
+        self.assertNotIn("err=", await self.post("/g/5/build"))
+        self.assertEqual(self.cog.builds[5]["state"], "run")
+
+    async def test_no_role_wider_than_own(self):
+        page = await (await self.c.get(f"/g/5?tab=stats&u={LEAD}")).text()
+        self.assertIn("Музыкант", page)
+        await self.post(f"/g/5/manage/{LEAD}", do="roles", role="702")
+        await self.post(f"/g/5/manage/{LEAD}", do="roles", role="704")
+        self.member.add_roles.assert_not_awaited()
+        await self.post(f"/g/5/manage/{LEAD}", do="roles", role="703")
+        self.assertEqual(self.member.add_roles.await_args.args, (self.fun,))
+        self.assertIn(self.adm, self.cog.editable_roles(self.g, self.owner))  # владельцу — любые ниже бота
+
+    async def test_no_post_with_wider_role(self):
+        self.db.gset(5, "role:mentor", 702)
+        self.bot.can_post.return_value = (True, "")
+        self.bot.log = AsyncMock()
+        self.assertIn("⛔", await self.post(f"/g/5/manage/{LEAD}", do="posts", post="mentor"))
+        self.member.add_roles.assert_not_awaited()
+
+    def leader(self):
+        return self.db.gget(5, "role:leader"), self.db.gget(5, "rolex:leader")
+
+    async def test_leader_only_by_server_owner_forms(self):
+        same = {"rids": "700,701,703", "lv:700": "leader", "lv:701": "deputy", "lv:703": "senior"}
+        self.assertIn("saved=", await self.post("/g/5/rolemap", **same))
+        self.assertEqual(self.db.gget(5, "role:senior"), "703")
+        for bad in ({"lv:700": ""}, {"lv:701": "leader"}, {"rids": "701,703"}):
+            self.assertIn("err=", await self.post("/g/5/rolemap", **{**same, **bad}))
+        self.assertIn("saved=", await self.post("/g/5/roles", **{"r:leader": "700", "r:member": "703"}))
+        self.assertEqual(self.db.gget(5, "role:member"), "703")
+        for bad in ({"r:leader": ""}, {"r:leader": "701"}, {"r:leader": "700", "rx:leader": "701"}):
+            self.assertIn("err=", await self.post("/g/5/roles", **bad))
+        self.g.create_role = AsyncMock()
+        self.assertIn("err=", await self.post("/g/5/rolenew", name="Ещё глава", lv="leader"))
+        self.g.create_role.assert_not_awaited()
+        self.assertEqual(self.leader(), ("700", None))
+        self.csrf = self.login(OWNER)
+        self.assertIn("saved=", await self.post("/g/5/rolemap", **{**same, "lv:701": "leader"}))
+        self.assertEqual(self.leader(), ("700", "701"))
+
+    async def test_leader_suggestion_and_discord_menu(self):
+        from cogs import families as F
+        self.db.gdel(5, "role:leader")
+        self.db.gdel(5, "rolemap:leader")
+        self.boss.name = "Глава"
+        await self.post("/g/5/suggest")
+        self.assertIsNone(self.leader()[0])
+        it = discord_inter(LEAD, self.g)
+        view = F.RoleMapView(self.bot, self.g)
+        await view._auto(it)
+        self.assertIsNone(self.leader()[0])
+        sel = F.RoleMapSelect(self.bot, self.g, "leader")
+        with patch.object(F.RoleMapSelect, "values", [self.boss]):
+            await sel.callback(it)
+            self.assertIsNone(self.leader()[0])
+            self.assertIn("владелец сервера", said(it))
+            await sel.callback(discord_inter(OWNER, self.g))
+        self.assertEqual(self.leader()[0], "700")
+        with patch.object(F.RoleMapSelect, "values", []):
+            await sel.callback(it)
+        self.assertEqual(self.leader()[0], "700")
 
 
 if __name__ == "__main__":

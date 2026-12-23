@@ -82,8 +82,34 @@ def is_text(c):
     return getattr(c, "type", None) in (discord.ChannelType.text, discord.ChannelType.news)
 
 
+LEADER_ONLY = "Роль «Глава» назначает, меняет и снимает только владелец сервера — остальное сохрани без неё"
+
+
 class LayoutPages:
     # ---------- роли ----------
+    def leader_block(self, g, uid, what, data):
+        """Роль «Глава» привязывает, меняет и отвязывает только владелец сервера: зам не поднимет себя до Главы и не
+        снимет права с него. Форма, где «Глава» не тронут, проходит. → причина отказа или None."""
+        if uid == g.owner_id:
+            return None
+        db = self.bot.db
+        have = [x for x in layout.key_ids(db, g, "leader") if g.get_role(x)]
+        if what == "rolemap":
+            shown = {r.id for r in self.server_roles(g)}
+            listed = [x for x in ids(data.get("rids")) if x in shown]
+            same = not listed or {x for x in listed if str(data.get(f"lv:{x}") or "") == "leader"} == \
+                {x for x in have if x in shown}
+        elif what == "roles" and "r:leader" in data:
+            main = have[0] if have and str(have[0]) == str(db.gget(g.id, "role:leader")) else None
+            raw = str(data.get("r:leader") or "").strip()
+            # пусто у роли, созданной ботом, — «не менять» (так же понимает save_roles)
+            new = int(raw) if raw.isdigit() else (None if raw or db.gget(g.id, "rolemap:leader") else main)
+            more = {int(x) for x in vals(data, "rx:leader") if str(x).isdigit() and g.get_role(int(x))} - {new}
+            same = new == main and more == set(have) - {main}
+        else:
+            same = True
+        return None if same else LEADER_ONLY
+
     def server_roles(self, g):
         return [r for r in sorted(getattr(g, "roles", []) or [], key=lambda r: -r.position)
                 if not r.managed and not r.is_default()]
@@ -268,6 +294,9 @@ class LayoutPages:
             raise web.HTTPFound(back + "&err=" + urllib.parse.quote("Нужно название роли"))
         lv = str(data.get("lv") or "")
         lv = lv if lv in layout.LEVEL_KEY else ""
+        if lv == "leader" and sess["u"] != g.owner_id:
+            raise web.HTTPFound(back + "&err=" + urllib.parse.quote("Роль уровня «Глава» создаёт только владелец "
+                                                                    "сервера"))
         acc = [a for a in vals(data, "ac") if a in layout.ACCESS_NAME]
         col = str(data.get("color") or "")
         colour = discord.Colour(int(col[1:], 16)) if re.fullmatch(r"#[0-9a-fA-F]{6}", col) else discord.Colour.default()

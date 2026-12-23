@@ -18,6 +18,26 @@ from aiohttp import web
 ROLE_LIMIT = 60  # ролей сервера в форме
 
 
+def is_admin(g, m):
+    """Владелец сервера или администратор Discord — тот же порог, что у «Собрать сервер» в Discord."""
+    return m is not None and (m.id == g.owner_id or m.guild_permissions.administrator)
+
+
+# права, с которыми роль даёт власть над сервером: такую роль не выдаёт тот, у кого этих прав нет
+POWER = ("administrator", "manage_guild", "manage_roles")
+
+
+def role_fits(g, by, role):
+    """Права роли не шире прав выдающего — иначе через роль можно получить больше, чем у тебя есть."""
+    return is_admin(g, by) or role.permissions <= by.guild_permissions
+
+
+def no_new_power(g, by, role):
+    """Мягче, чем role_fits, — для ранга и должностей: их роли выбрала семья, и кадры вправе их раздавать, но роль с
+    властью над сервером через них не получить."""
+    return is_admin(g, by) or all(getattr(by.guild_permissions, p) or not getattr(role.permissions, p) for p in POWER)
+
+
 class ManagePages:
     # ---------- права ----------
     def actor(self, g, sess):
@@ -25,13 +45,16 @@ class ManagePages:
         return g.get_member(int(sess.get("u") or 0))
 
     def editable_roles(self, g, by):
-        """Роли сервера, которые можно выдавать/снимать: ниже роли бота и (кроме владельца) ниже роли вошедшего."""
+        """Роли сервера, которые можно выдавать/снимать: ниже роли бота и (кроме владельца) ниже роли вошедшего,
+        с правами не шире, чем у него самого."""
         me = g.me
         top = getattr(getattr(me, "top_role", None), "position", 0)
         mine = 10 ** 6 if by is not None and by.id == g.owner_id else getattr(getattr(by, "top_role", None), "position", 0)
         out = []
         for r in sorted(g.roles, key=lambda x: -x.position):
             if r.is_default() or r.managed or r.position >= top or r.position >= mine:
+                continue
+            if by is None or not role_fits(g, by, r):
                 continue
             out.append(r)
         return out[:ROLE_LIMIT]
@@ -163,6 +186,8 @@ class ManagePages:
                 from . import quest
                 if why := quest.rank_block(bot, m, key):
                     go(why.replace("`", ""))
+                if (rr := bot.role(g, key)) is not None and not no_new_power(g, by, rr):
+                    go(f"У роли «{rr.name}» больше прав на сервере, чем у тебя, — выдать её может администратор")
                 await bot.set_rank(m, key, by, reason="Сайт")
                 msg = f"{m.display_name} → {config.BASE_RANKS[key]}"
             elif do == "posts":
@@ -177,6 +202,9 @@ class ManagePages:
                         changes.append(f"⛔ {v}: {why}")
                         continue
                     added = k in want
+                    if added and not no_new_power(g, by, r):
+                        changes.append(f"⛔ {v}: у роли больше прав на сервере, чем у тебя")
+                        continue
                     await (m.add_roles(r, reason=f"Сайт: {by}") if added else m.remove_roles(r, reason=f"Сайт: {by}"))
                     await bot.log(g, f"🎖 {m.mention} — {'назначен на должность' if added else 'снята должность'} "
                                      f"**{v}** ({by.mention}, сайт)", "hrlog", 0x8E24AA)

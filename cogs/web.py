@@ -1009,7 +1009,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         if not ai.on:
             out.append(("🤖 ИИ выключен — Швейцар и юрист молчат. Вставь бесплатный ключ Gemini или Groq.",
                         f'<a class="btn sm" href="/g/{g.id}?tab=ai">Открыть «ИИ»</a>'))
-        sug = self.role_suggestions(g)
+        sug = self.role_suggestions(g, sess["u"])
         if sug:
             names = ", ".join(f"{r.name} → {self.role_label(k)}" for k, r in list(sug.items())[:6])
             out.append((f"🎭 Похоже, у вас уже есть подходящие роли: {names}. Привязать их?",
@@ -1029,14 +1029,16 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         rows = "".join(f'<div class="tip"><div>{esc(t)}</div><div>{b}</div></div>' for t, b in out)
         return f'<div class="card"><h2>💡 Советы</h2>{rows}</div>'
 
-    def role_suggestions(self, g):
-        """Подсказки ролей по названиям — кроме ролей, которые бот уже и так использует (созданные им самим)."""
+    def role_suggestions(self, g, uid=None):
+        """Подсказки ролей по названиям — кроме ролей, которые бот уже и так использует (созданные им самим).
+        uid — кому показываем: роль «Глава» предлагаем только владельцу сервера, привязать её может лишь он."""
         try:
             from cogs.families import suggestions
             sug = suggestions(self.bot, g)
         except Exception:  # noqa: BLE001
             return {}
-        return {k: r for k, r in sug.items() if str(self.bot.db.gget(g.id, f"role:{k}") or "") != str(r.id)}
+        return {k: r for k, r in sug.items() if str(self.bot.db.gget(g.id, f"role:{k}") or "") != str(r.id)
+                and not (k == "leader" and uid is not None and uid != g.owner_id)}
 
     def role_label(self, key):
         from core import config
@@ -1049,7 +1051,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         if not hmac.compare_digest(str(data.get("csrf", "")).encode(), csrf_of(sess).encode()):
             raise web.HTTPFound(f"/g/{g.id}")
         done = []
-        for k, role in self.role_suggestions(g).items():
+        for k, role in self.role_suggestions(g, sess["u"]).items():
             self.bot.db.gset(g.id, f"role:{k}", role.id)
             self.bot.db.gset(g.id, f"rolemap:{k}", 1)
             done.append(f"{self.role_label(k)} → {role.name}")
@@ -2069,10 +2071,13 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
               "chanmap": self.save_chanmap, "persona": self.save_persona}.get(what)
         if not fn:
             raise web.HTTPFound(f"/g/{g.id}")
-        res = fn(g, data)
-        if inspect.isawaitable(res):
-            res = await res
-        changes, err = res
+        if why := self.leader_block(g, sess["u"], what, data):
+            changes, err = [], why
+        else:
+            res = fn(g, data)
+            if inspect.isawaitable(res):
+                res = await res
+            changes, err = res
         tab = {"rolemap": "roles", "chanmap": "channels"}.get(what, what)
         if err:
             raise web.HTTPFound(f"/g/{g.id}?tab={tab}&err=" + urllib.parse.quote(err))
