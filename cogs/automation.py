@@ -196,8 +196,12 @@ class DraftView(discord.ui.View):
         await inter.response.send_modal(WhenModal(self.cog, self.title_, self.text, image=self.image))
 
 
+FEED_FIELD, FEED_ITEMS = 20_000, 20  # знаков в одном поле и записей из ленты: чужая лента не должна занимать бота надолго
+
+
 def parse_feed(xml_text):
-    """RSS 2.0 / Atom → [(ссылка, заголовок, текст)] (стандартная библиотека, без feedparser)."""
+    """RSS 2.0 / Atom → [(ссылка, заголовок, текст, картинка)] (стандартная библиотека, без feedparser).
+    Регулярки — только линейные (`[^<>]`, а не `[^>]`): разбор идёт в главном цикле, а ленту задаёт чужая семья."""
     import html
     import re as _re
     import xml.etree.ElementTree as ET
@@ -205,7 +209,7 @@ def parse_feed(xml_text):
         root = ET.fromstring(xml_text)
     except ET.ParseError:
         return []
-    strip = lambda t: _re.sub(r"\s+", " ", _re.sub(r"<[^>]+>", " ", html.unescape(t or ""))).strip()  # noqa: E731
+    strip = lambda t: _re.sub(r"\s+", " ", _re.sub(r"<[^<>]+>", " ", html.unescape((t or "")[:FEED_FIELD]))).strip()  # noqa: E731
     out = []
     for it in root.iter():
         tag = it.tag.rsplit("}", 1)[-1]
@@ -218,7 +222,9 @@ def parse_feed(xml_text):
         body = next((strip(get[k].text) for k in ("description", "summary", "content") if k in get and get[k].text), "")
         guid = (get["guid"].text if "guid" in get else None) or (get["id"].text if "id" in get else None) or href or title
         if guid:
-            out.append((guid.strip(), title, body, feed_image(it)))
+            out.append((guid.strip()[:FEED_FIELD], title, body, feed_image(it)))
+            if len(out) >= FEED_ITEMS:
+                break
     return out
 
 
@@ -233,7 +239,7 @@ def feed_image(item):
                 tag != "content" or str(c.get("medium", "image")) == "image"):
             return url
         if tag in ("description", "summary", "content", "encoded") and c.text:
-            m = _re.search(r"<img[^>]+src=[\"'](https://[^\"']+)", c.text)
+            m = _re.search(r"<img[^<>]+src=[\"'](https://[^\"'<>]+)", c.text[:FEED_FIELD])
             if m:
                 return m.group(1)
     return None
