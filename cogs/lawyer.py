@@ -21,6 +21,8 @@ from core.legal import SECTION_TEMPLATE, TEMPLATES, change_report, pick_template
 
 log = logging.getLogger("family-bot.lawyer")
 REFRESH_SKIP_H = 24  # /база обновить без «всё заново» пропускает документы, обновлённые за это время
+GUEST_NO = "⚖️ Юрист отвечает только семье и её друзьям. Хочешь к нам — подай заявку, с правилами поможем."
+GUEST_SEC = 600      # гостю об этом — не чаще раза в 10 минут
 AUTO_BATCH = 40      # авто-проверка базы: документов за один заход (раз в 30 мин) — весь круг за сутки, без нагрузки
 # «Практика», которую перезаписали постами автора (нет шапки «Раздел: … Итог: …» и решения) — восстановить
 PRACTICE_BROKEN = "(category='practice' AND content NOT LIKE 'Раздел:%')"
@@ -369,6 +371,10 @@ class Lawyer(commands.Cog):
                 raise
             return got
 
+    def may_ask(self, member):
+        """Юрист отвечает по внутренней базе семьи (и за счёт её ИИ) — только семье и друзьям семьи."""
+        return bool(self.bot.in_family(member) or self.bot.has(member, config.FAMILY_PLUS))
+
     def cooldown_left(self, uid, sec=15):
         last = self.cool.get(uid, 0)
         left = sec - (time.monotonic() - last)
@@ -559,6 +565,8 @@ class Lawyer(commands.Cog):
                          doc: app_commands.Choice[str] = None, case: str = None):
         mode = "doc" if doc else (mode.value if mode else "q")
         template = doc.value if doc else None
+        if not self.may_ask(inter.user):
+            return await inter.response.send_message(GUEST_NO, ephemeral=True)
         left = self.cooldown_left(inter.user.id)
         if left:
             return await inter.response.send_message(f"⏳ Подожди {left} сек.", ephemeral=True)
@@ -572,6 +580,8 @@ class Lawyer(commands.Cog):
 
     @lawyer_cmd.autocomplete("case")
     async def case_ac(self, inter: discord.Interaction, current: str):
+        if not self.may_ask(inter.user):
+            return []
         cur = (current or "").lower()
         rows = self.bot.db.all("SELECT id, title, defendant, case_no FROM forum_cases WHERE guild_id=? "
                                "ORDER BY (status='pending') DESC, updated_ts DESC LIMIT 60", inter.guild.id)
@@ -601,6 +611,10 @@ class Lawyer(commands.Cog):
         asst = self.bot.get_cog("Assistant")
         if asst and asst.claims(message, in_lawyer_channel=in_channel or in_thread):
             return  # это просьба помощнику «Швейцар» — он ответит сам, двух ответов не надо
+        if not self.may_ask(message.author):
+            if not self.cooldown_left(("гость", message.author.id), GUEST_SEC):  # отказ — один раз, а не на каждое сообщение
+                await message.reply(GUEST_NO, mention_author=False)
+            return
         question = message.content.replace(self.bot.user.mention, "").replace(f"<@!{self.bot.user.id}>", "").strip()
         images = await read_images(message) if self.bot.ai_for(message.guild).vision else []
         if images and len(question) < 3:
@@ -672,6 +686,8 @@ class Lawyer(commands.Cog):
     @kb.command(name="найти", description="Найти пункт в правилах и законах (работает без ИИ)")
     @app_commands.rename(query="запрос")
     async def kb_find(self, inter: discord.Interaction, query: str):
+        if not self.may_ask(inter.user):
+            return await inter.response.send_message(GUEST_NO, ephemeral=True)
         hits = self.bot.kb.search(inter.guild.id, query, k=4)
         if not hits:
             return await inter.response.send_message("Ничего не нашлось.", ephemeral=True)

@@ -766,5 +766,50 @@ class WhoIsIt(Cycle):
         self.assertTrue(self.fw._names_in("нарушитель Petrov Petya", "Петя Петров"))
 
 
+class GuestLawyer(unittest.TestCase):
+    """В-11: посторонний не читает внутреннюю базу семьи через упоминание бота."""
+
+    def setUp(self):
+        self.bot = bot = MagicMock(db=DB(":memory:"))
+        bot.user = MagicMock(id=1, mention="<@1>")
+        bot.get_cog.return_value = bot.ch.return_value = None
+        bot.in_family.return_value = False
+        self.ranks = []
+        bot.has = lambda m, roles: any(r in roles for r in self.ranks)
+        self.cog = lw.Lawyer(bot)
+        self.cog.safe_full = AsyncMock(return_value={"questions": [], "text": "ответ", "sources": [], "mode": "q"})
+        self.cog.send_answer = AsyncMock()
+
+    def ask(self):
+        ch = MagicMock(spec=discord.TextChannel, id=50)
+        ch.typing = lambda: MagicMock(__aenter__=AsyncMock(), __aexit__=AsyncMock())
+        m = MagicMock(content="<@1> что во внутреннем регламенте?", attachments=[], mention_everyone=False, channel=ch,
+                      reply=AsyncMock())
+        m.author = MagicMock(id=777, bot=False)
+        self.bot.ai_for.return_value.vision = False
+        asyncio.run(self.cog.on_message(m))
+        return m
+
+    def test_guest_gets_a_polite_no(self):
+        m = self.ask()
+        self.cog.safe_full.assert_not_awaited()
+        self.assertIn("семь", m.reply.await_args.args[0])
+        self.ask().reply.assert_not_awaited()  # на каждое сообщение гостя не отвечаем
+
+    def test_family_and_friends_as_before(self):
+        for rank in ("friend", "newbie"):
+            self.ranks, self.cog.cool = [rank], {}
+            self.cog.safe_full.reset_mock()
+            self.ask()
+            self.cog.safe_full.assert_awaited_once()
+
+    def test_command_too(self):
+        inter = MagicMock()
+        inter.response.send_message = inter.response.defer = inter.followup.send = AsyncMock()
+        asyncio.run(self.cog.lawyer_cmd.callback(self.cog, inter, "что во внутреннем регламенте?"))
+        self.cog.safe_full.assert_not_awaited()
+        self.assertEqual(asyncio.run(self.cog.case_ac(inter, "")), [])
+
+
 if __name__ == "__main__":
     unittest.main()
