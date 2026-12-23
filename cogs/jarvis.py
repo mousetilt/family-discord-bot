@@ -240,9 +240,10 @@ class Listener:
         self.opus = {}       # user_id -> opus Decoder
         self.buf = {}        # user_id -> bytearray
         self.last = {}       # user_id -> monotonic
+        self.began = {}      # user_id -> time.time(): когда начал говорить то, что сейчас в buf
         # Очередь фраз на распознавание: по одной за раз. Первым — тот, кто позвал (и чей ответ ждём),
         # потом руководство, потом остальные. У остальных хранится только последняя фраза, протухшие выкидываются.
-        self.todo = []       # [(приоритет, monotonic, user_id, pcm)]
+        self.todo = []       # [(приоритет, monotonic, user_id, pcm, когда начал говорить)]
         self.wake = asyncio.Event()
         self.key = None      # ключ голосового соединения: сменился — значит, бот переподключился
         self.chatty_until = 0        # до этого момента хозяину можно отвечать без «Швейцар» (бот сам зашёл поболтать)
@@ -273,7 +274,7 @@ class Listener:
         if channel_id:
             self.channel_id = channel_id
         for d in (self.users, self.dec, self.ratchet_at, self.fail_until, self.ssrc_dec, self.try_after, self.tries,
-                  self.opus, self.buf, self.last):
+                  self.opus, self.buf, self.last, self.began):
             d.clear()
         self.todo.clear()
 
@@ -493,6 +494,8 @@ class Listener:
         buf = self.buf.setdefault(uid, bytearray())
         if not loud and not buf:
             return  # тишину перед фразой не копим
+        if not buf:
+            self.began[uid] = time.time()
         buf.extend(pcm)
         if loud or uid not in self.last:
             self.last[uid] = time.monotonic()
@@ -587,9 +590,10 @@ class Listener:
                     pcm = bytes(buf)
                     self.buf[uid] = bytearray()
                     self.last.pop(uid, None)
+                    began = self.began.pop(uid, None)
                     if dur < MIN_SEC:
                         continue
-                    self.enqueue(uid, pcm)
+                    self.enqueue(uid, pcm, began)
             if not self.temp and t - self.last_cmd > self.idle_stop:
                 self.bot.spawn(self.cog.stop(self.guild, "30 минут без команд"))
                 return True
@@ -602,11 +606,14 @@ class Listener:
         m = self.guild.get_member(uid)
         return 1 if m and self.bot.has(m, self.cog.users_roles) else 2
 
-    def enqueue(self, uid, pcm):
+    def enqueue(self, uid, pcm, began=None):
+        """began — когда человек начал говорить (time.time()): в протоколе фразы стоят по нему, в каком бы порядке их
+        ни распознали."""
         prio = self.priority(uid)
         if prio and self.minutes is None:  # у остальных важна только последняя фраза (в протоколе — все)
             self.todo = [x for x in self.todo if x[2] != uid]
-        self.todo.append((prio, time.monotonic(), uid, pcm))
+        began = began or time.time() - len(pcm) / BYTES_PER_SEC
+        self.todo.append((prio, time.monotonic(), uid, pcm, began))
         if self.minutes is not None:  # протокол: ничего не выкидываем, пока хватает памяти
             while sum(len(x[3]) for x in self.todo) > MEET_QUEUE_BYTES and len(self.todo) > 1:
                 self.todo.sort(key=lambda x: x[1])
@@ -624,10 +631,10 @@ class Listener:
             self.wake.clear()
             while self.todo and self.running:
                 self.todo.sort(key=lambda x: (x[0], x[1]))
-                prio, t, uid, pcm = self.todo.pop(0)
+                prio, t, uid, pcm, began = self.todo.pop(0)
                 if prio and self.minutes is None and time.monotonic() - t > STALE_SEC:
                     continue  # пока разбирали важное, фраза остальных устарела — отвечать на неё поздно
-                await self.phrase(uid, pcm, low=prio > 0)
+                await self.phrase(uid, pcm, low=prio > 0, began=began)
 
     def resolve(self, text):
         """Отдать пойманный ответ тому, кто ждёт (ask_capture), и перестать ждать."""
@@ -635,7 +642,7 @@ class Listener:
         if cap and not cap[1].done():
             cap[1].set_result(text)
 
-    async def phrase(self, uid, pcm, low=False):
+    async def phrase(self, uid, pcm, low=False, began=None):
         try:
             self.stats["phrases"] += 1
             meet = self.minutes is not None
@@ -647,7 +654,7 @@ class Listener:
                 return
             if self.minutes is not None and self.meeting_id:
                 try:
-                    mins.add_line(self.bot.db, self.meeting_id, self.guild.id, uid, text)
+                    mins.add_line(self.bot.db, self.meeting_id, self.guild.id, uid, text, began)
                 except Exception:  # noqa: BLE001
                     log.exception("Протокол: не записал фразу")
                 self.last_cmd = time.monotonic()  # пока идёт собрание — не уходим «за молчанием»

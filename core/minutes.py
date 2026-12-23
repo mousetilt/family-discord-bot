@@ -41,8 +41,9 @@ def open_meeting(db, guild_id, channel_id, by, auto, people=()):
 
 
 def add_line(db, mid, guild_id, uid, text, ts=None):
+    """ts — когда фразу НАЧАЛИ говорить, с долями секунды: по нему стоит порядок в протоколе (распознают вразнобой)."""
     db.q("INSERT INTO meeting_lines(guild_id, meeting_id, ts, user_id, text) VALUES(?,?,?,?,?)",
-         guild_id, mid, int(ts or time.time()), uid, (text or "")[:1000])
+         guild_id, mid, round(ts or time.time(), 3), uid, (text or "")[:1000])
 
 
 def add_people(db, mid, ids):

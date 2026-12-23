@@ -410,5 +410,38 @@ class VoiceConfirm(JarvisCase):
         self.asst.run.assert_awaited_once()
 
 
+class MinutesOrder(JarvisCase):
+    """В-21: фразы протокола стоят по времени начала речи, а не по очереди распознавания."""
+
+    async def test_order(self):
+        li = self.listen(meeting=True)
+        self.men[2] = Man(2, self.a)
+        text = {b"a": "Кто за то, чтобы взять новичка?", b"b": "Я против", b"c": "Тогда вопрос закрыт", b"d": "Постойте"}
+        self.hears(text.get, delay=0.1)
+        for uid, pcm in ((1, b"a"), (2, b"b"), (1, b"c"), (2, b"d")):
+            li.enqueue(uid, pcm)
+            await asyncio.sleep(0.04)
+        self.assertTrue(await self.until(lambda: len(self.mins.lines(self.db, li.meeting_id)) == 4))
+        self.assertEqual([t for _, _, t in self.mins.lines(self.db, li.meeting_id)], list(text.values()))
+
+    async def test_time_is_start_of_speech(self):
+        li = self.listen(meeting=True)
+        self.hears("длинная речь")
+        real = time.time
+        with patch.object(self.J, "parse_rtp", return_value=(1, b"\1\2\3\4")), \
+                patch.object(self.J, "safe_decode", return_value=b"\x00\x20" * 1920), \
+                patch.object(self.J, "Decoder", MagicMock()), patch.object(self.J.time, "time", lambda: real() - 600):
+            li.users[1] = 1
+            self.vc.dave = None
+            self.vc.secret_key = b"k"
+            for _ in range(50):
+                li.packet(self.vc, b"x")
+        start = real() - 600
+        li.last[1] -= 10  # замолчал
+        li.flush_once()
+        self.assertTrue(await self.until(lambda: self.mins.lines(self.db, li.meeting_id)))
+        self.assertAlmostEqual(self.mins.lines(self.db, li.meeting_id)[0][0], start, delta=3)
+
+
 if __name__ == "__main__":
     unittest.main()
