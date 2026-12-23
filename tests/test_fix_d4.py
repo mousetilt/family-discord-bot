@@ -3,7 +3,12 @@
 import asyncio
 import importlib
 import os
+import re
+import shutil
 import socket
+import subprocess
+import tempfile
+import textwrap
 import threading
 import time
 import types
@@ -676,6 +681,106 @@ class PublicIssues(unittest.IsolatedAsyncioTestCase):
         await self.cog.report()
         for s in self.SECRET:
             self.assertNotIn(s, self.sent[0]["title"] + self.sent[0]["body"])
+
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def workflow(name):
+    with open(os.path.join(ROOT, ".github", "workflows", name), encoding="utf-8") as f:
+        return f.read()
+
+
+def job(text, name):
+    """Кусок workflow с одним заданием (без разборщика YAML: лишняя библиотека боту не нужна)."""
+    m = re.search(rf"(?ms)^  {name}:\n(.*?)(?=^  \w[\w-]*:\n|\Z)", text)
+    return m.group(1) if m else ""
+
+
+def script(text, step):
+    """Текст «run: |» шага с этим именем."""
+    m = re.search(rf"(?ms)^( +)- name: {re.escape(step)}\n.*?^\1  run: \|\n(.*?)(?=^\1- |^\1?\S|\Z)", text)
+    return textwrap.dedent(m.group(2)) if m else ""
+
+
+class OrderWorkflow(unittest.TestCase):
+    """В-14: Claude на GitHub не может записать в репозиторий сам — ветку заказа отправляет отдельное задание."""
+
+    def setUp(self):
+        self.text = workflow("claude-request.yml")
+
+    def test_claude_has_no_write_access(self):
+        part = job(self.text, "implement")
+        self.assertIn("anthropics/claude-code-action", part)
+        self.assertRegex(part, r"(?m)^    permissions:\n      contents: read\n")
+        self.assertNotRegex(part, r":\s*write\b")
+        self.assertIn("persist-credentials: false", part)
+        self.assertIn("github_token: ${{ github.token }}", part)  # иначе действие само получит ключ с правом записи
+        self.assertNotIn("git push", part)
+
+    def test_only_publish_writes(self):
+        part = job(self.text, "publish")
+        self.assertIn("contents: write", part)
+        self.assertNotIn("claude-code-action", part)
+        self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN", part)
+        self.assertRegex(self.text, r"(?m)^permissions: \{\}$")
+        checks = workflow("check.yml")  # тесты заказа выполняют его код — тоже без права записи
+        self.assertRegex(checks, r"(?m)^permissions:\n  contents: read$")
+        self.assertIn("persist-credentials: false", checks)
+
+    def test_publish_script(self):
+        code = script(self.text, "Проверить и отправить ветку")
+        self.assertTrue(code)
+        bash = shutil.which("bash")
+        if not bash or "system32" in bash.lower() or not shutil.which("git"):
+            self.skipTest("нет bash или git")
+        env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "t",
+               "GIT_COMMITTER_EMAIL": "t@example.com", "BRANCH": "claude/req-7", "BASE": "main"}
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            def git(*a, cwd):
+                return subprocess.run(["git", *a], cwd=cwd, env=env, check=True, capture_output=True, text=True,
+                                      encoding="utf-8").stdout.strip()
+
+            def put(where, name, text):
+                path = os.path.join(where, name)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w", encoding="utf-8", newline="") as f:
+                    f.write(text)
+            hub, src = os.path.join(tmp, "hub.git"), os.path.join(tmp, "src")
+            git("init", "-q", "--bare", "-b", "main", hub, cwd=tmp)
+            git("clone", "-q", hub, src, cwd=tmp)
+            git("checkout", "-q", "-b", "main", cwd=src)
+            put(src, "bot.py", "1")
+            put(src, "launcher.py", "1")
+            git("add", "-A", cwd=src)
+            git("commit", "-qm", "начало", cwd=src)
+            git("push", "-q", "origin", "main", cwd=src)
+            main_sha = git("rev-parse", "main", cwd=src)
+            for n, (files, good) in enumerate(((("bot.py", "cogs/новое.py"), True), ((".github/workflows/x.yml",), False),
+                                               (("bot.py", "launcher.py"), False), ((".github/ключ.yml",), False))):
+                with self.subTest(files):
+                    git("checkout", "-q", "-B", "claude/req-7", "main", cwd=src)
+                    for f in files:
+                        put(src, f, f"новое {n}")
+                    git("add", "-A", cwd=src)
+                    git("commit", "-qm", "заказ", cwd=src)
+                    work = os.path.join(tmp, f"w{n}")
+                    git("clone", "-q", hub, work, cwd=tmp)
+                    before = git("ls-remote", hub, "refs/heads/claude/req-7", cwd=tmp)
+                    git("bundle", "create", os.path.join(work, "request.bundle"), "main..claude/req-7", cwd=src)
+                    p = subprocess.run([bash, "-e", "-o", "pipefail", "-c", code], cwd=work, env=env, capture_output=True,
+                                       text=True, encoding="utf-8")
+                    after = git("ls-remote", hub, "refs/heads/claude/req-7", cwd=tmp)
+                    self.assertEqual(p.returncode == 0, good, p.stdout + p.stderr)
+                    if good:
+                        self.assertIn(git("rev-parse", "claude/req-7", cwd=src), after)
+                    else:
+                        self.assertEqual(before, after, "запрещённая правка ушла в репозиторий")
+                    self.assertIn(main_sha, git("ls-remote", hub, "refs/heads/main", cwd=tmp))
+
+    def test_bot_expects_same_branch(self):
+        dr = importlib.import_module("cogs.devrequests")
+        self.assertEqual(dr.branch("${{ github.event.issue.number }}"), re.search(r"BRANCH: (.+)", self.text).group(1))
 
 
 if __name__ == "__main__":
