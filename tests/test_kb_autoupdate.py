@@ -107,7 +107,7 @@ class Practice(unittest.TestCase):
 
     def test_due_only_broken_practice(self):
         due = [r["title"] for r in self.cog.due_docs(self.g, 10)]
-        self.assertEqual(due, ["д2", "д3"])  # целая практика не перекачивается, повреждённая — первой
+        self.assertEqual(due, ["д3", "д2"])  # целая практика не перекачивается, повреждённая — после законов
 
     def test_practice_via_forumwatch_and_silent(self):
         fw = MagicMock()

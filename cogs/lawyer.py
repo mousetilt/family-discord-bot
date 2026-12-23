@@ -6,6 +6,7 @@ import datetime as dt
 import io
 import logging
 import time
+from urllib.parse import urlsplit
 
 import discord
 from discord import app_commands
@@ -25,6 +26,9 @@ GUEST_NO = "⚖️ Юрист отвечает только семье и её �
 GUEST_SEC = 600      # гостю об этом — не чаще раза в 10 минут
 AUTO_BATCH = 40      # авто-проверка базы: документов за один заход (раз в 30 мин) — весь круг за сутки, без нагрузки
 # «Практика», которую перезаписали постами автора (нет шапки «Раздел: … Итог: …» и решения) — восстановить
+BROKEN_BATCH = 5     # повреждённой практики за заход: чинится понемногу, места законов не занимает
+RETRY_H = (6, 24, 72, 168)  # документ не скачался — следующая попытка через столько часов (дальше — раз в неделю)
+HOST_REFUSALS = 3    # столько отказов подряд от одного сайта — остальное с него в другой раз
 PRACTICE_BROKEN = "(category='practice' AND content NOT LIKE 'Раздел:%')"
 CHANGES_SCHEMA = """CREATE TABLE IF NOT EXISTS kb_changes(
     id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, doc_id INTEGER, title TEXT, url TEXT,
@@ -203,6 +207,11 @@ class Lawyer(commands.Cog):
         self.refreshing = set()  # серверы, где идёт /база обновить
         if getattr(bot, "db", None) is not None:
             bot.db.c.executescript(CHANGES_SCHEMA)
+            have = {r[1] for r in bot.db.c.execute("PRAGMA table_info(kb_docs)")}
+            for col in ("tries", "next_try"):  # неудачных скачиваний подряд и когда пробовать снова
+                if col not in have:
+                    bot.db.c.execute(f"ALTER TABLE kb_docs ADD COLUMN {col} INTEGER DEFAULT 0")
+            bot.db.c.commit()
             # «изменения» практики (жалобы/решения) в канал юриста не шлём — убрать то, что накопилось до починки
             bot.db.q("DELETE FROM kb_changes WHERE posted=0 AND doc_id IN "
                      "(SELECT id FROM kb_docs WHERE category='practice')")
@@ -234,7 +243,10 @@ class Lawyer(commands.Cog):
         → True, если изменился. Подозрительно короткий ответ (страница ошибки) базу не затирает."""
         old = r["content"] or ""
         now = discord.utils.utcnow().isoformat()
-        if old and len(content) < len(old) * 0.3:
+        self.bot.db.q("UPDATE kb_docs SET tries=0, next_try=0 WHERE id=?", r["id"])
+        # практику собирает форум-монитор: с шапкой «Раздел:» текст верный, даже если он короче испорченного старого
+        whole = r["category"] == "practice" and content.startswith("Раздел:")
+        if old and not whole and len(content) < len(old) * 0.3:
             log.info("Юрист: «%s» пришёл подозрительно коротким (%s из %s знаков) — не затираю", r["title"],
                      len(content), len(old))
             self.bot.db.q("UPDATE kb_docs SET updated_at=? WHERE id=?", now, r["id"])  # проверен — дальше по кругу
@@ -258,14 +270,25 @@ class Lawyer(commands.Cog):
                           gid, r["id"], r["title"], r["url"], "\n".join(report), int(time.time()))
         return True
 
-    def due_docs(self, g, limit):
-        """Документы со ссылками, не проверявшиеся сутки: свои + общие (общие проверяет только главный сервер)."""
+    def due_docs(self, g, limit, broken=BROKEN_BATCH):
+        """Документы со ссылками, не проверявшиеся сутки: свои + общие (общие проверяет только главный сервер), и в конце —
+        до broken повреждённой практики. Кто недавно не скачался — ждёт своего срока (next_try)."""
         cutoff = (discord.utils.utcnow() - dt.timedelta(hours=REFRESH_SKIP_H)).isoformat()
         gids = (0, g.id) if self.bot.is_home(g) else (g.id, g.id)
+        ts = int(time.time())
+        bad = self.bot.db.all(
+            "SELECT * FROM kb_docs WHERE guild_id IN (?, ?) AND url IS NOT NULL AND COALESCE(next_try, 0)<=? AND "
+            f"{PRACTICE_BROKEN} ORDER BY COALESCE(tries, 0), updated_at LIMIT ?", *gids, ts, min(broken, limit)) if broken else []
         return self.bot.db.all(
-            "SELECT * FROM kb_docs WHERE guild_id IN (?, ?) AND url IS NOT NULL AND "
-            f"({PRACTICE_BROKEN} OR (category<>'practice' AND (updated_at IS NULL OR updated_at<?))) "
-            f"ORDER BY {PRACTICE_BROKEN} DESC, updated_at LIMIT ?", *gids, cutoff, limit)
+            "SELECT * FROM kb_docs WHERE guild_id IN (?, ?) AND url IS NOT NULL AND COALESCE(next_try, 0)<=? AND "
+            "category<>'practice' AND (updated_at IS NULL OR updated_at<?) ORDER BY updated_at LIMIT ?", *gids, ts, cutoff,
+            limit - len(bad)) + bad
+
+    def not_fetched(self, r):
+        """Документ не скачался: следующая попытка — позже, и с каждым разом всё реже."""
+        n = (r["tries"] or 0) + 1
+        self.bot.db.q("UPDATE kb_docs SET tries=?, next_try=? WHERE id=?", n,
+                      int(time.time()) + RETRY_H[min(n, len(RETRY_H)) - 1] * 3600, r["id"])
 
     @tasks.loop(minutes=30)
     async def auto_loop(self):
@@ -291,18 +314,26 @@ class Lawyer(commands.Cog):
             return
         fw = self.bot.get_cog("ForumWatch")
         acct = bool(fw and fw.creds(g))
+        refused = {}  # сайт → отказов подряд
         async with new_session() as s:
             for i, r in enumerate(rows):
+                host = urlsplit(r["url"]).hostname
+                if refused.get(host, 0) >= HOST_REFUSALS:
+                    continue  # сайт сейчас не пускает — его документы в следующий заход
                 if i:
                     await asyncio.sleep(3)
                 try:
                     self.save_fetched(r, await self.fetch_for(g, r, s, acct))
-                except FetchBlocked:
-                    break  # форум притормозил — остальное в следующий заход
-                except Exception as e:  # noqa: BLE001 — недоступен: отметим проверенным, ошибку не копим каждый день
+                    refused[host] = 0
+                except FetchBlocked as e:
+                    if e.status == 429:  # «слишком часто» — документ не виноват
+                        refused[host] = HOST_REFUSALS
+                        continue
+                    refused[host] = refused.get(host, 0) + 1
+                    self.not_fetched(r)
+                except Exception as e:  # noqa: BLE001 — недоступен: попробуем позже
                     log.info("Юрист: авто-проверка «%s» — %s", r["title"][:60], str(e)[:120])
-                    self.bot.db.q("UPDATE kb_docs SET updated_at=? WHERE id=?",
-                                  discord.utils.utcnow().isoformat(), r["id"])
+                    self.not_fetched(r)
         self.bot.kb.invalidate()
 
     async def post_changes(self, g, force=False):
@@ -310,7 +341,7 @@ class Lawyer(commands.Cog):
         rows = self.bot.db.all("SELECT * FROM kb_changes WHERE guild_id=? AND posted=0 ORDER BY id", g.id)
         if not rows:
             return
-        circle_done = not self.due_docs(g, 1)
+        circle_done = not self.due_docs(g, 1, broken=0)
         stale = time.time() - rows[0]["ts"] > 6 * 3600
         if not (force or circle_done or stale):
             return

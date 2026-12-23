@@ -829,5 +829,83 @@ class ManualQuiz(unittest.TestCase):
         cog.make.assert_not_awaited()  # сам квиз без тумблера не выходит
 
 
+class BrokenDocs(unittest.TestCase):
+    """В-39: документ, который не скачать, не мешает проверять законы и не долбит сайт каждые полчаса."""
+
+    def setUp(self):
+        self.db = DB(":memory:")
+        self.bot = MagicMock(db=self.db, kb=kbm.KnowledgeBase(self.db), home_guilds=[])
+        self.bot.is_home.return_value = False
+        self.cog = lw.Lawyer(self.bot)
+        self.g = MagicMock(spec=discord.Guild, id=5)
+        self.asked, self.answers, self.clock = [], {}, time.time()
+
+        async def fetch(g, r, session, acct):
+            self.asked.append(r["title"])
+            got = self.answers.get(r["title"], "Статья 1. Новая редакция закона.")
+            if isinstance(got, Exception):
+                raise got
+            return got
+        self.cog.fetch_for = fetch
+
+    def doc(self, title, cat="laws", content="Статья 1. Старая редакция закона.", host="e.x"):
+        self.db.q("INSERT INTO kb_docs(guild_id, title, url, category, content, updated_at) VALUES(5,?,?,?,?,'2000-01-01')",
+                  title, f"https://{host}/threads/{title}/", cat, content)
+
+    def round(self, hours=0.5, times=1):
+        for _ in range(times):
+            with patch.object(lw.asyncio, "sleep", AsyncMock()), patch.object(lw.time, "time", lambda: self.clock):
+                asyncio.run(self.cog.auto_check(self.g))
+            self.clock += hours * 3600
+
+    def test_broken_practice_backs_off(self):
+        self.doc("дело", "practice", "заявление без шапки " * 50)
+        self.answers["дело"] = kbm.SiteError(404)
+        self.round(times=48 * 14)  # две недели по полчаса
+        self.assertLessEqual(len(self.asked), 6)
+        self.assertGreaterEqual(len(self.asked), 4)
+        cog, self.cog = self.cog, lw.Lawyer(self.bot)  # перезапуск бота паузу не сбрасывает
+        self.cog.fetch_for = cog.fetch_for
+        n = len(self.asked)
+        self.round()
+        self.assertEqual(len(self.asked), n)
+
+    def test_forty_broken_do_not_hide_the_law(self):
+        for i in range(45):
+            self.doc(f"дело{i}", "practice", "без шапки")
+            self.answers[f"дело{i}"] = kbm.SiteError(404)
+        self.doc("УК")
+        self.round()
+        self.assertIn("УК", self.asked)
+        self.assertLessEqual(len(self.asked), 6)
+        self.assertEqual(self.db.one("SELECT content FROM kb_docs WHERE title='УК'")[0], "Статья 1. Новая редакция закона.")
+
+    def test_short_but_right_practice_is_saved(self):
+        self.doc("дело", "practice", "длинный повреждённый текст " * 500)
+        self.answers["дело"] = "Раздел: Верховный суд. Итог: рассмотрено.\nЗаявление: коротко"
+        self.round(times=3)
+        self.assertEqual(self.asked, ["дело"])
+        self.assertTrue(self.db.one("SELECT content FROM kb_docs")[0].startswith("Раздел: Верховный суд"))
+
+    def test_closed_site_does_not_stop_the_rest(self):
+        """law-5: один документ с вечным 403 останавливал проверку всей базы."""
+        self.doc("закрыт", host="bad.x")
+        self.doc("УК")
+        self.answers["закрыт"] = kbm.FetchBlocked(403)
+        self.round(times=4)
+        self.assertEqual((self.asked.count("закрыт"), "УК" in self.asked), (1, True))
+
+    def test_flood_stops_only_that_site(self):
+        for i in range(6):
+            self.doc(f"форум{i}", host="forum.x")
+            self.answers[f"форум{i}"] = kbm.FetchBlocked(429)
+        self.doc("УК")
+        self.round()
+        self.assertEqual(self.asked, ["форум0", "УК"])
+        self.answers.clear()
+        self.round()
+        self.assertEqual(len(self.asked), 8)  # анти-флуд — не вина документов: в следующий заход берём все
+
+
 if __name__ == "__main__":
     unittest.main()
