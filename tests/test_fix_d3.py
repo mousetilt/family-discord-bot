@@ -3,17 +3,24 @@
 import asyncio
 import contextlib
 import gzip
+import io
+import json
+import os
+import tempfile
 import time
 import unittest
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
 from aiohttp import web
 
 from cogs import automation as au
+from cogs import daily, journal
 from cogs import lawyer as lw
 from core import kb as kbm
-from core import net
+from core import gameapi, net
 from core.db import DB
 
 
@@ -192,6 +199,86 @@ class Internal(unittest.TestCase):
         for ip in ("127.0.0.1", "10.1.2.3", "169.254.169.254", "::1", "::ffff:10.0.0.1", "224.0.0.1", "fe80::1%3"):
             self.assertFalse(net.is_public(ip), ip)
         self.assertTrue(net.is_public("93.184.216.34"))
+
+
+class Backup(unittest.TestCase):
+    """В-1: копия в ЛС маленькая, без следов удалённого, и из неё можно восстановиться."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.path = os.path.join(self.dir.name, "live.db")
+        self.db = db = DB(self.path)
+        self.addCleanup(db.c.close)
+        for sql in (gameapi.SCHEMA, journal.SCHEMA, kbm.VEC_SCHEMA):
+            db.c.executescript(sql)
+        db.gset(5, "set:warn_days", "30")
+        db.gset(5, "ai:groq", "k" * 20)
+        db.q("INSERT INTO appeals(guild_id, user_id, anon, text) VALUES(5, 987654321012345678, 1, 'жалоба')")
+        db.c.executemany("INSERT INTO game_prices(guild_id, kind, item, name, day, avg) VALUES(5, 'item', ?, 'н', ?, 1)",
+                         [(f"p{i}", f"2026-12-{d:02d}") for i in range(300) for d in range(1, 21)])
+        db.q("INSERT INTO game_prices(guild_id, kind, item, name, day, avg) VALUES(5, 'house', 'h', 'н', '2026-12-03', 1)")
+        db.c.executemany("INSERT INTO game_arena(guild_id, id, mode) VALUES(5, ?, ?)", [(i, os.urandom(99).hex()) for i in range(9000)])
+        db.c.executemany("INSERT INTO msg_cache(message_id, guild_id, text, ts) VALUES(?, 5, 'УДАЛЁННАЯ_СТРОКА', 1)",
+                         [(i,) for i in range(500)])
+        db.c.commit()
+
+    def copy(self, buf):
+        folder = tempfile.mkdtemp(dir=self.dir.name)
+        return daily.unpack_upload(buf.getvalue(), folder)
+
+    def test_small_and_restores(self):
+        buf = daily.make_backup(self.path)
+        self.assertLess(buf.getbuffer().nbytes, 100_000)  # матчи арены (~1,8 МБ) и история цен не уехали
+        with zipfile.ZipFile(buf) as z:
+            self.assertEqual(z.infolist()[0].compress_type, zipfile.ZIP_LZMA)
+        path = self.copy(buf)
+        self.assertIn((987654321012345678).to_bytes(8, "big"), self.db.c.serialize())
+        with open(path, "rb") as f:
+            raw = f.read()
+        self.assertNotIn("УДАЛЁННАЯ_СТРОКА".encode(), raw)
+        self.assertNotIn((987654321012345678).to_bytes(8, "big"), raw)  # автор анонимного обращения — ни в каком виде
+        self.db.gset(5, "set:warn_days", "99")
+        self.db.q("DELETE FROM appeals")
+        daily.restore_into(self.db.c, path)
+        self.assertEqual(self.db.gget(5, "set:warn_days"), "30")
+        self.assertEqual(self.db.gget(5, "ai:groq"), "k" * 20)
+        self.assertEqual(tuple(self.db.one("SELECT user_id, text FROM appeals")), (None, "жалоба"))
+        self.assertEqual({tuple(r) for r in self.db.all("SELECT kind, day, COUNT(*) FROM game_prices GROUP BY kind, day")},
+                         {("item", "2026-12-20", 300), ("house", "2026-12-03", 1)})
+        self.db.q("INSERT INTO game_arena(guild_id, id) VALUES(5, 1)")  # таблицы на месте — бот наполнит их снова
+
+    def test_old_zip_still_opens(self):
+        plain = daily.host_backup(self.path, os.path.join(self.dir.name, "h"))
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+            z.write(plain, "family.db")
+        daily.check_copy(self.copy(buf))
+
+    def test_two_copies_at_once(self):
+        """Плановая копия и `/бот копия` в один момент не портят друг другу временный файл."""
+        with ThreadPoolExecutor(4) as pool:
+            bufs = list(pool.map(lambda _: daily.make_backup(self.path), range(8)))
+        for b in bufs:
+            daily.check_copy(self.copy(b))
+
+    def test_last_copy_is_remembered(self):
+        cog = daily.Daily.__new__(daily.Daily)
+        cog.bot = MagicMock(db=self.db)
+        cog.owner = AsyncMock()
+        g = MagicMock(id=5)
+        with patch.object(daily.config, "DB_PATH", self.path), patch.object(daily, "safe_dm", AsyncMock(return_value=False)) as dm:
+            asyncio.run(cog.send_backup(g))
+            self.assertIsNone(self.db.get("backup:last"))  # ЛС закрыты — копии у владельца нет
+            dm.return_value = True
+            asyncio.run(cog.send_backup(g))
+            last = json.loads(self.db.get("backup:last"))
+            self.assertLess(abs(last["ts"] - time.time()), 60)
+            self.assertGreater(last["size"], 1000)
+            self.db.set("backup:last", "")
+            cog.bot.is_home.return_value = False
+            asyncio.run(cog.send_backup(g))
+            self.assertEqual(self.db.get("backup:last"), "")  # копия чужой семьи — не копия бота
 
 
 if __name__ == "__main__":
