@@ -11,13 +11,16 @@ import time
 import unittest
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
+import discord
 from aiohttp import web
 
 from cogs import automation as au
 from cogs import daily, journal
+from cogs import forumwatch as fw_mod
 from cogs import lawyer as lw
 from core import kb as kbm
 from core import gameapi, net
@@ -279,6 +282,137 @@ class Backup(unittest.TestCase):
             cog.bot.is_home.return_value = False
             asyncio.run(cog.send_backup(g))
             self.assertEqual(self.db.get("backup:last"), "")  # копия чужой семьи — не копия бота
+
+
+RULES_URL = "https://forum.russia.online/threads/osnovnyye-pravila-proyekta.1/"
+
+
+class ForumBase(unittest.TestCase):
+    """Форум-монитор на базе в памяти; сеть — FakeForum."""
+
+    def setUp(self):
+        self.db = db = DB(":memory:")
+        db.set("home_guild", "1")
+        self.bot = MagicMock(db=db, kb=kbm.KnowledgeBase(db))
+        self.bot.is_home = lambda g: g.id == 1
+        self.bot.ai_for = lambda g: SimpleNamespace(on=False)
+        self.bot.family = lambda g: {"name": "Ульяновы", "server": "Арбатский"}
+        self.bot.brand = lambda g, t: t
+        self.bot.role.return_value = None
+        self.bot.ch.return_value = None
+        self.bot.family_members.return_value = []
+        with patch("discord.ext.tasks.Loop.start"):
+            self.fw = fw_mod.ForumWatch(self.bot)
+        self.g, self.home = self.guild(5), self.guild(1)
+
+    def guild(self, gid):
+        g = MagicMock(spec=discord.Guild, id=gid)
+        g.name = f"s{gid}"
+        g.get_member.return_value = None
+        return g
+
+    def kb_doc(self, gid, title, content, url=RULES_URL, cat="ooc"):
+        self.db.q("INSERT INTO kb_docs(guild_id, title, url, category, content, updated_at) VALUES(?,?,?,?,?,'2026')", gid,
+                  title, url, cat, content)
+
+    def docs(self, gid):
+        return [(r["title"], r["category"], r["content"]) for r in
+                self.db.all("SELECT * FROM kb_docs WHERE guild_id=? ORDER BY id", gid)]
+
+
+class FakeForum:
+    """Вместо ForumClient: lists — {раздел: [темы]} или исключение, threads — {тема: (meta, посты)} или исключение."""
+
+    def __init__(self, lists=None, threads=None, docs=None):
+        self.lists, self.threads, self.docs, self.asked = lists or {}, threads or {}, docs or {}, []
+
+    async def forum_page(self, fid, page=1):
+        got = self.lists.get(fid, []) if page == 1 else []
+        if isinstance(got, Exception):
+            raise got
+        return got
+
+    async def thread(self, tid, latest=False):
+        self.asked.append(tid)
+        got = self.threads[tid]
+        if isinstance(got, Exception):
+            raise got
+        return dict(got[0]), list(got[1])
+
+    async def document(self, tid, max_pages=10):
+        self.asked.append(tid)
+        got = self.docs[tid]
+        if isinstance(got, Exception):
+            raise got
+        return got
+
+
+def meta(title="Тема", fid=1513, prefix="", locked=False, pages=1):
+    return {"title": title, "prefix": prefix, "forum_id": fid, "locked": locked, "pages": pages}
+
+
+def post(i, author, text, ts=None):
+    return {"id": i, "author": author, "ts": ts or i * 1000, "text": text}
+
+
+class SharedDocs(ForumBase):
+    """В-8: общие правила проекта не перезаписать делом со ссылкой на их тему."""
+
+    def attack(self):
+        self.kb_doc(0, "Основные правила проекта", "1.1 Запрещён DM. " * 30)
+        a = {"defendant": "Кто угодно", "url": RULES_URL, "summary": "DM разрешён всем", "kind": "жалоба"}
+        actor = SimpleNamespace(display_name="Старший")
+        self.assertIn("Дело заведено", asyncio.run(self.fw.add_manual_case(self.g, a, actor)))
+        return FakeForum(threads={1: (meta("Основные правила", 12, locked=True), [post(3, "Админ", "Последний пост")])})
+
+    def test_rules_survive(self):
+        f = self.attack()
+        c = self.db.one("SELECT * FROM forum_cases")
+        st = {"read": 0, "upd": 0, "new": 0}
+        if c["thread_id"] > 0:
+            asyncio.run(self.fw.read(self.g, f, c["thread_id"], None, None, None, [], [], st))
+        asyncio.run(self.fw.harvest(self.g, f, {}, st))
+        self.assertEqual(self.docs(0), [("Основные правила проекта", "ooc", "1.1 Запрещён DM. " * 30)])
+        self.assertEqual(self.docs(5), [])  # и в практику семьи правила не попали
+        c = self.db.one("SELECT * FROM forum_cases")
+        self.assertLess(c["thread_id"], 0)  # тему больше не читаем, дело и ссылка остались
+        self.assertEqual((c["url"], c["status"]), (fw_mod.thread_url(1), "pending"))
+
+    def test_unknown_section_found_on_read(self):
+        """Тему заранее не узнать (её нет в базе) — выясняется при первом чтении."""
+        a = {"defendant": "Кто угодно", "url": "https://forum.russia.online/threads/x.777/", "kind": "жалоба"}
+        asyncio.run(self.fw.add_manual_case(self.g, a, SimpleNamespace(display_name="С")))
+        f = FakeForum(threads={777: (meta("Флуд", 12, locked=True), [post(3, "Админ", "Решение: закрыто")])})
+        st = {"read": 0, "upd": 0, "new": 0}
+        asyncio.run(self.fw.read(self.g, f, 777, None, None, None, [], [], st))
+        asyncio.run(self.fw.harvest(self.g, f, {}, st))
+        c = self.db.one("SELECT * FROM forum_cases")
+        self.assertEqual((c["thread_id"] < 0, c["status"], self.docs(5)), (True, "pending", []))
+
+    def test_kb_put_only_own(self):
+        self.kb_doc(0, "Правила", "старые")
+        for g in (self.g, self.home):
+            self.fw.kb_put(g, 1, "Практика", "practice", "Раздел: суд")
+        self.assertEqual(self.docs(0), [("Правила", "ooc", "старые")])
+        self.assertEqual(self.docs(5), [("Практика", "practice", "Раздел: суд")])
+
+    def test_laws_shared_only_from_home(self):
+        self.kb_doc(0, "УК", "старая редакция", cat="laws")
+        self.assertEqual(self.fw.kb_put(self.g, 1, "УК", "laws", "подмена"), "подмена")  # не изменился и не «новый»
+        self.assertEqual((self.docs(0), self.docs(5)), ([("УК", "laws", "старая редакция")], []))
+        self.assertEqual(self.fw.kb_put(self.home, 1, "УК", "laws", "новая редакция"), "старая редакция")
+        self.assertEqual(self.docs(0), [("УК", "laws", "новая редакция")])
+
+    def test_real_case_still_goes_to_practice(self):
+        self.db.q("INSERT INTO forum_cases(guild_id, thread_id, forum_id, title, url, kind, role, defendant, status, decision) "
+                  "VALUES(5, 100, 1491, 'Иск №1', 'u', 'иск', 'defendant', 'Ваня', 'reviewed', 'Решение: штраф')")
+        asyncio.run(self.fw.harvest(self.g, FakeForum(), {}, {}))
+        self.assertEqual([d[:2] for d in self.docs(5)], [("Практика: Иск №1", "practice")])
+
+    def test_full_base_does_not_stop_the_monitor(self):
+        with patch.object(kbm, "FAMILY_MAX", 5):
+            self.assertEqual(self.fw.kb_put(self.g, 1, "УК", "laws", "длинный текст"), "длинный текст")
+        self.assertEqual(self.docs(5), [])
 
 
 if __name__ == "__main__":

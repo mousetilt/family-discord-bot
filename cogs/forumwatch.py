@@ -37,6 +37,7 @@ MAX_READS = 30          # тем за цикл (остальное — в сле
 FIRST_DAYS = 30         # при первом проходе старше этого не читаем
 CASE_POLL_H = 6         # активное дело, которое не видно в списках, проверяем напрямую раз в столько часов
 DEFAULT_INTERVAL = 12
+MANUAL = "Заведено вручную"  # начало текста дела, которое завёл человек, а не монитор
 COLORS = {"pending": 0xF9A825, "reviewed": 0x43A047, "rejected": 0x616161, "closed": 0x455A64}
 ROLE_RU = {"defendant": "ответчик / обвиняемый", "plaintiff": "заявитель", "witness": "свидетель", "mention": "упоминание"}
 WANT_RU = {"open": "не рассмотренные", "reviewed": "рассмотренные / отклонённые / закрытые", "all": ""}
@@ -470,15 +471,15 @@ class ForumWatch(commands.Cog):
         url = str(a.get("url") or "")
         m = re.search(r"/threads/(?:[^/]*\.)?(\d+)", url)
         tid = int(m.group(1)) if m else None
-        if tid and db.one("SELECT id FROM forum_cases WHERE guild_id=? AND thread_id=?", g.id, tid):
+        if tid and db.one("SELECT id FROM forum_cases WHERE guild_id=? AND (thread_id=? OR url=?)", g.id, tid, thread_url(tid)):
             return "ℹ️ Это дело уже есть в списке."
         case_no = str(a.get("case_no") or "").strip()[:20]
         if case_no and db.one("SELECT id FROM forum_cases WHERE guild_id=? AND case_no=? AND defendant LIKE ?", g.id,
                               case_no, defendant.split()[0] + "%"):
             return f"ℹ️ Дело №{case_no} на {defendant} уже есть в списке."
-        if tid is None:
-            low = db.one("SELECT MIN(thread_id) m FROM forum_cases WHERE guild_id=?", g.id)
-            tid = min(-1, ((low["m"] if low else 0) or 0) - 1)
+        link = thread_url(tid) if tid else (url or None)
+        if tid is None or self.not_a_case(g, tid):
+            tid = self.free_id(g)
         who = find_person(self.people(g), defendant.lower()) if defendant else None
         kind = str(a.get("kind") or "жалоба").lower()[:20]
         title = str(a.get("title") or f"{kind.capitalize()} на {defendant}")[:200]
@@ -486,11 +487,11 @@ class ForumWatch(commands.Cog):
         cur = db.q("INSERT OR IGNORE INTO forum_cases(guild_id, thread_id, forum_id, title, url, kind, role, defendant, "
                    "member_id, head, applicant, summary, case_no, status, body, checked_ts, created_ts, updated_ts, "
                    "notified_status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                   g.id, tid, None, title, thread_url(tid) if tid > 0 else (url or None), kind, "defendant",
+                   g.id, tid, None, title, link, kind, "defendant",
                    (defendant + (f" ({static})" if static else ""))[:150], who.get("user_id") if who else None,
                    int(bool(who and who.get("head"))), str(a.get("applicant") or "?")[:100],
                    str(a.get("summary") or title)[:300], str(a.get("case_no") or "")[:20] or None, "pending",
-                   f"Заведено вручную ({actor.display_name}). {str(a.get('section') or '')}"[:4000], now, now, now,
+                   f"{MANUAL} ({actor.display_name}). {str(a.get('section') or '')}"[:4000], now, now, now,
                    "pending")
         if not cur.lastrowid:
             return "ℹ️ Это дело уже есть в списке."
@@ -500,7 +501,21 @@ class ForumWatch(commands.Cog):
         except Exception:  # noqa: BLE001 — карточка не встала, но дело записано
             log.exception("Форум: карточка ручного дела")
         return f"⚖️ Дело заведено: {title}" + (" — тему форума буду отслеживать сам." if tid > 0 else
-                                               " (без ссылки на тему — статус обновляйте сами).")
+                                               " (ссылка не на тему жалоб или судов — статус обновляйте сами)." if link
+                                               else " (без ссылки на тему — статус обновляйте сами).")
+
+    def free_id(self, g):
+        """Номер для дела без темы форума — отрицательный: такие цикл форума не читает."""
+        low = self.bot.db.one("SELECT MIN(thread_id) m FROM forum_cases WHERE guild_id=?", g.id)
+        return min(-1, ((low["m"] if low else 0) or 0) - 1)
+
+    def not_a_case(self, g, tid):
+        """Уже знаем, что тема — не жалоба и не суд (закон, правила, другой раздел)?"""
+        t = self.bot.db.one("SELECT forum_id FROM forum_threads WHERE guild_id=? AND thread_id=?", g.id, tid)
+        if t and t["forum_id"]:
+            return t["forum_id"] not in SECTIONS
+        doc = self.kb_doc_by_thread(g, tid, shared=True)
+        return bool(doc and doc["category"] != "practice")
 
     async def post_missing_cards(self, g):
         for c in self.bot.db.all("SELECT id FROM forum_cases WHERE guild_id=? AND role='defendant' AND message_id IS NULL "
@@ -661,24 +676,33 @@ class ForumWatch(commands.Cog):
         return res + (f"\n⚠️ {err}" if err else "")
 
     # ---------- для юриста: судебная практика, формы документов, законы ----------
-    def kb_doc_by_thread(self, g, tid):
-        for r in self.bot.db.all("SELECT id, guild_id, url, title, content FROM kb_docs WHERE guild_id IN (0, ?) "
-                                 "AND url LIKE ?", g.id, f"%{tid}/%"):
+    def kb_doc_by_thread(self, g, tid, shared=False):
+        """Документ базы по теме форума: свой, а с shared — ещё и общий для всех семей (guild_id=0)."""
+        for r in self.bot.db.all("SELECT id, guild_id, url, title, category, content FROM kb_docs WHERE guild_id IN (?, ?) "
+                                 "AND url LIKE ? ORDER BY guild_id DESC", g.id, 0 if shared else g.id, f"%{tid}/%"):
             if thread_id(r["url"]) == tid:
                 return r
         return None
 
     def kb_put(self, g, tid, title, category, content):
-        """Тема форума → база юриста. Документ уже есть (свой или общий) — обновляем на месте.
+        """Тема форума → база юриста семьи; документ уже есть — обновляем на месте. Общий документ (guild_id=0) читают
+        все семьи, поэтому его правит только главный сервер и только законом; практика и формы — всегда в свою базу.
         → старый текст (None — документа не было)."""
-        old = self.kb_doc_by_thread(g, tid)
-        if old:
-            if (old["content"] or "") != content:
-                self.bot.db.q("UPDATE kb_docs SET title=?, category=?, content=?, updated_at=? WHERE id=?", title[:200],
-                              category, content, discord.utils.utcnow().isoformat(), old["id"])
-                self.bot.kb.invalidate()
-            return old["content"] or ""
-        self.bot.kb.add(g.id, title[:200], thread_url(tid), category, content, 0)
+        old = self.kb_doc_by_thread(g, tid, shared=category == "laws")
+        if old and not old["guild_id"] and not self.bot.is_home(g):
+            return content  # закон у семьи уже есть — общий, его обновит главный сервер
+        try:
+            if old:
+                if (old["content"] or "") != content:
+                    self.bot.kb.check_size(old["guild_id"], content, old["id"])
+                    self.bot.db.q("UPDATE kb_docs SET title=?, category=?, content=?, updated_at=? WHERE id=?", title[:200],
+                                  category, content, discord.utils.utcnow().isoformat(), old["id"])
+                    self.bot.kb.invalidate()
+                return old["content"] or ""
+            self.bot.kb.add(g.id, title[:200], thread_url(tid), category, content, 0)
+        except ValueError as e:  # база семьи заполнена — форум следим дальше
+            log.warning("forumwatch: «%s» не записан в базу юриста — %s", title[:60], e)
+            return content
         return None
 
     async def practice_doc(self, g, tid):
@@ -723,12 +747,16 @@ class ForumWatch(commands.Cog):
                 continue
             if posts and posts[0]["text"]:
                 fid = meta["forum_id"] or r["forum_id"]
+                if fid not in SECTIONS:  # тему успели унести в другой раздел
+                    continue
                 self.kb_put(g, r["thread_id"], f"Практика: {meta['title'] or r['title']}", "practice",
                             self.practice_text(SECTIONS.get(fid, ("",))[0], status_from(fid, meta["prefix"],
                                                meta["locked"]), thread_url(r["thread_id"]), posts))
                 got["practice"] += 1
         # дела семьи с решением — тоже практика (без сети)
         for c in db.all("SELECT * FROM forum_cases WHERE guild_id=? AND status<>'pending' AND decision<>''", g.id):
+            if c["thread_id"] <= 0 or c["forum_id"] not in SECTIONS:
+                continue  # раздел неизвестен — может быть чем угодно, в практику не берём
             body = (f"Раздел: {SECTIONS.get(c['forum_id'], ('',))[0]}. Итог: {STATUS.get(c['status'])}. "
                     f"Тема: {c['url']}\nДело против: {c['defendant']}. Подал: {c['applicant']}. Суть: {c['summary']}\n"
                     f"Заявление:\n{(c['body'] or '')[:2000]}\n\nРешение / ответ:\n{c['decision']}")
@@ -1180,6 +1208,11 @@ class ForumWatch(commands.Cog):
         if c:
             meta, posts = await client.thread(tid, latest=True)
             st["read"] += 1
+            if c["forum_id"] is None and meta["forum_id"] and meta["forum_id"] not in SECTIONS \
+                    and str(c["body"] or "").startswith(MANUAL):
+                log.info("forumwatch: дело #%s — ссылка не на тему жалоб или судов, тему не читаем", c["id"])
+                db.q("UPDATE forum_cases SET thread_id=?, checked_ts=? WHERE id=?", self.free_id(g), now, c["id"])
+                return
             last = c["last_post_ts"] or 0
             new = [p for p in posts if p["ts"] > last] if last else []  # дело только что заведено/импорт — без спама
             status = status_from(meta["forum_id"] or c["forum_id"], meta["prefix"], meta["locked"])
