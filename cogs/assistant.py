@@ -797,13 +797,15 @@ class Assistant(commands.Cog):
 
     def relay_for(self, message):
         """Чьё сообщение «от руководства» ждёт ответа от автора этой ЛС: ответ-reply на него, иначе — последнее
-        неотвеченное за сутки. Только первый ответ — дальше человек говорит уже со Швейцаром."""
+        неотвеченное за сутки. Только первый ответ — дальше человек говорит уже со Швейцаром.
+        Ответил на другое сообщение или недавно получил ответ на АНОНИМНОЕ обращение — не угадываем: имя не выдаём."""
+        from cogs.appeals import recent_reply
         db = self.bot.db
         ref = getattr(getattr(message, "reference", None), "message_id", None)
         if ref:
-            r = db.one("SELECT * FROM dm_relay WHERE msg_id=? AND recipient_id=?", ref, message.author.id)
-            if r:
-                return r
+            return db.one("SELECT * FROM dm_relay WHERE msg_id=? AND recipient_id=?", ref, message.author.id)
+        if recent_reply(db, message.author.id):
+            return None
         return db.one("SELECT * FROM dm_relay WHERE recipient_id=? AND answered=0 AND ts>? ORDER BY ts DESC LIMIT 1",
                       message.author.id, int(time.time()) - RELAY_SEC)
 
@@ -841,6 +843,9 @@ class Assistant(commands.Cog):
         site = self.bot.get_cog("Web")
         if site and not getattr(message, "reference", None) and site.dm_paused(message.author.id) is True:
             return  # разговор ведёт владелец бота с сайта (core/webdm) — не влезаем
+        appeals = self.bot.get_cog("Appeals")
+        if text and appeals and await appeals.dm_answer(message, text):
+            return  # автор анонимного обращения — передали без имени или объяснили, как
         if text and await self.relay_answer(message, text):
             return  # это ответ на сообщение «от руководства» — переслали отправителю
         member = self.dm_home(message.author)

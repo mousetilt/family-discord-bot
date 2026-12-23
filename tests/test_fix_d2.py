@@ -320,5 +320,92 @@ class RankOrder(unittest.TestCase):
         m.send.assert_not_awaited()
 
 
+class AnonymousAnswer(unittest.TestCase):
+    """В-15: ответ автора анонимного обращения не уходит руководителю с именем."""
+
+    def setUp(self):
+        from cogs.appeals import Appeals
+        self.bot = bot = offline_bot()
+        self.desk = MagicMock(send=AsyncMock())
+        self.guild = MagicMock(spec=discord.Guild, id=GID, icon=None)
+        bot.get_guild, bot.ch, bot.role = MagicMock(return_value=self.guild), MagicMock(return_value=self.desk), MagicMock(return_value=None)
+        bot.log = AsyncMock()
+        self.author, self.boss = MagicMock(id=2, bot=False), MagicMock(id=1)
+        self.author.display_name = self.author.name = "ИмяАвтора"
+        self.author.mention = "<@2>"
+        self.author.send = AsyncMock(return_value=MagicMock(id=700))
+        self.boss.send = AsyncMock()
+        self.guild.get_member.side_effect = {1: self.boss, 2: self.author}.get
+        bot.get_user = MagicMock(return_value=self.author)
+        self.appeals, self.cog = Appeals(bot), Assistant(bot)
+        self.cog.handle, self.cog.dm_home = AsyncMock(), MagicMock(return_value=self.author)
+        bot.get_cog = MagicMock(side_effect=lambda n: self.appeals if n == "Appeals" else None)
+        bot.has = MagicMock(return_value=True)
+        bot.db.q("INSERT INTO appeals(id,guild_id,user_id,kind,anon,topic,text,created_at) VALUES(9,?,2,'anon',1,'Т','Х',?)",
+                 GID, "2026-01-01T00:00:00+00:00")
+        self.cog.relay_add(500, GID, 2, 1, "Сбор перенесён")
+
+    def answered(self):
+        from cogs.appeals import ReplyModal
+        modal = ReplyModal(9)
+        modal.text._value = "Разберёмся"
+        inter = MagicMock(client=self.bot, guild=self.guild, response=AsyncMock())
+        asyncio.run(modal.on_submit(inter))
+
+    def dm(self, text, ref=None):
+        typing = MagicMock(__aenter__=AsyncMock(), __aexit__=AsyncMock(return_value=False))
+        m = MagicMock(author=self.author, content=text, attachments=[], guild=None,
+                      reference=MagicMock(message_id=ref) if ref else None)
+        m.channel.send, m.channel.typing = AsyncMock(), MagicMock(return_value=typing)
+        self.cog.last.clear()
+        asyncio.run(self.cog.on_dm(m))
+        return m
+
+    def leaked(self):
+        said = str([c for f in (self.boss.send, self.desk.send, self.bot.log) for c in f.await_args_list])
+        for c in self.desk.send.await_args_list:
+            said += str(c.kwargs["embed"].to_dict())
+        return "ИмяАвтора" in said or "<@2>" in said or self.boss.send.await_count > 0
+
+    def test_reply(self):
+        self.answered()
+        self.dm("это правда, вот подробности", ref=700)
+        self.assertFalse(self.leaked())
+        self.assertIn("вот подробности", str(self.desk.send.await_args.kwargs["embed"].to_dict()))
+        self.cog.handle.assert_not_awaited()
+
+    def test_plain_text(self):
+        self.answered()
+        m = self.dm("спасибо, но это случилось опять")
+        self.assertFalse(self.leaked())
+        self.desk.send.assert_not_awaited()
+        self.assertIn("анонимн", str(m.channel.send.await_args.kwargs["embed"].to_dict()).lower())
+        self.dm("ладно, как дела?")  # подсказали один раз — дальше обычный разговор, но не пересылка с именем
+        self.assertFalse(self.leaked())
+        self.cog.handle.assert_awaited_once()
+        self.dm("понял", ref=500)  # явный ответ на сообщение руководителя — как раньше
+        self.assertEqual(self.boss.send.await_count, 1)
+
+    def test_reply_to_unknown(self):
+        self.dm("это про другое", ref=12345)  # ответ на другое письмо бота — не угадываем, кому он
+        self.assertFalse(self.leaked())
+
+    def test_button(self):
+        from cogs.appeals import AnonAnswer, AnonAnswerModal
+        self.answered()
+        self.assertIn("appealans:9", str(self.author.send.await_args.kwargs["view"].to_components()))
+        inter = MagicMock(client=self.bot, user=self.author, response=AsyncMock(), followup=AsyncMock())
+        asyncio.run(AnonAnswer(9).callback(inter))
+        modal = inter.response.send_modal.await_args.args[0]
+        self.assertIsInstance(modal, AnonAnswerModal)
+        modal.text._value = "дополняю"
+        asyncio.run(modal.on_submit(inter))
+        self.assertFalse(self.leaked())
+        self.assertIn("дополняю", str(self.desk.send.await_args.kwargs["embed"].to_dict()))
+        stranger = MagicMock(client=self.bot, user=MagicMock(id=3), response=AsyncMock())
+        asyncio.run(AnonAnswer(9).callback(stranger))
+        stranger.response.send_modal.assert_not_awaited()
+
+
 if __name__ == "__main__":
     unittest.main()
