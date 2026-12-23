@@ -697,5 +697,80 @@ class DoubleSend(SiteCase):
         self.assertIn("Отправляю", self.cog.t_post(self.g, self.sess))
 
 
+class NickFromDM(unittest.IsolatedAsyncioTestCase):
+    """В-55: в личке ником считается только ник, а не любая короткая фраза."""
+
+    def setUp(self):
+        from cogs.nickcheck import NickCheck
+        self.bot, self.g = make_bot()
+        self.g.guild.id = 5
+        self.db = self.bot.db
+        self.bot.feature.return_value = True
+        self.bot.log = AsyncMock()
+        self.bot.get_guild.side_effect = lambda gid: self.g
+        self.relay = None
+        self.bot.get_cog.side_effect = lambda n: types.SimpleNamespace(relay_for=lambda m: self.relay) \
+            if n == "Assistant" else None
+        self.cog = NickCheck.__new__(NickCheck)
+        self.cog.bot, self.cog.taken = self.bot, []
+        self.m = MagicMock(id=9, bot=False, guild=self.g, display_name="вася", edit=AsyncMock())
+        self.g.get_member.side_effect = lambda uid: self.m if uid == 9 else None
+        self.db.gset(5, "nick:template", "Имя_Фамилия")
+        self.db.gset(5, "nick:asked:9", int(time.time()) - 60)
+
+    async def say(self, text, reply_to=None):
+        msg = MagicMock(content=text, guild=None, reference=None, reply=AsyncMock())
+        msg.author.id, msg.author.bot = 9, False
+        if reply_to:
+            button = types.SimpleNamespace(custom_id=reply_to)
+            msg.reference = MagicMock(resolved=MagicMock(components=[types.SimpleNamespace(children=[button])]))
+        claimed = self.cog.waiting(9, msg)
+        await self.cog.on_message(msg)
+        self.assertEqual(claimed, msg.reply.await_count == 1, text)  # помощник молчит, только когда ответили мы
+        return msg
+
+    def nick(self):
+        return self.m.edit.await_args.kwargs["nick"] if self.m.edit.await_count else None
+
+    async def test_phrases_pass_to_assistant(self):
+        for tpl in ("Имя_Фамилия", "Имя Фамилия [ID]", "Имя", "Имя ID"):
+            self.db.gset(5, "nick:template", tpl)
+            for t in ("Спасибо большое", "Добрый вечер", "Да конечно", "Швейцар, где Петя?", "Буду 20", "Привет"):
+                self.assertFalse((await self.say(t)).reply.await_count, (tpl, t))
+        self.assertIsNone(self.nick())
+
+    async def test_real_nick(self):
+        await self.say("Иван_Иванов")
+        self.assertEqual(self.nick(), "Иван_Иванов")
+        self.assertIsNone(self.db.gget(5, "nick:asked:9"))
+
+    async def test_two_plain_words_need_button(self):
+        msg = await self.say("Иван Иванов")
+        self.assertIsNone(self.nick())
+        view = msg.reply.await_args.kwargs["view"]
+        await view.children[0].callback(discord_inter(9, None))
+        self.assertEqual(self.nick(), "Иван Иванов")
+
+    async def test_answer_to_boss_goes_to_boss(self):
+        self.relay = {"msg_id": 1}
+        self.assertFalse((await self.say("Иван Иванов")).reply.await_count)
+        self.assertFalse((await self.say("Иван_Иванов", reply_to="relay")).reply.await_count)
+
+    async def test_reply_to_request(self):
+        msg = await self.say("ой", reply_to="nick:fix:5")
+        self.assertIn("не по форме", msg.reply.await_args.args[0])
+        await self.say("иван иванов", reply_to="nick:fix:5")
+        self.assertEqual(self.nick(), "иван иванов")
+
+    async def test_old_or_done_request(self):
+        self.db.gset(5, "nick:asked:9", int(time.time()) - 10 * 86400)
+        self.assertFalse((await self.say("Иван_Иванов")).reply.await_count)
+        self.db.gset(5, "nick:asked:9", int(time.time()))
+        self.m.display_name = "Пётр_Петров"  # ник уже правильный
+        self.assertFalse((await self.say("Иван_Иванов")).reply.await_count)
+        self.cog.forget_done(self.g)
+        self.assertIsNone(self.db.gget(5, "nick:asked:9"))
+
+
 if __name__ == "__main__":
     unittest.main()

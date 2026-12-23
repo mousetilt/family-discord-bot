@@ -7,6 +7,7 @@
   сообщением в ЛС. Бот сам ставит ник (если хватает прав) и пишет в кадровый журнал.
 • /ник шаблон — задать шаблон (и включить проверку); /ник проверка — кто сейчас не по форме + «написать им»."""
 import asyncio
+import collections
 import logging
 import re
 import time
@@ -130,6 +131,27 @@ class NickUseButton(discord.ui.DynamicItem[discord.ui.Button], template=r"nick:u
                                           ephemeral=inter.guild is not None)
 
 
+class NickConfirm(discord.ui.View):
+    """«Иван Иванов» словами в ЛС — ник это или разговор, решает человек."""
+    def __init__(self, cog, gid, nick):
+        super().__init__(timeout=1800)
+        self.cog, self.gid, self.nick = cog, gid, nick
+        self.yes.label = f"Поставить «{nick}»"[:80]
+
+    @discord.ui.button(label="Поставить", emoji="✅", style=discord.ButtonStyle.success)
+    async def yes(self, inter: discord.Interaction, _):
+        self.stop()
+        await answer_after(inter, self.cog.fix_from_dm(inter.user, self.nick, self.gid),
+                           ephemeral=inter.guild is not None)
+
+
+def is_request(msg):
+    """Наша ли это просьба поправить ник (по кнопке «Указать ник» под ней)."""
+    rows = getattr(msg, "components", None) or []
+    return any(str(getattr(b, "custom_id", "")).startswith("nick:") for row in rows
+               for b in getattr(row, "children", None) or [])
+
+
 class AskAllView(discord.ui.View):
     def __init__(self, cog, author_id, members):
         super().__init__(timeout=300)
@@ -155,6 +177,7 @@ class NickCheck(commands.Cog):
 
     def __init__(self, bot):
         self.bot = bot
+        self.taken = collections.deque(maxlen=50)  # ID сообщений из ЛС, которые мы приняли за ник
         self.nick_loop.start()
 
     def cog_unload(self):
@@ -173,10 +196,49 @@ class NickCheck(commands.Cog):
         rx = compile_template(self.bot.db.gget(guild, "nick:template") or DEFAULT)
         return rx is None or bool(rx.match(nick or ""))  # негодный шаблон — ни к кому не придираемся
 
-    def waiting(self, user_id):
-        """Просили ли этого человека поправить ник (тогда его короткий ответ в ЛС — это ник)."""
-        return any(self.on(g) and self.bot.db.gget(g, f"nick:asked:{user_id}") and g.get_member(user_id)
-                   for g in self.bot.home_guilds)
+    def waiting(self, user_id, message=None):
+        """Это сообщение в ЛС — ник по нашей просьбе (тогда помощник молчит, отвечаем мы)?"""
+        return message is not None and (message.id in self.taken or self.nick_in(message, user_id) is not None)
+
+    def asked(self, g, user_id):
+        """Участник, которого недавно просили поправить ник и у которого он всё ещё не по форме (или None)."""
+        if not self.on(g) or time.time() - int(self.bot.db.gget(g, f"nick:asked:{user_id}") or 0) > ASK_EVERY:
+            return None
+        m = g.get_member(user_id)
+        return m if m and not self.ok(g, m.display_name) else None
+
+    def nick_in(self, message, user_id=None):
+        """Ник в сообщении из ЛС → (участник, ник, точно ли это ник) или None — обычный разговор.
+        Ник — это ответ (reply) на нашу просьбу или текст по шаблону. «Спасибо большое» тоже подходит под «Имя
+        Фамилия», поэтому просто слова ником не считаем: два слова с заглавных — переспрашиваем кнопкой."""
+        text = (message.content or "").strip()
+        uid = user_id or message.author.id
+        if not text or len(text) > 32 or "\n" in text:
+            return None
+        m = next((x for g in self.bot.home_guilds if (x := self.asked(g, uid))), None)
+        if m is None:
+            return None
+        if message.reference is not None:
+            return (m, text, True) if is_request(message.reference.resolved) else None
+        rx = compile_template(self.template(m.guild))
+        if rx is None or not rx.match(text):
+            return None
+        if re.search(r"[^\w\s-]|_", text):  # «Иван_Иванов», «Иван Иванов [123]» — в разговоре так не пишут
+            return m, text, True
+        words = re.findall(r"[^\W\d]+", text)
+        if len(words) < 2 or not all(w[0].isupper() for w in words):
+            return None
+        helper = self.bot.get_cog("Assistant")
+        if helper and helper.relay_for(message):  # ждём от него ответ руководству — это он и есть
+            return None
+        return m, text, False
+
+    def forget_done(self, g):
+        """Ник уже исправили (хоть и пока бот не работал) или человек ушёл — просьба больше не висит."""
+        for r in self.bot.db.all("SELECT key FROM guild_settings WHERE guild_id=? AND key LIKE 'nick:asked:%'", g.id):
+            m = g.get_member(int(r["key"].rsplit(":", 1)[1]))
+            if m is None or self.ok(g, m.display_name):
+                self.bot.db.gdel(g, r["key"])
 
     def exempt(self, m):
         return m.bot or m.id == m.guild.owner_id or m.guild_permissions.administrator or not self.bot.in_family(m)
@@ -210,7 +272,7 @@ class NickCheck(commands.Cog):
                 f"Сейчас у тебя: `{m.display_name}`.\n\n" +
                 ("Нажми «Поставить» — ник из твоей анкеты уже собран по форме. " if ready and ready != m.display_name
                  else "") +
-                "Нажми кнопку и впиши правильный ник — или просто ответь сюда сообщением с ником. Поставлю сам.",
+                "Нажми кнопку и впиши правильный ник — или ответь на это сообщение («Ответить») ником. Поставлю сам.",
                 config.GOLD, g), view=v)
         except discord.HTTPException:
             return False
@@ -257,20 +319,22 @@ class NickCheck(commands.Cog):
 
     @commands.Cog.listener()
     async def on_message(self, message):
-        """Ответ ником прямо в ЛС бота — если мы просили поправить ник."""
+        """Ответ ником прямо в ЛС бота — если мы просили поправить ник. Обычный разговор ведёт помощник."""
         if message.guild is not None or message.author.bot:
             return
-        text = (message.content or "").strip()
-        if not text or len(text) > 40 or "\n" in text:
+        found = self.nick_in(message)
+        if found is None:
             return
-        for g in self.bot.home_guilds:
-            m = g.get_member(message.author.id)
-            if m and self.on(g) and self.bot.db.gget(g, f"nick:asked:{m.id}"):
-                try:
-                    await message.reply(await self.apply(m, text, "сам, ответом в ЛС"))
-                except discord.HTTPException:
-                    pass
-                return
+        self.taken.append(message.id)
+        m, nick, sure = found
+        try:
+            if sure:
+                await message.reply(await self.apply(m, nick, "сам, ответом в ЛС"))
+            else:
+                await message.reply(f"Поставить тебе на сервере семьи ник «{nick}»?",
+                                    view=NickConfirm(self, m.guild.id, nick))
+        except discord.HTTPException as e:
+            log.info("Ник из ЛС: не ответил %s (%s)", message.author.id, e)
 
     @tasks.loop(hours=6)
     @guarded
@@ -278,6 +342,7 @@ class NickCheck(commands.Cog):
         for g in list(self.bot.home_guilds):
             if not self.on(g):
                 continue
+            self.forget_done(g)
             for m in self.wrong(g)[:20]:  # за проход не больше 20 ЛС с сервера
                 if await self.ask(m):
                     await asyncio.sleep(2)
