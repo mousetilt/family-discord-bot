@@ -318,6 +318,9 @@ class SetupPages:
         builds = self.__dict__.setdefault("builds", {})
         if builds.get(g.id, {}).get("state") == "run":
             raise web.HTTPFound(back)
+        cog = self.bot.get_cog("ServerSetup")
+        if cog is not None and g.id in cog.building:  # собирают из Discord
+            raise web.HTTPFound(back + "&err=" + urllib.parse.quote("Сборка уже идёт в Discord — дождись конца"))
         builds[g.id] = {"state": "run", "lines": [], "ts": time.time()}
         self.bot.spawn(self.run_site_build(g, sess), name="web-build")
         raise web.HTTPFound(back)
@@ -337,8 +340,11 @@ class SetupPages:
             await self.announce(g, sess, ["сервер собран с сайта"])
         except Exception as e:  # noqa: BLE001 — ход и причину видно на странице
             import discord
+
+            from cogs.server_setup import BuildBusy
             st["state"] = "err"
-            st["err"] = ("Боту не хватает прав: дай роли бота «Администратор» и перетащи её наверх."
+            st["err"] = (str(e) if isinstance(e, BuildBusy) else
+                         "Боту не хватает прав: дай роли бота «Администратор» и перетащи её наверх."
                          if isinstance(e, discord.Forbidden) else f"{type(e).__name__}: {e}"[:200])
             log.exception("Сборка с сайта «%s»", g.name)
 

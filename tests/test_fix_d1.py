@@ -1,4 +1,5 @@
 """Исправления аудита: сайт, роли, сборка сервера, панели, настройки, ники."""
+import asyncio
 import os
 import time
 import types
@@ -23,6 +24,7 @@ def discord_inter(uid, g):
     it.response.edit_message = AsyncMock()
     it.response.defer = AsyncMock()
     it.followup.send = AsyncMock()
+    it.edit_original_response = AsyncMock()
     return it
 
 
@@ -323,6 +325,68 @@ class HealBound(unittest.TestCase):
             bot.db.gset(5, k, v)
         self.assertEqual(layout.heal_bound(bot.db, g), ["newbie"])
         self.assertEqual([bot.db.gget(5, f"roleoff:{k}") for k in ("newbie", "member", "guest")], [None, "1", "1"])
+
+
+class BuildLock(SiteCase):
+    """В-36: две сборки одного сервера одновременно не идут — ни из Discord, ни с сайта."""
+
+    async def asyncSetUp(self):
+        from cogs import server_setup as S
+        await super().asyncSetUp()
+        self.S, self.setup, self.runs, self.fail = S, S.ServerSetup(self.bot), 0, None
+        self.bot.cogs = {}
+        self.gate = asyncio.Event()
+
+        async def slow(bot, guild, progress):
+            self.runs += 1
+            await self.gate.wait()
+            if self.fail:
+                raise self.fail
+        for name, new in (("build_server", slow), ("apply_branding", AsyncMock())):
+            p = patch.object(S, name, new)
+            p.start()
+            self.addCleanup(p.stop)
+        self.setup.post_panels = AsyncMock()
+        self.bot.get_cog.side_effect = lambda n: self.setup if n == "ServerSetup" else None
+
+    async def test_second_discord_build_refused(self):
+        first = asyncio.create_task(self.setup.build(discord_inter(OWNER, self.g)))
+        await asyncio.sleep(0)
+        it = discord_inter(OWNER, self.g)
+        await asyncio.wait_for(self.setup.build(it), 3)
+        self.assertEqual(self.runs, 1)
+        self.assertIn("уже идёт", said(it))
+        self.gate.set()
+        await first
+        await self.setup.build(discord_inter(OWNER, self.g))  # закончилась — можно снова
+        self.assertEqual(self.runs, 2)
+
+    async def test_error_releases(self):
+        self.gate.set()
+        self.fail = RuntimeError("сеть")
+        for _ in range(2):
+            with self.assertRaises(RuntimeError):
+                await self.setup.run_build(self.g, AsyncMock())
+        self.assertEqual(self.runs, 2)
+
+    async def test_site_and_discord(self):
+        csrf = self.login(OWNER)
+        first = asyncio.create_task(self.setup.build(discord_inter(OWNER, self.g)))
+        await asyncio.sleep(0)
+        r = await self.c.post("/g/5/build", data={"csrf": csrf}, allow_redirects=False)
+        self.assertIn("уже идёт", urllib.parse.unquote(r.headers["Location"]))
+        self.assertFalse(getattr(self.cog, "builds", {}).get(5))
+        self.gate.set()
+        await first
+
+    async def test_other_guild_not_blocked(self):
+        first = asyncio.create_task(self.setup.run_build(self.g, AsyncMock()))
+        await asyncio.sleep(0)
+        second = asyncio.create_task(self.setup.run_build(MagicMock(id=6), AsyncMock()))
+        await asyncio.sleep(0)
+        self.assertEqual(self.runs, 2)
+        self.gate.set()
+        await asyncio.gather(first, second)
 
 
 if __name__ == "__main__":

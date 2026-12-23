@@ -598,9 +598,17 @@ class WizardView(discord.ui.View):
         await self.cog.build(inter)
 
 
+class BuildBusy(Exception):
+    """Этот сервер уже собирают (из Discord или с сайта)."""
+
+
+BUSY_TEXT = "Сборка уже идёт — дождись конца, вторая наделала бы копий каналов и ролей."
+
+
 class ServerSetup(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
+        self.building = set()  # ID серверов, которые собираем прямо сейчас (общий замок Discord и сайта)
         self._ensured = False
 
     @commands.Cog.listener()
@@ -770,7 +778,17 @@ class ServerSetup(commands.Cog):
         await self.open_wizard(inter)
 
     async def run_build(self, guild, progress, repost=False, branding=False):
-        """Сборка без Discord-окна (её же зовёт сайт): роли, каналы, права, оформление, панели всех модулей."""
+        """Сборка без Discord-окна (её же зовёт сайт): роли, каналы, права, оформление, панели всех модулей.
+        Одна на сервер: пока идёт первая, вторая — BuildBusy."""
+        if guild.id in self.building:
+            raise BuildBusy(BUSY_TEXT)
+        self.building.add(guild.id)
+        try:
+            await self._run_build(guild, progress, repost, branding)
+        finally:
+            self.building.discard(guild.id)
+
+    async def _run_build(self, guild, progress, repost, branding):
         await build_server(self.bot, guild, progress)
         await apply_branding(self.bot, guild, progress, force=branding)
         await self.post_panels(guild, repost)
@@ -784,6 +802,8 @@ class ServerSetup(commands.Cog):
 
     async def build(self, inter: discord.Interaction, repost=False, branding=False):
         """Сборка сервера (роли, каналы, права, оформление, панели) с прогрессом в эфемерном сообщении."""
+        if inter.guild and inter.guild.id in self.building:
+            return await inter.response.send_message(f"⏳ {BUSY_TEXT}", ephemeral=True)
         await inter.response.defer(ephemeral=True, thinking=True)
         lines = []
 
@@ -800,6 +820,8 @@ class ServerSetup(commands.Cog):
                 content="🎉 **Сервер готов!**\n" + "\n".join(lines[-25:]) +
                         "\n\nВыдай себе роль 👑 Глава семьи. Стандартные каналы Discord («основной» и т.п.) можно удалить."
                         "\nДля ИИ-юриста загрузи правила проекта: `/база правила-проекта`")
+        except BuildBusy:
+            await inter.edit_original_response(content=f"⏳ {BUSY_TEXT}")
         except discord.Forbidden:
             await inter.edit_original_response(content="❌ Боту не хватает прав. Дай ему роль с правами Администратора "
                                                        "и перетащи её на самый верх списка ролей.")
