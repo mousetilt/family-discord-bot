@@ -389,5 +389,51 @@ class BuildLock(SiteCase):
         await asyncio.gather(first, second)
 
 
+class RoleWithTwoKeys(unittest.IsolatedAsyncioTestCase):
+    """В-47: роль с уровнем и доступом получает в каналах всё, что даёт хотя бы один её ключ."""
+    FLAGS = ("view_channel", "send_messages", "connect", "speak", "stream", "attach_files")
+
+    def rights(self, R, role):
+        from cogs import server_setup as S
+        from core import config
+        guild, out = MagicMock(), {}
+        for cat in config.STRUCTURE:
+            for kind, key, _, ex in cat["channels"]:
+                po = S.build_overwrites(guild, R, ex.get("view", cat["view"]), ex.get("send", cat["send"]), kind=kind,
+                                        connect=ex.get("connect"), speak=ex.get("speak")).get(role)
+                out[key] = None if po is None else tuple(getattr(po, f) for f in self.FLAGS)
+        return out
+
+    def test_union_of_keys(self):
+        from core import config, layout
+        role = object()
+        for lv in ("council", "senior", "member", "newbie", "friend"):
+            for acc in layout.ACCESS_NAME:
+                one, two = self.rights({lv: [role]}, role), self.rights({acc: [role]}, role)
+                for keys in ((lv, acc), (acc, lv)):
+                    both = self.rights({k: [role] for k in keys}, role)
+                    for ch, got in both.items():
+                        have = [x for x in (one[ch], two[ch]) if x]
+                        want = tuple(True if any(x[i] for x in have) else have[0][i] for i in range(len(self.FLAGS))) \
+                            if have else None
+                        self.assertEqual(got, want, (keys, ch))
+        self.assertTrue(config.STRUCTURE)
+
+    async def test_friend_with_post_not_hidden(self):
+        from cogs import server_setup as S
+        bot, g = make_bot()
+        friend, helper = make_role(900, "Друг"), make_role(901, "Друг-дипломат")
+        set_roles(g, friend, helper)
+        bot.role.side_effect = lambda guild, k: guild.get_role(int(bot.db.gget(5, f"role:{k}") or 0))
+        ch = MagicMock(spec=discord.VoiceChannel, set_permissions=AsyncMock())
+        ch.overwrites_for.return_value = discord.PermissionOverwrite()
+        bot.ch.side_effect = lambda guild, k: ch if k == "training" else None
+        bot.db.gset(5, "role:friend", 900)
+        self.assertEqual(await S.hide_voices_from_friends(bot, g), 1)
+        bot.db.gset(5, "role:friend", 901)
+        bot.db.gset(5, "role:diplomat", 901)
+        self.assertEqual(await S.hide_voices_from_friends(bot, g), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

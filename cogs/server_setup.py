@@ -25,6 +25,22 @@ def _keys(x):
     return set() if x == "all" else set(x or [])
 
 
+def union(a, b):
+    """Права одной роли, у которой несколько ключей (уровень + доступы): разрешено, если разрешает хотя бы один."""
+    out = PO()
+    for x in (b, a):
+        for name, v in x or ():
+            if v is not None and getattr(out, name) is not True:
+                setattr(out, name, v)
+    return out
+
+
+def only_friends(bot, guild, roles):
+    """Из ролей «Друг семьи» — те, у которых нет другого, семейного значения: им семейные войсы закрываем."""
+    family = {i for k in config.FAMILY_RANKS for i in layout.key_ids(bot.db, guild, k)}
+    return [r for r in roles if r.id not in family]
+
+
 def build_overwrites(guild, R, view, send, kind="text", connect=None, speak=None):
     """Права канала по ролям. kind: text / voice / both (категория).
     view — кто видит, send — кто пишет, connect — кто заходит в войс, speak — кто говорит."""
@@ -42,7 +58,7 @@ def build_overwrites(guild, R, view, send, kind="text", connect=None, speak=None
         if not text:
             e.send_messages = conn
     ow = {guild.default_role: e}
-    for k in _keys(view) | _keys(send if text else []) | _keys(connect) | _keys(speak):
+    for k in sorted(_keys(view) | _keys(send if text else []) | _keys(connect) | _keys(speak)):
         po = PO(view_channel=True, read_message_history=True)
         if text:
             can_send = send == "all" or k in _keys(send)
@@ -56,7 +72,7 @@ def build_overwrites(guild, R, view, send, kind="text", connect=None, speak=None
                 po.send_messages = can_conn
         for role in (R.get(k) if isinstance(R.get(k), list) else [R.get(k)]):
             if role is not None:  # роли нет (семье не нужна) — просто без неё
-                ow[role] = po
+                ow[role] = union(ow.get(role), po)
     ow[guild.me] = PO(view_channel=True, send_messages=True, connect=True, speak=True, manage_channels=True,
                       move_members=True, manage_messages=True, embed_links=True, attach_files=True,
                       manage_permissions=True, manage_threads=True, create_private_threads=True,
@@ -149,7 +165,7 @@ async def hide_voices_from_friends(bot, guild):
     """Явный запрет роли «Друг семьи» на войсы из config.FRIEND_HIDDEN_VOICES (в т.ч. привязанные каналы семьи).
     Идемпотентно: трогает только каналы, где запрета ещё нет. Возвращает число исправленных каналов."""
     friend = bot.role(guild, "friend")
-    if not friend:
+    if not friend or not only_friends(bot, guild, [friend]):
         return 0
     fixed = 0
     for key in config.FRIEND_HIDDEN_VOICES:
@@ -257,7 +273,7 @@ async def build_server(bot, guild, progress):
             c_ow = build_overwrites(guild, RR, extra.get("view", cat["view"]), extra.get("send", cat["send"]),
                                    kind=ctype, connect=extra.get("connect"), speak=extra.get("speak"))
             if key in config.FRIEND_HIDDEN_VOICES:
-                for fr in RR.get("friend") or []:
+                for fr in only_friends(bot, guild, RR.get("friend") or []):
                     c_ow[fr] = PO(**FRIEND_DENY)
             # сначала по сохранённому ID (канал могли переименовать или перенести), потом по названию
             ch = bot.ch(guild, key)
