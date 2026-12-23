@@ -17,7 +17,7 @@ from bs4 import BeautifulSoup
 
 from . import config
 from .family import brand, text as family_text
-from .net import TooBig, text_limited
+from .net import TooBig, check_public_url, open_public, public_session, text_limited
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
       "Chrome/130.0 Safari/537.36")
@@ -464,8 +464,8 @@ def _is_login_wall(html):
 
 
 def new_session():
-    """Сессия для скачивания документов: одна на прогон — общие куки и keep-alive."""
-    return aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=40))
+    """Сессия для скачивания документов: одна на прогон — общие куки и keep-alive. Внутренняя сеть недоступна."""
+    return public_session(timeout=aiohttp.ClientTimeout(total=40))
 
 
 async def _get(session, url):
@@ -473,7 +473,7 @@ async def _get(session, url):
     for attempt in range(len(RETRY_DELAYS) + 1):
         if attempt:
             await asyncio.sleep(RETRY_DELAYS[attempt - 1] + random.uniform(0, 1.5))
-        async with session.get(url, allow_redirects=True, headers=_headers(url)) as r:
+        async with open_public(session, url, _headers, checked=True) as r:  # саму ссылку проверил fetch_url
             if r.status == 200:
                 kind = r.headers.get("Content-Type", "").split(";")[0].strip().lower()
                 if kind and kind not in PAGE_TYPES:
@@ -517,24 +517,6 @@ async def _fetch(s, url, max_pages):
     if len(content) < 50:
         raise ValueError("На странице почти нет текста.")
     return title, content[:300000], url
-
-
-async def check_public_url(url):
-    """Только http(s) и только внешние адреса: ссылкой из /база нельзя заставить бота лезть во внутреннюю сеть
-    хостинга (localhost, 10.x, 192.168.x, метаданные облака)."""
-    import ipaddress
-    import socket
-    parts = urlsplit(url)
-    if parts.scheme not in ("http", "https") or not parts.hostname:
-        raise ValueError("нужна обычная ссылка http(s)://…")
-    try:
-        infos = await asyncio.get_running_loop().getaddrinfo(parts.hostname, parts.port or 443, type=socket.SOCK_STREAM)
-    except OSError:
-        raise ValueError("такой сайт не найден") from None
-    for info in infos:
-        ip = ipaddress.ip_address(info[4][0].split("%")[0])
-        if not ip.is_global or ip.is_multicast:
-            raise ValueError("это внутренний адрес — такие ссылки не скачиваю")
 
 
 async def fetch_url(url, max_pages=10, session=None):

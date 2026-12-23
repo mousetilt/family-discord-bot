@@ -7,11 +7,13 @@ import time
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import aiohttp
 from aiohttp import web
 
 from cogs import automation as au
 from cogs import lawyer as lw
 from core import kb as kbm
+from core import net
 from core.db import DB
 
 
@@ -60,7 +62,7 @@ async def site(**pages):
     run = web.AppRunner(app)
     await run.setup()
     try:
-        s = web.TCPSite(run, "127.0.0.1", 0)
+        s = web.TCPSite(run, "0.0.0.0", 0)  # и 127.0.0.2 — «внутренний» адрес в тестах
         await s.start()
         yield f"http://127.0.0.1:{run.addresses[0][1]}"
     finally:
@@ -131,6 +133,65 @@ class BigDocs(unittest.TestCase):
         asyncio.run(cog.kb_file.callback(cog, inter, f, MagicMock(value="laws"), None))
         self.assertIn("длинн", inter.followup.send.await_args.args[0])
         self.assertEqual(kb.db.one("SELECT COUNT(*) FROM kb_docs")[0], 0)
+
+
+class Internal(unittest.TestCase):
+    """В-10: во внутреннюю сеть не попасть ни перенаправлением, ни подменой DNS. «Внутренний» здесь — 127.0.0.2,
+    127.0.0.1 на время теста считается обычным сайтом."""
+    SECRET = {"text": "внутренняя страница " * 10, "content_type": "text/html"}
+
+    def run_with(self, path, dns=None, **pages):
+        async def go():
+            async with site(**pages) as url:
+                port = url.rsplit(":", 1)[1]
+                loop = asyncio.get_running_loop()
+                real, calls = loop.getaddrinfo, []
+
+                async def resolve(host, p, **k):
+                    if host == "evil.example":
+                        calls.append(host)
+                        host = dns[min(len(calls), len(dns)) - 1]
+                    return await real(host, p, **k)
+                loop.getaddrinfo = resolve
+                try:
+                    with patch.object(net, "is_public", lambda ip: str(ip) == "127.0.0.1"):
+                        return await kbm.fetch_url(path.format(port=port, url=url))
+                finally:
+                    del loop.getaddrinfo
+        return asyncio.run(go())
+
+    def test_redirect_inside(self):
+        for target in ("http://127.0.0.2:{port}/secret", "http://2130706434:{port}/secret", "file:///etc/passwd"):
+            def away(request, target=target):
+                raise web.HTTPFound(target.format(port=request.url.port))
+            with self.assertRaises(ValueError, msg=target):
+                self.run_with("{url}/away", away=away, secret=self.SECRET)
+
+    def test_normal_redirect_works(self):
+        def away(_):
+            raise web.HTTPMovedPermanently("/page")
+        self.assertIn("внутренняя", self.run_with("{url}/away", away=away, page=self.SECRET)[1])
+
+    def test_endless_redirect(self):
+        hits = []
+
+        def loop(_):
+            hits.append(1)
+            raise web.HTTPFound("/loop")
+        with self.assertRaisesRegex(ValueError, "перенаправ"):
+            self.run_with("{url}/loop", loop=loop)
+        self.assertEqual(len(hits), 6)
+
+    def test_dns_swap(self):
+        with self.assertRaises((ValueError, aiohttp.ClientError)):
+            self.run_with("http://evil.example:{port}/page", dns=["127.0.0.1", "127.0.0.2"], page=self.SECRET)
+        self.assertIn("внутренняя", self.run_with("http://evil.example:{port}/page", dns=["127.0.0.1"],
+                                                  page=self.SECRET)[1])
+
+    def test_what_is_public(self):
+        for ip in ("127.0.0.1", "10.1.2.3", "169.254.169.254", "::1", "::ffff:10.0.0.1", "224.0.0.1", "fe80::1%3"):
+            self.assertFalse(net.is_public(ip), ip)
+        self.assertTrue(net.is_public("93.184.216.34"))
 
 
 if __name__ == "__main__":
