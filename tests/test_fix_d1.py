@@ -128,6 +128,7 @@ class Deputy(SiteCase):
         self.owner.guild_permissions = discord.Permissions.all()
         self.g.get_member.side_effect = {LEAD: m, OWNER: self.owner}.get
         self.bot.role.side_effect = lambda guild, k: guild.get_role(int(self.db.gget(5, f"role:{k}") or 0))
+        self.bot.key_roles.side_effect = lambda who, keys: [r for k in keys if (r := self.bot.role(self.g, k)) in who.roles]
         self.db.gset(5, "role:leader", 700)
         self.db.gset(5, "rolemap:leader", 1)
         self.csrf = self.login(LEAD)
@@ -157,7 +158,9 @@ class Deputy(SiteCase):
         self.db.gset(5, "role:mentor", 702)
         self.bot.can_post.return_value = (True, "")
         self.bot.log = AsyncMock()
+        self.bot.set_post = AsyncMock()
         self.assertIn("⛔", await self.post(f"/g/5/manage/{LEAD}", do="posts", post="mentor"))
+        self.bot.set_post.assert_not_awaited()
         self.member.add_roles.assert_not_awaited()
 
     def leader(self):

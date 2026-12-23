@@ -10,6 +10,7 @@ from discord.ext import commands, tasks
 from core import config, quest, warnlist
 from core.botcore import (RoleError, answer_after, attach_image, guarded, image_error, now, now_iso, role_why, safe_dm,
                           staff_only)
+from core.webmanage import more_power, no_new_power
 
 
 LIMIT_ACTS = {"expel": ("Исключить", "🚪", discord.ButtonStyle.danger),
@@ -186,6 +187,9 @@ class Staff(commands.Cog):
                                                      ephemeral=True)
         if why := quest.rank_block(self.bot, member, rank.value):
             return await inter.response.send_message(why, ephemeral=True)
+        role = self.bot.role(inter.guild, rank.value)
+        if role is not None and not no_new_power(inter.guild, inter.user, role):
+            return await inter.response.send_message(f"⛔ Нельзя: {more_power(role)}.", ephemeral=True)
         await inter.response.defer(ephemeral=True)
         await self.bot.set_rank(member, rank.value, inter.user)
         await inter.followup.send(f"✅ {member.mention} теперь {rank.name}", ephemeral=True)
@@ -202,8 +206,10 @@ class Staff(commands.Cog):
         role = self.bot.role(inter.guild, post.value)
         if not role:
             return await inter.response.send_message("Роль не найдена — запусти /настройка.", ephemeral=True)
-        await inter.response.defer(ephemeral=True)
         added = not self.bot.key_roles(member, [post.value])
+        if added and not no_new_power(inter.guild, inter.user, role):
+            return await inter.response.send_message(f"⛔ Нельзя: {more_power(role)}.", ephemeral=True)
+        await inter.response.defer(ephemeral=True)
         await self.bot.set_post(member, post.value, added)
         act = "назначен на должность" if added else "снята должность"
         await self.bot.log(inter.guild, f"🎖 {member.mention} — {act} **{post.name}** ({inter.user.mention})", "hrlog",
