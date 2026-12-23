@@ -469,5 +469,62 @@ class Mailing(unittest.TestCase):
             self.assertIn("**74** из 76", str(self.bot.embed.call_args_list[-1]))
 
 
+class Pictures(unittest.TestCase):
+    """В-52: бот не рассуждает о картинке, которую не видел."""
+    SEEN = {"kind": "game", "summary": "скрин казны", "text": "баланс 777"}
+
+    def go(self, request, vision, seen=None, attach=True, reference=None):
+        bot = MagicMock(db=DB(":memory:"))
+        bot.has.return_value = bot.feature.return_value = False
+        bot.get_cog.return_value = None
+        bot.brand.side_effect = lambda g, t: t
+        self.ai = ai = MagicMock(is_claude=False, vision=vision, on=True)
+
+        async def ask_json(system, prompt, **kw):
+            if kw.get("images"):
+                if seen is None:
+                    raise RuntimeError("лимит")
+                return dict(seen)
+            self.prompt = prompt
+            return {"reply": "Отвечаю", "actions": []}
+        ai.ask_json = AsyncMock(side_effect=ask_json)
+        bot.ai_for.return_value = ai
+        cog = Assistant(bot)
+        cog.context = MagicMock(return_value="")
+        att = MagicMock(content_type="image/png", size=10, read=AsyncMock(return_value=b"x"))
+        ctx = types.SimpleNamespace(guild=MagicMock(id=GID), author=MagicMock(id=2, guild=MagicMock(id=GID)),
+                                    channel=MagicMock(id=8), content=request, mentions=[], id=1, reference=reference,
+                                    attachments=[att] if attach else [])
+        said, self.prompt = [], None
+
+        async def send(**kw):
+            said.append(kw.get("content") or "")
+        asyncio.run(cog.handle(ctx, request, send))
+        return "\n".join(said)
+
+    def test_no_vision(self):
+        self.assertIn("не вижу", self.go("на меня жалоба на скрине?", False))
+        self.assertIsNone(self.prompt)  # ИИ не получил шанса придумать
+        text = self.go("передай Пете, что всё в силе", False)
+        self.assertIn("Отвечаю", text)
+        self.assertIn("не вижу", text)  # само дело делаем, но честно говорим, что картинку не учли
+        self.assertIn("НЕ ВИДИШЬ", self.prompt)
+
+    def test_gemini_really_looks(self):
+        self.go("что на скрине?", True, self.SEEN)
+        self.assertIn("баланс 777", self.prompt)
+
+    def test_failed_to_look(self):
+        self.assertIn("перескажи", self.go("что на скрине?", True))
+        self.assertIsNone(self.prompt)
+
+    def test_reply_to_picture(self):
+        msg = MagicMock(spec=discord.Message, embeds=[], id=77, attachments=[
+            MagicMock(content_type="image/png", size=10, read=AsyncMock(return_value=b"x"))])
+        ref = MagicMock(message_id=77, resolved=msg)
+        self.go("что на картинке?", True, self.SEEN, attach=False, reference=ref)
+        self.assertIn("баланс 777", self.prompt)
+
+
 if __name__ == "__main__":
     unittest.main()

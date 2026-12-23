@@ -50,6 +50,8 @@ ASK = {"law", "profile", "top", "inactive", "people", "warns", "bl_check", "mark
 PART_RX = re.compile(r"\b(?:тем|тех|всем|всех)\b,?\s+кто\b|"
                      r"\b(?:напиши|спроси|скажи|разошли|узнай|передай)\w*\W+(?:в\s+лс\W+)?(?:у\W+)?(?:вс\w+\W+)?"
                      r"(?:неактив|новичк|должник|рекрут|старш|наставник|отпускник)", re.I)
+# ответ на сообщение с картинкой: спрашивают о самой картинке, а не просто отвечают под ней
+REPLIED_PICTURE = re.compile(r"скрин|картин|фото|изображ|что\s+(?:тут|здесь|на\s+н[её]м)", re.I)
 BY_DATA = (alive.TYPES - {"queue", "bl_check"}) | {"data"}
 TREASURY_ACTS = {"treasury_in", "treasury_out", "treasury_due", "treasury_balance", "treasury_debtors", "dues_set",
                  "salary_rates", "salary_rate_set", "salary_ranks", "salary_role", "salary_pay",
@@ -905,7 +907,7 @@ class Assistant(commands.Cog):
             if not heard:
                 return
             request = addressing.strip_call(heard, self.names(message.guild)) or heard
-        if not request and vision.has_images(message) and self.bot.ai_for(message.guild).is_claude:
+        if not request and vision.has_images(message) and self.bot.ai_for(message.guild).on:
             request = "Что на картинке? Разбери и предложи, что с этим сделать."
         if not request:
             return await message.reply("Слушаю 🎩 Например: «Швейцар, перенеси нас всех в балкон».",
@@ -968,9 +970,17 @@ class Assistant(commands.Cog):
         from cogs.pictures import find_picture
         pic = await find_picture(ctx) if fi is None else None
         redraw = pic is not None and imagine.wants_edit(request)  # «поменяй…» рядом с картинкой
-        if fi is None and not redraw and not ai.vision and vision.has_images(ctx) and vision.ABOUT_PICTURE.search(request or ""):
-            await send(content="Картинки мой ИИ сейчас не видит — перескажи суть текстом.")
-            return "Картинки не вижу, перескажи текстом"
+        blind = False  # картинка есть, но её содержимого ИИ не знает — молчать об этом нельзя
+        if pic is not None and not redraw:
+            own = vision.has_images(ctx)
+            about = bool((vision.ABOUT_PICTURE if own else REPLIED_PICTURE).search(request or ""))
+            if about or own:  # ответ на чужое сообщение с картинкой — смотрим, только если спросили о ней
+                seen = await self.look(ctx, ai, request, pic) if ai.vision else None
+                blind = seen is None
+            if blind and about:
+                await send(content="Картинку я сейчас не вижу — перескажи суть текстом." if not ai.vision else
+                           "Картинку разобрать не вышло, а гадать не буду — перескажи суть текстом.")
+                return "Картинку не вижу, перескажи текстом"
         if fi is None and site_intent(request):
             return await self.site_link(ctx, send)
         if fi is not None:
@@ -986,12 +996,13 @@ class Assistant(commands.Cog):
                     system = system[:-len(TAIL)] + ACT_GAME + TAIL
                 if ai.is_claude:  # многошаговые цепочки и зрение — только на Claude (бесплатным промпт прежний)
                     system = system[:-len(TAIL)] + agent.PROMPT + vision.PROMPT + TAIL
-                    seen = None if redraw else await self.look(ctx, ai, request, send)
                 nsfw = bool(getattr(getattr(ctx, "channel", None), "is_nsfw", lambda: False)())
                 system = self.bot.brand(ctx.author.guild,
                                         character.apply(system, self.bot.db, ctx.author.guild.id, nsfw))
                 prompt = (f"{self.context(ctx)}\n\n{card}{self.chat(ctx)}{self.history(ctx)}"
                           + (vision.to_prompt(seen) + "\n\n" if seen else "")
+                          + ("[К сообщению приложена картинка, но ты её НЕ ВИДИШЬ: не описывай её и не ссылайся на неё.]\n"
+                             if blind else "")
                           + ("[Автор приложил картинку или отвечает на сообщение с картинкой. Просит её изменить — это "
                              "image_edit.]\n" if pic else "") +
                           f"Сообщение от {ctx.author.display_name}: {request}")
@@ -1020,6 +1031,8 @@ class Assistant(commands.Cog):
             plan = [vision.case_action(seen)]  # жалоба на скрине — предложить завести дело (через «Выполнить»)
             data["reply"] = (str(data.get("reply") or "") + "\nЗавести это дело в список дел семьи?").strip()
         reply = str(data.get("reply") or "")[:agent.REPLY_CHARS if data.get("_agent") else 1300]
+        if blind:
+            reply = (reply + "\n-# Картинку я не вижу — учёл только текст.").strip()
         if not plan:
             reply = reply or random.choice(HUH)
             self.remember(ctx, request, reply, ask="?" in reply)
@@ -1106,18 +1119,18 @@ class Assistant(commands.Cog):
                 await send(content=doc[i:i + 1900])
         return {**data, "actions": reads + agent.merge(pending, muts), "_agent": True}
 
-    async def look(self, ctx, ai, request, send):
-        """Картинки к обращению (Claude) → распознанное (core.vision) или None. Нет зрения/лимит — без картинки,
-        а если человек явно про картинку — честно просим текстом."""
-        if not vision.has_images(ctx):
-            return None
+    async def look(self, ctx, ai, request, pic):
+        """Картинки к обращению (или к сообщению, на которое ответили, — pic) → распознанное (core.vision) или None:
+        не скачалась, лимит, ИИ не ответил. Что сказать человеку — решает handle()."""
         try:
-            images = await vision.read_images(ctx)
+            if vision.has_images(ctx):
+                images = await vision.read_images(ctx)
+            else:
+                mime = (getattr(pic.att, "content_type", None) or "image/png").split(";")[0].strip().lower()
+                images = [(mime, await pic.read(self.bot))]
             return await vision.extract(ai, images, request) if images else None
         except Exception as e:  # noqa: BLE001
             log.info("Швейцар: картинку не разобрал — %s", str(e)[:150])
-            if vision.ABOUT_PICTURE.search(request or ""):
-                await send(content="Картинку разобрать не вышло — перескажи суть текстом.")
             return None
 
     @staticmethod
