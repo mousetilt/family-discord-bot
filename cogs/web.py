@@ -439,6 +439,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         self.fail = None
         self.uguilds = {}  # uid → {"t": время, "list": [серверы, где человек админ]} — из входа через Discord
         self.used = {}
+        self.sends = {}  # отправленные формы «Сообщения»: (сервер, кто, что) → (когда, ответ) — защита от двойного клика
         self.q = {}
         self.ticket_ts = {}
         self.dm_human = {}  # uid → когда владелец бота писал ему с сайта (ИИ в этой личке молчит)
@@ -1549,8 +1550,9 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         popts = ('<option value="">Без пинга</option><option value="here">@here — кто в сети</option>'
                  '<option value="everyone">@everyone — все</option>' +
                  "".join(f'<option value="{r.id}">@{esc(r.name)}</option>' for r in roles))
-        form = (f'<form class="card" method="post" action="/g/{g.id}/send" enctype="multipart/form-data"><input type="hidden" name="csrf" '
-                f'value="{csrf_of(sess)}"><h2>✍️ Новое сообщение</h2><div class="grid2"><div>'
+        form = (f'<form class="card" id="postf" method="post" action="/g/{g.id}/send" enctype="multipart/form-data"><input type="hidden" name="csrf" '
+                f'value="{csrf_of(sess)}"><input type="hidden" name="once" value="{pysecrets.token_hex(8)}">'
+                f'<h2>✍️ Новое сообщение</h2><div class="grid2"><div>'
                 f'<label class="f">Канал</label><select name="channel">{copts}</select>'
                 f'<label class="f">Заголовок</label><input type="text" name="title" maxlength="250" id="pt" '
                 f'placeholder="📢 Сбор в 20:00" oninput="pv()">'
@@ -1584,7 +1586,12 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
                 'md(x)||"Текст сообщения";document.getElementById("pvbar").style.background=c;var im=document.'
                 'getElementById("pvi");if(f&&f.length){if(im.dataset.u)URL.revokeObjectURL(im.dataset.u);im.dataset.u='
                 'URL.createObjectURL(f[0]);im.src=im.dataset.u;im.style.display="block"}else if(/^https:\\/\\//.test(i)){im.src=i;im.style.display="block"}else{'
-                'im.style.display="none"}}pv()</script>')
+                'im.style.display="none"}}pv();'
+                # второй клик, пока ИИ рисует обложку, отправил бы то же самое ещё раз
+                '(function(){var f=document.getElementById("postf"),b=f.querySelector("button[type=submit]"),t=b.textContent;'
+                'f.addEventListener("submit",function(){setTimeout(function(){b.disabled=true;b.textContent='
+                '"⏳ Отправляю…"},0)});window.addEventListener("pageshow",function(){b.disabled=false;b.textContent=t})})()'
+                '</script>')
         try:
             rows = self.bot.db.all("SELECT * FROM scheduled WHERE guild_id=? AND status='wait' ORDER BY run_at", g.id)
         except Exception:  # noqa: BLE001 — модуль автоматизации не загружен
@@ -1598,12 +1605,37 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
                        '</div></div>')
 
     async def h_send(self, request):
+        """Отправка формы «Сообщения» — ровно один раз: тот же номер формы (once) с теми же полями — это повторный
+        клик. Он ждёт первую отправку и получает её ответ. Ошибка номер освобождает — можно попробовать снова."""
         sess = self.need(request)
         g = self.guild_for(request, sess)
         back = f"/g/{g.id}?tab=post"
         data = await request.post()
         if not hmac.compare_digest(str(data.get("csrf", "")).encode(), csrf_of(sess).encode()):
             raise web.HTTPFound(back + "&err=" + urllib.parse.quote("Форма устарела — обнови страницу"))
+        now = time.time()
+        for k in [k for k, (t, fut) in self.sends.items() if fut.done() and now - t > 86400]:
+            self.sends.pop(k)
+        fields = sorted((k, v if isinstance(v, str) else getattr(v, "filename", "")) for k, v in data.items())
+        key = (g.id, sess["u"], hashlib.sha256(json.dumps(fields).encode()).hexdigest())
+        if key in self.sends and data.get("once"):
+            raise web.HTTPFound(await asyncio.shield(self.sends[key][1]))
+        done = asyncio.get_running_loop().create_future()
+        self.sends[key] = (now, done)
+        place = back + "&err=" + urllib.parse.quote("Не получилось отправить — попробуй ещё раз")
+        try:
+            place = await self.send_form(g, sess, data, back)
+        except web.HTTPFound as e:
+            place = e.location
+            raise
+        finally:
+            if "&err=" in place:
+                self.sends.pop(key, None)
+            done.set_result(place)
+        raise web.HTTPFound(place)
+
+    async def send_form(self, g, sess, data, back):
+        """Публикует или планирует сообщение из формы → адрес страницы с итогом (ошибка — HTTPFound с err)."""
         title = str(data.get("title") or "").strip()[:250]
         text = str(data.get("text") or "").replace("\r\n", "\n").strip()[:4000]
         if not title and not text:
@@ -1635,7 +1667,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
                           "image) VALUES(?,?,?,?,?,?,?,?,?)", g.id, sess["u"], title or "Объявление", text[:3500],
                           int(ping == "everyone"), 0, ts, int(time.time()), pic)
             self.bot.spawn(self.announce(g, sess, [f"Запланировано объявление «{title[:60]}»"]), name="web-announce")
-            raise web.HTTPFound(back + "&saved=" + urllib.parse.quote("Запланировано"))
+            return back + "&saved=" + urllib.parse.quote("Запланировано")
         cid = str(data.get("channel") or "")
         ch = g.get_channel(int(cid)) if cid.isdigit() else None
         if not ch:
@@ -1662,7 +1694,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
                                                                      "права бота в канале"))
         self.bot.spawn(self.announce(g, sess, [f"Сообщение в #{ch.name}: «{(title or text)[:60]}»"]),
                        name="web-announce")
-        raise web.HTTPFound(back + "&saved=" + urllib.parse.quote(f"Отправлено в #{ch.name}"))
+        return back + "&saved=" + urllib.parse.quote(f"Отправлено в #{ch.name}")
 
     async def h_unschedule(self, request):
         sess = self.need(request)

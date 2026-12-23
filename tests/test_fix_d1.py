@@ -2,6 +2,7 @@
 import asyncio
 import os
 import random
+import re
 import time
 import types
 import unittest
@@ -645,6 +646,55 @@ class Together(unittest.TestCase):
         t = time.process_time()
         self.stats.together(self.db, 5, 7, 0, 2_000_000_000)
         self.assertLess(time.process_time() - t, 1.5)  # было — десятки секунд
+
+
+class DoubleSend(SiteCase):
+    """В-44: второй клик по «Отправить» не публикует второе объявление."""
+
+    async def asyncSetUp(self):
+        from core import newsart
+        await super().asyncSetUp()
+        self.ch = MagicMock(send=AsyncMock())
+        self.ch.name = "новости"
+        self.g.get_channel.side_effect = lambda cid: self.ch if cid == 60 else None
+        self.gate, self.csrf = asyncio.Event(), self.login(OWNER)
+
+        async def cover(*a, **k):
+            await self.gate.wait()
+        p = patch.object(newsart, "cover", cover)
+        p.start()
+        self.addCleanup(p.stop)
+        page = self.cog.t_post(self.g, self.sess)
+        found = re.search(r'name="once" value="(\w+)"', page)
+        self.once = found.group(1) if found else ""
+
+    def post(self, **data):
+        form = {"csrf": self.csrf, "once": self.once, "title": "Сбор", "text": "в 20:00", "channel": "60",
+                "cover": "ai", **data}
+        return asyncio.create_task(self.c.post("/g/5/send", data=form, allow_redirects=False))
+
+    async def test_two_clicks_one_message(self):
+        a, b = self.post(), self.post()
+        await asyncio.sleep(0.2)
+        self.gate.set()
+        places = [(await x).headers["Location"] for x in (a, b)]
+        self.assertEqual(self.ch.send.await_count, 1)
+        self.assertEqual(places[0], places[1])  # второму — тот же ответ «отправлено»
+        self.assertIn("saved=", places[0])
+        await self.post()  # «назад» и ещё раз то же самое
+        self.assertEqual(self.ch.send.await_count, 1)
+        await self.post(text="в 21:00")  # поправил текст — это уже новое сообщение
+        self.assertEqual(self.ch.send.await_count, 2)
+
+    async def test_failed_can_be_repeated(self):
+        self.gate.set()
+        bad = discord.HTTPException(MagicMock(status=403, reason="нет"), "нет")
+        self.ch.send.side_effect = [bad, None]
+        self.assertIn("err=", (await self.post()).headers["Location"])
+        self.assertIn("saved=", (await self.post()).headers["Location"])
+
+    async def test_button_locks(self):
+        self.assertIn("Отправляю", self.cog.t_post(self.g, self.sess))
 
 
 if __name__ == "__main__":
