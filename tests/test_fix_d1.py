@@ -247,5 +247,83 @@ class NickTemplate(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(portable.apply(bot.db, 5, {"nick:template": "Имя ID"}), 1)
 
 
+class BindRole(unittest.IsolatedAsyncioTestCase):
+    """В-28: привязали роль — бот её видит, метка «не нужна» снята во всех местах."""
+
+    async def asyncSetUp(self):
+        from core.botcore import FamilyBot
+        self.bot, self.g = make_bot()
+        self.db = self.bot.db
+        self.cog = w.Web(self.bot)
+        self.cog.announce = AsyncMock()
+        self.own = make_role(800, "Новичок")
+        set_roles(self.g, self.own)
+        self.see = lambda k: FamilyBot.role(self.bot, self.g, k)
+        self.db.gset(5, "roleoff:newbie", 1)
+
+    async def test_site_form(self):
+        await self.cog.save_roles(self.g, {"r:newbie": "800"})
+        self.assertIs(self.see("newbie"), self.own)
+        self.db.gset(5, "roleoff:member", 1)
+        await self.cog.save_roles(self.g, {"r:member": "", "rx:member": ["800"]})  # только «ещё роли»
+        self.assertIsNone(self.db.gget(5, "roleoff:member"))
+        await self.cog.save_roles(self.g, {"r:newbie": ""})
+        self.assertEqual((self.db.gget(5, "role:newbie"), self.db.gget(5, "rolemap:newbie")), (None, None))
+
+    async def test_same_role_saved_again(self):
+        self.db.gset(5, "role:newbie", 800)  # старая база: роль записана, метка осталась
+        await self.cog.save_roles(self.g, {"r:newbie": "800"})
+        self.assertIs(self.see("newbie"), self.own)
+
+    async def test_discord_menu(self):
+        from cogs import families as F
+        sel = F.RoleMapSelect(self.bot, self.g, "newbie")
+        with patch.object(F.RoleMapSelect, "values", [self.own]):
+            await sel.callback(discord_inter(OWNER, self.g))
+        self.assertIs(self.see("newbie"), self.own)
+
+    async def test_unbind_lets_build_create(self):
+        from cogs import families as F
+        self.db.gset(5, "role:newbie", 800)
+        self.db.gset(5, "rolemap:newbie", 1)
+        sel = F.RoleMapSelect(self.bot, self.g, "newbie")
+        with patch.object(F.RoleMapSelect, "values", []):
+            await sel.callback(discord_inter(OWNER, self.g))
+        self.assertIsNone(self.db.gget(5, "roleoff:newbie"))  # обещано: «/настройка создаст свою роль»
+        self.assertIsNone(self.db.gget(5, "role:newbie"))
+
+    async def test_suggestions(self):
+        from cogs import families as F
+        self.assertNotIn("newbie", self.cog.role_suggestions(self.g))  # семья отметила «не нужна» — не навязываем
+        await F.RoleMapView(self.bot, self.g)._auto(discord_inter(OWNER, self.g))  # а сам нажал — привязываем
+        self.assertIs(self.see("newbie"), self.own)
+
+    async def test_build_and_deleted_role(self):
+        from core import layout
+        layout.bind_role(self.db, self.g, "newbie", 800, own=False)  # сборка нашла роль на сервере
+        self.assertIs(self.see("newbie"), self.own)
+        self.assertIsNone(self.db.gget(5, "rolemap:newbie"))
+
+    async def test_service_role_can_be_returned(self):
+        self.db.gset(5, "roleoff:n_gather", 1)  # «🔔 Сборы» удалили на сервере
+        self.assertTrue('value="n_gather"' in self.cog.t_roles(self.g, {"k": "s", "u": OWNER, "e": 9e9}))
+        form = {"rids": "800", "lv:800": "newbie", "mks": "n_gather,n_news", "mk": ["n_gather"]}
+        await self.cog.save_rolemap(self.g, form)
+        self.assertEqual((self.db.gget(5, "roleoff:n_gather"), self.db.gget(5, "roleoff:n_news")), (None, "1"))
+        self.assertIsNone(self.db.gget(5, "roleoff:live"))  # чего в форме не было — не трогаем
+
+
+class HealBound(unittest.TestCase):
+    def test_old_rows(self):
+        from core import layout
+        bot, g = make_bot()
+        set_roles(g, make_role(800, "Новичок"))
+        for k, v in (("role:newbie", 800), ("rolemap:newbie", 1), ("roleoff:newbie", 1), ("roleoff:member", 1),
+                     ("role:guest", 800), ("roleoff:guest", 1)):
+            bot.db.gset(5, k, v)
+        self.assertEqual(layout.heal_bound(bot.db, g), ["newbie"])
+        self.assertEqual([bot.db.gget(5, f"roleoff:{k}") for k in ("newbie", "member", "guest")], [None, "1", "1"])
+
+
 if __name__ == "__main__":
     unittest.main()

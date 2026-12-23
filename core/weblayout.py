@@ -174,6 +174,8 @@ class LayoutPages:
         for k, name, about in layout.ACCESS:
             if not any(g.get_role(x) for x in layout.key_ids(db, g, k)):
                 missing.append((k, name, about))
+        service = [x for x in layout.SERVICE if not any(g.get_role(i) for i in layout.key_ids(db, g, x[0]))]
+        missing += service
         mk = "".join(f'<label><input type="checkbox" name="mk" value="{k}"'
                      f'{"" if layout.role_off(db, g, k) else " checked"}><span><b>{esc(n)}</b><br><span class="muted '
                      f'small">{esc(a)}</span></span></label>' for k, n, a in missing)
@@ -181,7 +183,8 @@ class LayoutPages:
         build = (f'<div class="card"><h2>🏗 «Собрать сервер» и роли</h2><label class="f small">Недостающие роли бота'
                  f'</label><select name="mode"><option value="create"{" selected" if mode == "create" else ""}>'
                  f'Создавать только отмеченные ниже</option><option value="bind"{" selected" if mode == "bind" else ""}>'
-                 f'Не создавать ни одной — у нас свои роли</option></select>'
+                 f'Не создавать ни одной — у нас свои роли</option></select><input type="hidden" name="mks" '
+                 f'value="{",".join(k for k, *_ in service)}">'
                  + (f'<p class="muted small" style="margin-top:12px">Этих уровней и доступов у вас пока нет. Отмеченные '
                     f'бот создаст при «Собрать сервер», неотмеченные — не нужны:</p><div class="need">{mk}</div>'
                     if missing else '<p class="muted small" style="margin-top:12px">Все уровни и доступы уже на ваших '
@@ -245,7 +248,9 @@ class LayoutPages:
             db.gset(g.id, "build:roles", mode)
             changes.append("сборка: " + ("свои роли, ничего не создавать" if mode == "bind" else "создавать отмеченные"))
         want = set(vals(data, "mk"))
-        for key in layout.KEYS:
+        # служебные (эфир, уведомления) — только те, что были в форме
+        extra = [k for k in str(data.get("mks") or "").split(",") if k in layout.SERVICE_NAME]
+        for key in layout.KEYS + extra:
             if any(g.get_role(x) for x in layout.key_ids(db, g, key)):
                 continue
             off = key not in want
@@ -255,7 +260,7 @@ class LayoutPages:
                 else:
                     db.gdel(g.id, f"roleoff:{key}")
                 name = layout.LEVEL_NAME.get(next((lv for lv, _, k, _ in layout.LEVELS if k == key), ""), "") \
-                    or layout.ACCESS_NAME.get(key, key)
+                    or layout.ACCESS_NAME.get(key) or layout.SERVICE_NAME.get(key, key)
                 changes.append(f"{name}: " + ("не нужна" if off else "создать при сборке"))
         return changes, None
 

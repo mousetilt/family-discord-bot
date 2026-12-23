@@ -19,7 +19,7 @@ from discord.ext import commands
 
 import io
 
-from core import config, health, portable
+from core import config, health, layout, portable
 from core.family import FIELDS
 
 log = logging.getLogger("family-bot.families")
@@ -211,12 +211,10 @@ class RoleMapSelect(discord.ui.RoleSelect):
             role = self.values[0]
             if role.managed or role.is_default():
                 return await inter.response.send_message("❌ Эту роль привязать нельзя (служебная).", ephemeral=True)
-            db.gset(g, f"role:{self.key}", role.id)
-            db.gset(g, f"rolemap:{self.key}", 1)
+            layout.bind_role(db, g, self.key, role.id)
             msg = f"✅ {config.ROLE_NAMES[self.key]} → {role.mention}"
         else:
-            db.gdel(g, f"role:{self.key}")
-            db.gdel(g, f"rolemap:{self.key}")
+            layout.unbind_role(db, g, self.key)
             msg = f"↩️ {config.ROLE_NAMES[self.key]}: привязка снята — `/настройка` создаст свою роль"
         await inter.response.send_message(msg, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
@@ -253,8 +251,7 @@ class RoleMapView(discord.ui.View):
         for key, role in suggestions(self.bot, g).items():
             if key == "leader" and not server_owner(inter):
                 continue  # Главу назначает только владелец сервера
-            db.gset(g, f"role:{key}", role.id)
-            db.gset(g, f"rolemap:{key}", 1)
+            layout.bind_role(db, g, key, role.id)
             n += 1
         await inter.response.edit_message(content=render_map(self.bot, g, self.page) + f"\n\n✨ Привязано по подсказкам: {n}",
                                           view=RoleMapView(self.bot, g, self.page),

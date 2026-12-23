@@ -32,7 +32,7 @@ from aiohttp import web
 from discord import app_commands
 from discord.ext import commands
 
-from core import secret, uploads
+from core import layout, secret, uploads
 from core.botcore import safe_dm
 from core.webpub import PublicPages
 from core.webvoice import VoicePages
@@ -1038,7 +1038,8 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         except Exception:  # noqa: BLE001
             return {}
         return {k: r for k, r in sug.items() if str(self.bot.db.gget(g.id, f"role:{k}") or "") != str(r.id)
-                and not (k == "leader" and uid is not None and uid != g.owner_id)}
+                and not (k == "leader" and uid is not None and uid != g.owner_id)
+                and not layout.role_off(self.bot.db, g, k)}  # семья отметила «не нужна» — не навязываем
 
     def role_label(self, key):
         from core import config
@@ -1052,8 +1053,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
             raise web.HTTPFound(f"/g/{g.id}")
         done = []
         for k, role in self.role_suggestions(g, sess["u"]).items():
-            self.bot.db.gset(g.id, f"role:{k}", role.id)
-            self.bot.db.gset(g.id, f"rolemap:{k}", 1)
+            layout.bind_role(self.bot.db, g, k, role.id)
             done.append(f"{self.role_label(k)} → {role.name}")
         if done:
             self.bot.spawn(self.announce(g, sess, done), name="web-announce")
@@ -2159,8 +2159,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
                 raw = str(data.get(f"r:{k}") or "").strip()
                 if not raw:
                     if own:
-                        db.gdel(g.id, f"role:{k}")
-                        db.gdel(g.id, f"rolemap:{k}")
+                        layout.unbind_role(db, g, k)
                         out.append(f"{name}: привязка снята")
                         cur = None
                 else:
@@ -2168,10 +2167,11 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
                     if not role or role.managed or role.is_default():
                         return out, f"{name}: такую роль привязать нельзя"
                     if not (cur and cur.id == role.id):  # созданную ботом роль не превращаем в «вашу»
-                        db.gset(g.id, f"role:{k}", role.id)
-                        db.gset(g.id, f"rolemap:{k}", 1)
+                        layout.bind_role(db, g, k, role.id)
                         out.append(f"{name} → {role.name}")
                         cur = role
+                    else:
+                        layout.bind_role(db, g, k, role.id, own=False)
             # ещё роли с тем же значением
             if getall is not None:
                 vals = getall(f"rx:{k}", [])
@@ -2186,6 +2186,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
             if f"r:{k}" in data and sorted(want) != sorted(self.extra_ids(g, k)):
                 if want:
                     db.gset(g.id, f"rolex:{k}", ",".join(map(str, want)))
+                    db.gdel(g.id, f"roleoff:{k}")
                 else:
                     db.gdel(g.id, f"rolex:{k}")
                 out.append(f"{name}: ещё ролей — {len(want)}")

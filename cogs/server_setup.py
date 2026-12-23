@@ -8,7 +8,6 @@ from discord import app_commands
 from discord.ext import commands
 
 from core import config, images, layout, uploads
-from core.botcore import safe_dm
 
 log = logging.getLogger("family-bot.setup")
 PO = discord.PermissionOverwrite
@@ -613,6 +612,9 @@ class ServerSetup(commands.Cog):
         hub = self.bot.get_cog("Hub")
         for g in list(self.bot.home_guilds):
             try:
+                healed = layout.heal_bound(self.bot.db, g)
+                if healed:
+                    log.warning("«%s»: привязанные роли снова видны боту: %s", g.name, ", ".join(healed))
                 made = await ensure_new_channels(self.bot, g)
                 if made:
                     log.info("«%s»: созданы каналы %s", g.name, ", ".join(made))
