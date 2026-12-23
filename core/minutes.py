@@ -46,6 +46,11 @@ def add_line(db, mid, guild_id, uid, text, ts=None):
          guild_id, mid, round(ts or time.time(), 3), uid, (text or "")[:1000])
 
 
+def add_skipped(db, mid, n):
+    """Ещё n фраз собрания не распознано — для честной строки в отчёте."""
+    db.q("UPDATE meetings SET skipped=skipped+? WHERE id=?", n, mid)
+
+
 def add_people(db, mid, ids):
     row = db.one("SELECT people FROM meetings WHERE id=?", mid)
     if not row:

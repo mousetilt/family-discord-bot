@@ -300,7 +300,7 @@ class VoiceStop(JarvisCase):
         li.enqueue(1, b"\0" * 1000)
         self.assertTrue(await self.until(lambda: self.boss.sent), "отчёт не ушёл")
         self.assertEqual(self.status(mid)["status"], "done")
-        self.assertTrue(self.vc.left)
+        self.assertTrue(await self.until(lambda: self.vc.left))
         self.assertTrue(answer, "команда помощника оборвалась на середине")
 
 
@@ -441,6 +441,63 @@ class MinutesOrder(JarvisCase):
         li.flush_once()
         self.assertTrue(await self.until(lambda: self.mins.lines(self.db, li.meeting_id)))
         self.assertAlmostEqual(self.mins.lines(self.db, li.meeting_id)[0][0], start, delta=3)
+
+
+class MinutesTail(JarvisCase):
+    """В-22: конец собрания не теряется — очередь дораспознаётся, несделанное честно указано в отчёте."""
+
+    def tail(self, li, n=4):
+        """Одна фраза в работе, n − 1 в очереди и недоговорённое в буфере."""
+        for i in range(n):
+            li.enqueue(2, b"%d" % i, 1000 + i)
+        li.buf[1], li.last[1], li.began[1] = bytearray(b"9" * self.J.BYTES_PER_SEC), time.monotonic(), 2000
+
+    def texts(self, mid):
+        return [t for _, _, t in self.mins.lines(self.db, mid)]
+
+    async def test_stop_recognises_tail(self):
+        li = self.listen(meeting=True)
+        mid = li.meeting_id
+        self.hears(lambda pcm: "фраза " + pcm[:1].decode(), delay=0.05)
+        self.tail(li)
+        await asyncio.sleep(0.02)
+        await self.jv.stop(self.g, "собрание закончилось")
+        self.assertTrue(self.vc.left, "из войса выходим сразу, не дожидаясь распознавания")
+        self.assertIn("аспозна", await self.jv.last_report(self.g, self.boss))  # пока идёт — не закрываем раньше срока
+        self.assertEqual(self.status(mid)["status"], "open")
+        self.assertTrue(await self.until(lambda: self.boss.sent))
+        self.assertEqual(self.texts(mid), [f"фраза {i}" for i in (0, 1, 2, 3, 9)])
+        self.assertEqual(self.status(mid)["skipped"], 0)
+
+    async def test_command_recognises_tail(self):
+        li = self.listen(meeting=True, auto=False)
+        mid = li.meeting_id
+        self.hears(lambda pcm: "фраза " + pcm[:1].decode(), delay=0.05)
+        self.tail(li)
+        await asyncio.sleep(0.02)
+        res = await self.jv.minutes_stop(self.g, self.boss)
+        self.assertIn("(5 фраз)", res)
+        self.assertEqual(self.texts(mid), [f"фраза {i}" for i in (0, 1, 2, 3, 9)])
+        self.assertIs(self.jv.listeners.get(5), li)  # включал человек — команды слушаем дальше
+
+    async def test_not_in_time_is_counted(self):
+        li = self.listen(meeting=True)
+        mid = li.meeting_id
+        self.hears("x", delay=30)
+        self.tail(li)
+        await asyncio.sleep(0.02)
+        with patch.object(self.J, "TAIL_SEC", 0.1, create=True):
+            await self.jv.stop(self.g, "меня отключили")
+            self.assertTrue(await self.until(lambda: self.boss.sent))
+        self.assertEqual(self.status(mid)["skipped"], 5)
+        self.assertIn("распознано фрагментов речи: 5", self.bot.embed.call_args.args[1])
+
+    async def test_reconnect_keeps_queue(self):
+        li = self.listen(meeting=True)
+        self.hears(lambda pcm: "фраза " + pcm[:1].decode(), delay=0.02)
+        self.tail(li)
+        li.reset()  # голосовое соединение сменилось посреди собрания
+        self.assertTrue(await self.until(lambda: len(self.texts(li.meeting_id)) == 5, 2), "фразы пропали")
 
 
 if __name__ == "__main__":

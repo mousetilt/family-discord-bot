@@ -70,8 +70,10 @@ MIN_SEC, MAX_SEC = 0.6, 15
 # протокол: фразы длиннее и паузы терпим дольше — меньше запросов к распознаванию (лимит 18 в минуту)
 MEET_SILENCE, MEET_MAX = 1.6, 25
 MEET_QUEUE_BYTES = 64 * 1024 * 1024  # очередь на распознавание в протоколе — не больше (память хостинга)
+ANSWER_SEC = 60        # сколько команда «закончить запись» ждёт готового отчёта, прежде чем ответить «пришлю»
 MEET_GRACE = 90        # собрание опустело (или ушёл весь совет) — ждём столько, потом закрываем и шлём отчёт
 RETURN_WAIT, RETURN_MAX = 1.5, 3  # увели с места: через сколько секунд вернуться и сколько раз за одну запись
+TAIL_SEC = 180         # собрание кончилось — столько ещё дораспознаём очередь; что не успели, честно пишем в отчёт
 IDLE_STOP = 30 * 60    # нет команд 30 минут — уходим
 DAILY_LIMIT = int(getattr(config, "WHISPER_DAILY", 0) or 1800)  # бесплатный Groq даёт 2000 распознаваний в сутки
 WHISPER_RPM = int(getattr(config, "WHISPER_RPM", 0) or 18)  # у Groq лимит 20/мин — держим с запасом, чтобы не ловить 429
@@ -220,6 +222,7 @@ def udp_reader(sock, cb, stop):
 
 
 class Listener:
+    now = None     # фраза, которую распознаём прямо сейчас и ещё не записали: (приоритет, monotonic, кто, pcm, начало)
     radio = False  # Radio — только отдаёт звук на пульт сайта: не распознаёт, не копит, команд не выполняет
 
     def __init__(self, cog, guild, channel_id, owner, temp=False):
@@ -273,10 +276,32 @@ class Listener:
         """Бот сменил канал: у соединения новые ключи и номера голосов — всё опознаём заново."""
         if channel_id:
             self.channel_id = channel_id
+        if self.minutes is not None:
+            self.flush_buf()  # собрание: уже сказанное не выбрасываем, недоговорённое — в очередь
         for d in (self.users, self.dec, self.ratchet_at, self.fail_until, self.ssrc_dec, self.try_after, self.tries,
                   self.opus, self.buf, self.last, self.began):
             d.clear()
-        self.todo.clear()
+        if self.minutes is None:
+            self.todo.clear()
+
+    def flush_buf(self):
+        """Недоговорённые фразы — в очередь на распознавание."""
+        for uid, buf in list(self.buf.items()):
+            if len(buf) / BYTES_PER_SEC >= MIN_SEC:
+                self.enqueue(uid, bytes(buf), self.began.get(uid))
+        for d in (self.buf, self.last, self.began):
+            d.clear()
+
+    def cut(self):
+        """Протокол закончен → (id собрания, что ещё не распознано, сколько уже потеряли). Дальше сюда не пишем."""
+        self.flush_buf()
+        tail, self.todo = self.todo, []
+        if self.now and not self.running:  # разбор этой фразы только что прервали — вернём её в очередь
+            tail.append(self.now)
+            self.now = None
+        mid, skipped = self.meeting_id, self.skipped
+        self.minutes, self.meeting_id, self.auto_meeting, self.skipped = None, None, False, 0
+        return mid, sorted(tail, key=lambda x: x[4]), skipped
 
     def chatting(self, uid):
         """Бот сам зашёл поболтать с хозяином, и они в канале вдвоём — «Швейцар» говорить не нужно."""
@@ -631,10 +656,13 @@ class Listener:
             self.wake.clear()
             while self.todo and self.running:
                 self.todo.sort(key=lambda x: (x[0], x[1]))
-                prio, t, uid, pcm, began = self.todo.pop(0)
+                item = self.todo.pop(0)
+                prio, t, uid, pcm, began = item
                 if prio and self.minutes is None and time.monotonic() - t > STALE_SEC:
                     continue  # пока разбирали важное, фраза остальных устарела — отвечать на неё поздно
+                self.now = item
                 await self.phrase(uid, pcm, low=prio > 0, began=began)
+                self.now = None
 
     def resolve(self, text):
         """Отдать пойманный ответ тому, кто ждёт (ask_capture), и перестать ждать."""
@@ -645,19 +673,23 @@ class Listener:
     async def phrase(self, uid, pcm, low=False, began=None):
         try:
             self.stats["phrases"] += 1
-            meet = self.minutes is not None
+            meet, mid = self.minutes is not None, self.meeting_id  # запись могут закончить, пока распознаём
             text = await self.cog.transcribe(self.guild, pcm, low=low and not meet, wait=meet)
             self.stats["heard"] = (text or "∅")[:80]
-            if text is None and meet:
-                self.skipped += 1  # не распознали (дневной лимит, сбой) — в отчёте будет видно, что есть пропуски
+            if text is None and meet:  # дневной лимит, сбой — в отчёте будет видно, что есть пропуски
+                if self.meeting_id == mid:
+                    self.skipped += 1
+                else:
+                    mins.add_skipped(self.bot.db, mid, 1)
             if not text:
                 return
-            if self.minutes is not None and self.meeting_id:
+            if meet and mid:
                 try:
-                    mins.add_line(self.bot.db, self.meeting_id, self.guild.id, uid, text, began)
+                    mins.add_line(self.bot.db, mid, self.guild.id, uid, text, began)
                 except Exception:  # noqa: BLE001
                     log.exception("Протокол: не записал фразу")
                 self.last_cmd = time.monotonic()  # пока идёт собрание — не уходим «за молчанием»
+            self.now = None  # записано: дальше фраза — только команда
             if self.capture and uid == self.capture[0]:
                 self.last_cmd = time.monotonic()
                 self.resolve(text)  # это ответ на наш вопрос — командой не считаем
@@ -754,6 +786,8 @@ class Radio(Listener):
 
 
 class Jarvis(commands.Cog):
+    closing: "set[int]" = set()  # собрания, у которых дораспознаём конец: их отчёт ещё впереди
+
     def __init__(self, bot):
         self.bot = bot
         self.listeners = {}
@@ -766,6 +800,7 @@ class Jarvis(commands.Cog):
         self.meet_fail = {}         # guild_id -> когда не смогли включить запись (не повторяем 10 минут)
         self.meet_paused = set()    # guild_id — запись на собрании выключили руками: не включаем, пока не разойдутся
         self._last_status = None
+        self.closing = set()
         self.resumed = False
         bot.db.c.executescript(mins.SCHEMA)
         from cogs.assistant import USERS
@@ -1072,8 +1107,7 @@ class Jarvis(commands.Cog):
         if old:
             old.stop()
             if old.minutes is not None and old.meeting_id:  # на всякий случай: протокол не теряем
-                self.bot.spawn(self.finish(guild, old.meeting_id, "слушатель сменился", old.skipped,
-                                           self.diagnose(guild, old)))
+                self.close_minutes(guild, old, "слушатель сменился")
         music.hold[guild.id] = ch.id
         li = self.listeners[guild.id] = Listener(self, guild, ch.id, member.id)
         if inter is not None:
@@ -1124,31 +1158,71 @@ class Jarvis(commands.Cog):
         li = self.listeners.get(guild.id)
         if not li or li.minutes is None:
             return "Протокол сейчас не ведётся."
-        mid, skipped, auto, diag = li.meeting_id, li.skipped, li.auto_meeting, self.diagnose(guild, li)
-        li.minutes, li.meeting_id, li.auto_meeting = None, None, False
         meet = self.bot.ch(guild, "meeting")
         if meet and li.channel_id == meet.id:
             self.meet_paused.add(guild.id)  # выключили руками — сам заново не включаю, пока собрание не разойдётся
         name = getattr(by, "display_name", str(by))
+        auto = li.auto_meeting
+        if auto:
+            li.stop()  # собрание кончилось — звук больше не принимаем
+        task = self.close_minutes(guild, li, name)
+        if auto:
+            self.bot.spawn(self.stop(guild, "выключил " + name))
+        # голосом просят изнутри слушателя — там не ждём; остальным отвечаем, как только отчёт готов
+        if not li.inside():
+            await asyncio.wait([task], timeout=ANSWER_SEC)
+            if task.done():
+                return task.result()
+        return "📝 Заканчиваю протокол: дораспознаю последние фразы — отчёт придёт в ЛС Главе и в канал совета."
+
+    def close_minutes(self, guild, li, why):
+        """Закончить запись у слушателя li → задача: дораспознать то, что уже сказано, и разослать отчёт."""
+        mid, tail, skipped = li.cut()
+        self.closing.add(mid)
+        ended = int(time.time())
 
         async def close():
-            if auto:
-                await self.stop(guild, "выключил " + name)
-            return await self.finish(guild, mid, name, skipped, diag)
-        task = self.bot.spawn(close())  # отдельно от того, кто попросил: голосом просят изнутри слушателя
-        if li.inside():
-            return "📝 Заканчиваю протокол — отчёт придёт в ЛС Главе и в канал совета."
-        return await asyncio.shield(task)
+            try:
+                lost = await self.recognise_tail(guild, li, mid, tail)
+                return await self.finish(guild, mid, why, skipped + lost, self.diagnose(guild, li), ended)
+            finally:
+                self.closing.discard(mid)
+        return self.bot.spawn(close())
 
-    async def finish(self, guild, mid, why="", skipped=0, diag=""):
+    async def recognise_tail(self, guild, li, mid, tail):
+        """Дораспознать конец собрания, не дольше TAIL_SEC → сколько фраз не успели или не смогли."""
+        end, lost = time.monotonic() + TAIL_SEC, 0
+        while tail and time.monotonic() < end:
+            uid, pcm, began = tail[0][2:]
+            try:
+                li.stats["phrases"] += 1
+                text = await asyncio.wait_for(self.transcribe(guild, pcm, wait=True), end - time.monotonic())
+            except asyncio.TimeoutError:
+                break
+            except Exception:  # noqa: BLE001 — одна кривая фраза не должна оставить без отчёта
+                log.exception("Протокол: фраза из конца собрания не распознана")
+                text = None
+            tail.pop(0)
+            if text:
+                mins.add_line(self.bot.db, mid, guild.id, uid, text, began)
+            elif text is None:
+                lost += 1
+        busy = li.now  # запись закончили, а слушатель работает дальше: дождёмся фразы, которую он сейчас разбирает
+        for _ in range(int(max(0, end - time.monotonic()) * 10)):
+            if not busy or li.now is not busy or not li.running:
+                break
+            await asyncio.sleep(0.1)
+        return lost + len(tail) + (1 if busy and li.now is busy else 0)
+
+    async def finish(self, guild, mid, why="", skipped=0, diag="", ended=None):
         """Закрыть собрание: расшифровка + черновой отчёт ИИ → в канал совета и в ЛС Главе (и тому, кто включал).
         Отчёт уходит ВСЕГДА — даже если ничего не распознали (тогда с причиной), чтобы запись не пропадала молча."""
         db = self.bot.db
         row = db.one("SELECT * FROM meetings WHERE id=?", mid) if mid else None
         if not row or row["status"] != "open":
             return "Протокол сейчас не ведётся."
-        db.q("UPDATE meetings SET status='done', ended_at=?, skipped=skipped+? WHERE id=?", int(time.time()),
-             int(skipped or 0), mid)
+        db.q("UPDATE meetings SET status='done', ended_at=?, skipped=skipped+? WHERE id=?",
+             int(ended or time.time()), int(skipped or 0), mid)
         row = db.one("SELECT * FROM meetings WHERE id=?", mid)
         try:
             mins.cleanup(db)
@@ -1260,12 +1334,15 @@ class Jarvis(commands.Cog):
         """/собрание отчёт: закрыть «зависшую» запись (бот ушёл, а отчёт не ушёл) или прислать последний отчёт ещё раз."""
         li = self.listeners.get(guild.id)
         live = li.meeting_id if li and li.minutes is not None else None
-        stuck = [r for r in self.bot.db.all("SELECT * FROM meetings WHERE guild_id=? AND status='open'", guild.id)
+        still = [r for r in self.bot.db.all("SELECT * FROM meetings WHERE guild_id=? AND status='open'", guild.id)
                  if r["id"] != live]
+        stuck = [r for r in still if r["id"] not in self.closing]
         if stuck:
             res = [await self.finish(guild, r["id"], "закрыл вручную " + member.display_name, diag=self.diagnose(guild))
                    for r in stuck]
             return "\n".join(res)
+        if still:
+            return "⏳ Дораспознаю последние фразы собрания — отчёт придёт через пару минут, как обычно."
         row = self.bot.db.one("SELECT * FROM meetings WHERE guild_id=? AND status='done' ORDER BY id DESC LIMIT 1",
                               guild.id)
         if not row:
@@ -1377,9 +1454,7 @@ class Jarvis(commands.Cog):
             return "Я и так не слушаю."
         li.stop()
         if li.minutes is not None and li.meeting_id:
-            mid, skipped, diag = li.meeting_id, li.skipped, self.diagnose(guild, li)
-            li.minutes, li.meeting_id = None, None
-            self.bot.spawn(self.finish(guild, mid, why, skipped, diag))  # протокол не теряем, как бы ни ушли
+            self.close_minutes(guild, li, why)  # протокол не теряем, как бы ни ушли
         owner = guild.get_member(li.owner)
         if owner and why and not why.startswith("выключил"):
             await li.private(owner, content=f"🔇 Перестал слушать — {why}.")
