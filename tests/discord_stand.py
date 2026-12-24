@@ -45,6 +45,7 @@ class Stand:
             self.bot = FamilyBot(presences=False)
         self.last, self.log, self.replies, self.windows = 10_000, [], [], []
         self.channels, self.messages, self.people, self.voice = {}, {}, {}, {}
+        self.late = None
         self.broken, self.held, self.hold = {}, [], False  # (метод, часть пути) → ошибка; события, придержанные «сетью»
         roles = [(GID, "@everyone", discord.Permissions(send_messages=True)), (ROLES["member"], "👥 Член семьи", discord.Permissions.none()),
                  (ROLES["leader"], "🏛 Совет", discord.Permissions(move_members=True)), (ROLES["bot"], "Швейцар", perms)]
@@ -288,6 +289,8 @@ class Stand:
     async def reply(self, route, *, payload=None, multipart=None, **_):
         """Ответ бота на нажатие: сразу (callback) или потом (@original, followup)."""
         body = payload if payload is not None else _json(multipart)
+        if self.late:  # нажатие дошло, а ответ на него Discord не принял (10062, 5xx)
+            raise self.late
         self.replies.append({"how": "callback" if "callback" in route.path else route.method, "type": (body or {}).get("type"),
                              **((body.get("data") or {}) if "callback" in route.path else body or {})})
         if body and body.get("type") == 9:

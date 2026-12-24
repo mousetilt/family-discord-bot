@@ -14,6 +14,7 @@ import re
 import time
 import types
 
+import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -93,20 +94,22 @@ ANSWER_SEC = 120   # сколько ждём ответ на свой вопро
 RELAY_SEC = 24 * 3600  # ответ на ЛС «от руководства» пересылаем отправителю, если пришёл за это время
 RELAY_SOFT = 15 * 60   # …без вопросов — только в первые 15 минут (или ответом на то самое письмо)
 RELAY_CHARS = 300      # длиннее — уже не «короткий ответ»
-# похоже на просьбу или вопрос Швейцару, а не на ответ человеку: пересылать молча нельзя — спросим
-REQUEST_RX = re.compile(r"\?\s*$|^\W*(?:а\s+)?(?:(?:включ|выключ|постав|пропуст|нарису|напомн|найд|покаж|расскаж|провер|пробе|оформ|"
-                        r"запиш|узна|перенес|позов|скин)\w*|(?:дай|скажи|сколько|кто|когда|где|почему|зачем|какой|какая|какие|что|как)\b)",
-                        re.I)
+# похоже на просьбу или вопрос Швейцару, а не на ответ человеку: пересылать молча нельзя — спросим. Просьба — только повелительное
+# («скинь», а не «скинул») или явный вопрос с «?»
+REQUEST_RX = re.compile(r"\?[\s)!.]*$|^\W*(?:(?:а|ну|пожалуйста|плиз|слушай)\W+)*(?:включи|выключи|поставь|пропусти|нарисуй|напомни|найди|покажи|"
+                        r"расскажи|проверь|пробей|оформи|запиши|узнай|перенеси|позови|скинь|дай|скажи|напиши|пришли|отправь)(?:те)?\b", re.I)
 SELF_WORDS = {"я", "меня", "мне", "мной", "себя", "себе", "автор", "автора", "me", "author"}
 # действия над голосовыми каналами: многим сразу — только после «Выполнить»
 CROWD = 3
 # не найден человек — «Выполнить» не предлагаем
 NEED_PERSON = {"warn", "unwarn", "rank", "post", "expel", "kick", "ban", "nick", "mute", "unmute", "accept", "mentor_assign"}
-# «отмени последнее»: откатить не умеем, но помним — иначе отменилось бы что-то более раннее над другим человеком
+# «отмени последнее»: откатить не умеем, но помним — иначе отменилось бы что-то более раннее над другим человеком.
+# Дела о себе самом (напоминание, комната, заявка в казну, свой отпуск) сюда не входят: из-за них чужой выговор не застревает
 NO_UNDO = {"expel", "kick", "ban", "bl_add", "announce", "alarm", "dm", "ask_yesno", "gather", "accept", "promote_newbies", "mentor_assign",
            "relation_set", "case_add", "purge", "poll", "raid", "slowmode", "chronicle", "protocol", "bot_request", "car_add", "car_give",
-           "car_status", "car_remove", "disconnect", "vacation", "vacation_end", "room", "remind", "paid_claim", "treasury_in",
+           "car_status", "car_remove", "disconnect", "vacation", "vacation_end", "treasury_in",
            "treasury_out", "treasury_due", "dues_set", "salary_rate_set", "salary_ranks", "salary_role", "salary_pay", "fine_add", "fine_paid"}
+NET = (discord.DiscordException, aiohttp.ClientError, OSError)  # Discord не ответил или отказал
 BAD = ("❌", "⛔", "⚠️")
 ONLY_ONE = {"nick", "invite", "treasury_in", "car_add", "car_give"}  # по смыслу — про одного человека: остальных называем пропущенными
 RELAY_SCHEMA = """CREATE TABLE IF NOT EXISTS dm_relay(
@@ -205,25 +208,50 @@ def as_list(v):
     return list(v) if isinstance(v, (list, tuple, set)) else [] if v in (None, "") else [v]
 
 
+def bases(name):
+    """Имя → основы его слов: «Диме Первому» и «Дима Первый» — одно и то же."""
+    return [{lat(f) for f in forms(w)} for w in norm(name).split()]
+
+
+def same_name(a, b):
+    """0 — разные имена; 1 — то же самое или a короче («Дима» — «Дима Первый»); 2 — a точнее b."""
+    a, b = bases(a), bases(b)
+
+    def inside(x, y):
+        return bool(x) and all(any(w & v for v in y) for w in x)
+    return 1 if inside(a, b) else 2 if inside(b, a) else 0
+
+
 def tidy(actions, author_id=0):
     """План от ИИ → одинаковый вид: type — известное действие, users — список id, names — список строк, прочее — не списки. Модель
-    путает user и users, шлёт число вместо списка и имя вместо id; служебные поля («_…») ставит только бот."""
+    путает user и users, шлёт число вместо списка и имя вместо id; служебные поля («_…») ставит только бот. _mixed — среди id были
+    имена: их ищем и тогда, когда id нашлись."""
     out = []
     for a in as_list(actions):
         if not isinstance(a, dict) or not isinstance(a.get("type"), str) or a["type"] not in PERMS:
             continue
+        mixed = bool(a.get("_mixed"))  # цепочка Claude прибирает план дважды
         a = {k: v for k, v in a.items() if isinstance(k, str) and not k.startswith("_")}
         ids, names = [], [str(x).strip() for x in as_list(a.pop("names", None)) if isinstance(x, (str, int)) and str(x).strip()]
+        if author_id and (own := [n for n in names if n.lower() in SELF_WORDS]):
+            ids, names = [author_id], [n for n in names if n not in own]
+        told = list(names)
         for x in as_list(a.pop("users", None)) + as_list(a.pop("user", None)):
             uid = author_id if str(x).strip().lower() in SELF_WORDS else uid_of(x)
             if uid and uid not in ids:
                 ids.append(uid)
             elif not uid and isinstance(x, str) and norm(x) not in ("", "null", "none", "0") and x not in names:
-                names.append(x)
+                mixed = True
+                same = next(((n, k) for n in told if (k := same_name(x, n))), None)  # «Дима» и «Диме» — один человек, и вопрос один
+                if same is None:
+                    names.append(x)
+                elif same[1] == 2 and same[0] in names:
+                    names[names.index(same[0])] = x
         for k, v in a.items():
             if k not in ("filter", "options", "words") and isinstance(v, (list, dict)):
                 a[k] = ", ".join(str(x) for x in v if isinstance(x, (str, int))) if isinstance(v, list) else None
-        out.append({**a, **({"users": ids, "user": ids[0]} if ids else {}), **({"names": names} if names else {})})
+        out.append({**a, **({"users": ids, "user": ids[0]} if ids else {}), **({"names": names} if names else {}),
+                    **({"_mixed": True} if mixed and ids and names else {})})
     return out
 
 
@@ -499,10 +527,13 @@ class WhoView(discord.ui.View):
             if self.is_finished():  # второе нажатие, пока убирались кнопки
                 return await inter.response.defer()
             self.stop()
-            a = self.action
-            a["_picked"] = [*a.get("_picked", ()), m.id]
-            a["names"] = [n for n in as_list(a.get("names")) if self.raw and str(n) != self.raw]
-            await inter.response.edit_message(content=f"👌 {m.display_name}.", view=None)
+            for a in self.plan:  # тот же человек в других действиях («выговор и мут Диме») — второй раз не спрашиваем
+                names = [str(n) for n in as_list(a.get("names"))]
+                if a is not self.action and (not self.raw or not self.cog.by_name(a) or not any(same_name(n, self.raw) == 1 for n in names)):
+                    continue
+                a["_picked"] = [*a.get("_picked", ()), m.id]
+                a["names"] = [n for n in names if self.raw and n != self.raw and (a is self.action or same_name(n, self.raw) != 1)]
+            await settle(inter, self.sent, content=f"👌 {m.display_name}.")
             await self.cog.guard(self.cog.resume(self.ctx, self.request, self.send, self.plan, self.reply), self.send)
         return pick
 
@@ -512,8 +543,34 @@ async def fade(sent, text):
     if sent is not None:
         try:
             await sent.edit(content=text, view=None)
-        except (discord.HTTPException, AttributeError):
+        except (*NET, AttributeError):
             pass
+
+
+async def settle(inter, sent, **change):
+    """Кнопку нажали — убрать кнопки. Нажатие уже получено: не принял Discord ответ (хост подтормозил, 5xx) — правим само сообщение,
+    не вышло и это — дело всё равно делаем."""
+    try:
+        await inter.response.edit_message(view=None, **change)
+    except NET as e:
+        log.info("Помощник: ответ на кнопку Discord не принял — %s", e)
+        try:
+            await sent.edit(view=None, **change)
+        except (*NET, AttributeError):
+            pass
+
+
+async def report(inter, sent, channel, text):
+    """Итог нажатия: ответом на кнопку, не вышло — в канал, где стояло окно (личное окно в общий канал не выносим)."""
+    try:
+        return await inter.followup.send(text, allowed_mentions=ONLY_USERS)
+    except NET as e:
+        if getattr(getattr(sent, "flags", None), "ephemeral", False) is True:
+            return log.warning("Помощник: итог сказать не вышло — %s", e)
+    try:
+        await channel.send(text, allowed_mentions=ONLY_USERS)
+    except (*NET, AttributeError) as e:
+        log.warning("Помощник: итог сказать не вышло — %s", e)
 
 
 class RelayAsk(discord.ui.View):
@@ -522,17 +579,19 @@ class RelayAsk(discord.ui.View):
     def __init__(self, cog, message, text, row, name):
         super().__init__(timeout=600)
         self.cog, self.message, self.text, self.row, self.sent = cog, message, text, row, None
+        self.name = name
         self.children[0].label = f"Передать: {name}"[:80]
 
     async def on_timeout(self):
-        await fade(self.sent, "⌛ Никому не передал.")
+        await fade(self.sent, f"⌛ Никому не передал. Если это был ответ для **{self.name}** — ответь (reply) прямо на то самое письмо, "
+                              "и я передам.")
 
     @discord.ui.button(label="Передать", emoji="✉️", style=discord.ButtonStyle.primary)
     async def give(self, inter: discord.Interaction, _):
         if self.is_finished():
             return await inter.response.defer()
         self.stop()
-        await inter.response.edit_message(view=None)
+        await settle(inter, self.sent)
         await self.cog.relay_send(self.message, self.text, self.row)
 
     @discord.ui.button(label="Это тебе, Швейцар", emoji="🎩", style=discord.ButtonStyle.secondary)
@@ -541,7 +600,7 @@ class RelayAsk(discord.ui.View):
             return await inter.response.defer()
         self.stop()
         self.cog.not_relay |= {self.row["msg_id"]}  # про это письмо больше не спрашиваем: ответить можно на него самого
-        await inter.response.edit_message(content="🎩 Понял, это мне.", view=None)
+        await settle(inter, self.sent, content="🎩 Понял, это мне.")
         await self.cog.dm_talk(self.message, self.text, False)
 
 
@@ -565,27 +624,28 @@ class Confirm(discord.ui.View):
         if self.is_finished():  # второе нажатие (с телефона, из-за задержки): план уже выполняется
             return await inter.response.defer()
         self.stop()  # до первого await — иначе план выполнился бы дважды
-        await inter.response.edit_message(view=None)
+        await settle(inter, self.sent)
         res = await self.cog.run(self.message, self.plan)
         if any(a.get("type") == "purge" for a in self.plan):
             try:
                 await inter.delete_original_response()  # просили почистить чат — и само окно убираем
-            except discord.HTTPException:
+            except NET:
                 pass
+        ch = getattr(self.message, "channel", None)
         part = ""
         for line in "\n".join(tick(r) for r in res).split("\n") if res else ["Готово."]:
             if len(part) + len(line) > 1900:
-                await inter.followup.send(part, allowed_mentions=ONLY_USERS)
+                await report(inter, self.sent, ch, part)
                 part = ""
             part += line[:1900] + "\n"
-        await inter.followup.send(part.strip() or "Готово.", allowed_mentions=ONLY_USERS)
+        await report(inter, self.sent, ch, part.strip() or "Готово.")
 
     @discord.ui.button(label="Отмена", emoji="✖️", style=discord.ButtonStyle.secondary)
     async def no(self, inter: discord.Interaction, _):
         if self.is_finished():
             return await inter.response.defer()
         self.stop()
-        await inter.response.edit_message(content="Отменено.", embed=None, view=None)
+        await settle(inter, self.sent, content="Отменено.", embed=None)
 
 
 class OnlyPics(list):
@@ -769,16 +829,20 @@ class Assistant(commands.Cog):
                     best, score = c, s
         return best if score >= 0.6 else None
 
+    def by_name(self, a):
+        """Людей этого действия ищем по именам: id нет или имена были вперемешку с id."""
+        return bool(a.get("_mixed")) or not self.ids(a.get("users") or ([a["user"]] if a.get("user") else []))
+
     def ambiguous(self, g, a):
         """[(как назвали, [кандидаты])] — имена, под которые одинаково хорошо подходят несколько человек."""
-        if self.ids(a.get("users") or ([a["user"]] if a.get("user") else [])) or not a.get("names"):
+        if not self.by_name(a) or not a.get("names"):
             return []
-        pool = self.pool(g)
+        pool, have = self.pool(g), self.ids(a.get("users"))
         out = []
         for raw in a.get("names") if isinstance(a.get("names"), list) else [a.get("names")]:
             scores = self.name_scores(g, raw, pool)
-            if not scores:
-                continue
+            if not scores or any(scores.get(i, 0) >= 0.8 for i in have):
+                continue  # второе — этот уже назван по id
             best = max(scores.values())
             close = [m for m in pool if scores.get(m.id, 0) >= max(0.8, best - 0.03)]
             exact = [m for m in pool if scores.get(m.id, 0) >= 0.999]
@@ -794,7 +858,7 @@ class Assistant(commands.Cog):
     def lost(self, g, a):
         """Кого назвали, но не нашли: молча сделать только для остальных нельзя."""
         names = [n for n in as_list(a.get("names")) if isinstance(n, str)]
-        if len(names) < 2 or len(self.find_members(g, a)) >= len(names):
+        if not a.get("_mixed") and (len(names) < 2 or len(self.find_members(g, a)) >= len(names)):
             return []
         pool = self.pool(g)
         return [n for n in names if max(self.name_scores(g, n, pool).values(), default=0) < 0.8]
@@ -837,7 +901,7 @@ class Assistant(commands.Cog):
         ids = self.ids(a.get("users") or ([a["user"]] if a.get("user") else []))
         found = [m for m in (g.get_member(i) for i in ids) if m]
         names = a.get("names") if isinstance(a.get("names"), list) else [a["names"]] if a.get("names") else []
-        if not names or len(found) >= len(names):
+        if not names or (len(found) >= len(names) and not a.get("_mixed")):
             return found
         pool = self.pool(g)
         out = list(found)
@@ -1346,8 +1410,8 @@ class Assistant(commands.Cog):
         for a in plan:
             if picked := a.pop("_picked", None):  # выбранные кнопками + остальные из перечня, кого узнали по имени
                 rest = self.find_members(ctx.guild, {"names": a.pop("names", None)})
-                a["users"] = list(dict.fromkeys([*picked, *(m.id for m in rest)]))
-                a["user"] = picked[0]
+                a["users"] = list(dict.fromkeys([*self.ids(a.get("users")), *picked, *(m.id for m in rest)]))
+                a["user"] = a["users"][0]
         return await self.proceed(ctx, request, send, plan, reply)
 
     async def agent(self, ctx, ai, system, prompt, data, send):
@@ -2599,8 +2663,11 @@ class Assistant(commands.Cog):
                     out.append(f"⛔ Я сейчас занят — меня позвал {self.name(g, li.owner)}.")
                 elif t in ("vacation", "vacation_end"):
                     st = bot.get_cog("Staff")
-                    who = (self.one(g, a) if (a.get("user") or a.get("names")) else None) or me
-                    if st and t == "vacation":
+                    named = a.get("user") or a.get("names")
+                    who = self.one(g, a) if named else me
+                    if who is None:  # названного не нашли — себя вместо него в отпуск не отправляем
+                        out.append(f"❌ {LABEL[t]}: не нашёл, кто такой «{', '.join(map(str, as_list(named)))[:100]}», — назови ник точнее.")
+                    elif st and t == "vacation":
                         out.append(await st.start_vacation(g, who, a.get("days"), a.get("reason"), a.get("until"),
                                                            by=me))
                     elif st:
@@ -2745,7 +2812,8 @@ class Assistant(commands.Cog):
                 out.append(f"⚠️ {LABEL.get(t, t)}: не получилось — {self.trouble(t, e)}.")
             finally:
                 fresh_ = [r for r in out[lines_:] if not r.startswith(BAD)]
-                if t in NO_UNDO and fresh_ and len(batch) == marks:
+                self_only = t in ("vacation", "vacation_end") and self.one(g, a) in (None, me)
+                if t in NO_UNDO and not self_only and fresh_ and len(batch) == marks:
                     mark(re.sub(r"^\W+", "", fresh_[0].split("\n")[0])[:120])
                 if t in ONLY_ONE and fresh_ and len(also := self.find_members(g, a)) > 1:
                     out.append(f"⚠️ Это я делаю для одного за раз — для {also[0].display_name}. Пропустил: "

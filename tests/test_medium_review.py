@@ -10,6 +10,7 @@ from core import ai as ai_mod
 from core.db import DB
 from core.parse import MSK, parse_period
 from tests import test_medium_e1 as e1
+from tests.discord_stand import CHAT, Stand, fail
 
 BASE = dt.datetime(2026, 12, 24, 12, tzinfo=dt.timezone.utc)
 
@@ -124,6 +125,146 @@ class Helper(unittest.TestCase):
                   "дай ссылку на сайт игры", "где на сайте менять роли", "дай сайт который ты нашёл", "скинь сайт discord",
                   "дай денег, я видел на сайте цену"):
             self.assertFalse(self.a.site_intent(t), t)
+
+    # ---------- ответы на письма ----------
+    def test_relay_is_answer(self):
+        """Рассказ о сделанном — ответ, а не просьба: пересылаем сразу. Повелительное и вопрос с «?» — спрашиваем."""
+        for t in ("поставил уже", "проверил, всё ок", "скинул деньги", "включил", "оформил отпуск", "узнаю и напишу", "позову Васю",
+                  "найду вечером", "покажу завтра", "как раз в игре", "как скажете", "когда смогу — в 8", "кто-то забрал", "что-то около 5",
+                  "пойду"):
+            self.assertFalse(self.a.REQUEST_RX.search(t), t)
+        for t in ("напомни мне завтра про сбор", "Включите музыку", "а сколько надо?", "проверь меня по форуму", "дай ссылку", "пойду, а куда? ",
+                  "пожалуйста, найди Васю", "скинь правила"):
+            self.assertTrue(self.a.REQUEST_RX.search(t), t)
+
+    def test_relay_timeout(self):
+        """Кнопку не нажали — говорим, как всё-таки ответить."""
+        async def go():
+            v = self.a.RelayAsk(self.cog, MagicMock(), "т", {"msg_id": 1}, "Юлиан")
+            v.sent = AsyncMock()
+            await v.on_timeout()
+            return v.sent.edit.await_args.kwargs["content"]
+        text = asyncio.run(go())
+        self.assertIn("Юлиан", text)
+        self.assertIn("ответ", text.lower())
+        self.assertIn("на то самое", text)
+
+    # ---------- кого имели в виду ----------
+    def test_ids_with_names(self):
+        """users:[6, "Вася"] — имя вперемешку с id не теряется; не нашли — сказано."""
+        self.assertEqual([a["user"] for a in self.go({"type": "warn", "users": ["6", "Вася"]})["view"].plan], [6, 7])
+        kw = self.go({"type": "warn", "users": ["6", "Аристарх"]})
+        self.assertIn("Не нашёл: Аристарх", kw["embed"].description)
+        again = self.a.tidy(self.a.tidy([{"type": "warn", "users": [6, "Вася"]}]))  # цепочка Claude прибирает план дважды
+        self.assertEqual([m.id for m in self.cog.find_members(self.g, again[0])], [6, 7])
+
+        async def ask():
+            sent = AsyncMock()
+            self.cog.proceed = AsyncMock()
+            await self.cog.resume(self.ctx, "x", sent, self.a.tidy([{"type": "warn", "users": [6, "Дима"]}]), "")
+            await sent.await_args.kwargs["view"].children[0].callback(MagicMock(user=self.ctx.author, response=AsyncMock()))
+            return self.cog.proceed.await_args.args[3][0]["users"]
+        self.assertEqual(asyncio.run(ask()), [6, 2])
+
+    def test_vacation_for_unknown(self):
+        """Кадры: названного нет — в отпуск не уходит тот, кто просил."""
+        from cogs.staff import Staff
+        st = self.cogs["Staff"] = Staff.__new__(Staff)
+        st.bot = self.bot
+        for a in ({"type": "vacation", "names": ["Аристарх"], "days": 7}, {"type": "vacation_end", "names": ["Аристарх"]},
+                  {"type": "vacation", "user": 404, "days": 7}):
+            out = self.do(a)
+            self.assertTrue(out[0].startswith("❌"), out)
+            self.assertIsNone(self.bot.db.one("SELECT * FROM vacations"))
+        self.assertIn("Отпуск", self.do({"type": "vacation", "names": ["мне"], "days": 7})[0])
+        self.assertEqual(self.bot.db.one("SELECT user_id FROM vacations")["user_id"], 1)
+
+    def test_undo_after_own_business(self):
+        """Напоминание, комната, своя заявка и свой отпуск не мешают отменить выговор; чужой отпуск — мешает."""
+        from cogs.staff import Staff
+        st = self.cogs["Staff"] = Staff.__new__(Staff)
+        st.bot = self.bot
+        self.cogs["Automation"] = MagicMock()
+        self.cogs["VoiceRooms"] = MagicMock(room_speech=AsyncMock(return_value="🔒 Закрыл комнату."))
+        self.do({"type": "warn", "user": 6})
+        self.do({"type": "remind", "minutes": 5, "text": "сбор"})
+        self.do({"type": "room", "op": "lock"})
+        self.do({"type": "vacation", "days": 7})
+        self.undo()
+        self.assertEqual(self.cog.active_warns(self.g, self.all[5]), 0)
+        self.do({"type": "warn", "user": 6})
+        self.do({"type": "vacation", "user": 7, "days": 7})
+        self.assertIn("Такое я отменить не могу", self.undo())
+
+    def test_one_question_per_person(self):
+        """Один Дима — один вопрос, сколько бы раз и в каких падежах его ни назвали."""
+        def ask(*plan):
+            async def go():
+                sent = AsyncMock()
+                self.cog.proceed = AsyncMock()
+                await self.cog.resume(self.ctx, "x", sent, self.a.tidy(list(plan), 1), "")
+                self.assertEqual(sent.await_count, 1)
+                await sent.await_args.kwargs["view"].children[1].callback(MagicMock(user=self.ctx.author, response=AsyncMock()))
+                self.assertEqual(sent.await_count, 1)
+                return [a["users"] for a in self.cog.proceed.await_args.args[3]]
+            return asyncio.run(go())
+        self.assertEqual(ask({"type": "warn", "user": "Дима", "names": ["Диме"]}), [[3]])
+        self.assertEqual(ask({"type": "warn", "names": ["Диме"]}, {"type": "mute", "names": ["Диму"]}), [[3], [3]])
+        two = self.a.tidy([{"type": "warn", "users": ["Дима Первый", "Дима Второй"], "names": ["Дима Первый"]}])[0]
+        self.assertEqual(sorted(two["names"]), ["Дима Второй", "Дима Первый"])
+
+
+class Late(unittest.TestCase):
+    """Нажатие дошло, а ответ на кнопку Discord не принял: дело всё равно делаем, один раз, и об итоге говорим."""
+
+    def on_stand(self, work, late):
+        async def go():
+            from cogs.assistant import Assistant
+            s = Stand()
+            s.person(10, "Глава", ["leader"])
+            s.person(11, "Дима", ["member"])
+            await s.start()
+            try:
+                cog = Assistant(s.bot)
+                s.late = late
+                return await work(s, cog, s.guild.get_channel(CHAT))
+            finally:
+                s.late = None
+                await s.stop()
+        return asyncio.run(go())
+
+    def test_confirm(self):
+        async def work(s, cog, ch):
+            from cogs.assistant import Confirm
+            cog.run = AsyncMock(return_value=["⚖️ Выговор Диме (1/3)."])
+            v = Confirm(cog, 10, [{"type": "warn", "user": 11}], MagicMock(channel=ch))
+            v.sent = await ch.send("Подтверди", view=v)
+            shown = dict(s.shown()[0])
+            key = shown["components"][0]["components"][0]["custom_id"]
+            for _ in range(2):
+                await s.click(10, key, message=shown)
+            self.assertEqual(cog.run.await_count, 1)
+            self.assertFalse(s.messages[int(shown["id"])]["components"])  # мёртвых кнопок не осталось
+            return " ".join(b["content"] for b, _ in s.sent("POST", f"/channels/{CHAT}/messages"))
+        for error in (fail(404, 10062, "Unknown interaction"), fail(500)):
+            with self.subTest(error=error.status):
+                self.assertIn("✅ ⚖️ Выговор Диме", self.on_stand(work, error))
+
+    def test_pick_and_relay(self):
+        async def work(s, cog, ch):
+            from cogs.assistant import RelayAsk, WhoView
+            cog.resume, cog.relay_send, cog.dm_talk = AsyncMock(), AsyncMock(), AsyncMock()
+            a = {"type": "warn", "names": ["Дима"]}
+            ctx = MagicMock(author=s.guild.get_member(10), channel=ch)
+            who = WhoView(cog, ctx, "x", AsyncMock(), [a], "", a, [s.guild.get_member(11)], "Дима")
+            for v, uid, n in ((who, 10, 0), (RelayAsk(cog, ctx, "т", {"msg_id": 5}, "Глава"), 11, 0), (RelayAsk(cog, ctx, "т", {"msg_id": 5}, "Г"), 11, 1)):
+                v.sent = await ch.send("?", view=v)
+                shown = dict(s.shown()[0])
+                for _ in range(2):
+                    await s.click(uid, shown["components"][0]["components"][n]["custom_id"], message=shown)
+            self.assertEqual(a["_picked"], [11])
+            return [f.await_count for f in (cog.resume, cog.relay_send, cog.dm_talk)]
+        self.assertEqual(self.on_stand(work, fail(404, 10062, "Unknown interaction")), [1, 1, 1])
 
 
 if __name__ == "__main__":
