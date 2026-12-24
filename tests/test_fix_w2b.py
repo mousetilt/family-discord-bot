@@ -3,9 +3,12 @@
 import asyncio
 import contextlib
 import datetime as dt
+import glob
+import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -21,6 +24,7 @@ os.environ.setdefault("DISCORD_TOKEN", "test-token")
 
 import aiohttp  # noqa: E402
 import discord  # noqa: E402
+from dotenv import dotenv_values  # noqa: E402
 
 import bot as bot_main  # noqa: E402
 import launcher  # noqa: E402
@@ -567,6 +571,44 @@ class RunOnPc(unittest.TestCase):
         self.start([False, False, True, True])
         self.assertNotIn("НОВЕЕ", self.log())
         self.assertFalse(os.path.exists(os.path.join(self.dir, "backups")))
+
+
+class EnvExample(unittest.TestCase):
+    """М-1: .env.example знает все настройки бота, а его значения ничего не меняют."""
+
+    def names(self):
+        return dotenv_values(os.path.join(ROOT, ".env.example"))
+
+    def test_same_as_code(self):
+        used = set()
+        for path in [os.path.join(ROOT, "bot.py"), os.path.join(ROOT, "launcher.py"), *glob.glob(os.path.join(ROOT, "core", "*.py")),
+                     *glob.glob(os.path.join(ROOT, "cogs", "*.py"))]:
+            src = read(path)
+            used |= set(re.findall(r"""(?:getenv|environ\.get|environ|_int|_snowflake)[(\[]\s*["']([A-Z][A-Z0-9_]+)["']""", src))
+            for group in re.findall(r"for k in \(([^)]*)\):\n\s+v = \(os\.getenv\(k\)", src):  # порт сайта: два имени подряд
+                used |= set(re.findall(r'"([A-Z_]+)"', group))
+        self.assertGreater(len(used), 30)
+        self.assertIn("WEB_PORT", used)
+        self.assertEqual(used - {"SERVER_PORT"}, set(self.names()))  # SERVER_PORT хостинг ставит сам
+        self.assertIn("SERVER_PORT", read(".env.example"))
+
+    def config(self, env):
+        spec = importlib.util.spec_from_file_location("config_probe", os.path.join(ROOT, "core", "config.py"))
+        mod = importlib.util.module_from_spec(spec)
+        with patch.dict(os.environ, env, clear=True), patch("dotenv.load_dotenv"):
+            spec.loader.exec_module(mod)
+        return {k: v for k, v in vars(mod).items() if k.isupper()}
+
+    def test_values_are_defaults(self):
+        """start.bat копирует этот файл в .env целиком — пустая строка не должна сломать путь к базе или адрес."""
+        got, base = self.config(self.names()), self.config({})
+        self.assertEqual({k for k in base if got[k] != base[k]}, {"AI_MOD_INTERVAL"})
+
+    def test_readme(self):
+        text = read("README.md")
+        for part in ("/бот сайт", "launcher.py", "/бот обновить", "Откат", "восстановить_из", "python -m unittest discover -s tests",
+                     ".env.example", "tools/run_pc.py"):
+            self.assertIn(part, text)
 
 
 if __name__ == "__main__":
