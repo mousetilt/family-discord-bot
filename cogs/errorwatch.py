@@ -57,7 +57,7 @@ CREATE TABLE IF NOT EXISTS bot_errors(
     reported INTEGER DEFAULT 0, issue INTEGER, version TEXT, pub TEXT);
 """
 # gh — 0: задачу ещё надо завести, 1: заведена или была не нужна · checked — когда смотрели, не закрыта ли задача ·
-# rep_ver — при какой версии бота о ней сообщили
+# rep_ver — на какой версии бота о ней последний раз знали: сообщили или видели задачу открытой
 COLUMNS = (("pub", "TEXT"), ("gh", "INTEGER DEFAULT 1"), ("checked", "INTEGER DEFAULT 0"), ("rep_ver", "TEXT"))
 CHECK_EVERY = 3600     # повторяющуюся ошибку сверяем с задачей не чаще раза в час
 CLOSED_GRACE = 86400   # задачу закрыли, а бот ещё не обновлён: повторы на старой версии сутки не в счёт
@@ -348,9 +348,9 @@ class ErrorWatch(commands.Cog):
                     continue
                 await self.gh_call("POST", f"/issues/{r['issue']}/comments", {"body": (
                     f"Ошибка повторилась после закрытия задачи. Версия **{ver}**, всего повторов: {r['count']}.")})
-                db.q("UPDATE bot_errors SET rep_ver=? WHERE sig=?", ver, r["sig"])
                 out.append(r)
-            db.q("UPDATE bot_errors SET checked=? WHERE sig=?", now, r["sig"])
+            # задача открыта: на этой версии ошибка известна. Закроют раньше, чем бот обновится, — это ещё не возврат
+            db.q("UPDATE bot_errors SET checked=?, rep_ver=? WHERE sig=?", now, ver, r["sig"])
         return out
 
     # ---------- отчёт ----------

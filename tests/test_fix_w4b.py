@@ -178,6 +178,23 @@ class Issues(unittest.IsolatedAsyncioTestCase):
         await self.cog.report()
         self.assertEqual(self.issues[5]["state"], "open")
 
+    async def test_closed_by_fix_not_installed_yet(self):
+        """П-5: на версии 2 задача была открыта; её закрыло исправление (версия 3), а бот ещё на второй."""
+        await self.boom()
+        self.later()
+        self.ver = "2"  # посторонняя версия, ошибка в ней осталась
+        await self.boom()
+        self.assertEqual(self.issues[5]["state"], "open")
+        self.later()
+        self.close(5, 300)
+        await self.boom()
+        self.assertEqual(self.issues[5]["state"], "closed")
+        self.later()
+        self.close(5, 3600)
+        self.ver = "3"  # поставили исправление, а ошибка всё равно есть
+        await self.boom()
+        self.assertEqual(self.issues[5]["state"], "open")
+
 
 if __name__ == "__main__":
     unittest.main()
