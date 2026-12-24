@@ -4,18 +4,21 @@ import asyncio
 import inspect
 import logging
 import os
+import tempfile
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
 os.environ.setdefault("DISCORD_TOKEN", "test-token")
+os.environ.setdefault("DB_PATH", os.path.join(tempfile.mkdtemp(), "test.db"))  # не трогать боевую базу
 
 import discord  # noqa: E402
 
 from cogs import hub as H  # noqa: E402
 from cogs.assistant import Assistant  # noqa: E402
 from cogs.lawyer import GUEST_NO  # noqa: E402
-from core import config, health, webdm, webmanage  # noqa: E402
+from core import config, health, secret, webdm, webmanage  # noqa: E402
 from core.botcore import ONLY_USERS, FamilyBot  # noqa: E402
+from core.db import DB  # noqa: E402
 from tests.test_fix_d2 import Family  # noqa: E402
 
 GID = 5
@@ -396,6 +399,115 @@ class SmallJoints(unittest.TestCase):
         it = MagicMock(response=AsyncMock())
         asyncio.run(PeopleView.ping(view, it, None))
         self.assertIs(it.response.send_message.await_args.kwargs["allowed_mentions"], ONLY_USERS)
+
+
+FAM_KEY, GH_KEY = "gsk_" + "a1B2" * 12, "github_pat_" + "Zz9" * 20
+
+
+class KeysAtRest(unittest.TestCase):
+    """В-13: ключи ИИ семей и токен GitHub в базе только зашифрованы; старые открытые — шифруются при старте."""
+
+    def setUp(self):
+        d = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(d.cleanup)
+        self.path = os.path.join(d.name, "family.db")
+        db = DB(self.path)  # база прежней версии: всё открыто
+        db.gset(GID, "ai:groq", FAM_KEY)
+        db.set("dev:gh_token", GH_KEY)
+        db.set("home_guild", "1")
+        db.c.close()
+
+    def start(self):
+        with patch.object(config, "DB_PATH", self.path), patch.object(config, "GUILD_ID", 0):
+            bot = FamilyBot()
+        self.addCleanup(bot.db.c.close)
+        return bot
+
+    def on_disk(self):
+        blob = b""
+        for tail in ("", "-wal"):
+            if os.path.exists(self.path + tail):
+                with open(self.path + tail, "rb") as f:
+                    blob += f.read()
+        return [k for k in (FAM_KEY, GH_KEY) if k.encode() in blob]
+
+    def test_sealed_on_start(self):
+        self.assertEqual(self.on_disk(), [FAM_KEY, GH_KEY])
+        for _ in range(2):  # второй старт ничего не портит
+            bot = self.start()
+            self.assertTrue(bot.db.gget(GID, "ai:groq").startswith(secret.PREFIX))
+            self.assertTrue(bot.db.get("dev:gh_token").startswith(secret.PREFIX))
+            self.assertEqual(self.on_disk(), [])
+            self.assertEqual(bot.ai_for(GID).keys["groq"], FAM_KEY)
+            jv = MagicMock(bot=bot)
+            from cogs.jarvis import Jarvis
+            self.assertEqual(Jarvis.whisper_key(jv, GID), FAM_KEY)
+            from cogs.devrequests import DevRequests
+            dr = DevRequests.__new__(DevRequests)
+            dr.bot = bot
+            self.assertEqual(dr.gh_conf()[1], GH_KEY)
+
+    def test_no_cipher_key(self):
+        with patch.dict(os.environ):
+            os.environ.pop("DISCORD_TOKEN", None)
+            os.environ.pop("FORUM_SECRET", None)
+            with self.assertLogs("family-bot.secret", "WARNING") as log_:
+                bot = self.start()
+            self.assertNotIn(FAM_KEY, "".join(log_.output))
+            self.assertEqual(bot.db.gget(GID, "ai:groq"), FAM_KEY)  # не потеряли
+            self.assertEqual(bot.ai_for(GID).keys["groq"], FAM_KEY)
+            with self.assertLogs("family-bot.secret", "WARNING"):
+                secret.write(bot.db, "ai:gemini", "AIza-new", GID)
+            self.assertEqual(secret.read(bot.db, "ai:gemini", GID), "AIza-new")
+
+    def test_token_changed(self):
+        """Сменили токен бота: ключ не читается — об этом сказано, а шифр не выдаётся за ключ."""
+        self.start().db.c.close()
+        with patch.dict(os.environ, DISCORD_TOKEN="другой", FORUM_SECRET=""):
+            bot = self.start()
+            self.assertNotIn("groq", bot.ai_for(GID).keys)
+            self.assertTrue(secret.lost(bot.db, "ai:groq", GID))
+            bot.db.gset(GID, "role:leader", 1)
+            self.assertTrue(any("не читается" in i.text for i in health.check(bot, server(roles=[], channels=[]))))
+            said = self.status(bot)
+            self.assertIn("введи заново", said)
+            self.assertNotIn(secret.PREFIX, said)
+
+    @staticmethod
+    def status(bot):
+        from cogs.control import Control
+        cog = Control.__new__(Control)
+        cog.bot = bot
+        it = MagicMock(guild=server(), response=AsyncMock())
+        it.user.id = it.guild.owner_id = 1
+        asyncio.run(Control.ai_status.callback(cog, it))
+        return it.response.send_message.await_args.args[0]
+
+    def test_entered_in_discord(self):
+        from cogs.control import KeyModal
+        from cogs.errorwatch import TokenModal
+        from core.ai import AI
+        bot = self.start()
+        key = "gsk_" + "n3W9" * 12
+
+        async def go():
+            modal = KeyModal(bot)
+            modal.groq._value, modal.gemini._value, modal.claude._value = key, "", ""
+            it = MagicMock(guild=server(), response=AsyncMock(), followup=AsyncMock())
+            with patch.object(AI, "probe", AsyncMock(return_value=None)):
+                await modal.on_submit(it)
+            self.assertNotIn(key, str(it.followup.send.await_args))
+            tok = TokenModal(MagicMock(bot=bot, gh_check=AsyncMock(return_value=(True, "public"))))
+            tok.token._value, tok.repo._value = GH_KEY + "2", "o/r"
+            await tok.on_submit(it)
+        asyncio.run(go())
+        self.assertTrue(bot.db.gget(GID, "ai:groq").startswith(secret.PREFIX))
+        self.assertEqual(bot.ai_for(GID).keys["groq"], key)
+        self.assertEqual(secret.read(bot.db, "dev:gh_token"), GH_KEY + "2")
+        self.assertTrue(bot.db.get("dev:gh_token").startswith(secret.PREFIX))
+        said = self.status(bot)
+        self.assertIn("(свой)", said)
+        self.assertNotIn(key, said)
 
 
 if __name__ == "__main__":

@@ -254,7 +254,6 @@ class CanDo(unittest.TestCase):
         from unittest import mock
         import discord
         from cogs import assistant, hub
-        from core import config
 
         def member(roles):
             m = mock.MagicMock(spec=discord.Member)

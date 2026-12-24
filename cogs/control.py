@@ -12,7 +12,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from core import config
+from core import config, secret
 from core.ai import AI, KEYED, NAMES
 from core.family import MODULES, NUMBER_GROUPS, NUMBERS, TEXTS, action_on, module_on, set_action, set_module
 from core.family import text as family_text
@@ -58,7 +58,7 @@ class KeyModal(discord.ui.Modal, title="Ключи ИИ семьи"):
             if err:
                 out.append(f"❌ {NAMES[prov]}: ключ не сохранён — {err}")
                 continue
-            db.gset(g, f"ai:{prov}", val)
+            secret.write(db, f"ai:{prov}", val, g)
             out.append(f"✅ {NAMES[prov]}: ключ проверен и сохранён ({mask(val)})")
         if not out:
             out.append("Ничего не изменилось — все поля пустые.")
@@ -365,9 +365,11 @@ class Control(commands.Cog):
                      + (" — но ключа нет, работает запасной" if primary and primary not in ai.keys else ""))
         home = self.bot.is_home(g)
         for prov, how in PROVIDERS.items():
-            k = self.bot.db.gget(g, f"ai:{prov}")
+            k = secret.read(self.bot.db, f"ai:{prov}", g)
             host = home and self.bot.ai.keys.get(prov)
             state = mask(k) + " (свой)" if k else (f"{mask(host)} (ключ хостинга)" if host else "нет")
+            if secret.lost(self.bot.db, f"ai:{prov}", g):
+                state = "свой ключ не читается (сменился токен бота) — введи заново" + (f"; пока {state}" if host else "")
             lines.append(f"{'🔑' if k or host else '▫️'} {NAMES[prov]}: {state}  ·  {how}")
         if home:
             lines.append("🏠 Домашний сервер: ключ из `/ии ключ` главнее ключа хостинга, ключ хостинга — запасной.")

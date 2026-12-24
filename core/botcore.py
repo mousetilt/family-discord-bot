@@ -15,7 +15,7 @@ from .db import DB, gid_of as guild_id_of
 from . import family as family_mod
 from .family import brand as family_brand, feature as family_feature, profile as family_profile
 from .kb import KnowledgeBase
-from . import billing
+from . import billing, secret
 
 log = logging.getLogger("family-bot")
 
@@ -223,6 +223,7 @@ class FamilyBot(commands.Bot):
                                                                   replied_user=False))
         self.presences_on = presences
         self.db = DB(config.DB_PATH, config.GUILD_ID)
+        secret.seal_all(self.db)
         self.ai = AI(self.db)
         self.kb = KnowledgeBase(self.db)
         self.voice_sessions = {}
@@ -295,7 +296,7 @@ class FamilyBot(commands.Bot):
         ai = self._ai_for(guild)
         ai.claude_limit, ai.claude_scope = self.num(guild, "claude_daily"), guild_id_of(guild)
         gid = guild_id_of(guild)
-        if gid != self.home_id and self.home_id is not None and not self.db.gget(gid, "ai:claude"):
+        if gid != self.home_id and self.home_id is not None and not secret.read(self.db, "ai:claude", gid):
             # Claude хоста по подписке: семья может только уменьшить лимит, не поднять выше тарифа
             cap = billing.claude_cap(self.db)
             ai.claude_limit = min(ai.claude_limit, cap) if ai.claude_limit else cap
@@ -305,7 +306,7 @@ class FamilyBot(commands.Bot):
 
     def _ai_for(self, guild):
         gid = guild_id_of(guild)
-        keys = {p: self.db.gget(gid, f"ai:{p}") for p in KEYED}
+        keys = {p: secret.read(self.db, f"ai:{p}", gid) for p in KEYED}
         keys = {p: k for p, k in keys.items() if k}
         primary = self.db.gget(gid, "ai:primary") or None  # /ии основной; нет — AI_PROVIDER / бесплатный
         home = self.home_id is None or gid == self.home_id

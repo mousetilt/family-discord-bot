@@ -2072,9 +2072,10 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         free = {"groq": "бесплатно", "gemini": "бесплатно", "claude": "платно"}
         rows = []
         for prov in KEYED:
-            key = self.bot.db.gget(g.id, f"ai:{prov}")
+            key = secret.read(self.bot.db, f"ai:{prov}", g.id)
+            none = "не читается — вставь заново" if secret.lost(self.bot.db, f"ai:{prov}", g.id) else "нет ключа"
             rows.append(f'<div class="item"><div class="mod-h"><b>{esc(NAMES.get(prov, prov))}</b><span class="pill '
-                        f'{"ok" if key else ""}">{esc(mask(key)) if key else "нет ключа"}</span></div>'
+                        f'{"ok" if key else ""}">{esc(mask(key)) if key else none}</span></div>'
                         f'<div class="muted small">{free.get(prov, "")} · взять ключ: <a href="{links.get(prov, "#")}" '
                         f'target="_blank" rel="noopener">{esc(links.get(prov, ""))}</a></div>'
                         f'<input type="password" name="k:{prov}" autocomplete="off" placeholder="Новый ключ — вставь '
@@ -2303,7 +2304,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
                 err = str(e)[:100]
             if err:
                 return out, f"{NAMES.get(prov, prov)}: ключ не подошёл — {str(err)[:150]}"
-            db.gset(g.id, f"ai:{prov}", val)
+            secret.write(db, f"ai:{prov}", val, g.id)
             out.append(f"{NAMES.get(prov, prov)}: ключ проверен и сохранён")
         line, err = await self.save_cf(g, data)
         if err:

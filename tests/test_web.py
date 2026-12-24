@@ -12,6 +12,7 @@ os.environ.setdefault("DISCORD_TOKEN", "test-token-for-web")
 
 from cogs import web as w  # noqa: E402
 from core import family as fam  # noqa: E402
+from core import secret  # noqa: E402
 from core.db import DB  # noqa: E402
 
 OWNER, LEAD, STRANGER = 10, 11, 12
@@ -132,7 +133,8 @@ class Flexible(unittest.TestCase):
             ai_mod.AI.probe = AsyncMock(return_value=None)
             out, err = asyncio.run(self.cog.save_ai(self.g, {"primary": "gemini", "k:gemini": " AIza123 "}))
             self.assertIsNone(err)
-            self.assertEqual(self.bot.db.gget(5, "ai:gemini"), "AIza123")
+            self.assertTrue(self.bot.db.gget(5, "ai:gemini").startswith("enc1:"))  # в базе — только шифр
+            self.assertEqual(secret.read(self.bot.db, "ai:gemini", 5), "AIza123")
             self.assertEqual(self.bot.db.gget(5, "ai:primary"), "gemini")
             self.assertFalse(any("AIza" in x for x in out))  # ключ в отчёт (бот-команды) не попадает
             ai_mod.AI.probe = AsyncMock(return_value="401")

@@ -5,7 +5,8 @@ fix — что предложить: profile · roles · build · ai · wizard �
 """
 from dataclasses import dataclass
 
-from . import config
+from . import config, secret
+from .ai import KEYED, NAMES
 
 OK, WARN, BAD = "ok", "warn", "bad"
 ICON = {OK: "✅", WARN: "⚠️", BAD: "❌"}
@@ -63,6 +64,10 @@ def check(bot, guild):
         out.append(Item(OK, "Все каналы на месте"))
 
     # 6. ИИ
+    unread = [NAMES[p] for p in KEYED if secret.lost(db, f"ai:{p}", guild.id)]
+    if unread:
+        out.append(Item(BAD, f"Ключ ИИ не читается ({', '.join(unread)}): у бота сменился токен — введите ключ заново: "
+                             "/ии ключ", "ai"))
     ai = bot.ai_for(guild)
     if not ai.on:
         out.append(Item(BAD, "ИИ не подключён — Швейцар, юрист, ИИ-модерация и голос молчат. Ключ бесплатный", "ai"))

@@ -22,6 +22,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
+from core import secret
 from core.botcore import guarded
 
 log = logging.getLogger("family-bot.errors")
@@ -171,7 +172,7 @@ class TokenModal(discord.ui.Modal, title="GitHub: задачи об ошибка
         ok, info = await self.cog.gh_check(tok, repo)
         if not ok:
             return await inter.followup.send(f"❌ Токен не подошёл: {info}", ephemeral=True)
-        db.set("dev:gh_token", tok)
+        secret.write(db, "dev:gh_token", tok)
         db.set("dev:gh_repo", repo)
         log.warning("Отчёты об ошибках: подключён GitHub %s", repo)
         await inter.followup.send(
@@ -247,7 +248,7 @@ class ErrorWatch(commands.Cog):
         return True, "private" if data.get("private") else "public"
 
     async def gh_issue(self, row):
-        token, repo = self.bot.db.get("dev:gh_token"), self.bot.db.get("dev:gh_repo") or DEFAULT_REPO
+        token, repo = secret.read(self.bot.db, "dev:gh_token"), self.bot.db.get("dev:gh_repo") or DEFAULT_REPO
         if not token:
             return None
         title, _, stack = (row["pub"] or "Ошибка бота").partition("\n")
@@ -332,7 +333,7 @@ class ErrorWatch(commands.Cog):
         db = self.bot.db
         top = db.all("SELECT * FROM bot_errors ORDER BY last_ts DESC LIMIT 10")
         dev = self.developer()
-        gh = db.get("dev:gh_token")
+        gh = secret.read(db, "dev:gh_token")
         lines = [f"🐞 Отчёты: {getattr(dev, 'mention', 'никому')} в ЛС"
                  + (f" + задачи GitHub ({db.get('dev:gh_repo') or DEFAULT_REPO})" if gh else " (GitHub не подключён)"),
                  f"Новых только что отправлено: {sent}", ""]
