@@ -21,7 +21,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from core import config, net, uploads
+from core import config, net, sitepost, uploads
 from core.botcore import guarded, staff_only
 from core.parse import parse_when as _parse_when
 
@@ -320,7 +320,7 @@ class CancelSelect(discord.ui.Select):
     def __init__(self, cog, rows):
         self.cog = cog
         super().__init__(placeholder="Отменить объявление…", options=[
-            discord.SelectOption(label=f"№{r['id']} · {r['title'][:80]}", value=str(r["id"]),
+            discord.SelectOption(label=f"№{r['id']} · {sitepost.head(r, 80)}", value=str(r["id"]),
                                  description=dt.datetime.fromtimestamp(r["run_at"], MSK).strftime("%d.%m %H:%M МСК"))
             for r in rows[:25]])
 
@@ -344,8 +344,7 @@ class Automation(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         bot.db.c.executescript(SCHEMA)
-        if "image" not in bot.db._cols("scheduled"):  # картинка объявления с сайта (файл в uploads/)
-            bot.db.c.execute("ALTER TABLE scheduled ADD COLUMN image TEXT")
+        sitepost.ensure(bot.db)  # картинка объявления (файл в uploads/), у сообщений с сайта — ещё канал, цвет, пинг
         for col in ("image", "cover"):  # фото исходной новости (ссылка) и готовая обложка (файл в uploads/…/posts)
             if col not in bot.db._cols("relay_posts"):
                 bot.db.c.execute(f"ALTER TABLE relay_posts ADD COLUMN {col} TEXT")
@@ -537,7 +536,7 @@ class Automation(commands.Cog):
         from core import uploads
         pic = uploads.save_post(guild.id, image[1])[0] if image else None
         cur = self.bot.db.q("INSERT INTO scheduled(guild_id, author_id, title, text, ping_all, voice, run_at, created, "
-                            "image) VALUES(?,?,?,?,?,?,?,?,?)", guild.id, author.id, str(title_)[:200], str(text)[:3500],
+                            "image) VALUES(?,?,?,?,?,?,?,?,?)", guild.id, author.id, str(title_)[:200], str(text)[:4000],
                             int(bool(ping_all)), int(bool(voice)), ts, int(time.time()), pic)
         return f"⏰ Объявление №{cur.lastrowid} «{str(title_)[:60]}» выйдет <t:{ts}:f> (<t:{ts}:R>). Список: `/запланированные`."
 
@@ -566,7 +565,8 @@ class Automation(commands.Cog):
         text = f"⏰ {who.mention if who else ''}, напоминаю: {r['text']}"
         try:
             if ch:
-                await ch.send(text, allowed_mentions=discord.AllowedMentions(users=[who] if who else []))
+                await ch.send(text, allowed_mentions=discord.AllowedMentions(
+                    everyone=False, roles=False, users=[who] if who else []))
             elif who:
                 await who.send(text)
         except discord.HTTPException:
@@ -594,14 +594,17 @@ class Automation(commands.Cog):
             author = g.get_member(r["author_id"] or 0)
             image = uploads.take_post(g.id, r["image"]) if "image" in r.keys() else None
             try:
-                c = await self.post_announce(g, author, r["title"], r["text"], bool(r["ping_all"]), bool(r["voice"]),
-                                             image=image)
+                if r["ping"] is not None:  # с сайта — ровно то, что показал предпросмотр
+                    c = await sitepost.fire(self.bot, g, r, image)
+                else:
+                    c = await self.post_announce(g, author, r["title"], r["text"], bool(r["ping_all"]),
+                                                 bool(r["voice"]), image=image)
             except Exception:
                 log.exception("Отложенное объявление №%s", r["id"])
                 c = None
             if not c:
                 db.q("UPDATE scheduled SET status='fail' WHERE id=?", r["id"])
-                await self.bot.log(g, f"❌ Отложенное объявление №{r['id']} не вышло — нет канала объявлений или прав.")
+                await self.bot.log(g, f"❌ Отложенное объявление №{r['id']} не вышло — нет канала или прав писать в него.")
 
     @sched_loop.before_loop
     async def _before(self):
@@ -1053,7 +1056,7 @@ class Automation(commands.Cog):
         if not rows:
             return await inter.response.send_message("⏰ Отложенных объявлений нет. Новое: `/запланировать`.",
                                                      ephemeral=True)
-        lines = [f"№{r['id']} · <t:{r['run_at']}:f> · «{r['title'][:60]}» — <@{r['author_id']}>" for r in rows[:25]]
+        lines = [f"№{r['id']} · <t:{r['run_at']}:f> · «{sitepost.head(r)}» — <@{r['author_id']}>" for r in rows[:25]]
         v = discord.ui.View(timeout=300)
         v.add_item(CancelSelect(self, rows))
         await inter.response.send_message("⏰ **В очереди:**\n" + "\n".join(lines), view=v, ephemeral=True,

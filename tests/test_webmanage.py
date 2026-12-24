@@ -38,6 +38,11 @@ def setup_bot():
         people[uid] = m
     g.get_member.side_effect = lambda uid: people.get(uid)
     bot.role.side_effect = lambda guild, k: roles.get(k)
+    bot.key_roles.side_effect = lambda m, keys: [r for k in keys if (r := roles.get(k)) in m.roles]
+
+    async def set_post(m, k, added, reason=None):
+        await (m.add_roles if added else m.remove_roles)(roles[k], reason=reason)
+    bot.set_post = AsyncMock(side_effect=set_post)
     bot.outranks.return_value = True
     bot.can_post.return_value = (True, "")
     bot.set_rank = AsyncMock()

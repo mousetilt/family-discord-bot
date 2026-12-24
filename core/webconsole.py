@@ -329,7 +329,7 @@ class ConsolePages(DmLog, EarPages):
                 rows.append(items)
         ref, reply = getattr(m.reference, "resolved", None) if m.reference else None, None
         if m.type == discord.MessageType.reply:
-            ok = isinstance(ref, discord.Message) and not secretly(ref)
+            ok = isinstance(ref, discord.Message) and not secretly(ref, self.bot.db)
             reply = {"id": str(ref.id), "who": self.con_who(ref.author), "text": t(ref.content or "вложение")[:120]} if ok \
                 else {"id": "", "who": None, "text": "Сообщение удалено"}
         system = m.type not in (discord.MessageType.default, discord.MessageType.reply,
@@ -347,7 +347,7 @@ class ConsolePages(DmLog, EarPages):
         before = discord.Object(int(q["before"])) if str(q.get("before") or "").isdigit() else None
         raw = [m async for m in ch.history(limit=PAGE, before=before)]
         texts, dm = [], key.startswith("u")
-        msgs = [self.con_json(m, dm, texts) for m in reversed(raw) if not (dm and secretly(m))]
+        msgs = [self.con_json(m, dm, texts) for m in reversed(raw) if not (dm and secretly(m, self.bot.db))]
         if dm and not before:
             self.dm_mark(int(key[1:]))
         return {"v": ver, "msgs": msgs, "more": len(raw) == PAGE, "names": self.con_names(texts, uid),
@@ -387,7 +387,7 @@ class ConsolePages(DmLog, EarPages):
         if not str(data.get("id") or "").isdigit():
             raise Bad("Не понял, какое сообщение")
         m = await ch.fetch_message(int(data["id"]))
-        if m.author.id != self.bot.user.id or secretly(m):
+        if m.author.id != self.bot.user.id or secretly(m, self.bot.db):
             raise Bad("Можно менять только сообщения бота")
         return m
 

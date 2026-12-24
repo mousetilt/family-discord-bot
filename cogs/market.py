@@ -65,6 +65,28 @@ class ListingModal(discord.ui.Modal):
                                                     self.desc.value, self.photo)
 
 
+class SellModal(discord.ui.Modal):
+    """Кнопка панели «Продать»: категория, тип и объявление одним окном (фото — командой /продать)."""
+
+    def __init__(self):
+        super().__init__(title="💰 Объявление на рынок")
+        src = ListingModal
+        self.category = discord.ui.Select(options=[discord.SelectOption(label=v, value=k)
+                                                   for k, v in config.MARKET_CATEGORIES.items()])
+        self.kind = discord.ui.Select(options=[discord.SelectOption(label=f"{e} {n}", value=k, default=k == "sell")
+                                               for k, (e, n, _) in config.MARKET_KINDS.items()])
+        self.name, self.price, self.desc = (
+            discord.ui.TextInput(style=t.style, max_length=t.max_length, required=t.required, placeholder=t.placeholder)
+            for t in (src.name, src.price, src.desc))
+        for text, item in (("Категория", self.category), ("Тип", self.kind), ("Что продаёшь / ищешь", self.name),
+                           ("Цена", self.price), ("Описание", self.desc)):
+            self.add_item(discord.ui.Label(text=text, component=item))
+
+    async def on_submit(self, inter: discord.Interaction):
+        await inter.client.get_cog("Market").create(inter, self.kind.values[0], self.category.values[0], self.name.value,
+                                                    self.price.value, self.desc.value, None)
+
+
 class SoldModal(discord.ui.Modal, title="Сделка закрыта"):
     final = discord.ui.TextInput(label="За сколько продал (для статистики цен)", max_length=40, required=False)
 
@@ -140,13 +162,23 @@ class Market(commands.Cog):
     @family_only()
     async def sell(self, inter: discord.Interaction, category: app_commands.Choice[str],
                    kind: app_commands.Choice[str] = None, photo: discord.Attachment = None):
-        if not self.bot.ch(inter.guild, "market"):
-            return await inter.response.send_message("Канал рынка не настроен — запусти /настройка.", ephemeral=True)
-        active = self.bot.db.one("SELECT COUNT(*) n FROM market WHERE guild_id=? AND user_id=? AND status='active'",
-                                 inter.guild.id, inter.user.id)["n"]
-        if active >= 10:
-            return await inter.response.send_message("У тебя уже 10 активных объявлений — сними лишние.", ephemeral=True)
+        if why := self.sell_block(inter.guild, inter.user):
+            return await inter.response.send_message(why, ephemeral=True)
         await inter.response.send_modal(ListingModal(kind.value if kind else "sell", category.value, photo))
+
+    def sell_block(self, guild, user):
+        """Почему сейчас нельзя выставить объявление (или None)."""
+        if not self.bot.ch(guild, "market"):
+            return "Канал рынка не настроен — запусти /настройка."
+        active = self.bot.db.one("SELECT COUNT(*) n FROM market WHERE guild_id=? AND user_id=? AND status='active'",
+                                 guild.id, user.id)["n"]
+        return "У тебя уже 10 активных объявлений — сними лишние." if active >= 10 else None
+
+    async def sell_window(self, inter: discord.Interaction):
+        """Кнопка панели «Продать» — всё одним окном."""
+        if why := self.sell_block(inter.guild, inter.user):
+            return await inter.response.send_message(why, ephemeral=True)
+        await inter.response.send_modal(SellModal())
 
     async def create(self, inter, kind, category, title, price, desc, photo):
         await inter.response.defer(ephemeral=True)

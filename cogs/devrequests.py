@@ -17,7 +17,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from core import config
+from core import config, secret
 
 log = logging.getLogger("family-bot.devrequests")
 
@@ -108,7 +108,7 @@ class DevRequests(commands.Cog):
 
     def gh_conf(self):
         ew = self.bot.get_cog("ErrorWatch")
-        token = self.bot.db.get("dev:gh_token")
+        token = secret.read(self.bot.db, "dev:gh_token")
         from cogs.errorwatch import DEFAULT_REPO
         return ew, token, self.bot.db.get("dev:gh_repo") or DEFAULT_REPO
 

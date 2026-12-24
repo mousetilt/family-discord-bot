@@ -12,6 +12,8 @@ from discord.ext import commands
 
 from core import config, quest, sensor
 from core.botcore import RoleError, fmt_hours, now, now_iso, parse_dt, role_why
+from core.webmanage import more_power, no_new_power
+from cogs.lawyer import GUEST_NO
 
 STAFF = config.LEAD + ["hr_head"]
 CHIEFS = ["leader", "deputy"]
@@ -210,6 +212,9 @@ class ContextMenus(commands.Cog):
         if kind == "rank":
             if why := quest.rank_block(bot, target, arg):
                 return await inter.response.send_message(why, ephemeral=True)
+            role = bot.role(g, arg)
+            if role is not None and not no_new_power(g, inter.user, role):
+                return await inter.response.send_message(f"⛔ Нельзя: {more_power(role)}.", ephemeral=True)
             await inter.response.defer(ephemeral=True)
             try:
                 await bot.set_rank(target, arg, inter.user)
@@ -220,8 +225,10 @@ class ContextMenus(commands.Cog):
             role = bot.role(g, arg)
             if not role:
                 return await inter.response.send_message("Роль не найдена — запусти /настройка.", ephemeral=True)
-            await inter.response.defer(ephemeral=True)
             added = not bot.key_roles(target, [arg])
+            if added and not no_new_power(g, inter.user, role):
+                return await inter.response.send_message(f"⛔ Нельзя: {more_power(role)}.", ephemeral=True)
+            await inter.response.defer(ephemeral=True)
             try:
                 await bot.set_post(target, arg, added)
             except (RoleError, discord.HTTPException) as e:
@@ -335,6 +342,8 @@ class ContextMenus(commands.Cog):
 
     async def m_lawyer(self, inter: discord.Interaction, message: discord.Message):
         law = self.bot.get_cog("Lawyer")
+        if not law.may_ask(inter.user):
+            return await inter.response.send_message(GUEST_NO, ephemeral=True)
         text = (message.content or "").strip()
         if not text:
             return await inter.response.send_message("В сообщении нет текста.", ephemeral=True)

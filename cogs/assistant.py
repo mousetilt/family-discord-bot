@@ -30,6 +30,7 @@ def site_intent(text):
     t = str(text or "")
     return bool(SITE_RX.search(t)) and "форум" not in t.lower()
 from core.names import forms, similarity
+from core.webmanage import more_power, no_new_power
 from core.botcore import (MAIL_MAX, MAIL_NOW, ONLY_USERS, RoleError, fmt_hours, mail_out, not_reached, now, now_iso,
                           parse_dt, role_why, safe_dm)
 
@@ -841,7 +842,7 @@ class Assistant(commands.Cog):
         if not text and not voice:
             return
         nick = self.bot.get_cog("NickCheck")
-        if text and nick and nick.waiting(message.author.id) and len(text) <= 40 and "\n" not in text:
+        if text and nick and nick.waiting(message.author.id, message):
             return  # это ответ ником на просьбу контроля ника — его разбирает cogs/nickcheck.py
         site = self.bot.get_cog("Web")
         if site and not getattr(message, "reference", None) and site.dm_paused(message.author.id) is True:
@@ -1865,10 +1866,12 @@ class Assistant(commands.Cog):
                         out.append(f"⛔ {m.display_name}: нельзя — он не ниже тебя по иерархии.")
                     elif t == "post":
                         role = bot.role(g, a.get("post")) if a.get("post") in config.STAFF_POSTS else None
+                        add = a.get("add", True) is not False
                         if not role:
                             out.append("❌ Не понял, какая должность.")
+                        elif add and not no_new_power(g, me, role):
+                            out.append(f"⛔ {m.display_name}: {more_power(role)}")
                         else:
-                            add = a.get("add", True) is not False
                             moved = await bot.set_post(m, a["post"], add)
                             if moved:
                                 self.undo_push(g, me, f"{'выдача' if add else 'снятие'} должности {role.name} у {m.display_name}",
@@ -2038,8 +2041,9 @@ class Assistant(commands.Cog):
                     elif await music.announce(g, ids, text=text):
                         out.append(f"🗣 Сказал {where}.")
                     else:
-                        vc = music.vc(g) if music.dn else None
-                        out.append(f"❌ Не вышло сказать {where}"
+                        vc, rec = music.vc(g) if music.dn else None, music.recording(g)
+                        out.append(f"❌ Не вышло сказать {where}: идёт запись собрания в <#{rec}>, уйти оттуда не могу."
+                                   if rec else f"❌ Не вышло сказать {where}"
                                    + (f": в <#{vc.channel.id}> играет музыка, не перебиваю." if vc and vc.channel
                                       and vc.is_playing() else " — голосовой модуль не готов, попробуй через минуту."))
                 elif t == "ask_voice":
@@ -2173,6 +2177,8 @@ class Assistant(commands.Cog):
                         out.append(f"⛔ {m.display_name} не в семье — принимают через заявку или «прими в семью».")
                     elif why := quest.rank_block(bot, m, key):
                         out.append("❌ " + why)
+                    elif (rr := bot.role(g, key)) is not None and not no_new_power(g, me, rr):
+                        out.append(f"⛔ {m.display_name}: {more_power(rr)}")
                     else:
                         was = next((k for k in config.BASE_RANKS if (r := bot.role(g, k)) and r in m.roles), None)
                         await bot.set_rank(m, key, me, reason="Через помощника")

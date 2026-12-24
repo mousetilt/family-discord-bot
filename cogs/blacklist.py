@@ -7,7 +7,7 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from core import config
-from core.botcore import guarded, norm_nick, now, now_iso, parse_dt, staff_only
+from core.botcore import RoleError, guarded, norm_nick, now, now_iso, parse_dt, role_why, staff_only
 
 BL_STAFF = config.LEAD + ["hr_head"]
 
@@ -61,15 +61,19 @@ class Blacklist(commands.Cog):
                        "VALUES(?,?,?,?,?,?,?,?)", inter.guild.id, member.id if member else None, static.strip() if static else None,
                        nick, reason, inter.user.id, now_iso(), until)
         r = bot.db.one("SELECT * FROM blacklist WHERE id=?", cur.lastrowid)
+        note = ""
         if member and expel and bot.in_family(member):
-            await bot.expel(member, inter.user, f"Чёрный список: {reason}")
+            try:
+                await bot.expel(member, inter.user, f"Чёрный список: {reason}")
+            except (RoleError, discord.HTTPException) as err:  # запись уже есть — карточка и журнал всё равно нужны
+                note = f"\n⚠️ В ЧС внесён, но из семьи не исключён: {role_why(err)}"
         c = bot.ch(inter.guild, "blacklist_ch")
         if c:
             e = bot.embed("⛔ Внесён в чёрный список", bl_text(r) + f"\n\nВнёс: {inter.user.mention}", 0x212121,
                           inter.guild)
             await c.send(embed=e)
         await bot.log(inter.guild, f"⛔ ЧС №{r['id']}: {bl_text(r)} — {inter.user.mention}", "hrlog", 0x212121)
-        await inter.followup.send(f"✅ Внесено в ЧС под №{r['id']}.", ephemeral=True)
+        await inter.followup.send(f"✅ Внесено в ЧС под №{r['id']}.{note}", ephemeral=True)
 
     @group.command(name="убрать", description="Убрать из чёрного списка")
     @app_commands.rename(bl_id="номер")

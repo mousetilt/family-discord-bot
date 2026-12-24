@@ -43,10 +43,19 @@ def ensure(db):
     for col in ("name", "avatar"):
         if col not in have:
             db.q(f"ALTER TABLE dm_peers ADD COLUMN {col} TEXT")
+    from cogs.appeals import SCHEMA as APPEALS  # secretly смотрит в appeal_replies
+    db.c.executescript(APPEALS)
 
 
-def secretly(message):
-    """Ответ на анонимное обращение — не показываем и не учитываем."""
+def secretly(message, db):
+    """Ответ на анонимное обращение или ответ (Reply) его автора на это письмо — не показываем и не учитываем."""
+    ref = getattr(message, "reference", None)
+    if ref is not None:
+        if db.one("SELECT 1 FROM appeal_replies WHERE msg_id=?", getattr(ref, "message_id", None)):
+            return True
+        old = getattr(ref, "resolved", None)
+        if isinstance(old, discord.Message) and secretly(old, db):
+            return True
     return any(ANON.match(str(getattr(e, "title", None) or "")) for e in getattr(message, "embeds", None) or [])
 
 
@@ -83,7 +92,7 @@ class DmLog:
             return
         mine = message.author.id == self.bot.user.id
         user = getattr(message.channel, "recipient", None) if mine else message.author
-        if user is None or (message.author.bot and not mine) or secretly(message):
+        if user is None or (message.author.bot and not mine) or secretly(message, self.bot.db):
             return
         self.dm_note(user, int(message.created_at.timestamp()), not mine)
         self.con_bump(f"u{user.id}")
@@ -173,7 +182,7 @@ class DmLog:
         ch = await self.dm_channel(uid)
         last = incoming = None
         async for m in ch.history(limit=20):
-            if secretly(m):
+            if secretly(m, self.bot.db):
                 continue
             last = last or m
             if m.author.id != self.bot.user.id:

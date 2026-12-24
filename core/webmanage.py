@@ -13,7 +13,10 @@ import hmac
 import time
 import urllib.parse
 
+import discord
 from aiohttp import web
+
+from .botcore import RoleError, role_why
 
 ROLE_LIMIT = 60  # ролей сервера в форме
 
@@ -36,6 +39,11 @@ def no_new_power(g, by, role):
     """Мягче, чем role_fits, — для ранга и должностей: их роли выбрала семья, и кадры вправе их раздавать, но роль с
     властью над сервером через них не получить."""
     return is_admin(g, by) or all(getattr(by.guild_permissions, p) or not getattr(role.permissions, p) for p in POWER)
+
+
+def more_power(role):
+    """Отказ из-за no_new_power — словами."""
+    return f"у роли «{role.name}» больше прав на сервере, чем у тебя, — выдать её может администратор"
 
 
 class ManagePages:
@@ -87,7 +95,7 @@ class ManagePages:
             r = bot.role(g, k)
             if r is None:
                 continue
-            on = r in m.roles
+            on = bool(bot.key_roles(m, [k]))  # и дополнительные роли (rolex:) — тоже должность
             posts.append(f'<label class="chk"><input type="checkbox" name="post" value="{k}"{" checked" if on else ""}>'
                          f' {esc(v)}</label>')
         post = form("🎖 Должности (галочка — есть)", '<div class="chks">' + "".join(posts) + "</div>"
@@ -187,7 +195,7 @@ class ManagePages:
                 if why := quest.rank_block(bot, m, key):
                     go(why.replace("`", ""))
                 if (rr := bot.role(g, key)) is not None and not no_new_power(g, by, rr):
-                    go(f"У роли «{rr.name}» больше прав на сервере, чем у тебя, — выдать её может администратор")
+                    go("Нельзя: " + more_power(rr))
                 await bot.set_rank(m, key, by, reason="Сайт")
                 msg = f"{m.display_name} → {config.BASE_RANKS[key]}"
             elif do == "posts":
@@ -195,7 +203,7 @@ class ManagePages:
                 changes = []
                 for k, v in config.STAFF_POSTS.items():
                     r = bot.role(g, k)
-                    if r is None or (k in want) == (r in m.roles):
+                    if r is None or (k in want) == bool(bot.key_roles(m, [k])):
                         continue
                     ok, why = bot.can_post(by, m, k)
                     if not ok:
@@ -205,7 +213,11 @@ class ManagePages:
                     if added and not no_new_power(g, by, r):
                         changes.append(f"⛔ {v}: у роли больше прав на сервере, чем у тебя")
                         continue
-                    await (m.add_roles(r, reason=f"Сайт: {by}") if added else m.remove_roles(r, reason=f"Сайт: {by}"))
+                    try:
+                        await bot.set_post(m, k, added, reason=f"Сайт: {by}")
+                    except (RoleError, discord.HTTPException) as e:  # одна не вышла — остальные всё равно меняем
+                        changes.append(f"❌ {v}: {role_why(e)}")
+                        continue
                     await bot.log(g, f"🎖 {m.mention} — {'назначен на должность' if added else 'снята должность'} "
                                      f"**{v}** ({by.mention}, сайт)", "hrlog", 0x8E24AA)
                     bot.emit(g, "post", member=m, post=k, added=added, by=by)
