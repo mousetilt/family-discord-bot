@@ -879,7 +879,7 @@ class Assistant(commands.Cog):
         # короткое «дальше» в чате — о музыке, только если человек её слушает и бот ни о чём его не спрашивал
         live = music.sounding(g) and music.may_steer(g, ctx.author) and not self.awaiting(ctx.channel.id, ctx.author.id)
         order = musicwords.parse(request, bool(live))
-        if order is None or not self.may(ctx.author, musicwords.RIGHTS[order[0]]) or (order[0] == "play" and self.is_person(g, order[1])):
+        if order is None or not self.may(ctx.author, musicwords.RIGHTS[order[0]]) or (order[0] in ("play", "queue") and self.is_person(g, order[1])):
             return None
         ok, said = await music.perform(g, ctx.author, *order, channel=ctx.channel)
         self.remember(ctx, request, said)

@@ -37,6 +37,18 @@ class Words(unittest.TestCase):
                   "что играет роль в деле", "включи что-нибудь", "включи Кино и перенеси всех в балкон", "поставь 500к в казну", "как дела", ""):
             self.assertIsNone(parse(p), p)
 
+    def test_bot_features_are_not_songs(self):
+        """«Включи модерацию» искало песню «Модерация». Дела семьи и бота решает ИИ — и когда играет музыка, и в тишине."""
+        for p in ("включи модерацию", "включи квиз", "включи ретранслятор", "включи экзамен", "включи проверку ников", "включи защиту от рейда",
+                  "включи обновление", "включи Диму в распределение", "поставь пароль", "поставь цвет красный", "поставь Диме майора",
+                  "поставь Ивану зарплату 50к", "поставь ставку 30к", "поставь щит", "радио молчит", "радио не работает"):
+            for live in (True, False):
+                self.assertIsNone(parse(p, live), (p, live))
+        self.assertEqual(parse("поставь Сплин", True), ("play", "Сплин"))
+        self.assertIsNone(parse("поставь Сплин", False))  # в тишине «поставь …» слишком многозначно
+        self.assertEqual(parse("поставь песню Сплин", False), ("play", "Сплин"))
+        self.assertEqual(parse("радио рекорд", False), ("radio", "рекорд"))
+
     def test_short_words_need_music(self):
         """В тишине «дальше», «тише», «стоп» — не о музыке; а «выключи музыку» и «включи Кино» понятны всегда."""
         for p in ("пауза", "дальше", "тише", "стоп", "хватит", "следующая", "громкость 40", "продолжай", "включи музыку"):
@@ -257,14 +269,15 @@ class Local(Base):
         self.music.hush.assert_called()
 
     async def test_listens_with_music(self):
-        """Музыка заиграла — слушаем молча; кончилась — перестаём. Выключили руками — до конца музыки не включаемся."""
+        """Музыка заиграла — слушаем, один раз предупредив вслух; кончилась — перестаём. Выключили руками — до конца музыки не включаемся."""
         self.music.go, self.bot.has = AsyncMock(return_value=self.vc), lambda m, roles: m.id in (1, 2)
         self.jv.with_music(self.g, self.boss)
         self.assertTrue(await self.until(lambda: 5 in self.jv.listeners))
         await asyncio.sleep(0.02)
         li = self.jv.listeners[5]
         self.assertEqual((li.auto, li.owner), (True, 1))
-        self.jv.say.assert_not_awaited()
+        self.jv.say.assert_awaited_once()  # втихую не слушаем
+        self.assertTrue(self.jv.say.await_args.args[1].startswith("Слушаю команды."))
         self.a.members.remove(self.boss)  # ушёл тот, кто включил, — слушаем остальных
         self.boss.guild = self.g
         await self.jv.on_voice_state_update(self.boss, NS(channel=self.a), NS(channel=None))
@@ -282,6 +295,18 @@ class Local(Base):
         self.jv.without_music(self.g)
         self.jv.with_music(self.g, self.men[2])
         self.assertTrue(await self.until(lambda: 5 in self.jv.listeners))
+        await asyncio.sleep(0.02)
+        self.jv.say.assert_awaited_once()  # тот же войс, минуту назад уже говорили
+
+    async def test_notice_is_heard_to_the_end(self):
+        """Предупреждение, что слушаем, не обрывается ни словом, ни голосом — как и предупреждение о записи."""
+        del self.jv.say
+        self.listen()
+        self.music.announce = AsyncMock(return_value=True)
+        await self.jv.say(self.g, f"{self.jv.MUSIC_HELLO} Скажите: «Швейцар, пауза».")
+        self.assertTrue(self.music.announce.await_args.kwargs["firm"])
+        await self.jv.say(self.g, "Обычная фраза.")
+        self.assertNotIn("firm", self.music.announce.await_args.kwargs)
 
     async def test_explicit_listener_stays(self):
         """Позвали сами (/швейцар) — конец музыки его не выключает."""
@@ -296,7 +321,7 @@ class Local(Base):
         self.assertEqual(self.jv.listeners, {})
 
     async def test_button(self):
-        """🎙: включает молча, если играет музыка; занятого другим — не отберёт, а включённого вместе с музыкой выключит любой слушающий."""
+        """🎙: включает, коротко предупредив поверх музыки; занятого другим — не отберёт, а включённого вместе с музыкой выключит любой слушающий."""
         self.music.go, self.music.may_steer = AsyncMock(return_value=self.vc), lambda g, m: True
         self.bot.has = lambda m, roles: m.id == 1 or "friend" in roles
         i = MagicMock(guild=self.g, user=self.men[2], response=AsyncMock(), followup=AsyncMock())
@@ -304,7 +329,8 @@ class Local(Base):
         self.assertEqual(self.jv.listeners[5].owner, 2)
         self.assertTrue(i.followup.send.await_args.kwargs["ephemeral"])
         await asyncio.sleep(0.02)
-        self.jv.say.assert_not_awaited()
+        self.jv.say.assert_awaited_once()
+        self.assertIn("Слушаю команды. Скажите: «Швейцар, пауза»", self.jv.say.await_args.args[1])
         self.jv.listeners[5].owner = 1
         await self.jv.switch(i, button=True)
         self.assertIn("занят", i.response.send_message.await_args.args[0])

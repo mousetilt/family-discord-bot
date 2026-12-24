@@ -150,6 +150,8 @@ BYTES_PER_SEC = 48000 * 2 * 2  # 48 кГц, стерео, 16 бит
 # фразы без ИИ — разные, чтобы не звучал как автоответчик
 HELLO = ["Швейцар на месте. Чё надо?", "Я тут. Излагай.", "На связи. Только не орите все сразу.",
          "Зашёл. Кому чего?", "Ну, я пришёл. Удивляйте.", "Здорово, бродяги. Слушаю.", "Явился. Чего изволите?"]
+MUSIC_HINT = "Скажите: «Швейцар, пауза» или «Швейцар, другую песню»."
+MUSIC_TOLD = 1800  # слушатель сам включился с музыкой: в том же войсе повторяем это не чаще
 WHAT = ["Ну?", "Чё?", "Говори уже.", "Слушаю, не томи.", "Я весь внимание.", "Да-да?", "Ну давай, удиви."]
 THINK = ["Ща.", "Секунду, думаю.", "Погоди, соображаю.", "Так, ща гляну.", "Момент.", "Ща-ща, не гони.", "Думаю, не мешай."]
 DONE = ["Сделано.", "Готово, шеф.", "Есть.", "Всё чётко.", "Как просил."]
@@ -972,7 +974,7 @@ class Listener:
         order = musicwords.parse(cmd, m.sounding(self.guild)) if m is not None and self.cog.music_words(self.guild) else None
         if order is None or asst is None or asst.may(member, musicwords.RIGHTS[order[0]]) is False:
             return None
-        if order[0] == "play" and asst.is_person(self.guild, order[1]) is True:
+        if order[0] in ("play", "queue") and asst.is_person(self.guild, order[1]) is True:
             return None  # «включи Вову» — это про микрофон, а не про песню
 
         async def tell(text):
@@ -1075,6 +1077,7 @@ class Jarvis(commands.Cog):
         self.bot = bot
         self.listeners = {}
         self.ears = localears.ears  # распознавание на месте, если установлено
+        self.music_told = {}  # guild_id → (войс, когда предупредили, что слушаем команды музыки)
         self.deaf = set()   # guild_id — слушатель, что включается с музыкой, выключили руками: до её конца не включаем
         self.radios = {}    # guild_id → Radio: войс слушают на сайте, а голосовой Швейцар выключен
         self._whisper_by_key = {}  # (ключ Groq, модель) -> метки последних распознаваний (минутный лимит)
@@ -1104,7 +1107,7 @@ class Jarvis(commands.Cog):
         return bool(self.bot.feature(guild, "voice:music"))
 
     def with_music(self, guild, who=None):
-        """Заиграла музыка: если распознаём на месте — тихо слушаем команды, пока она играет. Лимит Whisper это не тратит."""
+        """Заиграла музыка: если распознаём на месте — слушаем команды, пока она играет (предупредив об этом). Лимит Whisper это не тратит."""
         if self.ears.ready and self.music_words(guild) and guild.id not in self.listeners and guild.id not in self.deaf \
                 and guild.id not in self.asking and guild.id not in self.meet_starting:
             self.bot.spawn(self._with_music(guild, who), name="music-ears")
@@ -1117,11 +1120,14 @@ class Jarvis(commands.Cog):
         who = next((m for m in here if who is not None and m.id == who.id), here[0] if here else None)
         if who is None or guild.id in self.listeners or guild.id in self.meet_starting:
             return
-        said = await self.start(guild, who, quiet=True)
+        t, (told, at) = time.monotonic(), self.music_told.get(guild.id, (0, float("-inf")))
+        said = await self.start(guild, who, hello="" if told == room.id and t - at < MUSIC_TOLD else None, quiet=True)
         li = self.listeners.get(guild.id)
         if li is None or said.startswith("❌"):
             return log.info("Слушатель музыки не включился: %s", said[:150])
         li.auto, li.idle_stop = True, float("inf")
+        if told != room.id or t - at >= MUSIC_TOLD:
+            self.music_told[guild.id] = (room.id, t)
         if not music.player(guild).current:  # пока подключался, музыку выключили
             self.without_music(guild)
 
@@ -1517,7 +1523,7 @@ class Jarvis(commands.Cog):
         talk = li.talk
         try:
             # о записи люди должны узнать целиком — это не перебить ни словом, ни голосом
-            firm = {"firm": True} if text.startswith((self.REC_HELLO, self.REC_AGAIN)) else {}
+            firm = {"firm": True} if text.startswith((self.REC_HELLO, self.REC_AGAIN, self.MUSIC_HELLO)) else {}
             return await music.announce(guild, [li.channel_id], text=text, **firm)
         finally:
             if own:
@@ -1525,7 +1531,7 @@ class Jarvis(commands.Cog):
 
     # ---------- старт / стоп ----------
     async def start(self, guild, member, inter=None, hello=None, quiet=False):
-        """quiet — зайти молча: играет музыка, здороваться поверх неё незачем."""
+        """quiet — играет музыка: вместо приветствия коротко предупредить поверх неё, что слушаем. hello="" — предупредит тот, кто позвал."""
         if not READY:
             return "❌ На хостинге нет нужных модулей для приёма звука."
         music = self.bot.get_cog("Music")
@@ -1579,8 +1585,8 @@ class Jarvis(commands.Cog):
         if inter is not None:
             li.inter, li.inter_at = inter, time.monotonic()
         self.show_mic(guild)
-        if hello != "" and not quiet:  # пусто — поздоровается тот, кто позвал (предупреждение о записи)
-            self.bot.spawn(self.say(guild, hello or self.named(guild, random.choice(HELLO))))
+        if hello != "":  # молча не слушаем никогда: люди в войсе должны об этом знать
+            self.bot.spawn(self.say(guild, hello or self.named(guild, f"{self.MUSIC_HELLO} {MUSIC_HINT}" if quiet else random.choice(HELLO))))
         return self.named(guild, f"🎙 Слушаю команды в {ch.mention}. Говори: «Швейцар, …». Первые 15 минут что услышал и что сделал "
                                  "покажу здесь (видишь только ты), дальше — только голосом. В чат ничего не пишу.\n"
                                  "Меня можно перебить: «стоп» — замолчу, «всё, выйди» — уйду.\n"
@@ -1590,6 +1596,7 @@ class Jarvis(commands.Cog):
     # ---------- протокол собрания ----------
     REC_HELLO = "Веду протокол собрания. Всё, что здесь говорят, записывается."
     REC_AGAIN = "Напоминаю: идёт запись протокола."
+    MUSIC_HELLO = "Слушаю команды."
 
     async def minutes_start(self, guild, member, auto=False, resume=None):
         """Зайти в войс автора и записывать всё сказанное. Вслух и текстом предупреждаем, что идёт запись.

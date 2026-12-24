@@ -590,7 +590,7 @@ def music(look, d):
     idle, paused, ears = d.get("state") not in ("play", "pause"), d.get("state") == "pause", int(d.get("ears") or 0)
     sub = f"{plain(d['where'], 50)} · {plural(ears, 'слушает', 'слушают', 'слушают')} {ears}" if d.get("where") else "Песни, радио и очередь для всей семьи"
     b = Board(look, "Музыка", "music", sub, "music", 440 if idle else 760,
-              "В войсе можно сказать: «Швейцар, включи…»" if d.get("mic") else "Кнопки под картинкой", d.get("updated"))
+              f"В войсе можно сказать: «{plain(d.get('call') or 'Швейцар', 24)}, включи…»" if d.get("mic") else "Кнопки под картинкой", d.get("updated"))
     t, top = b.t, b.top
     if idle:
         b.box(PAD, top, W - PAD, b.bottom)

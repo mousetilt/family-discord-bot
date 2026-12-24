@@ -50,6 +50,7 @@ BEFORE = "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 -nostdin"
 LOOP_NAMES = {"off": "выкл", "track": "трек", "queue": "очередь"}
 FADE = 15             # сообщение бота о музыке в канале удаляется само через столько секунд
 WHISPER_SEC = 14 * 60  # столько Discord даёт отвечать человеку скрытно на его команду
+BURIED = 8            # столько сообщений под панелью — со следующей песней ставим её заново внизу
 PANEL_SEC, EARS_SEC = 0.7, 5  # панель правим через столько секунд после нажатия и после того, как в войс зашли или вышли
 FRAME = 0.02          # один кусок звука, с
 SILENT = b"\0" * 3840  # он же — тишиной
@@ -293,6 +294,7 @@ class Player:
         self.text = None  # где просили музыку — для редких сообщений
         self.room = None  # канала музыки у семьи нет: панель стоит там, где музыку включили
         self.began = None  # когда по часам начался трек (с учётом пауз) — для полосы и «закончится через…»
+        self.fresh = False  # пошла новая песня — проверить, не уехала ли панель вверх
         self.leave_task = None
         self.leave_alone = False
         self.starting = None  # play_next уже подбирает/запускает трек — второй параллельный не нужен
@@ -761,7 +763,7 @@ class Music(commands.Cog):
                 await self.update_panel(guild)
                 return
             vc.play(src, after=after)
-            p.kept, p.began = False, None
+            p.kept, p.began, p.fresh = False, None, True
             p.starting = None  # трек пошёл: если он сразу оборвётся, его after должен пройти
         except disnake.ClientException as e:
             log.warning("Плеер: голос недоступен (%s) — трек %s вернул в очередь", e, track.title)
@@ -850,7 +852,8 @@ class Music(commands.Cog):
     async def panel_data(self, guild):
         p, vc, jv = self.player(guild), self.vc(guild), self.bot.get_cog("Jarvis")
         li = jv.listeners.get(guild.id) if jv else None
-        base = {"state": "idle", "volume": round(p.volume * 100), "auto": self.autoplay_on(guild), "mic": li is not None}
+        base = {"state": "idle", "volume": round(p.volume * 100), "auto": self.autoplay_on(guild), "mic": li is not None,
+                "call": addressing.call_name(self.bot, guild)}
         t = p.current
         if t is None:
             return base
@@ -904,23 +907,36 @@ class Music(commands.Cog):
             if room is None:
                 return
             old, at = str(db.gget(guild.id, "panel:music") or ""), str(db.gget(guild.id, "panel:music:at") or "")
+            p = self.player(guild)
+            fresh, p.fresh = p.fresh, False
+            if fresh and old and at == str(room.id) and not repost:
+                repost = await self.buried(room, int(old))
             if old and at == str(room.id) and not repost and \
                     await livepanel.update(self.bot, guild, "music", room, functools.partial(self.panel, guild, room)):
                 return
             livepanel.forget(guild, "music")
             try:
-                msg = await room.send(**await self.panel(guild, room))
+                msg = await room.send(**await self.panel(guild, room), silent=True)
             except livepanel.NET as e:
                 livepanel.forget(guild, "music")
                 return log.warning("Панель музыки на «%s» не поставлена: %s", guild.name, str(e)[:150])
             db.gset(guild.id, "panel:music", msg.id)
             db.gset(guild.id, "panel:music:at", room.id)
-            if at and at != str(room.id) and old:  # переехала — на прежнем месте не оставляем
-                before = getattr(guild, "get_channel_or_thread", guild.get_channel)(int(at))
+            if at and old:  # переехала или осталась далеко вверху — на прежнем месте не оставляем
+                before = room if at == str(room.id) else getattr(guild, "get_channel_or_thread", guild.get_channel)(int(at))
                 if before is not None:
                     with contextlib.suppress(*livepanel.NET):
                         await before.get_partial_message(int(old)).delete()
             await self.sweep(room, msg.id)
+
+    async def buried(self, room, mid):
+        """Под панелью накопилась переписка — до кнопок уже не дотянуться."""
+        if getattr(room, "last_message_id", None) in (None, mid):
+            return False
+        try:
+            return len([m async for m in room.history(limit=BURIED, after=discord.Object(mid))]) >= BURIED
+        except livepanel.NET:
+            return False
 
     async def sweep(self, room, keep):
         """Убрать свои прежние панели музыки в этом канале. Чужие и прочие сообщения не трогаем."""

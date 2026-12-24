@@ -164,6 +164,36 @@ class Panel(MusicStand):
         self.assertEqual(len(self.panels()), 1)
         self.assertNotEqual(self.db.gget(GID, "panel:music"), one)
 
+    async def test_scrolled_away(self):
+        """Под панелью переписка — со следующей песней она снова внизу, тихо и по-прежнему одна. Пара сообщений — не повод."""
+        await self.m.refresh(self.g)
+        room, first = self.g.get_channel(ROOM), self.db.gget(GID, "panel:music")
+
+        async def song(name, talk):
+            for i in range(talk):
+                room.last_message_id = int(self.s.message(ROOM, {"content": f"болтовня {i}"}, author=HERE)["id"])
+            ok, said = await self.m.perform(self.g, self.g.get_member(HERE), "play", name)
+            self.assertTrue(ok, said)
+            self.assertTrue(await self.wait(lambda: any(name in json.dumps(m, ensure_ascii=False) for m in self.panels())))
+        await song("Пачка сигарет", self.mod.BURIED - 1)
+        self.assertEqual(self.db.gget(GID, "panel:music"), first)
+        await song("Кукушка", 1)
+        now = self.db.gget(GID, "panel:music")
+        self.assertNotEqual(now, first)
+        self.assertEqual([m["id"] for m in self.panels()], [str(now)])
+        self.assertEqual(max(self.s.messages), int(now))
+        self.assertEqual(self.s.sent("POST", f"/channels/{ROOM}/messages")[-1][0]["flags"], 1 << 12)  # без звука уведомления
+
+    async def test_own_name_on_the_picture(self):
+        """Семья назвала бота Валерием — на картинке и в тексте не «Швейцар»."""
+        self.db.gset(GID, "bot:names", "Валерий Алексеевич")
+        with patch.object(self.mod.panelart, "Board", side_effect=RuntimeError) as board:
+            data = await self.m.panel_data(self.g)
+            with self.assertRaises(RuntimeError):
+                self.mod.panelart.music({}, {**data, "mic": True})
+        self.assertIn("«Валерий, включи…»", board.call_args.args[6])
+        self.assertIn("«Валерий, пауза»", self.m.panel_embed(self.g, data).description)
+
     async def test_two_at_once(self):
         await asyncio.gather(*(self.m.refresh(self.g) for _ in range(4)))
         self.assertEqual(len(self.panels()), 1)

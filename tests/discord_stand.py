@@ -154,7 +154,8 @@ class Stand:
         self.event("guild_update", {"id": str(GID), "name": "Стенд", "owner_id": str(BOSS), "roles": self.roles, "features": [], **changes})
 
     # ---------- запросы бота ----------
-    async def request(self, route, *, files=None, form=None, json=None, reason=None, **_):
+    async def request(self, route, *, files=None, form=None, json=None, reason=None, params=None, **_):
+        self.query = params or {}
         path = route.url.removeprefix(discord.http.Route.BASE)
         body = json if json is not None else _json(form)
         self.log.append((route.method, path, body, [f.filename for f in files or []]))
@@ -283,7 +284,9 @@ class Stand:
 
     def r_history(self, cid, _):
         self._channel(cid)
-        return [dict(m) for _, m in sorted(self.messages.items(), reverse=True) if int(m["channel_id"]) == cid]
+        after, before, limit = (int(self.query.get(k) or 0) for k in ("after", "before", "limit"))
+        have = [(mid, m) for mid, m in sorted(self.messages.items()) if int(m["channel_id"]) == cid and mid > after and (not before or mid < before)]
+        return [dict(m) for _, m in reversed(have[:limit or 50] if after else have[-(limit or 50):])]
 
     # ---------- нажатия ----------
     async def reply(self, route, *, payload=None, multipart=None, **_):
