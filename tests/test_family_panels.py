@@ -1,7 +1,10 @@
 """Живые панели семьи: уведомления, работа, обращения, заявка, отношения, состав. Без сети и Discord."""
 import asyncio
+import datetime as dt
 import io
 import os
+import pathlib
+import tempfile
 import time
 import types
 import unittest
@@ -12,7 +15,8 @@ os.environ.setdefault("DISCORD_TOKEN", "test-token")
 import discord  # noqa: E402
 from PIL import Image  # noqa: E402
 
-from core import family, livepanel, panelart  # noqa: E402
+from cogs import applications  # noqa: E402
+from core import family, livepanel, panelart, uploads  # noqa: E402
 from core.names import short_names  # noqa: E402
 from tests.test_fix_d2 import GID, offline_bot  # noqa: E402
 
@@ -560,6 +564,137 @@ class Appeal(Case):
         await modal.on_submit(inter)
         inter.response.defer.assert_awaited_once()  # ЛС бывает дольше 3 секунд
         self.me.send.assert_awaited_once()
+
+
+class Apply(Case):
+    """Подать заявку: шаги — по настройкам семьи, своя картинка семьи главнее живой, гостям — ничего внутреннего."""
+    CHANNELS = ("apply",)
+
+    def setUp(self):
+        super().setUp()
+        with patch.object(applications.Applications, "watch_loop", MagicMock()):
+            self.cog = applications.Applications(self.bot)
+        self.bot.get_cog = MagicMock(return_value=self.cog)
+        self.c = self.chans["apply"]
+        self.person("Глава", "leader")
+        self.guest = self.person("Кандидат")
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        p = patch.object(uploads, "DIR", pathlib.Path(tmp.name))
+        p.start()
+        self.addCleanup(p.stop)
+
+    async def show(self, edit=False):
+        return await self.cog.apply_panel(self.g, edit)
+
+    def names(self):
+        return [s[1] for s in self.cog.apply_data(self.g)["steps"]]
+
+    async def test_steps_follow_settings(self):
+        self.assertEqual(self.names(), ["Анкета", "Тест", "О себе", "Собеседование"])
+        self.assertEqual(buttons(await self.show()), ["apply:open", "apply:train", "apply:status"])
+        family.set_action(self.db, GID, "hr", "exam", False)
+        self.db.gset(GID, "set:about_questions", 0)
+        self.assertEqual(self.names(), ["Анкета", "Собеседование"])
+        kw = await self.show()
+        self.assertEqual(buttons(kw), ["apply:open", "apply:status"])
+        self.assertNotIn("Потренироваться", words(kw))
+        self.boards(False)
+        text = words(await self.show())
+        self.assertIn("**Шаг 2.** Собеседование", text)
+        self.assertNotIn("Шаг 3", text)
+        self.assertIn("Легасовы", text)
+
+    def app(self, status="accepted", days_ago=1.0, hours=3, gid=GID, uid=1, **kw):
+        end = discord.utils.utcnow() - dt.timedelta(days=days_ago)
+        row = {"guild_id": gid, "user_id": uid, "status": status, "decided_at": end.isoformat(),
+               "created_at": (end - dt.timedelta(hours=hours)).isoformat(), **kw}
+        self.db.q(f"INSERT INTO applications({','.join(row)}) VALUES({','.join('?' * len(row))})", *row.values())
+
+    async def test_numbers(self):
+        self.app()
+        self.app(uid=2, hours=5)
+        self.app("denied", hours=9)
+        self.app(uid=3, days_ago=40, hours=5)
+        self.app(uid=4, hours=0, manual=1)  # приняли вручную — это не время ответа
+        self.app(uid=5, gid=77)
+        d = self.cog.apply_data(self.g)
+        self.assertEqual((d["members"], d["month"], d["wait"]), (1, 3, "за 5 часов"))
+        self.assertNotIn("Глава", repr(d) + words(await self.show()))
+
+    async def test_live_picture_and_text(self):
+        kw = await self.show()
+        self.assertEqual(picture(kw).width, panelart.W)
+        self.assertIsNone(kw["embed"].image.url)
+        self.assertIn("не закрывай личку", words(kw))
+        self.assertNotIn("Шаг", words(kw))  # шаги нарисованы
+        self.db.gset(GID, "rt:apply", "Свой текст семьи")
+        self.assertEqual(words(await self.show()), "Свой текст семьи")
+
+    async def test_own_picture_stays(self):
+        buf = io.BytesIO()
+        Image.new("RGB", (900, 450), "red").save(buf, "PNG")
+        self.assertIsNone(uploads.save(self.db, GID, "apply", buf.getvalue()))
+        for edit in (False, True):
+            livepanel.forget(self.g, "apply")
+            kw = await self.show(edit)
+            self.assertEqual((picture(kw).size, kw["embed"].image.url), ((900, 450), "attachment://apply.png"))
+            self.assertIn("**Шаг 1.**", words(kw))
+        self.assertIsNone(await self.show(True))  # ничего не поменялось — и не перекладываем
+        uploads.reset(self.db, GID, "apply", none=True)
+        kw = await self.show()
+        self.assertEqual((picture(kw), kw["embed"].image.url), (None, None))  # семья выбрала «без картинки»
+
+    async def test_home_banner_when_pictures_are_off(self):
+        self.db.set("home_guild", GID)
+        self.assertEqual(picture(await self.show()).size, (panelart.W, 600))
+        self.boards(False)
+        kw = await self.show()
+        self.assertEqual((picture(kw).size, kw["embed"].image.url), ((960, 540), "attachment://banner.png"))
+
+    async def test_new_button_reaches_old_panel(self):
+        """Кнопок стало три: панель прежней версии перевыкладывается, дальше только правится."""
+        self.assertIn("apply", livepanel.keys())
+        self.db.gset(GID, "panel:apply", 5)
+        self.db.gset(GID, "panelv:apply", 5)
+        await self.cog.post_panels(self.g, False)
+        await self.cog.post_panels(self.g, False)
+        self.assertEqual((len(self.c.sent), self.c.edits), (1, []))
+        self.app()
+        await self.cog.refresh_apply(self.g)
+        self.assertEqual(len(self.c.edits), 1)
+
+    # ---------- кнопки ----------
+    async def practice(self):
+        inter = self.click(self.guest)
+        await applications.ApplyPanel().practice.callback(inter)
+        return inter
+
+    async def test_guest_can_practice(self):
+        """С-220: команда тренировки гостю не видна — есть кнопка."""
+        inter = await self.practice()
+        self.assertIn("Тренировка · вопрос 1", inter.response.send_message.await_args.kwargs["embed"].title)
+        self.assertEqual(self.cog.sessions, {})
+        self.db.q("INSERT INTO applications(guild_id, user_id, status, created_at) VALUES(?,?,'exam_failed',?)", GID, self.guest.id,
+                  discord.utils.utcnow().isoformat())
+        self.assertIn("«🎓 Потренироваться»", self.cog.status_text(self.g, self.guest))
+        family.set_action(self.db, GID, "hr", "exam", False)
+        self.assertIn("не нужен", self.said(await self.practice()))
+
+    async def test_closed_window_opens_again(self):
+        """С-221: окно с тестом закрылось — «Подать заявку» показывает тот же вопрос, а не «продолжи в открытом окне»."""
+        s = applications.ExamSession(self.guest.id, 1, applications.pick_questions(self.db, GID, 5), 1, conf=self.cog.conf(self.g))
+        self.cog.sessions[(GID, self.guest.id)] = s
+        inter = self.click(self.guest)
+        await self.cog.start_apply(inter)
+        self.assertIsInstance(inter.response.send_message.await_args.kwargs["view"], applications.StartExamView)
+        s.answers, s.idx = [0, 1], 2
+        inter = self.click(self.guest)
+        await self.cog.start_apply(inter)
+        kw = inter.response.send_message.await_args.kwargs
+        self.assertIn("вопрос 3 из 5", kw["embed"].title)
+        self.assertEqual((kw["view"].idx, kw["ephemeral"]), (2, True))
+        self.assertIn("настоящий тест", self.said(await self.practice()))  # подсмотреть ответы в тренировке нельзя
 
 
 class Usual(unittest.TestCase):

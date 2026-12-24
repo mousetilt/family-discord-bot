@@ -620,8 +620,8 @@ def jobs(look, d):
 
 
 def apply(look, d):
-    """Подать заявку (видят гости). d: steps [(значок, заголовок, пояснение)], family, members, month, wait (строка), closed, updated."""
-    b = Board(look, "Стать частью семьи", "apps", "Набор закрыт, загляни позже" if d.get("closed") else "Нажми кнопку под картинкой, это займёт пару минут",
+    """Подать заявку (видят гости). d: steps [(значок, заголовок, пояснение)], members, month, wait (строка или None), closed, updated."""
+    b = Board(look, "Стать частью семьи", "apps", "Набор закрыт, загляни позже" if d.get("closed") else "Нажми кнопку под картинкой: бот проведёт по шагам",
               "apply", 600, "О каждом шаге бот напишет в личку", d.get("updated"))
     steps, gap = d["steps"][:5], 34
     w, y1 = (W - 2 * PAD - gap * (len(steps) - 1)) / len(steps), b.top + 222
@@ -637,8 +637,10 @@ def apply(look, d):
         if i < len(steps) - 1:
             star(b.d, x1 + gap / 2, (b.top + y1) / 2, 15, b.t.text)
             star(b.d, x1 + gap / 2, (b.top + y1) / 2, 9, b.t.accent)
-    b.tiles(y1 + 16, b.bottom, [("Уже с нами", str(d["members"]), b.t.gold), ("Приняли за месяц", str(d["month"]), GREEN if d["month"] else None),
-                                ("Отвечаем обычно", d.get("wait") or "в тот же день")])
+    tiles = [("Уже с нами", str(d["members"]), b.t.gold)] if d["members"] else []
+    if d["month"]:  # ноль не показываем; скорость обещаем, только когда она посчитана по ответам
+        tiles.append(("Приняли за месяц", str(d["month"]), GREEN))
+    b.tiles(y1 + 16, b.bottom, tiles + [("Отвечаем обычно", d["wait"]) if d.get("wait") else ("Ответ придёт", "в личку")])
     return b.jpg()
 
 
