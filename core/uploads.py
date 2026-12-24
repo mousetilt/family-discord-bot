@@ -42,6 +42,19 @@ def dims(data: bytes):
         return None
 
 
+MAX_PIXELS, JPEG_PIXELS = 16_000_000, 60_000_000  # точек в картинке целиком · в JPEG, который можно открыть уменьшенным
+
+
+def shrink(im, side):
+    """Проверить только что открытую (ещё не распакованную) картинку: файл в 200 КБ может занять в памяти сотни мегабайт.
+    Обычный JPEG сразу уменьшаем при распаковке (не меньше side точек по стороне). Слишком большая — ValueError."""
+    if im.format == "JPEG" and not im.info.get("progressive") and im.width * im.height <= JPEG_PIXELS:
+        im.draft("RGB", (side, side))
+    if im.width * im.height > MAX_PIXELS:
+        raise ValueError("слишком много точек")
+    return im
+
+
 def size_error(data: bytes, mode):
     """Текст ошибки, если картинка слишком маленькая или огромная; иначе None."""
     wh = dims(data)

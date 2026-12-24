@@ -14,6 +14,7 @@ import urllib.parse
 from aiohttp import web
 
 from . import config, portrait
+from core.webform import form as read_form
 
 TEAM_ROLES = config.LEAD + ["senior", "hr_head"]
 CSS = """<style>
@@ -112,7 +113,7 @@ class PeoplePages:
         uid = sess["u"]
         if not g or g not in self.bot.home_guilds or not g.get_member(uid):
             raise web.HTTPFound("/")
-        data = await request.post()
+        data = await read_form(request)
         back = f"/me/{g.id}"
         if not hmac.compare_digest(str(data.get("csrf", "")).encode(), csrf_of(sess).encode()):
             raise web.HTTPFound(back)
@@ -207,12 +208,12 @@ class PeoplePages:
         from cogs.web import csrf_of
         sess = self.need(request)
         g = self.team_guild(request, sess)
-        data = await request.post()
+        data = await read_form(request)
         back = f"/team/{g.id}"
         if not hmac.compare_digest(str(data.get("csrf", "")).encode(), csrf_of(sess).encode()):
             raise web.HTTPFound(back)
         last = self.bot.db.gget(g.id, "team:ai_at")
-        if last and str(last).isdigit() and time.time() - int(last) < 600:
+        if last and str(last).isdecimal() and time.time() - int(last) < 600:
             raise web.HTTPFound(back + "?saved=" + urllib.parse.quote("ИИ уже разбирал меньше 10 минут назад"))
         self.bot.db.gset(g.id, "team:ai_at", int(time.time()))
         res = await portrait.ai_notes(self.bot, g, portrait.team(self.bot, g))

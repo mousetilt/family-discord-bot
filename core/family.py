@@ -2,6 +2,8 @@
 """Профиль семьи на конкретном сервере: название, родительный падеж, игровой сервер, «титул» для пиара.
 Хранится в guild_settings (family:*); чего нет — берётся из окружения (config), т.е. у домашней семьи всё как было.
 brand() подставляет профиль в любой текст, написанный под семью по умолчанию."""
+import re
+
 from . import config
 
 DEFAULT_TITLE = "Ульяновская Династия"
@@ -146,6 +148,8 @@ NUMBERS = {
     "app_ping_hours": ("Пинг кадрам, если заявку не взяли за, часов (0 — выкл)", 2, 0, 72),
     "auto_idle_days": ("Автоперевод: не переводить, если не появлялся, дней (0 — не смотреть)", 5, 0, 60),
     "claude_daily": ("Claude: вызовов в день (0 — без лимита)", 300, 0, 20000),
+    "ask_daily": ("Claude: вопросов обо всём в день на всю семью (дальше отвечает бесплатный ИИ)", 60, 0, 5000),
+    "ask_person": ("Claude: вопросов обо всём в день на человека (руководству — без ограничения)", 10, 0, 1000),
     "image_daily": ("Картинок в день на всю семью (0 — не рисовать)", 30, 0, 200),
     "image_person": ("Картинок в день на человека (0 — только руководство)", 5, 0, 50),
     "visit_from": ("Проведывать в войсе: с какого часа (МСК)", 8, 0, 23),
@@ -164,7 +168,7 @@ NUMBER_GROUPS = {"discipline": ("⚖️ Дисциплина и новички",
                                                           "follow_sec"]),
                  "exam": ("🧠 Экзамен", ["exam_questions", "exam_pass", "exam_time", "exam_retry",
                                            "about_questions"]),
-                 "ai": ("🤖 ИИ: Claude и картинки", ["claude_daily", "image_daily", "image_person"])}
+                 "ai": ("🤖 ИИ: Claude и картинки", ["claude_daily", "ask_daily", "ask_person", "image_daily", "image_person"])}
 # Тексты семьи (/настройки → «📜 Тексты»): ключ text:<имя>. Пусто — текст по умолчанию из config (под семью).
 TEXTS = {
     "lawyer": ("⚖️ Инструкция юристу", "Как отвечать ИИ-юристу: порядок, стиль, ваши правила (можно из своего ИИ-чата)"),
@@ -296,6 +300,21 @@ def profile(db, gid):
         out[k] = (v or "").strip() or (default if default is not None else projects.PROJECTS.get(
             projects.DEFAULT, projects.PROJECTS["ro"])["name"] or "RP-проект")
     return out
+
+
+def quote(text):
+    """Название или текст, который написал человек, — внутрь шаблона бота. brand() подставляет профиль семьи во весь готовый текст,
+    и договор с настоящими «Ульяновыми» вышел бы от себя к себе; невидимый знак внутри слова его останавливает."""
+    text = str(text or "")
+    from . import projects
+    for word in {DEFAULT_TITLE, config.FAMILY_GEN, config.FAMILY, config.GAME_SERVER, projects.PROJECTS["ro"]["name"]} - {"", None}:
+        text = re.sub(re.escape(word), lambda m: m[0][0] + "\u2060" + m[0][1:], text, flags=re.I)
+    return text
+
+
+def keep(db, gid, text):
+    """Текст человека или ИИ — в сообщение бота слово в слово: «война с Ульяновыми» у другой семьи не станет войной с собой."""
+    return text if not text or brand(db, gid, text) == text else quote(text)
 
 
 def brand(db, gid, text):

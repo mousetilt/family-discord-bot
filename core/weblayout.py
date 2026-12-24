@@ -4,9 +4,11 @@
 Роли — от ролей СЕРВЕРА: каждой — уровень (Глава … Младший состав … Гость) и доступы к функциям бота (казна, кадры…),
 кнопка «➕ Создать роль». Каналы — от каналов СЕРВЕРА: каждому — «для бота это…», внизу — чего нет и создавать ли.
 Логика — core/layout.py; старые формы «по ролям/каналам бота» остаются ниже, в «Расширенно»."""
+import asyncio
 import html
 import logging
 import re
+import time
 import urllib.parse
 
 import discord
@@ -14,6 +16,7 @@ from aiohttp import web
 from multidict import MultiDict
 
 from . import layout, setupwiz
+from core.webform import form as read_form
 
 log = logging.getLogger("family-bot.web")
 
@@ -74,7 +77,7 @@ def put(data, name, values):
 
 
 def ids(raw):
-    return [int(x) for x in str(raw or "").split(",") if x.strip().isdigit()]
+    return [int(x) for x in str(raw or "").split(",") if x.strip().isdecimal()]
 
 
 def color_of(r):
@@ -142,18 +145,18 @@ class LayoutPages:
             if f"r:{k}" not in data:
                 continue
             raw = str(data.get(f"r:{k}") or "").strip()
-            more = [int(x) for x in vals(data, f"rx:{k}") if str(x).isdigit() and g.get_role(int(x))]
+            more = [int(x) for x in vals(data, f"rx:{k}") if str(x).isdecimal() and g.get_role(int(x))]
             if k == "leader":
                 have = {x for x in layout.key_ids(db, g, k) if g.get_role(x)}
                 was = main.id if main else None
                 # пусто у роли, созданной ботом, — «не менять» (так же понимает save_roles)
-                new = int(raw) if raw.isdigit() else (None if raw or own else was)
+                new = int(raw) if raw.isdecimal() else (None if raw or own else was)
                 if new != was or set(more) - {new} != have - {was}:
                     put(data, f"r:{k}", [])
                     put(data, f"rx:{k}", [])
                     no.append(LEADER_ONLY)
                 continue
-            role = g.get_role(int(raw)) if raw.isdigit() else None
+            role = g.get_role(int(raw)) if raw.isdecimal() else None
             if role is not None and (why := layout.bind_refusal(db, g, by, role, k)):
                 data[f"r:{k}"] = str(main.id) if main else ""
                 no.append(why)
@@ -188,7 +191,7 @@ class LayoutPages:
         roles = self.server_roles(g)
         top = self.bot_top(g) or 10 ** 6
         bot_made = {int(db.gget(g.id, f"role:{k}")) for k in layout.KEYS
-                    if str(db.gget(g.id, f"role:{k}") or "").isdigit() and not db.gget(g.id, f"rolemap:{k}")}
+                    if str(db.gget(g.id, f"role:{k}") or "").isdecimal() and not db.gget(g.id, f"rolemap:{k}")}
         cards, nsug, boss = [], 0, sess["u"] == g.owner_id
         ai = (setupwiz.saved(self.bot, g) or {}).get("roles") or {}
         for r in roles:
@@ -344,7 +347,7 @@ class LayoutPages:
         import hmac
         sess = self.need(request)
         g = self.guild_for(request, sess)
-        data = await request.post()
+        data = await read_form(request)
         back = f"/g/{g.id}?tab=roles"
         if not hmac.compare_digest(str(data.get("csrf", "")).encode(), csrf_of(sess).encode()):
             raise web.HTTPFound(back + "&err=" + urllib.parse.quote("Форма устарела — обнови страницу"))
@@ -464,6 +467,25 @@ class LayoutPages:
                f'{self.channels_advanced(g, sess)}</details>')
         return CSS + intro + form + adv + SUG_JS
 
+    async def rename_channel(self, c, new, till):
+        """Переименовать канал и не повесить страницу: на третий раз за 10 минут Discord не отказывает, а молча заставляет ждать.
+        till — до какого момента (time.monotonic) ждём все каналы формы. → текст, почему не вышло, или None."""
+        limit = "Discord разрешает 2 переименования канала за 10 минут — попробуй позже"
+        now = time.monotonic()
+        done = self.renames[c.id] = [t for t in self.renames.get(c.id, ()) if now - t < 600]
+        if len(done) >= 2:
+            return limit
+        if till - now < 1:
+            return "не успел, нажми «Сохранить» ещё раз"
+        try:
+            await asyncio.wait_for(c.edit(name=new, reason="Сайт-панель"), min(8, till - now))
+        except asyncio.TimeoutError:
+            return limit
+        except discord.HTTPException as e:
+            return f"Discord не дал переименовать ({e.status})"
+        done.append(now)
+        return None
+
     async def save_chanmap(self, g, data):
         db = self.bot.db
         listed = [g.get_channel(x) for x in ids(data.get("cids"))]
@@ -477,13 +499,14 @@ class LayoutPages:
         # «нужен» — только для назначений из списка «Чего у вас нет» (что в нём было — need_keys)
         need = {k: k in want for k in str(data.get("need_keys") or "").split(",") if k}
         changes, warns = layout.apply_channels(db, g, assign, {c.id for c in listed}, need, kinds, names)
-        errs = []
+        errs, till = [], time.monotonic() + 20
         for c in listed:
             new = " ".join(str(data.get(f"cn:{c.id}") or "").split())[:100]
             if new and new != c.name:
-                try:
-                    await c.edit(name=new, reason="Сайт-панель")
-                    changes.append(f"канал «{c.name}» → «{new}»")
-                except discord.HTTPException as e:
-                    errs.append(f"«{c.name}»: Discord не дал переименовать ({e.status}; не чаще 2 раз в 10 минут)")
+                was = c.name
+                why = await self.rename_channel(c, new, till)
+                if why:
+                    errs.append(f"«{was}»: {why}")
+                else:
+                    changes.append(f"канал «{was}» → «{new}»")
         return changes + [f"⚠️ {x}" for x in warns + errs], None

@@ -730,7 +730,7 @@ class Helper(unittest.TestCase):
     def test_game_picture_in_chain(self):
         """С-109: игровая справка с картинкой в цепочке Claude не падает, картинку человек получает."""
         self.cogs["Game"] = MagicMock()
-        self.cogs["Game"].answer.return_value = ("Sultan — 500к", ["файл"])
+        self.cogs["Game"].answer_later = AsyncMock(return_value=("Sultan — 500к", ["файл"]))
         ai, send = MagicMock(ask_json=AsyncMock(return_value={"continue": False, "reply": "ок"})), AsyncMock()
         with patch.object(self.a.pricechat, "is_price", return_value=False):
             asyncio.run(self.cog.agent(self.ctx, ai, "s", "p", {"continue": True, "actions": [{"type": "game_price", "query": "Sultan"}]}, send))
@@ -754,7 +754,7 @@ class Helper(unittest.TestCase):
         def write(text, ref=None):
             m = MagicMock(author=self.all[1], content=text, reference=MagicMock(message_id=ref) if ref else None)
             m.channel.send = AsyncMock()
-            with patch("cogs.assistant.safe_dm", AsyncMock(return_value=True)) as dm:
+            with patch.object(self.a, "safe_dm", AsyncMock(return_value=True)) as dm:
                 taken = asyncio.run(self.cog.relay_answer(m, text))
             return taken, dm.await_count, m.channel.send.await_args
         self.assertEqual(write("Барон, привет")[:2], (False, 0))

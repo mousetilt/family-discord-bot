@@ -17,7 +17,13 @@ class FakeKB:
     async def context_smart(self, gid, q, ai):
         return "=== УК РО ===\nСтатья 12. Превышение полномочий.", [("УК РО", "")], False
 
-    def docs(self, gid, cats=None):
+    def big(self, gid):
+        return False
+
+    def rules(self, gid, queries):
+        return "", [], set()
+
+    def docs(self, gid, cats=None, actual=False):
         return [{"title": "Уголовный кодекс (УК РО)", "content": "Статья 12. Превышение полномочий.", "url": "",
                  "category": "laws"}]
 
@@ -48,7 +54,8 @@ def make(claude=True):
     ai = AI(claude)
     bot = types.SimpleNamespace(db=db, kb=FakeKB(), get_guild=lambda gid: guild, ai_for=lambda g: ai,
                                 family=lambda g: {"name": "Ульяновы", "server": "Арбатский"},
-                                brand=lambda g, t: t, in_family=lambda m: True, feature=lambda g, k: False)
+                                brand=lambda g, t: t, in_family=lambda m: True, feature=lambda g, k: False,
+                                ch=lambda g, k: types.SimpleNamespace(permissions_for=lambda m: types.SimpleNamespace(view_channel=True)))
     fw = ForumWatch.__new__(ForumWatch)
     fw.bot = bot
     bot.get_cog = lambda name: fw if name == "ForumWatch" else None

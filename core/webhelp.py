@@ -12,6 +12,7 @@ import urllib.parse
 from aiohttp import web
 
 from . import helpdesk
+from core.webform import form as read_form
 
 KEY = "help:chat"
 GAP = 8  # сек между вопросами одной семьи
@@ -52,7 +53,7 @@ class HelpPages:
         sess = self.need(request)
         g = self.guild_for(request, sess)
         back = f"/g/{g.id}?tab=assistant"
-        data = await request.post()
+        data = await read_form(request)
         if not hmac.compare_digest(str(data.get("csrf", "")).encode(), csrf_of(sess).encode()):
             raise web.HTTPFound(back + "&err=" + urllib.parse.quote("Форма устарела — обнови страницу"))
         db = self.bot.db
@@ -64,9 +65,9 @@ class HelpPages:
             raise web.HTTPFound(back + "&err=" + urllib.parse.quote("Напиши вопрос"))
         ai = self.bot.ai_for(g)
         if not getattr(ai, "on", False):
-            raise web.HTTPFound(back)
+            raise web.HTTPFound(back + "&err=" + urllib.parse.quote("ИИ у семьи выключен — добавь ключ во вкладке «ИИ»"))
         last = str(db.gget(g.id, "help:at") or "")
-        if last.isdigit() and time.time() - int(last) < GAP:
+        if last.isdecimal() and time.time() - int(last) < GAP:
             raise web.HTTPFound(back + "&err=" + urllib.parse.quote("Секунду — помощник ещё думает над прошлым"))
         db.gset(g.id, "help:at", int(time.time()))
         chat = json.loads(db.gget(g.id, KEY) or "[]")

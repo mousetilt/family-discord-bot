@@ -104,7 +104,8 @@ def person(db, name, uid, state, activity, z, now):
     cur = pr.STATUS.get(st, st)
     if st in pr.ON:
         cur += (f" · {pr.DEVICE.get(dev, dev)}" if dev else "") + (f" · 🎮 {game}" if game else "")
-    reps = {d: pr.report(db, uid, now - d * 86400, now, z) for d, _ in PERIODS}
+    segs = pr.segments(db, uid, now - 90 * 86400, now)  # одно чтение на все периоды
+    reps = {d: pr.report(db, uid, now - d * 86400, now, z, segs) for d, _ in PERIODS}
     big = reps[90]
     lines = [f"**👁 {name}** — сейчас {cur}"]
     if st not in pr.ON and big["last_on"]:

@@ -8,13 +8,14 @@ Discord показывает картинку шириной около 550 то
 import datetime as dt
 import hashlib
 import io
+import math
 import statistics
 from functools import lru_cache
 
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont, ImageOps
 
-from core import config
-from core.newsart import FONTS, GOLD, _rgb
+from core import config, design, iconart
+from core.newsart import FONTS
 from core.treasuryart import KINDS, MSK, money, plain, short
 
 W, PAD = 1200, 48
@@ -27,17 +28,29 @@ def mix(a, b, k):
 
 
 class Theme:
+    """Тема семьи (core/design) → цвета кортежами. look["design"] — полная тема; нет её — стандартная."""
+
     def __init__(self, look):
-        a = _rgb(look.get("accent") or GOLD)
         self.home = bool(look.get("home"))
-        if self.home:
-            self.base, self.deep, self.ink, self.box = (64, 3, 8), (30, 1, 4), (164, 13, 26), (22, 2, 5)
-            self.line, self.text, self.muted, self.accent = (136, 40, 42), (247, 238, 222), (222, 178, 158), (230, 40, 44)
-            self.gold = (236, 196, 136)
-        else:
-            self.base, self.deep, self.ink, self.box = mix(a, (14, 16, 24), 0.18), (11, 12, 18), mix(a, (14, 16, 24), 0.4), (15, 17, 25)
-            self.line, self.text, self.muted, self.accent = mix(a, (44, 48, 64), 0.4), (243, 241, 235), (170, 174, 190), a
-            self.gold = a
+        d = look.get("design") or design.full(self.home, look.get("accent"))
+        c = {k: design.rgb(d[k]) for k in design.COLORS}
+        self.base, self.deep, self.ink, self.box, self.line = c["bg"], c["bg2"], c["ink"], c["box"], c["line"]
+        self.text, self.muted, self.accent, self.gold = c["text"], c["muted"], c["accent"], c["gold"]
+        self.ornament, self.strength, self.frame, self.crest = d["ornament"], float(d["strength"]), d["frame"], d["crest"]
+        self.radius, self.alpha, self.dark, self.blur = int(d["radius"]), float(d["alpha"]), float(d["dark"]), int(d["blur"])
+        self.icons, self.title, self.sub = bool(d["icons"]), d.get("title") or "", d.get("sub") or ""
+        self.icon_key = None if d.get("fill") == "gold" and d.get("tile") == "rounded" and d.get("glyph") == "color" else iconart.look(d)
+        self.head = {"ruslan": ruslan, "cormorant": cormorant}.get(d["font"], heavy)
+        self.back = design.mix(self.box, design.mix(self.base, self.deep, 0.5), self.alpha)  # что под текстом на плашке
+
+    def tone(self, color):
+        """Цвет состояния (зелёный, жёлтый, красный) — чтобы читался и на светлой плашке."""
+        if not color:
+            return color
+        edge, step = ((0, 0, 0) if design.light(self.back) > 0.35 else (255, 255, 255)), 0
+        while design.contrast(color, self.back) < 3.2 and step < 12:
+            color, step = design.mix(edge, color, 0.1), step + 1
+        return color
 
 
 @lru_cache(maxsize=64)
@@ -62,6 +75,10 @@ def heavy(size):
 
 def ruslan(size):
     return font("RuslanDisplay.ttf", size)
+
+
+def cormorant(size):
+    return font("CormorantSC-Bold.ttf", int(size * 1.12))
 
 
 def fit(text, f, width):
@@ -95,8 +112,13 @@ def _round(w, h, r):
     return m.resize((w, h), Image.LANCZOS)
 
 
+def icon(name, size, t=None):
+    """Значок: золотая плитка главного сервера или в стиле темы t."""
+    return iconart.tile(name, t.icon_key, size) if t is not None and t.icon_key else _gold(name, size)
+
+
 @lru_cache(maxsize=48)
-def icon(name, size):
+def _gold(name, size):
     try:
         with Image.open(config.ASSETS / "emoji" / f"{name}.png") as im:
             return im.convert("RGBA").resize((size, size), Image.LANCZOS)
@@ -113,18 +135,82 @@ def _crest():
         return None
 
 
-def _ground(t, h, key):
-    """Фон: переход + роспись. У каждой панели — свой кусок росписи (key), к середине она почти гаснет."""
-    seed, o = int(hashlib.md5(str(key).encode()).hexdigest(), 16), _ornament()
-    x, y = seed % (o.width - W + 1), (seed >> 16) % max(1, o.height - h + 1)
-    o = o.crop((x, y, x + W, y + h))
+@lru_cache(maxsize=12)
+def _pattern(kind, h):
+    """Узор 1200×h маской: рисуем вдвое крупнее и уменьшаем — линии ровные."""
+    k, w = 2, W * 2
+    im = Image.new("L", (w, h * k), 0)
+    d = ImageDraw.Draw(im)
+    if kind == "diag":
+        for x in range(-h * k, w, 52):
+            d.line((x, h * k, x + h * k, 0), fill=150 if x // 52 % 3 else 255, width=4 if x // 52 % 3 else 9)
+    elif kind == "grid":
+        for v in range(0, w, 96):
+            d.line((v, 0, v, h * k), fill=150, width=3)
+        for v in range(0, h * k, 96):
+            d.line((0, v, w, v), fill=150, width=3)
+        for x in range(0, w, 96):
+            for y in range(0, h * k, 96):
+                d.rectangle((x - 7, y - 7, x + 7, y + 7), fill=255)
+    elif kind == "waves":
+        for n, y in enumerate(range(-40, h * k + 80, 46)):
+            pts = [(x, y + math.sin(x / 120 + n * 0.55) * 26 + math.sin(x / 47 + n) * 6) for x in range(0, w + 16, 16)]
+            d.line(pts, fill=255 if n % 3 == 0 else 140, width=7 if n % 3 == 0 else 4, joint="curve")
+    elif kind == "hex":
+        r = 58
+        for row, y in enumerate(range(0, h * k + r * 2, int(r * 1.5))):
+            for x in range(0, w + r * 2, int(r * 1.74)):
+                cx = x + (r * 0.87 if row % 2 else 0)
+                p = [(cx + math.cos(math.pi / 6 + math.pi / 3 * i) * (r - 5), y + math.sin(math.pi / 6 + math.pi / 3 * i) * (r - 5)) for i in range(7)]
+                full_ = (row * 7 + x // 100 * 5) % 11 == 0
+                d.polygon(p[:6], fill=150 if full_ else None)
+                d.line(p, fill=230, width=4, joint="curve")
+    elif kind == "dots":
+        for row, y in enumerate(range(0, h * k + 40, 40)):
+            for x in range(0, w + 40, 40):
+                r = 3 + 9 * (0.5 + 0.5 * math.sin(x / 260 + y / 180))
+                cx = x + (20 if row % 2 else 0)
+                d.ellipse((cx - r, y - r, cx + r, y + r), fill=255)
+    elif kind == "stars":
+        for row, y in enumerate(range(30, h * k + 120, 120)):
+            for x in range(30, w + 140, 140):
+                star(d, x + (70 if row % 2 else 0), y, 34 if (row + x // 140) % 2 else 18, 255)
+    elif kind == "lace":
+        for row, y in enumerate(range(0, h * k + 80, 62)):
+            for x in range(-40, w + 80, 80):
+                cx = x + (40 if row % 2 else 0)
+                for r, on in ((40, 255), (34, 0), (26, 200), (20, 0)):
+                    d.pieslice((cx - r, y - r, cx + r, y + r), 0, 180, fill=on)
+                d.ellipse((cx - 6, y + 4, cx + 6, y + 16), fill=255)
+    return im.resize((W, h), Image.LANCZOS)
+
+
+def _ground(t, h, key, image=None):
+    """Фон: своя картинка или переход с узором. У каждой панели — свой кусок узора (key), к середине он почти гаснет."""
+    im = Image.composite(Image.new("RGB", (W, h), t.deep), Image.new("RGB", (W, h), t.base), Image.linear_gradient("L").resize((W, h)))
+    if image:
+        try:
+            with Image.open(io.BytesIO(image)) as pic:
+                own = ImageOps.fit(pic.convert("RGB"), (W, h), Image.LANCZOS)
+            im = Image.blend(own.filter(ImageFilter.GaussianBlur(t.blur)) if t.blur else own, im, t.dark)
+        except Exception:  # noqa: BLE001 — битая картинка не должна ронять панель: остаётся обычный фон
+            image = None
+    if t.ornament == "none" or not t.strength:
+        return im
+    seed = int(hashlib.md5(str(key).encode()).hexdigest(), 16)
+    if t.ornament == "flora":
+        o = _ornament()
+        x, y = seed % (o.width - W + 1), (seed >> 16) % max(1, o.height - h + 1)
+        o = o.crop((x, y, x + W, y + h))
+    else:
+        o = _pattern(t.ornament, h)
     if seed >> 40 & 1:
         o = ImageOps.mirror(o)
     if seed >> 41 & 1:
         o = ImageOps.flip(o)
-    im = Image.composite(Image.new("RGB", (W, h), t.deep), Image.new("RGB", (W, h), t.base), Image.linear_gradient("L").resize((W, h)))
-    shade = Image.new("L", (48, 24), 215)
-    ImageDraw.Draw(shade).ellipse((3, 2, 44, 21), fill=52)
+    top = 215 if t.ornament == "flora" else 190
+    shade = Image.new("L", (48, 24), int(top * t.strength))
+    ImageDraw.Draw(shade).ellipse((3, 2, 44, 21), fill=int(52 * t.strength))
     shade = shade.filter(ImageFilter.GaussianBlur(4)).resize((W, h), Image.BICUBIC)
     return Image.composite(Image.new("RGB", (W, h), t.ink), im, ImageChops.multiply(o, shade))
 
@@ -139,20 +225,28 @@ class Board:
 
     def __init__(self, look, title, icon_name=None, sub="", key="", h=600, hint="", updated=None):
         self.t, self.h, self.look = Theme(look), h, look
-        self.im = _ground(self.t, h, key or title)
+        title, sub = self.t.title or title, self.t.sub or sub  # своё название панели
+        self.im = _ground(self.t, h, key or title, look.get("image"))
         self.d = ImageDraw.Draw(self.im)
         t, d, m = self.t, self.d, 14
-        d.rectangle((m, m, W - m - 1, h - m - 1), outline=mix(t.text, t.base, 0.75), width=2)
-        d.rectangle((m + 6, m + 6, W - m - 7, h - m - 7), outline=t.line, width=1)
+        line = mix(t.text, t.base, 0.75)
+        if t.frame in ("stars", "thin"):
+            d.rectangle((m, m, W - m - 1, h - m - 1), outline=line, width=2)
+        if t.frame == "stars":
+            d.rectangle((m + 6, m + 6, W - m - 7, h - m - 7), outline=t.line, width=1)
         for x, y in ((m, m), (W - m - 1, m), (m, h - m - 1), (W - m - 1, h - m - 1)):
-            star(d, x, y, 15, t.text)
-            star(d, x, y, 9, t.accent)
+            if t.frame == "stars":
+                star(d, x, y, 15, t.text)
+                star(d, x, y, 9, t.accent)
+            elif t.frame == "corners":
+                dx, dy = 1 if x < W / 2 else -1, 1 if y < h / 2 else -1
+                d.line((x, y + dy * 54, x, y, x + dx * 54, y), fill=t.gold, width=5)
         x, right = PAD, W - PAD - self._crest_at_corner()
-        ic = icon(icon_name, 84) if icon_name else None
+        ic = icon(icon_name, 84, t) if icon_name and t.icons else None
         if ic is not None:
             self.im.paste(ic, (x, 42), ic)
             x += 104
-        f, s = fitted(plain(title, 60), ruslan, (60, 54, 48, 42, 36), right - x)
+        f, s = fitted(plain(title, 60), t.head, (60, 54, 48, 42, 36) if t.head is not heavy else (50, 45, 40, 36, 32), right - x)
         d.text((x, 76 if sub else 86), s, font=f, fill=t.text, anchor="lm")
         if sub:
             d.text((x + 2, 118), fit(plain(sub, 120), medium(25), right - x), font=medium(25), fill=t.muted, anchor="lm")
@@ -166,22 +260,26 @@ class Board:
 
     def _crest_at_corner(self):
         """Герб справа сверху: у домашней — свой, у остальных — иконка сервера. → сколько места занял."""
-        if self.t.home and _crest() is not None:
+        if self.t.crest == "none":
+            return 0
+        if self.t.home and self.t.crest == "own" and not self.look.get("emblem") and _crest() is not None:
             c = _crest().resize((132, 132), Image.LANCZOS)
             self.im.paste(c, (W - PAD - 126, 22), c)
             return 150
-        if self.look.get("crest"):
-            self.avatar(W - PAD - 48, 84, 44, self.look["crest"], "")
+        pic = (self.look.get("emblem") if self.t.crest == "own" else None) or self.look.get("crest")
+        if pic:
+            self.avatar(W - PAD - 48, 84, 44, pic, "")
             return 120
         return 0
 
     # ---------- детали ----------
-    def box(self, x0, y0, x1, y1, title=None, k=0.78, line=None):
+    def box(self, x0, y0, x1, y1, title=None, k=None, line=None):
         """Полупрозрачная плашка; title — заголовок внутри. → y, с которого писать содержимое."""
-        w, h, m = int(x1 - x0), int(y1 - y0), _round(int(x1 - x0), int(y1 - y0), 20)
+        r, k = self.t.radius, self.t.alpha if k is None else k
+        w, h, m = int(x1 - x0), int(y1 - y0), _round(int(x1 - x0), int(y1 - y0), r)
         part = self.im.crop((x0, y0, x0 + w, y0 + h))
         self.im.paste(Image.blend(part, Image.new("RGB", (w, h), self.t.box), k), (x0, y0), m)
-        self.d.rounded_rectangle((x0, y0, x0 + w - 1, y0 + h - 1), 20, outline=line or self.t.line, width=2)
+        self.d.rounded_rectangle((x0, y0, x0 + w - 1, y0 + h - 1), r, outline=line or self.t.line, width=2)
         if title:
             self.d.text((x0 + 24, y0 + 32), fit(title.upper(), bold(21), w - 48), font=bold(21), fill=self.t.gold, anchor="lm")
         return y0 + (58 if title else 18)
@@ -190,14 +288,14 @@ class Board:
         """Плитка: подпись, крупное значение, пояснение."""
         self.box(x0, y0, x1, y1)
         left, w, c = x0 + 24, x1 - x0 - 48, (y0 + y1) / 2
-        ic = icon(icon_name, 60) if icon_name else None
+        ic = icon(icon_name, 60, self.t) if icon_name else None
         if ic is not None:
             self.im.paste(ic, (int(left - 4), int(c - 30)), ic)
             left, w = left + 72, w - 72
         lf = bold(21)
         self.d.text((left, y0 + 30), fit(label.upper(), lf, w), font=lf, fill=self.t.muted, anchor="lm")
         f, s = fitted(value, heavy, (54, 48, 42, 36, 30, 26), w)
-        self.d.text((left, c + (6 if sub else 14)), s, font=f, fill=color or self.t.text, anchor="lm")
+        self.d.text((left, c + (6 if sub else 14)), s, font=f, fill=self.t.tone(color) or self.t.text, anchor="lm")
         if sub:
             self.d.text((left, y1 - 26), fit(plain(sub, 60), medium(21), w), font=medium(21), fill=self.t.muted, anchor="lm")
 
@@ -224,7 +322,7 @@ class Board:
                 f = bold(22)
                 right = fit(right, f, (x1 - x0) * 0.5)
                 rw = f.getlength(right) + 20
-                d.text((x1 - 24, y), right, font=f, fill=color or self.t.muted, anchor="rm")
+                d.text((x1 - 24, y), right, font=f, fill=self.t.tone(color) or self.t.muted, anchor="rm")
             d.text((x0 + 24, y), fit(left, medium(24), x1 - x0 - 48 - rw), font=medium(24), fill=self.t.text, anchor="lm")
             y += step
         if extra:
@@ -244,7 +342,7 @@ class Board:
             d.text((x0 + 24, cy), fit(label, medium(23), lw - 12), font=medium(23), fill=t.text, anchor="lm")
             d.rounded_rectangle((bx0, cy - 9, bx1, cy + 9), 9, fill=mix(t.line, t.box, 0.5))
             if v:
-                d.rounded_rectangle((bx0, cy - 9, bx0 + max(18, (bx1 - bx0) * v / top), cy + 9), 9, fill=color or t.accent)
+                d.rounded_rectangle((bx0, cy - 9, bx0 + max(18, (bx1 - bx0) * v / top), cy + 9), 9, fill=t.tone(color) or t.accent)
             d.text((x1 - 24, cy), f"{v}{unit}", font=bold(24), fill=t.text, anchor="rm")
             y += step
 
@@ -288,7 +386,8 @@ class Board:
             except Exception:  # noqa: BLE001 — битая картинка из сети не должна ронять панель
                 face = None
         if face is None:
-            face = Image.new("RGB", (s * k, s * k), mix(self.t.accent, self.t.box, 0.45))
+            pale = design.light(self.t.back) > 0.35  # на светлой теме смесь с главным цветом выцветает в розовый или голубой
+            face = Image.new("RGB", (s * k, s * k), mix(self.t.text, self.t.box, 0.12) if pale else mix(self.t.accent, self.t.box, 0.45))
             ch = (plain(name, 3).strip() or "?")[0].upper()
             ImageDraw.Draw(face).text((s, s), ch, font=heavy(int(r * 1.1 * k)), fill=self.t.text, anchor="mm")
         m = Image.new("L", face.size, 0)
@@ -454,7 +553,7 @@ def notify(look, d):
     for i, (name, n, ic) in enumerate(items):
         x0, x1 = int(PAD + i * (w + gap)), int(PAD + i * (w + gap) + w)
         b.box(x0, b.top, x1, b.bottom)
-        c, im = (x0 + x1) / 2, icon(ic, 92)
+        c, im = (x0 + x1) / 2, icon(ic, 92, b.t)
         if im is not None:
             b.im.paste(im, (int(c - 46), b.top + 22), im)
         b.d.text((c, b.top + 146), fitted(name, bold, (26, 24, 21), w - 20)[1], font=fitted(name, bold, (26, 24, 21), w - 20)[0], fill=b.t.text, anchor="mm")
@@ -597,7 +696,7 @@ def person(look, d):
             x1 = W - PAD if len(row) == 1 or j else x + w
             must = not v and not empty  # обязательное и пустое — янтарём, «по желанию» — спокойно
             b.box(x, y, x1, y + h, line=mix(AMBER, b.t.box, 0.7) if must else None)
-            ic, room = icon("lock", 30) if lock else None, x1 - x - 44
+            ic, room = icon("lock", 30, b.t) if lock else None, x1 - x - 44
             if ic is not None:
                 b.im.paste(ic, (x1 - 46, y + 14), ic)
             b.d.text((x + 22, y + 30), fit(plain(q, 90), medium(21), room - (40 if lock else 0)), font=medium(21), fill=b.t.muted, anchor="lm")
@@ -749,7 +848,7 @@ def apply(look, d):
     for i, (ic, name, text) in enumerate(steps):
         x0, x1 = int(PAD + i * (w + gap)), int(PAD + i * (w + gap) + w)
         b.box(x0, b.top, x1, y1)
-        c, im = (x0 + x1) / 2, icon(ic, 84)
+        c, im = (x0 + x1) / 2, icon(ic, 84, b.t)
         if im is not None:
             b.im.paste(im, (int(c - 42), b.top + 22), im)
         f, s = fitted(name, bold, (27, 24, 21), w - 20)
@@ -775,9 +874,9 @@ def treasury(look, d):
     b.box(PAD, b.top, mid - 8, b.top + 178)
     b.d.text((PAD + 26, b.top + 34), "СЕЙЧАС В КАЗНЕ", font=bold(21), fill=t.muted, anchor="lm")
     f, s = fitted(("−" if bal < 0 else "") + money(abs(bal)), heavy, (82, 72, 62, 52, 44), mid - PAD - 60)
-    b.d.text((PAD + 26, b.top + 92), s, font=f, fill=RED if bal < 0 else t.gold, anchor="lm")
+    b.d.text((PAD + 26, b.top + 92), s, font=f, fill=b.t.tone(RED) if bal < 0 else t.gold, anchor="lm")
     moved = f"{'+' if delta > 0 else '−'}{money(abs(delta))} за 7 дней" if delta else "за 7 дней без изменений"
-    b.d.text((PAD + 26, b.top + 148), moved, font=bold(24), fill=GREEN if delta > 0 else RED if delta < 0 else t.muted, anchor="lm")
+    b.d.text((PAD + 26, b.top + 148), moved, font=bold(24), fill=b.t.tone(GREEN) if delta > 0 else RED if delta < 0 else t.muted, anchor="lm")
     y = b.top + 194
     b.tiles(y, y + 116, [("Приход", "+" + short(win) if win else "0", GREEN if win else None),
                          ("Расход", "−" + short(wout) if wout else "0", AMBER if wout else None), ("Взносы", short(wdue))], PAD, mid - 8, 12)

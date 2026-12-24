@@ -209,8 +209,41 @@ def _needs(bot, guild, key):
     return not bot.ch(guild, key) and not layout.chan_off(bot.db, guild, key)
 
 
+BUILT = "build:ours"  # роли, которым права в каналах дала последняя сборка
+
+
+def merged(ch, ow, ours):
+    """Права канала после повторной сборки: роли, которые ведёт бот (ours), @everyone и сам бот — по шаблону; личные права людей и
+    чужие роли — как были."""
+    keep = {t: p for t, p in getattr(ch, "overwrites", {}).items() if getattr(t, "id", 0) not in ours}
+    return {**keep, **ow}
+
+
+def strangers(guild, ch, ow, ours, left):
+    """Роли, которые ведёт не бот, но с доступом в закрытый канал: снимать самим нельзя (вдруг так задумано), сказать — обязаны.
+    left — {роль: [каналы]}."""
+    hidden = ow.get(guild.default_role)
+    if hidden is None or hidden.view_channel is not False:
+        return
+    for t, p in getattr(ch, "overwrites", {}).items():
+        if not isinstance(t, (discord.Member, discord.Object)) and t.id not in ours and not t.is_bot_managed() and p.view_channel:
+            left.setdefault(t.name, []).append(ch.name)
+
+
+async def fix_rights(ch, ow, ours, fixed, **kw):
+    """Поправить права канала бота; ничего не разошлось — не трогаем. fixed — сюда название, для отчёта."""
+    new = merged(ch, ow, ours)
+    if new == getattr(ch, "overwrites", None) and not kw:
+        return
+    if new != getattr(ch, "overwrites", None):
+        fixed.append(ch.name)
+        kw["overwrites"] = new
+    await ch.edit(**kw)
+
+
 async def build_server(bot, guild, progress):
     db = bot.db
+    fixed, reset = [], []  # каналы, где права поправлены; роли, которым вернули права по шаблону
     R, skipped, lost = {}, [], []
     for key, name, color, perms, hoist in config.ROLES:
         # сначала по сохранённому ID: если роль переименовали вручную, дубль не создаём
@@ -234,6 +267,7 @@ async def build_server(bot, guild, progress):
             # роли, которые семья сама привязала в /семья роли, не трогаем — у них свои права
             try:
                 await role.edit(permissions=discord.Permissions(**perms), reason="Права роли по настройке")
+                reset.append(role.name)
             except discord.HTTPException:
                 pass
         R[key] = role
@@ -244,12 +278,17 @@ async def build_server(bot, guild, progress):
                        + ". Нужны — выбери их: сайт → «Роли» или /семья роли")
     RR = family_roles(bot, guild, R)  # + свои роли семьи того же уровня — им те же права в каналах
 
+    now = {r.id for rs in RR.values() for r in rs}
+    # роли, которым права дала прошлая сборка, — тоже наши: сменили зама с роли А на Б — доступ А надо снять, иначе бывшие замы всё видят
+    ours = {guild.default_role.id, guild.me.id, *now, *(int(x) for x in str(db.gget(guild, BUILT) or "").split(",") if x.isdigit())}
+    left = {}
+
     # Бережно к готовому серверу: порядок ролей, @everyone, AFK и системные уведомления меняем только на домашнем.
     # На подключённом сервере своя иерархия — её не переворачиваем; привязанные роли (/семья роли) не двигаем нигде.
     home = bot.is_home(guild)
-    ours = [R[k].id for k, *_ in config.ROLES if k in R and not db.gget(guild, f"rolemap:{k}")]
+    own = [R[k].id for k, *_ in config.ROLES if k in R and not db.gget(guild, f"rolemap:{k}")]
     if home:
-        await progress(await order_roles(guild, ours))
+        await progress(await order_roles(guild, own))
         try:
             p = guild.default_role.permissions
             p.update(mention_everyone=False)
@@ -265,7 +304,8 @@ async def build_server(bot, guild, progress):
         ow = build_overwrites(guild, RR, cat["view"], cat["send"], kind="both")
         category = find_category(bot, guild, cat)
         if category:
-            await category.edit(overwrites=ow)
+            strangers(guild, category, ow, ours, left)
+            await fix_rights(category, ow, ours, fixed)
         elif cat.get("key") or any(_needs(bot, guild, key) for _, key, _, _ in cat["channels"]):
             category = await guild.create_category(cat["name"], overwrites=ow)
         else:  # все каналы категории — свои (в других категориях) или не нужны: пустую категорию не плодим
@@ -288,8 +328,9 @@ async def build_server(bot, guild, progress):
                     c_ow[fr] = PO(**FRIEND_DENY)
             # сначала по сохранённому ID (канал могли переименовать или перенести), потом по названию
             ch = bot.ch(guild, key)
-            want = discord.TextChannel if ctype == "text" else discord.VoiceChannel
+            want = discord.TextChannel if ctype == "text" else discord.channel.VocalGuildChannel  # трибуна — тоже войс
             if not isinstance(ch, want):
+                db.gdel(guild, f"chmap:{key}")  # привязанного нет или он не того вида — дальше это уже канал бота
                 ch = discord.utils.get(category.channels, name=name)
             if not ch:
                 for old in LEGACY.get(key, []):
@@ -304,18 +345,31 @@ async def build_server(bot, guild, progress):
                                                          topic=extra.get("topic"),
                                                          slowmode_delay=extra.get("slowmode", 0))
                 elif not mapped:
-                    await ch.edit(overwrites=c_ow, topic=extra.get("topic") or ch.topic)
+                    topic = extra.get("topic") or ch.topic
+                    strangers(guild, ch, c_ow, ours, left)
+                    await fix_rights(ch, c_ow, ours, fixed, **({"topic": topic} if topic != ch.topic else {}))
             else:
                 if not ch:
                     ch = await guild.create_voice_channel(name, category=category, overwrites=c_ow,
                                                           user_limit=extra.get("limit", 0),
                                                           bitrate=int(guild.bitrate_limit))
                 elif not mapped:
-                    await ch.edit(overwrites=c_ow)
+                    strangers(guild, ch, c_ow, ours, left)
+                    await fix_rights(ch, c_ow, ours, fixed)
             db.gset(guild, f"ch:{key}", ch.id)
         await progress(f"✅ {cat['name']}" + (f" · не нужны: {skipped_ch}" if skipped_ch else ""))
     await hide_voices_from_friends(bot, guild)  # привязанные каналы семьи сборка не трогает — им запрет отдельно
-    await progress("✅ Права доступа выставлены по ролям")
+    if fixed:
+        await progress(f"✅ Права поправил в каналах ({len(fixed)}): " + ", ".join(fixed[:8]) + ("…" if len(fixed) > 8 else "")
+                       + ". Личные права людей и ваши роли не трогал")
+    else:
+        await progress("✅ Права доступа в порядке — ничего не менял")
+    db.gset(guild, BUILT, ",".join(map(str, sorted(now))))
+    if left:
+        await progress("⚠️ В закрытых каналах есть доступ и у ролей, которые веду не я: " + "; ".join(
+            f"«{n}» — {', '.join(dict.fromkeys(c))}" for n, c in list(left.items())[:6])[:900] + ". Если это бывшая должность, убери ей доступ")
+    if reset:
+        await progress("✅ Права по шаблону вернул ролям бота: " + ", ".join(reset[:8]))
 
     if not home:
         return

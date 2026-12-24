@@ -4,7 +4,9 @@
 import asyncio
 import datetime as dt
 import io
+import json
 import logging
+import re
 import time
 from urllib.parse import urlsplit
 
@@ -14,11 +16,12 @@ from discord.ext import commands, tasks
 
 from core import config, projects
 from core.ai import AIUnavailable
-from core.kb import SHARED_PROJECT, FetchBlocked, LoginRequired, NoAccess, fetch_url, new_session, read_file
+from core.kb import (SHARED_PROJECT, outdated, FetchBlocked, LoginRequired, NoAccess, fetch_url, forum_rest, new_session,
+                     read_file)
 from core.forum import SECTIONS, thread_id
 from core.family import text as family_text
 from core.vision import read_images
-from core.legal import SECTION_TEMPLATE, TEMPLATES, change_report, pick_template, topic_hints, verify
+from core.legal import SECTION_TEMPLATE, TEMPLATES, change_report, pick_template, topic_hints, topic_words, verify
 
 log = logging.getLogger("family-bot.lawyer")
 REFRESH_SKIP_H = 24  # /база обновить без «всё заново» пропускает документы, обновлённые за это время
@@ -32,7 +35,13 @@ HOST_REFUSALS = 3    # столько отказов подряд от одно�
 PRACTICE_BROKEN = "(category='practice' AND content NOT LIKE 'Раздел:%')"
 CHANGES_SCHEMA = """CREATE TABLE IF NOT EXISTS kb_changes(
     id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, doc_id INTEGER, title TEXT, url TEXT,
-    report TEXT, ts INTEGER, posted INTEGER DEFAULT 0);"""
+    report TEXT, ts INTEGER, posted INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS lawyer_asks(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, user_id INTEGER, question TEXT, mode TEXT,
+    template TEXT, questions TEXT, ts INTEGER);"""
+ASK_KEEP = 14 * 86400  # столько ждём ответа на уточняющие вопросы
+MIN_TOPIC = 50         # знаков: короче — это не документ, а пустая или закрытая тема
+SHRUNK = "✂️ страница стала втрое короче — прежний текст оставлен; закон и правда сократили — удали документ и добавь заново"
 KB_STAFF = config.LEAD + ["hr_head"]
 CAT_CHOICES = [app_commands.Choice(name=v, value=k) for k, v in config.KB_CATEGORIES.items()]
 
@@ -56,7 +65,11 @@ BASE_PROMPT = (
     "администрация: бан, деморган, варн, мут, кик. Это не суд и не штраф в игре.\n"
     "2) IC-законодательство сервера — Конституция, УК, КоАП, ПДД, ТК, федеральные законы, указы, постановления; "
     "это внутриигровое: штраф, арест/лишение свободы, лишение прав/лицензии, суд, прокуратура.\n"
-    "Ситуация задевает оба — разбери двумя отдельными блоками.\n\n"
+    "Ситуация задевает оба — разбери двумя отдельными блоками.\n"
+    "ПРАВИЛА ПРОЕКТА ВЫШЕ ЗАКОНОВ СЕРВЕРА. Спрашивают «есть ли», «можно ли», «разрешено ли» — сначала посмотри правила (блок «ПРАВИЛА ПРОЕКТА "
+    "И СЕМЬИ»). Правило запрещает или ограничивает — начни с него первой фразой: «По правилам проекта — нельзя: п. …, наказание …», и только "
+    "потом одной строкой скажи, что об этом в законе. Закон разрешает то, что запрещают правила, — ответ «нельзя». В правилах об этом ни слова — "
+    "так и скажи и отвечай по закону.\n\n"
     "КАК ЧИТАТЬ НОРМЫ:\n"
     "— Иерархия: Конституция → кодексы и федеральные законы → указы и постановления → уставы организаций. "
     "Противоречат — действует высшая; одного уровня — более новая редакция (с более поздней датой).\n"
@@ -82,7 +95,8 @@ CLARIFY = (
 PLAN = (
     "Человек спрашивает юриста RP-проекта. Ответ ищут по словам в законах и правилах сервера. Подумай, как нужные нормы "
     "могут называться В ТЕКСТЕ ЗАКОНА (официальные слова, синонимы, какой кодекс), и какие соседние нормы нужны для "
-    "полного ответа. Верни JSON: {\"queries\": [\"2–5 коротких поисковых запросов, 2–7 слов каждый\"]}")
+    "полного ответа. И отдельно 1–2 запроса — словами ПРАВИЛ ПРОЕКТА, если это касается игроков, лидеров и фракций: «трансфер состава», «ранг при "
+    "приёме», «игра на твинках», «nonRP». Верни JSON: {\"queries\": [\"2–7 коротких поисковых запросов, 2–7 слов каждый\"]}")
 MODES = {
     "q": ("Вопрос",
           "Ответь по структуре (пустые блоки пропусти, всего до 12 предложений):\n"
@@ -142,60 +156,129 @@ class TextDocModal(discord.ui.Modal, title="Добавить текст в ба�
         self.cat = cat
 
     async def on_submit(self, inter: discord.Interaction):
+        await add_document(inter, inter.response.send_message, self.name.value.strip(), self.cat, self.body.value)
+
+
+async def add_document(inter, send, title, cat, content):
+    """Файл или текст → в базу. Есть документ с тем же названием — спрашиваем: заменить или оставить оба."""
+    kb = inter.client.kb
+    old = kb.same(inter.guild.id, title, cat)
+    if old:
+        return await send(f"📄 «{title[:150]}» уже есть в базе (№{old['id']}, {len(old['content'] or '')} знаков). Это новая редакция?\n"
+                          "Пока не выберешь, ничего не добавлю.", view=SameDocView(inter.user.id, old["id"], title, cat, content),
+                          ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+    try:
+        doc_id, _ = kb.add(inter.guild.id, title, None, cat, content, inter.user.id)
+    except ValueError as e:  # слишком длинный или база заполнена
+        return await send(f"❌ Не добавил: {e}", ephemeral=True)
+    await send(f"✅ Документ №{doc_id} «{title[:150]}» добавлен — {len(content)} знаков.", ephemeral=True)
+
+
+class SameDocView(discord.ui.View):
+    def __init__(self, author_id, doc_id, title, cat, content):
+        super().__init__(timeout=600)
+        self.author_id, self.doc_id, self.title, self.cat, self.content = author_id, doc_id, title, cat, content
+
+    async def done(self, inter, replace):
+        kb, gid = inter.client.kb, inter.guild.id
+        self.stop()
         try:
-            doc_id, _ = inter.client.kb.add(inter.guild.id, self.name.value, None, self.cat, self.body.value,
-                                            inter.user.id)
-        except ValueError as e:  # база заполнена
-            return await inter.response.send_message(f"❌ Не добавил: {e}", ephemeral=True)
-        await inter.response.send_message(f"✅ Документ №{doc_id} «{self.name.value}» добавлен.", ephemeral=True)
+            if replace and kb.replace(gid, self.doc_id, self.content, inter.user.id):
+                text = f"✅ Документ №{self.doc_id} «{self.title[:150]}» обновлён — {len(self.content)} знаков."
+            else:
+                doc_id, _ = kb.add(gid, self.title, None, self.cat, self.content, inter.user.id)
+                text = f"✅ Документ №{doc_id} «{self.title[:150]}» добавлен — {len(self.content)} знаков."
+        except ValueError as e:
+            text = f"❌ Не добавил: {e}"
+        await inter.response.edit_message(content=text, view=None)
+
+    @discord.ui.button(label="Заменить старый", emoji="🔁", style=discord.ButtonStyle.primary)
+    async def swap(self, inter: discord.Interaction, _):
+        await self.done(inter, True)
+
+    @discord.ui.button(label="Оставить оба", emoji="📚", style=discord.ButtonStyle.secondary)
+    async def both(self, inter: discord.Interaction, _):
+        await self.done(inter, False)
 
 
 class ClarifyModal(discord.ui.Modal, title="Уточнения для юриста"):
-    def __init__(self, view):
+    def __init__(self, cog, ask):
         super().__init__()
-        self.v = view
-        self.fields = []
-        for i, q in enumerate(view.questions[:3], 1):
+        self.cog, self.ask, self.fields = cog, ask, []
+        for i, q in enumerate(json.loads(ask["questions"])[:3], 1):
             f = discord.ui.TextInput(label=f"{i}. {q}"[:45], placeholder=q[:100], style=discord.TextStyle.paragraph,
                                      required=False, max_length=600)
             self.add_item(f)
             self.fields.append((q, f))
 
     async def on_submit(self, inter: discord.Interaction):
-        await self.v.run(inter, "\n".join(f"— {q} {f.value.strip()}" for q, f in self.fields if f.value.strip()))
+        await self.cog.asked(inter, self.ask, "\n".join(f"— {q} {f.value.strip()}" for q, f in self.fields if f.value.strip()))
 
 
-class ClarifyView(discord.ui.View):
-    def __init__(self, cog, author_id, gid, question, mode, template, questions):
-        super().__init__(timeout=1800)
-        self.cog, self.author_id, self.gid = cog, author_id, gid
-        self.question, self.mode, self.template, self.questions = question, mode, template, questions
+class AskButton(discord.ui.DynamicItem[discord.ui.Button], template=r"lask:(?P<a>ans|asis):(?P<id>\d+)"):
+    """Под уточняющими вопросами юриста. Вопрос лежит в базе (lawyer_asks) — кнопки переживают перезапуск."""
 
-    async def interaction_check(self, inter: discord.Interaction):
-        if inter.user.id != self.author_id:
-            await inter.response.send_message("Это не твой вопрос юристу.", ephemeral=True)
-            return False
-        return True
+    def __init__(self, a, aid):
+        label, emoji, style = (("Ответить на вопросы", "✍️", discord.ButtonStyle.primary) if a == "ans" else
+                               ("Разобрать как есть", "▶️", discord.ButtonStyle.secondary))
+        super().__init__(discord.ui.Button(label=label, emoji=emoji, style=style, custom_id=f"lask:{a}:{aid}"))
+        self.a, self.aid = a, aid
 
-    @discord.ui.button(label="Ответить на вопросы", emoji="✍️", style=discord.ButtonStyle.primary)
-    async def reply(self, inter: discord.Interaction, button: discord.ui.Button):
-        await inter.response.send_modal(ClarifyModal(self))
+    @classmethod
+    async def from_custom_id(cls, inter, item, match):
+        return cls(match["a"], int(match["id"]))
 
-    @discord.ui.button(label="Разобрать как есть", emoji="▶️", style=discord.ButtonStyle.secondary)
-    async def as_is(self, inter: discord.Interaction, button: discord.ui.Button):
-        await self.run(inter, "")
+    async def callback(self, inter: discord.Interaction):
+        cog = inter.client.get_cog("Lawyer")
+        ask = cog.bot.db.one("SELECT * FROM lawyer_asks WHERE id=? AND guild_id=?", self.aid, inter.guild.id) if inter.guild else None
+        if not ask:
+            return await cog.ask_gone(inter)
+        if inter.user.id != ask["user_id"]:
+            return await inter.response.send_message("Это не твой вопрос юристу.", ephemeral=True)
+        if self.a == "ans":
+            return await inter.response.send_modal(ClarifyModal(cog, ask))
+        await cog.asked(inter, ask, "")
 
-    async def run(self, inter, extra):
-        self.stop()
-        await inter.response.defer(thinking=True)
-        try:
-            await inter.message.edit(view=None)
-        except (discord.HTTPException, AttributeError):
-            pass
-        q = self.question + (f"\n\nУточнения:\n{extra}" if extra else "\n\nУточнения: нет, разбирай как есть")
-        res = await self.cog.safe_full(self.gid, q, self.mode, member=inter.user, template=self.template)
-        await self.cog.send_answer(inter.followup.send, self.question, res["text"], res["sources"], res["mode"],
-                                   inter.guild)
+
+FIX_MAX = 3900  # столько инструкции юрист и читает
+
+
+class FixModal(discord.ui.Modal, title="Поправить юриста"):
+    text = discord.ui.TextInput(label="Как правильно?", style=discord.TextStyle.paragraph, min_length=3, max_length=500,
+                                placeholder="По правилам проекта переводов из Правительства в ГИБДД нет: увольняешься и вступаешь заново")
+
+    def __init__(self, cog, question):
+        super().__init__()
+        self.cog, self.question = cog, question
+
+    async def on_submit(self, inter: discord.Interaction):
+        db, line = self.cog.bot.db, " ".join(str(self.text.value).split())
+        old = db.gget(inter.guild, "text:lawyer") or ""
+        new = f"Поправка (вопрос «{self.question[:120]}»): {line}\n{old}".strip()
+        if len(new) > FIX_MAX:
+            return await inter.response.send_message("Инструкция юристу уже заполнена — сократи её на сайте: «Тексты» → «Инструкция юристу».",
+                                                     ephemeral=True)
+        db.gset(inter.guild, "text:lawyer", new)
+        await inter.response.send_message("✍️ Запомнил. Теперь на такие вопросы отвечаю так. Посмотреть и убрать поправки: сайт → «Тексты» → "
+                                          "«Инструкция юристу».", ephemeral=True)
+
+
+class FixButton(discord.ui.DynamicItem[discord.ui.Button], template=r"lfix:(?P<v>1)"):
+    """Под ответом юриста: руководство пишет, как правильно, и юрист это запоминает (text:lawyer)."""
+
+    def __init__(self):
+        super().__init__(discord.ui.Button(label="Поправить юриста", emoji="✏️", style=discord.ButtonStyle.secondary, custom_id="lfix:1"))
+
+    @classmethod
+    async def from_custom_id(cls, inter, item, match):
+        return cls()
+
+    async def callback(self, inter: discord.Interaction):
+        cog = inter.client.get_cog("Lawyer")
+        if not inter.guild or not cog.bot.has(inter.user, KB_STAFF):
+            return await inter.response.send_message("Поправлять юриста может руководство семьи.", ephemeral=True)
+        title = inter.message.embeds[0].title if inter.message and inter.message.embeds else ""
+        await inter.response.send_modal(FixModal(cog, re.sub(r"^\W*[\w ]+:\s*", "", title or "").strip()))
 
 
 class Lawyer(commands.Cog):
@@ -205,6 +288,7 @@ class Lawyer(commands.Cog):
         self.bot = bot
         self.cool = {}
         self.refreshing = set()  # серверы, где идёт /база обновить
+        self.kept = set()  # документы, которым оставили прежний текст: скачанный подозрительно короткий
         if getattr(bot, "db", None) is not None:
             bot.db.c.executescript(CHANGES_SCHEMA)
             have = {r[1] for r in bot.db.c.execute("PRAGMA table_info(kb_docs)")}
@@ -240,13 +324,19 @@ class Lawyer(commands.Cog):
 
     def save_fetched(self, r, content):
         """Записать скачанный документ; изменился по смыслу — запомнить, что именно (для отчёта в канал юриста).
-        → True, если изменился. Подозрительно короткий ответ (страница ошибки) базу не затирает."""
+        → True, если изменился. Тему форума берём и сильно сократившейся: скачана она целиком (сбой любой страницы —
+        исключение), значит, закон и правда сократили или отменили. Обычный сайт коротким ответом (страница ошибки) базу
+        не затирает — такой документ остаётся в self.kept."""
         old = r["content"] or ""
         now = discord.utils.utcnow().isoformat()
         self.bot.db.q("UPDATE kb_docs SET tries=0, next_try=0 WHERE id=?", r["id"])
         # практику собирает форум-монитор: с шапкой «Раздел:» текст верный, даже если он короче испорченного старого
         whole = r["category"] == "practice" and content.startswith("Раздел:")
-        if old and not whole and len(content) < len(old) * 0.3:
+        shrunk = bool(old) and len(content) < len(old) * 0.3
+        topic = "/threads/" in (r["url"] or "") and len(content) >= MIN_TOPIC
+        self.kept.discard(r["id"])
+        if shrunk and not whole and not topic:
+            self.kept.add(r["id"])
             log.info("Юрист: «%s» пришёл подозрительно коротким (%s из %s знаков) — не затираю", r["title"],
                      len(content), len(old))
             self.bot.db.q("UPDATE kb_docs SET updated_at=? WHERE id=?", now, r["id"])  # проверен — дальше по кругу
@@ -263,6 +353,9 @@ class Lawyer(commands.Cog):
         report = change_report(old, content) if old and old != content else []
         if not report:
             return False
+        if shrunk:
+            report.insert(0, f"❗ Документ сильно сократился: было {len(old)} знаков, стало {len(content)}. Возможно, закон отменён или "
+                             "переписан — теперь там: «" + " ".join(content.split())[:200] + "»")
         # общий документ (guild_id=0) меняется у всех семей этого проекта — каждой в её канал юриста
         targets = [g.id for g in self.bot.home_guilds if projects.key_of(self.bot.db, g.id) == SHARED_PROJECT] if not r["guild_id"] else [r["guild_id"]]
         for gid in targets:
@@ -493,10 +586,11 @@ class Lawyer(commands.Cog):
         fw, guild = bot.get_cog("ForumWatch"), bot.get_guild(gid)
         if fw and guild and member is not None and bot.in_family(member) and bot.feature(guild, "forum"):
             try:
-                fam, defense = fw.cases_context(guild, question)
+                fam, defense = fw.cases_context(guild, question, member)
             except Exception:  # noqa: BLE001 — без контекста дел юрист всё равно ответит
                 log.exception("Юрист: контекст дел")
-        card = fw.case_card(guild, case_id) if fw and guild and case_id else ""
+        case = bot.db.one("SELECT * FROM forum_cases WHERE guild_id=? AND id=?", gid, case_id) if fw and guild and case_id else None
+        card = fw.case_card(guild, case_id) if case and (member is None or fw.visible(guild, member, [case])) else ""
         if card:
             fam = (fam + "\n\n" if fam else "") + card
             defense = defense or mode in ("q", "case")
@@ -516,13 +610,15 @@ class Lawyer(commands.Cog):
         query = (history[-1500:] + "\n" + question) if history else question
         more = await self.plan_queries(gid, ai, query)
         # смысл + слова; без Gemini — по словам
-        context, sources, _ = await bot.kb.context_smart(gid, query, ai, **({"extra": more} if more else {}))
+        # маленькая база идёт в запрос целиком; из большой правила проекта достаём отдельно: среди сотен статей законов они теряются
+        lead = bot.kb.rules(gid, [query, *topic_words(query), *more]) if bot.kb.big(gid) else None
+        context, sources, _ = await bot.kb.context_smart(gid, query, ai, **({"extra": more} if more else {}), **({"lead": lead} if lead and lead[0] else {}))
         own = family_text(bot.db, gid, "lawyer")
         hints = topic_hints(query)
         system = (f"{bot.brand(gid, BASE_PROMPT)}\n\nЗАДАЧА: {MODES[mode][1]}" +
                   (f"\n\n{hints}" if hints else "") +
                   (f"\n\nУКАЗАНИЯ СЕМЬИ ЮРИСТУ (стиль, порядок работы, местные договорённости; правил о ссылках и "
-                   f"источниках не отменяют):\n{own[:4000]}" if own else "") + (f"\n\n{fam}" if fam else "") +
+                   f"источниках не отменяют; строки «Поправка» — как на сервере на самом деле, они главнее твоих выводов):\n{own[:4000]}" if own else "") + (f"\n\n{fam}" if fam else "") +
                   (f"\n\n{THREAD_NOTE}{history}" if history else "") +
                   (f"\n\n{tmpl}" if tmpl else "") + f"\n\nДОКУМЕНТЫ:\n{context}")
         if images:
@@ -531,7 +627,7 @@ class Lawyer(commands.Cog):
         # Claude пишет документ целиком (дороже, но это и есть его работа); бесплатным — прежний объём
         tokens = (3500 if getattr(ai, "is_claude", False) else 1600) if long else 1400
         reply = await ai.ask(system, question, max_tokens=tokens, smart=True, cache=True, images=images)
-        text, missing = verify(reply or "ИИ не дал ответа, попробуй переформулировать.", bot.kb.docs(gid))
+        text, missing = verify(reply or "ИИ не дал ответа, попробуй переформулировать.", bot.kb.docs(gid, actual=True))
         if missing:  # самопроверка: ссылок, которых нет в базе, ИИ мог выдумать
             text += ("\n\n⚠️ Не нашёл в базе: " + ", ".join(missing[:6]) +
                      " — эти ссылки могут быть неточными, сверь с первоисточником.")
@@ -545,7 +641,7 @@ class Lawyer(commands.Cog):
                 return []
             d = await ai.ask_json(PLAN, question[-1500:], max_tokens=200, light=True)
             q = d.get("queries") if isinstance(d, dict) else None
-            return [str(x)[:120] for x in q if str(x).strip()][:5] if isinstance(q, list) else []
+            return [str(x)[:120] for x in q if str(x).strip()][:7] if isinstance(q, list) else []
         except Exception as e:  # noqa: BLE001 — без плана ищем по самому вопросу
             log.info("Юрист: план поиска не вышел — %s", str(e)[:120])
             return []
@@ -559,14 +655,41 @@ class Lawyer(commands.Cog):
             log.exception("Юрист")
             return {"text": f"❌ Ошибка: {e}", "sources": [], "ai": False, "mode": mode, "questions": []}
 
-    async def ask_back(self, send, question, res, author_id, gid, template=None):
-        """Не хватает фактов — вопросы и кнопки «ответить» / «разобрать как есть»."""
+    async def ask_gone(self, inter):
+        """Вопрос уже разобран или устарел: кнопки убираем, чтобы никто не ждал ответа."""
+        await inter.response.edit_message(view=None)
+        await inter.followup.send("Этот вопрос уже разобран или устарел — задай его ещё раз.", ephemeral=True)
+
+    async def asked(self, inter, ask, extra):
+        """Ответили на уточнения (или «разобрать как есть») — разбор. Строку забираем одним запросом: второго разбора не будет."""
+        if not self.bot.db.q("DELETE FROM lawyer_asks WHERE id=?", ask["id"]).rowcount:
+            return await self.ask_gone(inter)
+        await inter.response.defer(thinking=True)
+        try:
+            await inter.message.edit(view=None)
+        except (discord.HTTPException, AttributeError):
+            pass
+        q = ask["question"] + (f"\n\nУточнения:\n{extra}" if extra else "\n\nУточнения: нет, разбирай как есть")
+        res = await self.safe_full(ask["guild_id"], q, ask["mode"], member=inter.user, template=ask["template"])
+        await self.send_answer(inter.followup.send, ask["question"], res["text"], res["sources"], res["mode"], inter.guild)
+
+    async def ask_back(self, send, question, res, author_id, gid, template=None, thread=False):
+        """Не хватает фактов — вопросы и кнопки «ответить» / «разобрать как есть». thread — разговор идёт в ветке юриста:
+        только там бот поймёт и ответ обычным сообщением."""
+        db, ts = self.bot.db, int(time.time())
+        db.q("DELETE FROM lawyer_asks WHERE ts<?", ts - ASK_KEEP)
+        aid = db.q("INSERT INTO lawyer_asks(guild_id, user_id, question, mode, template, questions, ts) VALUES(?,?,?,?,?,?,?)", gid,
+                   author_id, question, res["mode"], template, json.dumps(res["questions"], ensure_ascii=False), ts).lastrowid
+        v = discord.ui.View(timeout=None)
+        v.add_item(AskButton("ans", aid))
+        v.add_item(AskButton("asis", aid))
         e = self.bot.embed(f"⚖️ {MODES[res['mode']][0]}: нужно пару уточнений",
                            "Чтобы разбор был по делу, ответь:\n" + "\n".join(f"**{i}.** {q}" for i, q in
                                                                           enumerate(res["questions"], 1)) +
-                           "\n\nМожно кнопкой ниже или просто написать ответ сообщением в этой ветке.",
+                           ("\n\nМожно кнопкой ниже или просто написать ответ сообщением в этой ветке." if thread else
+                            "\n\nОтветить — кнопкой ниже."),
                            config.COLOR, self.bot.get_guild(gid))
-        await send(embed=e, view=ClarifyView(self, author_id, gid, question, res["mode"], template, res["questions"]))
+        await send(embed=e, view=v)
 
     async def send_answer(self, send, question, text, sources, mode, guild, followup=False):
         title = f"⚖️ {'Уточнение' if followup else MODES[mode][0]}: {question[:200]}"
@@ -583,7 +706,9 @@ class Lawyer(commands.Cog):
                 e.add_field(name="Источники", value="\n".join(src)[:1024], inline=False)
             e.set_footer(text=f"ИИ: {self.bot.ai_for(guild).name} · проверяй важное по первоисточнику · "
                               f"{self.bot.brand(guild, config.FOOTER)}")
-            await send(embed=e)
+            v = discord.ui.View(timeout=None)
+            v.add_item(FixButton())
+            await send(embed=e, view=v)
 
     # ---------- команды для всех ----------
     @app_commands.default_permissions(manage_messages=True)  # участникам — кнопкой (панель) или речью
@@ -614,8 +739,10 @@ class Lawyer(commands.Cog):
         if not self.may_ask(inter.user):
             return []
         cur = (current or "").lower()
-        rows = self.bot.db.all("SELECT id, title, defendant, case_no FROM forum_cases WHERE guild_id=? "
+        rows = self.bot.db.all("SELECT * FROM forum_cases WHERE guild_id=? "
                                "ORDER BY (status='pending') DESC, updated_ts DESC LIMIT 60", inter.guild.id)
+        fw = self.bot.get_cog("ForumWatch")
+        rows = fw.visible(inter.guild, inter.user, rows) if fw else []
         out = []
         for r in rows:
             name = f"{r['title'] or 'дело'} — {r['defendant'] or '?'}"
@@ -679,7 +806,8 @@ class Lawyer(commands.Cog):
             res = await self.safe_full(message.guild.id, question, mode, member=message.author, clarify=True,
                                        images=images or None, history=history)
         if res["questions"]:
-            return await self.ask_back(send, question, res, message.author.id, message.guild.id)
+            return await self.ask_back(send, question, res, message.author.id, message.guild.id,
+                                       thread=in_thread or in_channel and where is not None)
         title = question if not history else (self.first_question(history) or question)
         await self.send_answer(send, title, res["text"], res["sources"], res["mode"], message.guild,
                                followup=bool(history))
@@ -804,12 +932,7 @@ class Lawyer(commands.Cog):
             return await inter.followup.send(f"❌ Не смог прочитать файл: {e}", ephemeral=True)
         if len(content) < 20:
             return await inter.followup.send("В файле почти нет текста.", ephemeral=True)
-        try:
-            doc_id, _ = self.bot.kb.add(inter.guild.id, title or file.filename.rsplit(".", 1)[0], None, cat.value,
-                                        content, inter.user.id)
-        except ValueError as e:  # слишком длинный или база заполнена
-            return await inter.followup.send(f"❌ Не добавил: {e}", ephemeral=True)
-        await inter.followup.send(f"✅ Документ №{doc_id} добавлен — {len(content)} знаков.", ephemeral=True)
+        await add_document(inter, inter.followup.send, title or file.filename.rsplit(".", 1)[0], cat.value, content)
 
     @kb.command(name="текст", description="Добавить документ, вставив текст")
     @app_commands.rename(cat="раздел")
@@ -823,7 +946,8 @@ class Lawyer(commands.Cog):
     async def kb_list(self, inter: discord.Interaction):
         rows = self.bot.db.all("SELECT id, title, url, category, LENGTH(content) n, updated_at FROM kb_docs "
                                "WHERE guild_id IN (?, ?) ORDER BY category, id", *self.bot.kb.gids(inter.guild.id))
-        lines = [f"`{r['id']}` {config.KB_CATEGORIES.get(r['category'], r['category'])[:2]} "
+        old = outdated([dict(r) for r in rows])
+        lines = [("🕓 старая редакция, не использую · " if r["id"] in old else "") + f"`{r['id']}` {config.KB_CATEGORIES.get(r['category'], r['category'])[:2]} "
                  f"{'[' + r['title'][:70] + '](' + r['url'] + ')' if r['url'] else r['title'][:70]} · "
                  f"{r['n'] // 1000} тыс. · {r['updated_at'][:10]}" for r in rows]
         total = self.bot.kb.total_chars(inter.guild.id)
@@ -898,11 +1022,17 @@ class Lawyer(commands.Cog):
                         try:
                             if self.save_fetched(r, await self.fetch_for(g, r, s, acct)):
                                 changed += 1
-                            ok += 1
+                            if r["id"] in self.kept:
+                                errs.setdefault(SHRUNK, []).append(r)
+                            else:
+                                ok += 1
                             break
                         except FetchBlocked:
-                            if attempt == 0:
-                                await asyncio.sleep(60)  # форум притормозил — переждать и ещё раз
+                            if attempt == 0:  # форум притормозил — переждать (сколько он просил) и ещё раз
+                                if forum_rest() > 60:
+                                    await say(f"⏳ Форум попросил сбавить обороты: пауза {(forum_rest() + 59) // 60} мин, потом продолжу. "
+                                              f"Готово {ok} из {len(rows)}.")
+                                await asyncio.sleep(max(60, forum_rest() + 5))
                                 continue
                             errs.setdefault("⏳ форум не пустил (анти-флуд) — повтори позже", []).append(r)
                         except LoginRequired:
@@ -955,4 +1085,5 @@ def refresh_reason(e):
 
 
 async def setup(bot):
+    bot.add_dynamic_items(AskButton, FixButton)
     await bot.add_cog(Lawyer(bot))

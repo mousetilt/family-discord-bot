@@ -100,7 +100,8 @@ def make_fw(db, members, lead_ids=()):
     db.c.executescript(SCHEMA)
     bot = NS(db=db, is_home=lambda g: False, family=lambda g: {"name": "Ульяновы"}, role=lambda g, k: None,
              family_members=lambda g: members, feature=lambda g, k: True,
-             has=lambda m, keys: getattr(m, "id", 0) in lead_ids)
+             has=lambda m, keys: getattr(m, "id", 0) in lead_ids,
+             ch=lambda g, k: NS(permissions_for=lambda m: NS(view_channel=True)))  # канал дел видят все
     fw = ForumWatch.__new__(ForumWatch)
     fw.bot = bot
     fw.net_lock = asyncio.Lock()

@@ -14,6 +14,7 @@ import difflib
 import hashlib
 import re
 import time
+import weakref
 
 import aiohttp
 
@@ -209,6 +210,23 @@ def today():
     return (dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=3)).strftime("%Y-%m-%d")
 
 
+def title(what):
+    """Раздел API — словами."""
+    if what in MARKET:
+        return f"цены: {MARKET[what][3]}"
+    if what.startswith("rating:"):
+        return f"рейтинг {PERIODS.get(what.split(':')[1], '')}".strip()
+    return {"captures": "зоны каптов", "multipurpose": "ПСН", "mansions": "особняки", "arena": "арена", "family-wars": "войны семей"}.get(what, what)
+
+
+def not_yet(db, gid, name, whats):
+    """Данных раздела нет: ещё не загружали — или API отказал либо прислал пустой список (тогда «подожди» — неправда)."""
+    rows = [r for r in db.all("SELECT what, err FROM game_sync WHERE guild_id=?", gid) if r["what"] in whats]
+    if len(rows) < len(whats) or not all(r["err"] for r in rows):
+        return f"⏳ {name}: ещё не загрузилось — после подключения ключа это занимает несколько минут."
+    return f"⚠️ {name}: данных нет — {rows[0]['err'].lstrip('-')}. Проверяю дальше сам; подробности у владельца сервера: сайт → «Игра»."
+
+
 def save_market(db, gid, kind, body, day=None):
     """Цены за последние 7 дней → точка истории на сегодня. Возвращает, сколько товаров записано."""
     field, keys, title, _ = MARKET[kind]
@@ -221,6 +239,7 @@ def save_market(db, gid, kind, body, day=None):
                      _int(r.get("minPrice")), _int(r.get("maxPrice")), _int(r.get("soldCount")) or 0))
     if not rows:
         return 0
+    _shelf(db).pop((gid, kind), None)
     db.c.executemany("INSERT OR REPLACE INTO game_prices(guild_id, kind, item, name, day, avg, low, high, sold) "
                      "VALUES(?,?,?,?,?,?,?,?,?)", rows)
     if kind == "clothes":  # одежды тысячи — историю по ней не копим
@@ -319,6 +338,7 @@ def save_wars(db, gid, body):
 
 
 def wipe(db, gid):
+    _shelf(db).clear()
     for t in TABLES:
         db.q(f"DELETE FROM {t} WHERE guild_id=?", gid)
 
@@ -371,16 +391,41 @@ def synced(db, gid, *what):
     return r["t"] if r else None
 
 
-def _score(words, q, ql, name, item):
-    n, nl = norm(name), latin(name)
+_shelves: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()  # база → {(семья, вид): [готовые к поиску товары]}
+
+
+def _shelf(db):
+    return _shelves.setdefault(db, {})
+
+
+def _goods(db, gid, kind):
+    """Свежие цены раздела с готовыми для поиска строками: [(строка, название, латиницей, код, части)]. Собираем один раз
+    на загрузку цен: одежды тысячи, переводить её в латиницу на каждый вопрос — секунды."""
+    if (gid, kind) not in _shelf(db):
+        rows = db.all("SELECT p.* FROM game_prices p JOIN (SELECT item, MAX(day) d FROM game_prices WHERE guild_id=? AND kind=? GROUP BY "
+                      "item) x ON p.item=x.item AND p.day=x.d WHERE p.guild_id=? AND p.kind=?", gid, kind, gid, kind)
+        _shelf(db)[(gid, kind)] = [(r, norm(r["name"]), latin(r["name"]), latin(r["item"]) if kind == "vehicles" else "",
+                                    tuple({latin(p) for p in [r["name"], *str(r["name"]).split()]})) for r in rows]
+    return _shelf(db)[(gid, kind)]
+
+
+def _score(words, q, ql, n, nl, item):
+    """Точное вхождение: 100 — само название, 80… — все слова, 65 — кусок слитно, 0 — нет. words — [(слово, латиницей)]."""
     if q == n or ql == nl:
         return 100
-    both = n + " " + nl + " " + latin(item)
-    if all(w in both or latin(w) in both for w in words):
+    both = f"{n} {nl} {item}"
+    if all(w in both or lat in both for w, lat in words):
         return 80 - min(len(n), 40) / 4
-    if len(ql) >= 4 and (ql in nl or ql in latin(item)):
-        return 65
-    best = max((difflib.SequenceMatcher(None, ql, latin(part)).ratio() for part in [name, *str(name).split()]), default=0)
+    return 65 if len(ql) >= 4 and (ql in nl or ql in item) else 0
+
+
+def _alike(matcher, parts):
+    """Похоже с опечаткой → 0…60. Дешёвые оценки — первыми: полное сравнение нужно единицам."""
+    best = 0
+    for p in parts:
+        matcher.set_seq1(p)
+        if matcher.real_quick_ratio() >= 0.78 and matcher.quick_ratio() >= 0.78:
+            best = max(best, matcher.ratio())
     return best * 60 if best >= 0.78 else 0
 
 
@@ -389,14 +434,12 @@ def find(db, gid, query, kind=None, limit=5):
     q, ql = norm(query), latin(query)
     if not q:
         return []
-    words = [norm(w) for w in str(query).split() if norm(w)]
-    sql = ("SELECT p.* FROM game_prices p JOIN (SELECT kind, item, MAX(day) d FROM game_prices WHERE guild_id=? GROUP BY kind, "
-           "item) x ON p.kind=x.kind AND p.item=x.item AND p.day=x.d WHERE p.guild_id=?")
-    args = [gid, gid]
-    if kind in MARKET:
-        sql, args = sql + " AND p.kind=?", args + [kind]
-    got = [(s, r["sold"] or 0, r) for r in db.all(sql, *args)
-           if (s := _score(words, q, ql, r["name"], r["item"] if r["kind"] == "vehicles" else "")) > 0]
+    words = [(norm(w), latin(w)) for w in str(query).split() if norm(w)]
+    goods = [x for k in ([kind] if kind in MARKET else MARKET) for x in _goods(db, gid, k)]
+    got = [(s, r["sold"] or 0, r) for r, n, nl, item, _ in goods if (s := _score(words, q, ql, n, nl, item)) > 0]
+    if not got:  # точного нет — ищем с опечаткой
+        m = difflib.SequenceMatcher(None, "", ql)
+        got = [(s, r["sold"] or 0, r) for r, _, _, _, parts in goods if (s := _alike(m, parts)) > 0]
     got.sort(key=lambda x: (-x[0], -x[1]))
     return [r for _, _, r in got[:limit]]
 
@@ -409,7 +452,7 @@ def history(db, gid, kind, item):
 def price_text(db, gid, query, kind=None):
     """→ (текст, (заголовок, колонки, строки) для графика или None)."""
     if not db.one("SELECT 1 FROM game_prices WHERE guild_id=? LIMIT 1", gid):
-        return "⏳ Цены ещё не загрузились: после подключения ключа это занимает несколько минут.", None
+        return not_yet(db, gid, "Цены", [kind] if kind in MARKET else list(MARKET)), None
     rows = find(db, gid, query, kind)
     if not rows:
         return (f"Не нашёл «{_esc(str(query)[:60])}» среди проданного за последнюю неделю. Назови иначе, как в игре: "
@@ -454,7 +497,7 @@ def rating_text(db, gid, period="week", top=10):
     period = period if period in PERIODS else "week"
     rows = db.all("SELECT * FROM game_rating WHERE guild_id=? AND period=? ORDER BY place", gid, period)
     if not rows:
-        return "⏳ Рейтинг ещё не загрузился: после подключения ключа это занимает несколько минут."
+        return not_yet(db, gid, f"Рейтинг {PERIODS[period]}", [f"rating:{period}"])
     fid = our(db, gid)
     out = [f"🏆 **Рейтинг организаций {PERIODS[period]}**"]
     for r in rows[:top]:
@@ -492,7 +535,7 @@ def zones_text(db, gid, kind=None):
         if fid and not any(i == fid for i, _ in held):
             out.append("За нами сейчас ничего нет.")
     if not out:
-        return "⏳ Данные по точкам ещё не загрузились: после подключения ключа это занимает несколько минут."
+        return not_yet(db, gid, "Точки", [kind] if kind in ZONES else ["captures", "multipurpose"])
     if not fid:
         out.append("\nКакая семья наша, я пока не знаю: выберите её на сайте → «Игра».")
     return "\n".join(out)[:1700] + "\n" + source(db, gid, synced(db, gid, *kinds))
@@ -559,7 +602,7 @@ def orgs_text(db, gid):
     """«Какие организации есть на сервере»: сколько их и названия, сколько влезет (полностью — таблицей)."""
     rows = orgs(db, gid)
     if not rows:
-        return "⏳ Организации ещё не загрузились: после подключения ключа это занимает несколько минут.", None
+        return not_yet(db, gid, "Организации", ["rating:week", "rating:season"]), None
     fid, names, used = our(db, gid), [], 0
     for o in rows:
         s = f"**{_esc(o['name'])}**" if o["id"] == fid else _esc(o["name"])
@@ -624,7 +667,7 @@ def market_text(db, gid, view="top", kind=None, low=None, high=None, top=15):
     view = view if view in VIEWS else "top"
     rows = latest(db, gid, kind)
     if not rows:
-        return "⏳ Цены ещё не загрузились: после подключения ключа это занимает несколько минут.", None
+        return not_yet(db, gid, "Цены", [kind] if kind in MARKET else list(MARKET)), None
     m = lambda n: money(db, gid, n)  # noqa: E731
     foot = "\n" + source(db, gid, synced(db, gid, *([kind] if kind in MARKET else MARKET)))
     if view == "total":

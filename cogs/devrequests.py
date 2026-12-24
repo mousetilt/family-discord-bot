@@ -17,18 +17,22 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
+from cogs.errorwatch import clean
 from core import config, secret
+from core.botcore import owner_ids
 
 log = logging.getLogger("family-bot.devrequests")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS dev_requests(
     id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER, user_id INTEGER, text TEXT, issue INTEGER,
-    pr INTEGER, sha TEXT, status TEXT DEFAULT 'queued', created INTEGER, updated INTEGER, message TEXT);
+    pr INTEGER, sha TEXT, status TEXT DEFAULT 'queued', created INTEGER, updated INTEGER, message TEXT,
+    labeled INTEGER DEFAULT 1, tests INTEGER);
 """
 LABEL = "bot-request"
 WAIT_CODE = 50 * 60     # нет ветки за это время — Claude не справился (или GitHub не настроен)
 WAIT_CHECKS = 30 * 60   # проверка так и не запустилась — показываем как есть
+RETRY_SEC = 3600  # у владельца закрыта личка — «готов» пробуем не чаще раза в час
 STATUS = {"queued": "⏳ Claude пишет код", "coded": "🧪 идут тесты", "ready": "📬 ждёт твоего решения",
           "merged": "✅ принят", "rejected": "❌ отклонён", "failed": "⚠️ не получилось"}
 SETUP_HINT = ("Проверь на GitHub: установлено приложение Claude и есть секрет `CLAUDE_CODE_OAUTH_TOKEN` "
@@ -67,7 +71,7 @@ class DevButton(discord.ui.DynamicItem[discord.ui.Button], template=r"devreq:(?P
 
 
 class OrderModal(discord.ui.Modal, title="Заказ доработки бота"):
-    text = discord.ui.TextInput(label="Что бот должен уметь?", style=discord.TextStyle.paragraph, max_length=3000,
+    text = discord.ui.TextInput(label="Что уметь? Текст увидят все на GitHub", style=discord.TextStyle.paragraph, max_length=3000,
                                 placeholder="Например: «команда /кто-в-армии — список тех, кто выбрал армию в "
                                             "распределении, с их статиками»")
 
@@ -84,6 +88,10 @@ class DevRequests(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         bot.db.c.executescript(SCHEMA)
+        if "labeled" not in bot.db._cols("dev_requests"):  # 0 — метку ещё не поставили: без неё Claude не начнёт
+            bot.db.c.execute("ALTER TABLE dev_requests ADD COLUMN labeled INTEGER DEFAULT 1")
+        if "tests" not in bot.db._cols("dev_requests"):  # чем кончилась проверка: 0 — упали, принимать нельзя
+            bot.db.c.execute("ALTER TABLE dev_requests ADD COLUMN tests INTEGER")
         self.watch_loop.start()
 
     def cog_unload(self):
@@ -99,12 +107,7 @@ class DevRequests(commands.Cog):
             user.id == guild.owner_id or self.bot.has(user, ["leader", "deputy"]))
 
     def owner_ids(self):
-        home = self.home()
-        ids = {home.owner_id} if home else set()
-        dev = self.bot.db.get("dev:user")
-        if dev and str(dev).isdigit():
-            ids.add(int(dev))
-        return ids
+        return owner_ids(self.bot, self.home())
 
     def gh_conf(self):
         ew = self.bot.get_cog("ErrorWatch")
@@ -114,7 +117,7 @@ class DevRequests(commands.Cog):
 
     # ---------- заказ ----------
     async def order(self, guild, user, text):
-        text = (text or "").strip()
+        text = clean((text or "").strip())  # уйдёт в публичный репозиторий: ключи и ID вырезаем
         if not self.can_order(guild, user):
             return "⛔ Заказывать доработки бота может только Глава или заместитель главного сервера."
         if len(text) < 10:
@@ -131,18 +134,29 @@ class DevRequests(commands.Cog):
             if st != 201:
                 return f"❌ GitHub не принял заказ (ответ {st}). Проверь токен: `/разработчик github`."
             num = data["number"]
-            # метку — отдельным запросом: именно событие «метку поставили» запускает Claude
-            st, _ = await ew.gh("POST", f"/repos/{repo}/issues/{num}/labels", token, {"labels": [LABEL]})
         except Exception as e:  # noqa: BLE001
             log.warning("Заказ: GitHub — %s", type(e).__name__)
             return "❌ GitHub недоступен — попробуй позже."
-        now = int(time.time())
-        self.bot.db.q("INSERT INTO dev_requests(guild_id, user_id, text, issue, created, updated) VALUES(?,?,?,?,?,?)",
-                      guild.id, user.id, text[:3000], num, now, now)
-        warn = "" if st in (200, 201) else f"\n⚠️ Метку `{LABEL}` поставить не вышло (ответ {st}) — Claude не запустится."
+        now = int(time.time())  # задача уже есть — записываем сразу: оборвётся на метке, поставим её из watch_loop
+        rid = self.bot.db.q("INSERT INTO dev_requests(guild_id, user_id, text, issue, created, updated, labeled) "
+                            "VALUES(?,?,?,?,?,?,0)", guild.id, user.id, text[:3000], num, now, now).lastrowid
+        st = await self.put_label(ew, token, repo, rid, num)
+        warn = "" if st in (200, 201) else (f"\n⚠️ Метку `{LABEL}` поставить пока не вышло (ответ {st}), без неё Claude не "
+                                            "начнёт. Пробую сам каждые 3 минуты.")
         return (f"📨 Заказ **#{num}** отправлен. Claude напишет код и тесты — через 10–30 минут пришлю в ЛС, что "
                 "получилось, с кнопками «Принять» / «Отклонить». Пока не нажмёшь «Принять», в боте ничего не "
                 f"меняется.\n⚠️ Репозиторий публичный — текст заказа виден на GitHub.{warn}")
+
+    async def put_label(self, ew, token, repo, rid, num):
+        """Метка — отдельным запросом: именно событие «метку поставили» запускает Claude. → код ответа или «нет связи»."""
+        try:
+            st, _ = await ew.gh("POST", f"/repos/{repo}/issues/{num}/labels", token, {"labels": [LABEL]})
+        except Exception as e:  # noqa: BLE001 — сеть: повторит watch_loop
+            log.warning("Заказ #%s: метка — %s", num, type(e).__name__)
+            return "нет связи"
+        if st in (200, 201):
+            self.set(rid, labeled=1, created=int(time.time()))  # отсчёт «Claude молчит» — с этого момента
+        return st
 
     # ---------- слежение ----------
     @tasks.loop(minutes=3)
@@ -171,6 +185,9 @@ class DevRequests(commands.Cog):
         st, iss = await ew.gh("GET", f"/repos/{repo}/issues/{r['issue']}", token)
         if st == 200 and isinstance(iss, dict) and iss.get("state") == "closed":
             self.set(r["id"], status="merged")  # заказ закрыли на GitHub сами (влили руками) — PR уже не нужен
+            return
+        if not r["labeled"] and time.time() - r["created"] < WAIT_CODE:
+            await self.put_label(ew, token, repo, r["id"], r["issue"])
             return
         st, ref = await ew.gh("GET", f"/repos/{repo}/git/ref/heads/{branch(r['issue'])}", token)
         if st != 200 or not isinstance(ref, dict) or "object" not in ref:
@@ -224,13 +241,22 @@ class DevRequests(commands.Cog):
         ok = checks_verdict(runs)
         if ok is None and time.time() - r["updated"] < WAIT_CHECKS:
             return
-        self.set(r["id"], status="ready", sha=sha)
-        r = self.bot.db.one("SELECT * FROM dev_requests WHERE id=?", r["id"])
-        await self.notify(r, None, pr=pr, ok=ok, repo=repo)
+        db, key = self.bot.db, f"devreq:told:{r['id']}"
+        told, _, at = str(db.gget(r["guild_id"], key) or "").partition(":")  # какой код уже объявлен и когда пробовали
+        if told == sha and time.time() - float(at or 0) < RETRY_SEC:
+            return
+        db.gset(r["guild_id"], key, f"{sha}:{int(time.time())}")
+        # «готов» — когда владелец и правда получил кнопки. Повтор — только ему: заказчик письмо уже получил
+        if await self.notify(r, None, pr=pr, ok=ok, repo=repo, only_owners=told == sha):
+            self.set(r["id"], status="ready", sha=sha, tests=None if ok is None else int(ok))
+            db.gdel(r["guild_id"], key)
+        else:
+            log.warning("Заказ #%s готов, но ЛС владельцу не дошло — повторю через час", r["issue"])
 
-    async def notify(self, r, text, pr=None, ok=None, repo=""):
-        """В ЛС владельцу главного сервера (и тому, кто заказал)."""
-        users = self.owner_ids() | {r["user_id"]}
+    async def notify(self, r, text, pr=None, ok=None, repo="", only_owners=False):
+        """В ЛС владельцу главного сервера (и тому, кто заказал). → дошло ли хоть одному владельцу бота."""
+        got = False
+        users = self.owner_ids() | (set() if only_owners else {r["user_id"]})
         kw = {"content": text}
         if pr is not None:
             msg = (r["message"] or "").strip()
@@ -265,8 +291,10 @@ class DevRequests(commands.Cog):
                 target = kw
             try:
                 await u.send(**target)
-            except discord.HTTPException:
-                pass
+                got |= uid in self.owner_ids()
+            except discord.HTTPException as e:
+                log.info("Заказ #%s: ЛС %s не дошло — %s", r["issue"], uid, str(e)[:100])
+        return got
 
     # ---------- решение владельца ----------
     async def decide(self, inter, rid, ok):
@@ -284,13 +312,17 @@ class DevRequests(commands.Cog):
             if ok:
                 st, data = await ew.gh("PUT", f"/repos/{repo}/pulls/{r['pr']}/merge", token,
                                        {"merge_method": "squash", "sha": r["sha"]})
+                if st == 409:  # Claude допушил после проверки: снова ждём тестов и присылаем новое сообщение с кнопками
+                    self.set(rid, status="coded")
+                    return await inter.followup.send("🔄 После проверки в ветке появились новые изменения. Жду тестов и пришлю "
+                                                     "новое сообщение с кнопками.", ephemeral=True)
+                if st == 405:
+                    return await inter.followup.send(await self.unstick(ew, token, repo, r), ephemeral=True)
                 if st != 200:
                     why = {403: "токену не хватает прав **Contents** и **Pull requests: Read & write** — обнови его: "
                                 "`/разработчик github`",
                            404: "токену не хватает прав **Contents** и **Pull requests: Read & write** — обнови его: "
-                                "`/разработчик github`",
-                           405: "GitHub не даёт влить (не прошли проверки или конфликт)",
-                           409: "после проверки в ветке появились новые изменения — дождись нового сообщения"}
+                                "`/разработчик github`"}
                     return await inter.followup.send(f"❌ Не влилось: {why.get(st, f'ответ GitHub {st}')}.",
                                                      ephemeral=True)
                 self.set(rid, status="merged")
@@ -301,13 +333,21 @@ class DevRequests(commands.Cog):
                 await inter.followup.send(f"✅ Заказ #{r['issue']} влит в код. Нажми «Обновить бота», чтобы он "
                                           "заработал.", view=v, ephemeral=True)
             else:
-                await ew.gh("PATCH", f"/repos/{repo}/pulls/{r['pr']}", token, {"state": "closed"})
-                await ew.gh("PATCH", f"/repos/{repo}/issues/{r['issue']}", token,
-                            {"state": "closed", "state_reason": "not_planned"})
-                await ew.gh("DELETE", f"/repos/{repo}/git/refs/heads/{branch(r['issue'])}", token)
+                st, _ = await ew.gh("PATCH", f"/repos/{repo}/pulls/{r['pr']}", token, {"state": "closed"})
+                if st not in (200, 404):  # не закрыли — не говорим «отклонён»: PR остался бы открытым
+                    return await inter.followup.send(f"❌ Не вышло закрыть заказ на GitHub (ответ {st}). Проверь права токена: "
+                                                     "`/разработчик github` — и нажми ещё раз.", ephemeral=True)
+                left = []
+                for what, call in (("задача", ("PATCH", f"issues/{r['issue']}", {"state": "closed", "state_reason": "not_planned"})),
+                                   ("ветка", ("DELETE", f"git/refs/heads/{branch(r['issue'])}", None))):
+                    st, _ = await ew.gh(call[0], f"/repos/{repo}/{call[1]}", token, *([call[2]] if call[2] else []))
+                    if st not in (200, 204, 404, 422):
+                        left.append(f"{what} (ответ {st})")
                 self.set(rid, status="rejected")
                 await inter.followup.send(f"❌ Заказ #{r['issue']} отклонён — в боте ничего не поменялось. Можно "
-                                          "заказать заново, описав подробнее.", ephemeral=True)
+                                          "заказать заново, описав подробнее."
+                                          + (f"\n⚠️ На GitHub остались: {', '.join(left)} — закрой руками." if left else ""),
+                                          ephemeral=True)
         except Exception as e:  # noqa: BLE001
             log.warning("Заказ #%s: решение — %s", r["issue"], type(e).__name__)
             return await inter.followup.send("❌ GitHub недоступен — попробуй через минуту.", ephemeral=True)
@@ -315,6 +355,31 @@ class DevRequests(commands.Cog):
             await inter.message.edit(view=None)
         except (discord.HTTPException, AttributeError):
             pass
+
+    async def unstick(self, ew, token, repo, r):
+        """GitHub не даёт влить (405): основной код ушёл вперёд — подтягиваем его в ветку, и заказ снова идёт через тесты.
+        Настоящий конфликт сам не решится — говорим прямо."""
+        st, pr = await ew.gh("GET", f"/repos/{repo}/pulls/{r['pr']}", token)
+        if st == 200 and pr.get("mergeable") is not False:
+            st, _ = await ew.gh("PUT", f"/repos/{repo}/pulls/{r['pr']}/update-branch", token, {})
+            if st == 202:
+                self.set(r["id"], status="coded")
+                return ("🔄 Пока заказ ждал, в боте поменялся другой код. Подтянул его в заказ, жду тестов и пришлю новое сообщение с "
+                        "кнопками.")
+        if st == 200 or st == 422:
+            return (f"❌ Заказ #{r['issue']} пересекается с тем, что уже изменилось в боте, и сам не вливается. Отклони его и закажи "
+                    "заново — Claude напишет поверх нового кода. Или реши конфликт на GitHub.")
+        return f"❌ Не влилось: GitHub ответил {st}. Попробуй через минуту."
+
+    def ready_view(self):
+        """Кнопки последнего готового заказа — если сообщение с ними в ЛС потерялось."""
+        r = self.bot.db.one("SELECT * FROM dev_requests WHERE status='ready' ORDER BY id DESC LIMIT 1")
+        if not r:
+            return None, ""
+        v = discord.ui.View(timeout=None)
+        v.add_item(DevButton("ok", r["id"], disabled=r["tests"] == 0))
+        v.add_item(DevButton("no", r["id"]))
+        return v, f"\n\nКнопки ниже — заказ **#{r['issue']}**."
 
     def status_text(self):
         rows = self.bot.db.all("SELECT * FROM dev_requests ORDER BY id DESC LIMIT 10")
@@ -338,7 +403,8 @@ class DevRequests(commands.Cog):
         if not self.can_order(inter.guild, inter.user):
             return await inter.response.send_message("⛔ Только Глава или заместитель главного сервера.",
                                                      ephemeral=True)
-        await inter.response.send_message(self.status_text()[:1900], ephemeral=True)
+        v, tail = self.ready_view() if inter.user.id in self.owner_ids() else (None, "")
+        await inter.response.send_message(self.status_text()[:1900 - len(tail)] + tail, ephemeral=True, **({"view": v} if v else {}))
 
 
 async def setup(bot):

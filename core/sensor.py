@@ -297,6 +297,25 @@ class PasteView(discord.ui.View):
         await inter.response.send_modal(PasteModal(self.name))
 
 
+def with_past(raw, new, here=None):
+    """Подтвердил ещё раз: прошлые совпадения не теряем — иначе вышел с сервера, открыл ссылку снова, и карточка чистая.
+    here — {ID: название} серверов человека сейчас: остался на сервере, а пометку или список сменила семья — это не «вышел»."""
+    try:
+        old = json.loads(raw or "{}")
+    except ValueError:
+        old = {}
+    if "n" not in old:
+        return new
+    here, names = here or {}, set((here or {}).values())
+    now = {h[0] for h in new["hits"]} | {h[2] for h in new["hits"] if len(h) > 2}
+    past = {}
+    for n, w, t, i in [(*h[:3], h[3] if len(h) > 3 else "") for h in old.get("past", [])] + \
+            [(h[0], h[1], old.get("t", 0), h[2] if len(h) > 2 else "") for h in old.get("hits", [])]:
+        if not ((i and (i in here or i in now)) or (not i and (n in names or n in now))):
+            past[i or n] = [n, w, t, i]
+    return {**new, "past": list(past.values())[:20], "times": old.get("times", 1) + 1}
+
+
 def verdict(raw):
     """Итог «Подтвердить Discord» (applications.sensor) → строка для карточки; None — человек ещё не подтверждал."""
     try:
@@ -307,10 +326,16 @@ def verdict(raw):
         return f"⏭ без проверки — пропустил <@{d['skip']}>"
     if "n" not in d:
         return None
+    esc = discord.utils.escape_markdown
+    if d.get("past"):  # в прошлый раз совпадение было, сейчас его нет — это само по себе ответ
+        gone = [f"• **{esc(h[0])}** — {esc(h[1])} (<t:{int(h[2])}:d>)" for h in d["past"]]
+        left = all(len(h) > 3 and h[3] for h in d["past"])  # ID сервера знаем — вышел точно; иначе сервер мог просто сменить название
+        return _cut([f"⚠️ **Проверялся {d['times']} раза, раньше было совпадений: {len(gone)}** — " +
+                     ("потом вышел с сервера:" if left else "сейчас их нет:")] + gone +
+                    [f"Сейчас совпадений: {len(d['hits'])} (серверов: {d['n']})"] + [f"• **{esc(h[0])}** — {esc(h[1])}" for h in d["hits"]])
     if d["hits"]:
-        esc = discord.utils.escape_markdown
         return _cut([f"⚠️ **Совпадений со списком: {len(d['hits'])}** (серверов проверено: {d['n']})"] +
-                    [f"• **{esc(n)}** — {esc(w)}" for n, w in d["hits"]])
+                    [f"• **{esc(h[0])}** — {esc(h[1])}" for h in d["hits"]])
     if not d.get("bad"):
         return f"Подтвердил (серверов: {d['n']}), но список плохих серверов пуст — сверять не с чем"
     return f"✅ Подтвердил: совпадений нет (серверов проверено: {d['n']})"

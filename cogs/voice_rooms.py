@@ -857,7 +857,7 @@ class VoiceRooms(commands.Cog):
             return await inter.response.send_message("❌ Голосовой модуль не загружен.", ephemeral=True)
         await inter.response.defer(ephemeral=True, thinking=True)
         li = jar.listeners.get(inter.guild.id)
-        if li and li.minutes is not None:
+        if li and li.minutes is not None or jar.resumable(inter.guild):  # прервалась, а вернуться не успел — тоже выключаем
             msg = await jar.minutes_stop(inter.guild, inter.user)
         else:
             meet = self.bot.ch(inter.guild, "meeting")

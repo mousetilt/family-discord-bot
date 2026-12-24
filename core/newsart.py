@@ -14,7 +14,7 @@ import io
 import logging
 import re
 
-from core import config, net, plots
+from core import config, net, plots, uploads
 
 log = logging.getLogger("family-bot.newsart")
 W, H = 1280, 720
@@ -91,12 +91,16 @@ def date_ru(d=None):
 
 
 def _cover_crop(img):
+    """Вырезать 16:9 и привести к размеру обложки. Режем ДО изменения размера: иначе узкая полоска раздулась бы до
+    1280×96000. Крайние пропорции и огромные картинки — ValueError (обложка выйдет без фото)."""
     from PIL import Image
-    img = img.convert("RGB")
+    if max(img.size) > 12 * min(img.size):
+        raise ValueError("слишком узкая картинка")
+    uploads.shrink(img, W)
     k = max(W / img.width, H / img.height)
-    img = img.resize((max(W, round(img.width * k)), max(H, round(img.height * k))), Image.LANCZOS)
-    x, y = (img.width - W) // 2, (img.height - H) // 3  # чуть выше центра — лица/главное чаще сверху
-    return img.crop((x, y, x + W, y + H))
+    w, h = min(img.width, max(1, round(W / k))), min(img.height, max(1, round(H / k)))
+    x, y = (img.width - w) // 2, (img.height - h) // 3  # чуть выше центра — лица/главное чаще сверху
+    return img.crop((x, y, x + w, y + h)).convert("RGB").resize((W, H), Image.LANCZOS)
 
 
 def _gradient(accent):
@@ -285,7 +289,7 @@ def tech_check(data):
     """Техническая проверка картинки без ИИ → (оценка 0–10, причина или ''). Мутное, пустое, мелкое — низко."""
     from PIL import Image, ImageFilter, ImageStat
     try:
-        im = Image.open(io.BytesIO(data))
+        im = uploads.shrink(Image.open(io.BytesIO(data)), 1024)
         im.load()
     except Exception:  # noqa: BLE001
         return 0, "битый файл"
@@ -359,10 +363,15 @@ async def ai_background(bot, guild, title, text, style="serious", art=None, info
     cf = pics.creds(guild)[0] if pics else imagine.creds(bot.db, gid)
     best = None
     for n in range(1, TRIES + 1):
+        if pics and not pics.take_cover(guild):  # общий с «нарисуй…» лимит семьи, место занимаем до рисования
+            info["notes"].append("картинки семьи на сегодня кончились")
+            break
         info["tries"] = n
         try:
             data, _ = await imagine.draw(prompt, "wide", cf)
         except Exception as e:  # noqa: BLE001 — сервис занят/отказ: дальше пробовать бессмысленно
+            if pics:
+                imagine.bump(bot.db, gid, n=-1)
             log.info("Обложка: картинка ИИ не вышла — %s", str(e)[:150] or type(e).__name__)
             info["notes"].append("сервис картинок не ответил")
             break

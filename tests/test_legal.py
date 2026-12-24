@@ -128,7 +128,8 @@ class Answer(unittest.TestCase):
         self.ai = FakeAI()
         bot = NS(db=self.db, kb=kb, ai_for=lambda g: self.ai, get_guild=lambda i: self.g, in_family=lambda m: True,
                  feature=lambda g, k: True, brand=lambda g, t: t, is_home=lambda g: False,
-                 family=lambda g: {"name": "Ульяновы"}, role=lambda g, k: None, family_members=lambda g: [])
+                 family=lambda g: {"name": "Ульяновы"}, role=lambda g, k: None, family_members=lambda g: [],
+                 ch=lambda g, k: NS(permissions_for=lambda m: NS(view_channel=True)))  # канал дел видят все
         fw = ForumWatch.__new__(ForumWatch)
         fw.bot = bot
         bot.get_cog = lambda name: fw if name == "ForumWatch" else None

@@ -8,6 +8,7 @@ import logging
 import os
 import pathlib
 import tempfile
+import time
 import unittest
 import urllib.parse
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -564,7 +565,7 @@ class SiteSchedule(unittest.TestCase):
             return urllib.parse.unquote(e.location)
 
     def fire(self):
-        self.bot.db.q("UPDATE scheduled SET run_at=1 WHERE status='wait'")
+        self.bot.db.q("UPDATE scheduled SET run_at=? WHERE status='wait'", int(time.time()) - 1)
         from cogs.automation import SCHEMA
         self.bot.db.c.executescript(SCHEMA)
         asyncio.run(self.au.sched_loop.coro(self.au))

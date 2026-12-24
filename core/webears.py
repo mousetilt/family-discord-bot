@@ -18,6 +18,7 @@ import warnings
 import discord
 from aiohttp import WSMsgType, web
 from discord.ext import commands
+from core.webform import form as read_form
 
 with warnings.catch_warnings():
     warnings.simplefilter("ignore", DeprecationWarning)
@@ -71,6 +72,14 @@ class EarPages:
             except (discord.HTTPException, TypeError):
                 pass
         said = await music.announce(g, [ch.id], text=SAY)
+        v = getattr(g.me, "voice", None)
+        if v is not None and (v.mute is True or v.suppress is True):
+            said = False  # бота заглушили на сервере: фраза «сыграла», но её никто не слышал
+        if not note and not said and status:
+            try:  # предупредить не вышло — слушать не будем, значит, и статус не должен об этом говорить
+                await ch.edit(status=None)
+            except (discord.HTTPException, TypeError):
+                pass
         return note, status, bool(note or said)
 
     async def ear_done(self, g, ch):
@@ -195,7 +204,7 @@ class EarPages:
             uid = self.con_user(request)
         except Bad as e:
             return web.json_response({"err": str(e)}, status=400)
-        data = await request.post()
+        data = await read_form(request)
         resp = web.StreamResponse(headers={"Content-Type": "application/octet-stream", "Cache-Control": "no-store, no-transform",
                                            "X-Accel-Buffering": "no"})
         await resp.prepare(request)

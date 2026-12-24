@@ -44,6 +44,9 @@ KEYED = ("groq", "gemini", "claude")  # провайдеры с ключом с�
 VISION = ("gemini", "claude")         # кто читает картинки
 CLAUDE_URL = "https://api.anthropic.com/v1/messages"
 CLAUDE_VERSION = "2023-06-01"
+# веб-поиск: новая версия сама отсеивает лишнее из найденного (меньше токенов), прежняя — запасная
+WEB_TOOLS = ({"type": "web_search_20260318", "response_inclusion": "excluded",
+              "user_location": {"type": "approximate", "timezone": "Europe/Moscow"}}, {"type": "web_search_20250305"})
 # модели, где включаем серверный запасной вариант при отказе (refusal) — без него запрос просто останавливается
 CLAUDE_FALLBACK_BETA = "server-side-fallback-2026-07-01"
 CLAUDE_FALLBACK_MODELS = ("claude-sonnet-5-5", "claude-opus-5-5", "claude-opus-5", "claude-fable-5-1",
@@ -99,6 +102,7 @@ class AI:
         self.refused = {}  # провайдер -> почему отказал ключу (сторож один раз скажет руководству)
         self._no_json = set()  # модели Groq без JSON-режима — им шлём обычный запрос
         self._no_search = set()  # модели Gemini без поиска Google (для grounded)
+        self.web_tool = 0  # какой веб-поиск Claude принимает (WEB_TOOLS); дальше списка — отвечает без поиска
         # дневной лимит вызовов Claude (платный): ставит bot.ai_for из «Чисел» семьи; 0 — без лимита.
         # Кончился — Claude молча выпадает из цепочки, отвечают бесплатные
         self.claude_limit, self.claude_scope = 0, scope
@@ -482,6 +486,83 @@ class AI:
                 return text.strip(), src
         raise AIUnavailable(f"Поиск не ответил: {str(last)[:120]}")
 
+    async def research(self, system, prompt, max_tokens=2500, searches=3, images=None):
+        """Вопрос обо всём на свете: Claude сам решает, искать ли в интернете (веб-поиск Anthropic, платный — за каждый поиск).
+        → (текст, [(название, ссылка)]). Нет ключа Claude, лимит, сбой — AIUnavailable: пусть отвечает бесплатный ИИ."""
+        model, now_ = config.CLAUDE_MODEL_SMART, time.monotonic()
+        if not self.keys.get("claude"):
+            raise AIUnavailable("Claude не подключён")
+        self._check()
+        if self.claude_left() == 0:
+            raise AIUnavailable("Дневной лимит Claude исчерпан")
+        for r in (self.rest.get("claude"), self.rest.get(("claude", model))):
+            if r and r[0] > now_:
+                raise AIUnavailable(f"Claude: {r[1]}")
+        if self.cool.get(("claude", model), 0) > now_:
+            raise AIUnavailable("Claude: лимит исчерпан, попробуй через несколько минут")
+        system, prompt = with_date(system, prompt)  # без даты модель ищет «свежее» по старым годам
+        content = [{"type": "image", "source": {"type": "base64", "media_type": mime, "data": base64.b64encode(raw).decode("ascii")}}
+                   for mime, raw in images or []] + [{"type": "text", "text": prompt}]
+        payload = {"model": model, "max_tokens": max_tokens + 4000, "system": [{"type": "text", "text": system}],
+                   "messages": [{"role": "user", "content": content}], "output_config": {"effort": "medium"}}
+        parts, found, left, data = [], {}, searches, {}
+        try:
+            for _ in range(3):  # поиск затянулся (pause_turn) — просим продолжить, не больше двух раз
+                data = await self._web_post(payload, max(1, left))
+                self._bump(self._claude_key())
+                left -= int(((data.get("usage") or {}).get("server_tool_use") or {}).get("web_search_requests") or 0)
+                for b in data.get("content") or []:
+                    if b.get("type") == "server_tool_use":
+                        parts.append("")  # сказанное до поиска («сейчас посмотрю») — не ответ
+                        found.clear()
+                    elif b.get("type") == "text":
+                        parts[-1:] = [(parts[-1] if parts else "") + (b.get("text") or "")]
+                        for c in b.get("citations") or []:
+                            if c.get("url"):
+                                found.setdefault(c["url"], c.get("title") or "")
+                if data.get("stop_reason") != "pause_turn":
+                    break
+                payload["messages"].append({"role": "assistant", "content": data["content"]})
+                if (data.get("container") or {}).get("id"):
+                    payload["container"] = data["container"]["id"]
+            text = parts[-1] if parts else ""
+        except _RateLimited as e:
+            self.cool[("claude", model)] = now_ + retry_after(str(e))
+            raise AIUnavailable("Claude: лимит исчерпан, попробуй через несколько минут") from e
+        except _Refused as e:
+            self.rest["claude"], self.refused["claude"] = (now_ + REFUSED_SEC, str(e)), str(e)
+            raise
+        except (aiohttp.ClientError, asyncio.TimeoutError, json.JSONDecodeError, KeyError) as e:
+            self._bump(self._claude_key())  # ответа не дождались, но запрос могли посчитать — учитываем и мы
+            raise _Paid(f"Claude не ответил ({type(e).__name__})") from e
+        if data.get("stop_reason") == "refusal":
+            raise AIUnavailable("Claude отказался отвечать на этот запрос")
+        if not text.strip():  # искал и не закончил: «сейчас посмотрю» — не ответ
+            raise _Paid(f"Claude не дал текста (stop_reason={data.get('stop_reason')})")
+        self._bump(self._day_key())
+        self.refused.pop("claude", None)
+        self.good.add("claude")
+        u = data.get("usage") or {}
+        log.info("Claude: вопрос обо всём — токенов %s + %s, поисков %s", u.get("input_tokens"), u.get("output_tokens"),
+                 (u.get("server_tool_use") or {}).get("web_search_requests", 0))
+        return text.strip() + ("…" if data.get("stop_reason") == "max_tokens" else ""), [(t, x) for x, t in found.items()]
+
+    async def _web_post(self, payload, searches):
+        """Запрос с веб-поиском. Новый поиск не приняли — прежняя версия, и её не приняли (выключен в Claude Console) — без поиска."""
+        headers = {"x-api-key": self.keys.get("claude", ""), "anthropic-version": CLAUDE_VERSION}
+        while True:
+            body = {**payload, "tools": [{**WEB_TOOLS[self.web_tool], "name": "web_search", "max_uses": searches}]} if self.web_tool < len(WEB_TOOLS) else payload
+            try:
+                return await self._post(CLAUDE_URL, body, headers, timeout=120)
+            except (_ModelMissing, _RateLimited, _Refused, _Down, _TooLarge):
+                raise
+            except AIUnavailable as e:
+                if self.web_tool >= len(WEB_TOOLS) or not re.search(r"web.?search|tool|response_inclusion|allowed_callers", str(e), re.I):
+                    raise
+                self.web_tool += 1
+                log.warning("Claude: веб-поиск не принят — %s. %s", str(e)[:200], "Пробую прежнюю версию" if self.web_tool < len(WEB_TOOLS) else
+                            "Отвечаю без него: включи веб-поиск в Claude Console (Settings → Capabilities)")
+
     async def _ollama(self, model, system, prompt, max_tokens):
         payload = {"model": model, "stream": False, "options": {"num_predict": max_tokens},
                    "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}]}
@@ -531,6 +612,10 @@ class _Refused(AIUnavailable):
 
 class _Down(AIUnavailable):
     """Сбой на стороне провайдера (5xx)."""
+
+
+class _Paid(AIUnavailable):
+    """Ответа нет, но запрос мог быть оплачен: из дневного лимита человека его вычитаем."""
 
 
 class _TooLarge(AIUnavailable):

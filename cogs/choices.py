@@ -19,6 +19,7 @@ from discord.ext import commands
 from core import config
 from core.botcore import attach_image, image_error, staff_only
 from core.plots import to_csv
+from core.family import quote
 
 log = logging.getLogger("family-bot.choices")
 
@@ -97,7 +98,7 @@ def table(bot, guild, post):
 def table_embed(bot, guild, post):
     opts, by, missing, csv_text = table(bot, guild, post)
     total = sum(len(v) for v in by.values())
-    e = bot.embed(f"📋 Распределение: {post['title']}"[:256],
+    e = bot.embed(f"📋 Распределение: {quote(post['title'])}"[:256],
                   f"Выбрали: **{total}** · ещё не выбрали: **{len(missing)}**\n"
                   f"[К объявлению](https://discord.com/channels/{guild.id}/{post['channel_id']}/{post['message_id']})",
                   config.GOLD, guild)
@@ -126,7 +127,7 @@ def table_view(post):
 
 def remind_embed(bot, guild, post):
     link = f"https://discord.com/channels/{guild.id}/{post['channel_id']}/{post['message_id']}"
-    return bot.embed(f"🔔 Ты ещё не выбрал: {post['title']}"[:256],
+    return bot.embed(f"🔔 Ты ещё не выбрал: {quote(post['title'])}"[:256],
                      "Руководство ждёт твой выбор. Нажми кнопку ниже — прямо здесь (передумаешь — нажми другую).\n"
                      f"[Объявление целиком]({link})", config.GOLD, guild)
 
@@ -233,7 +234,7 @@ class Choices(commands.Cog):
                  int(time.time()))
         pid = bot.db.one("SELECT MAX(id) m FROM choice_posts WHERE guild_id=?", guild.id)["m"]
         post = bot.db.one("SELECT * FROM choice_posts WHERE id=?", pid)
-        e = bot.embed(f"📢 {title}"[:256], text[:4000], config.GOLD, guild)
+        e = bot.embed(f"📢 {quote(title)}"[:256], quote(text)[:4096], config.GOLD, guild)
         e.set_author(name=author.display_name, icon_url=author.display_avatar.url)
         e.add_field(name="👇 Выбери, куда идёшь", value="Нажми кнопку ниже. Передумал — нажми другую, выбор заменится.",
                     inline=False)

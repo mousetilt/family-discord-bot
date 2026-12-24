@@ -1,8 +1,11 @@
 # -*- coding: utf-8 -*-
 """Музыка: команды на discord.py, а голос — через disnake (его шифрование DAVE на dave-py работает со звуком)."""
 import asyncio
+import contextlib
 import hashlib
 import logging
+import os
+import secrets
 import random
 import re
 import shutil
@@ -10,6 +13,8 @@ import tempfile
 import time
 from pathlib import Path
 from collections import deque
+from collections.abc import Mapping
+from types import MappingProxyType
 
 import discord
 from discord import app_commands
@@ -105,6 +110,30 @@ else:
     Overlay = None
 
 
+class Speech:
+    """Что бот говорит прямо сейчас: hush() обрывает, hold_on() и carry_on() — пауза и продолжение."""
+
+    def __init__(self, firm=False):
+        self.firm = firm  # предупреждение о записи собрания: договариваем в любом случае
+        self.off = self.live = self.paused = False  # оборвана · звучит · на паузе
+        self.over = None  # фраза идёт поверх музыки — источник, который её смешивает
+
+
+def speech_parts(text, first=170, rest=240):
+    """Длинный текст — по частям: первая короткая, чтобы заговорить сразу, остальное озвучивается, пока она звучит."""
+    out = []
+    for x in re.split(r"(?<=[.!?…])\s+", " ".join(str(text).split())):
+        while len(x) > rest:  # предложение без точек — режем по запятой или пробелу
+            cut = max(x.rfind(", ", 60, rest) + 1, 0) or max(x.rfind(" ", 60, rest), 0) or rest
+            out.append(x[:cut].strip())
+            x = x[cut:].strip()
+        if out and (len(out[-1]) < 40 or len(out) > 1) and len(out[-1]) + len(x) < (first if len(out) == 1 else rest):
+            out[-1] += " " + x
+        elif x:
+            out.append(x)
+    return out
+
+
 def fmt_dur(sec):
     if not sec:
         return "∞"
@@ -191,6 +220,11 @@ def tracks_of(info, member):
     return out
 
 
+VOICE_RETRY = (5, 15, 60, 300)  # голосовой модуль упал — паузы перед новыми попытками, секунд
+# Бот пропал из войса. Обрыв связи disnake чинит сам: до 5 попыток с паузами 1+3+5+7+9 с, каждая — с выходом и новым входом,
+# а голосовой сервер ждёт до 60 с. Пока он пробует, соединение (vc) существует; сдался — его нет. Дольше KICK_WAIT с последнего
+# выхода не ждём; смотрим раз в KICK_STEP.
+KICK_WAIT, KICK_STEP = 90, 2
 GO_SETTLE, GO_WAIT = 0.6, 12   # переход между войсами: пауза до смены сервера и сколько ждём новую связь
 
 
@@ -207,11 +241,12 @@ class Player:
         self.leave_alone = False
         self.starting = None  # play_next уже подбирает/запускает трек — второй параллельный не нужен
         self.again = False  # пока шёл запуск, play_next звали ещё раз
+        self.kept = False  # связь оборвалась на старте трека — обещали оставить его в очереди
         self.gen = 0  # растёт при «стоп»/уходе/тревоге: долгие поиски, начатые до сброса, свой трек не включают
 
     def reset(self):
         self.queue.clear()
-        self.current = None
+        self.current, self.kept = None, False
         self.gen += 1
 
     def remember(self, track):
@@ -262,6 +297,7 @@ class Music(commands.Cog):
         self.hold = {}  # guild_id -> channel_id: голосовой Швейцар слушает — из войса не выходим
         self.voice_fails, self.voice_down = {}, {}
         self.greeted = {}
+        self.thrown = {}  # (guild_id, Player.gen) -> когда бот последний раз пропал из войса: ждём, не вернётся ли связь
         self.yt = Pool()  # поиск — в отдельных процессах, см. core/ytworker.py
         self.turns, self.searches, self.waiting = {}, {}, {}
         self.dn = None
@@ -270,13 +306,32 @@ class Music(commands.Cog):
             self._dn_task = asyncio.create_task(self._run_voice())
 
     async def _run_voice(self):
-        try:
-            await self.bot.wait_until_ready()
-            await self.dn.start(config.TOKEN)
-        except Exception:
-            log.exception("Голосовой модуль disnake не запустился")
+        """Голосовое подключение живёт всё время: упало (Discord не ответил, закрыл связь) — новый клиент после паузы.
+        Не повторяем, только если не подошёл сам токен."""
+        await self.bot.wait_until_ready()
+        n = 0
+        while True:
+            t0 = time.monotonic()
+            try:
+                await self.dn.start(config.TOKEN)
+                why = "закрылся"
+            except disnake.LoginFailure:
+                return log.exception("Голосовой модуль disnake: токен не подошёл")
+            except Exception as e:  # noqa: BLE001
+                why = f"{type(e).__name__}: {str(e)[:150]}"
+                if not n:
+                    log.exception("Голосовой модуль disnake упал — подключусь заново")
+            n = 0 if time.monotonic() - t0 > 600 else n + 1  # долго работал — счёт пауз с начала
+            pause = VOICE_RETRY[min(n, len(VOICE_RETRY)) - 1]
+            log.warning("Голосовой модуль: %s. Подключаюсь заново через %d с", why, pause)
+            with contextlib.suppress(Exception):  # закрывать может быть уже нечего
+                await self.dn.close()
+            await asyncio.sleep(pause)
+            self.dn = disnake.Client(intents=disnake.Intents(guilds=True, voice_states=True))
 
     async def cog_unload(self):
+        if self.dn:
+            self._dn_task.cancel()  # сначала цикл: иначе он поднял бы клиента заново
         await self.yt.close()
         if self.dn:
             await self.dn.close()
@@ -515,6 +570,7 @@ class Music(commands.Cog):
                 await self.update_panel(guild)
                 return
             vc.play(src, after=after)
+            p.kept = False
             p.starting = None  # трек пошёл: если он сразу оборвётся, его after должен пройти
         except disnake.ClientException as e:
             log.warning("Плеер: голос недоступен (%s) — трек %s вернул в очередь", e, track.title)
@@ -523,7 +579,7 @@ class Music(commands.Cog):
             except Exception:
                 pass
             p.queue.appendleft(track)
-            p.current = None
+            p.current, p.kept = None, True
             if p.text:
                 try:
                     await p.text.send("⚠️ Связь с голосовым каналом оборвалась — трек оставил в очереди. "
@@ -722,13 +778,14 @@ class Music(commands.Cog):
         await inter.followup.send(f"📻 Включаю **{name}**")
         await self.show_panel(inter)
 
-    async def control(self, inter, action):
-        _, msg = await self.steer(inter.guild, inter.user, action)
+    async def control(self, inter, action, **kw):
+        _, msg = await self.steer(inter.guild, inter.user, action, **kw)
         await inter.response.send_message(msg, ephemeral=True)
         await self.update_panel(inter.guild)
 
-    async def steer(self, guild, member, action, percent=60):
-        """Управление музыкой — одно и то же для кнопок, команд и просьб Швейцару. → (вышло ли, что ответить)."""
+    async def steer(self, guild, member, action, percent=60, mode=None):
+        """Управление музыкой — одно и то же для кнопок, команд и просьб Швейцару. mode — какой именно повтор (иначе — следующий
+        по кругу). → (вышло ли, что ответить)."""
         vc = self.vc(guild)
         p = self.player(guild)
         if not vc:
@@ -765,7 +822,7 @@ class Music(commands.Cog):
                 await vc.disconnect()
             msg = "⏹ Остановлено"
         elif action == "loop":
-            p.loop = {"off": "track", "track": "queue", "queue": "off"}[p.loop]
+            p.loop = mode if mode in LOOP_NAMES else {"off": "track", "track": "queue", "queue": "off"}[p.loop]
             msg = f"🔁 Повтор: {LOOP_NAMES[p.loop]}"
         elif action == "shuffle":
             q = list(p.queue)
@@ -798,19 +855,12 @@ class Music(commands.Cog):
     @app_commands.rename(mode="режим")
     @app_commands.choices(mode=[app_commands.Choice(name=v, value=k) for k, v in LOOP_NAMES.items()])
     async def m_loop(self, inter: discord.Interaction, mode: app_commands.Choice[str]):
-        self.player(inter.guild).loop = mode.value
-        await inter.response.send_message(f"🔁 Повтор: {mode.name}", ephemeral=True)
-        await self.update_panel(inter.guild)
+        await self.control(inter, "loop", mode=mode.value)
 
     @mus.command(name="громкость", description="Громкость 5–150%")
     @app_commands.rename(volume="процент")
     async def m_volume(self, inter: discord.Interaction, volume: app_commands.Range[int, 5, 150]):
-        self.player(inter.guild).volume = volume / 100
-        vc = self.vc(inter.guild)
-        if vc and vc.source is not None and hasattr(vc.source, "volume"):
-            vc.source.volume = volume / 100
-        await inter.response.send_message(f"🔊 Громкость {volume}%", ephemeral=True)
-        await self.update_panel(inter.guild)
+        await self.control(inter, "volume", percent=volume)
 
     @mus.command(name="очередь", description="Показать очередь")
     async def m_queue(self, inter: discord.Interaction):
@@ -818,6 +868,8 @@ class Music(commands.Cog):
 
     @commands.Cog.listener()
     async def on_voice_state_update(self, member, before, after):
+        if member.id == self.bot.user.id and before.channel and not after.channel:
+            self.bot.spawn(self.thrown_out(member.guild))
         vc = self.vc(member.guild)
         if not vc or not vc.channel:
             return
@@ -826,6 +878,49 @@ class Music(commands.Cog):
             # таймер уже идёт — не сбрасываем его каждым событием в войсах, иначе бот не выйдет никогда
             if not (p.leave_task and not p.leave_task.done() and p.leave_alone):
                 self.schedule_leave(member.guild, 60, alone=True)
+
+    async def thrown_out(self, guild):
+        """Бота отключили от войса или канал удалили. Связь сама не вернулась — забываем трек, очередь и повтор: иначе
+        следующий /играть включил бы старое."""
+        p = self.player(guild)
+        key = (guild.id, p.gen)
+        waiting, self.thrown[key] = key in self.thrown, time.monotonic()
+        if waiting:
+            return  # ещё одна попытка переподключиться — та же проверка подождёт дольше
+        try:
+            gone = await self.link_gone(guild, p, key)
+        finally:
+            self.thrown.pop(key, None)
+        if not gone or p.kept and p.current is None or not (p.current or p.queue or p.loop != "off"):
+            return
+        had = p.current or p.queue
+        p.reset()
+        p.loop = "off"
+        await self.update_panel(guild)
+        if had and p.text:
+            try:
+                await p.text.send("🔇 Меня отключили от войса — музыку и очередь убрал. Включить снова: `/играть`.")
+            except discord.HTTPException:
+                pass
+
+    async def link_gone(self, guild, p, key):
+        """Дождаться, чем кончился обрыв: True — связи больше нет, False — вернулась (или музыку уже сбросили)."""
+        last = None
+        while p.gen == key[1]:
+            await asyncio.sleep(min(KICK_STEP, KICK_WAIT))
+            vc = self.vc(guild)
+            if vc and vc.is_connected():
+                state = "есть"
+            elif vc or not (self.dn and self.dn.is_ready()):  # библиотека ещё пробует (или сама переподключается к Discord)
+                state = "ждём"
+                if time.monotonic() - self.thrown[key] >= KICK_WAIT:
+                    return True
+            else:
+                state = "нет"
+            if state != "ждём" and state == last:  # дважды подряд: при смене соединения одно мгновение бывает по-всякому
+                return state == "нет"
+            last = state
+        return False
 
     # ═════════════ ГОЛОСОВЫЕ ОБЪЯВЛЕНИЯ, ТРЕВОГА, СОБЕСЕДОВАНИЕ ═════════════
     def voice_chain(self, guild=None):
@@ -844,6 +939,7 @@ class Music(commands.Cog):
         path = tmp / f"tts_{hashlib.md5(f'{chain[0]}|{text}'.encode()).hexdigest()[:16]}.mp3"  # md5 — одинаков после рестарта
         if path.exists() and path.stat().st_size > 0:
             return path
+        raw = tmp / f"{path.stem}_{secrets.token_hex(4)}.mp3"  # готовое переименуем: оборвали на середине — в кэше обрывка не останется
         self.tts_made = getattr(self, "tts_made", 0) + 1
         if self.tts_made % 20 == 1:  # чистим старую озвучку, чтобы не забить диск хостинга
             border = time.time() - 6 * 3600
@@ -867,9 +963,10 @@ class Music(commands.Cog):
                 if time.monotonic() < self.voice_down.get(voice, 0):
                     continue
                 try:
-                    await asyncio.wait_for(edge_tts.Communicate(text, voice, rate="+4%").save(str(path)), timeout=5)
-                    if path.exists() and path.stat().st_size > 0:
+                    await asyncio.wait_for(edge_tts.Communicate(text, voice, rate="+4%").save(str(raw)), timeout=5)
+                    if raw.exists() and raw.stat().st_size > 0:
                         self.voice_fails[voice] = 0
+                        os.replace(raw, path)
                         return path
                 except asyncio.TimeoutError:
                     self.voice_down["*"] = time.monotonic() + 180
@@ -882,12 +979,15 @@ class Music(commands.Cog):
                     log.info("Голос %s не ответил (%s) — пробую следующий", voice, type(e).__name__)
             from gtts import gTTS
             # без таймаута зависший запрос к Google держал замок объявлений — замолкал весь голос бота
-            await asyncio.wait_for(asyncio.to_thread(lambda: gTTS(text, lang="ru", timeout=10).save(str(path))),
+            await asyncio.wait_for(asyncio.to_thread(lambda: gTTS(text, lang="ru", timeout=10).save(str(raw))),
                                    timeout=15)
+            os.replace(raw, path)
             return path
-        except Exception:
-            path.unlink(missing_ok=True)  # недописанный файл не должен остаться в кэше
-            raise
+        finally:
+            try:
+                raw.unlink(missing_ok=True)
+            except OSError:  # Windows: файл ещё пишет поток Google — уберёт чистка старой озвучки
+                pass
 
     @app_commands.default_permissions(manage_guild=True)  # служебное: видно только админам
     @app_commands.command(name="голос", description="Выбрать голос, которым говорит бот, и послушать его")
@@ -927,13 +1027,113 @@ class Music(commands.Cog):
         except asyncio.TimeoutError:
             vc.stop()
 
-    async def announce(self, guild, channel_ids, text=None, siren=False, priority=False):
+    # ---------- речь: её можно перебить ----------
+    speech: Mapping[int, Speech] = MappingProxyType({})  # guild_id -> Speech: то, что бот говорит сейчас
+
+    def speaking(self, guild):
+        """Бот сейчас что-то говорит (или озвучивает первую фразу)?"""
+        s = self.speech.get(guild.id)
+        return s is not None and not s.off
+
+    def hush(self, guild):
+        """Замолчать: оборвать то, что бот говорит; музыку не трогаем. → было ли что обрывать."""
+        s, vc = self.speech.get(guild.id), self.vc(guild)
+        if s is None or s.off or s.firm:
+            return False
+        s.off = True
+        if s.over is not None:
+            s.over._finish()
+            if s.paused and vc:
+                vc.resume()
+        elif s.live and vc:
+            vc.stop()
+        s.paused = False
+        return True
+
+    def hold_on(self, guild):
+        """Перебили — замолкаем на полуслове; дальше carry_on() или hush(). → встали ли на паузу."""
+        s, vc = self.speech.get(guild.id), self.vc(guild)
+        if s is None or s.off or s.firm or s.paused or not (s.live or s.over) or not vc or not vc.is_playing():
+            return False
+        vc.pause()
+        s.paused = True
+        return True
+
+    def carry_on(self, guild):
+        """Перебивали не нас — договариваем с того же места."""
+        s, vc = self.speech.get(guild.id), self.vc(guild)
+        if s is not None and s.paused and vc:
+            s.paused = False
+            vc.resume()
+
+    async def _speak(self, guild, parts, play, talk):
+        """Части речи по очереди: пока звучит одна, готовится следующая. → прозвучала ли хоть одна."""
+        path, following, said = await self.tts(parts[0], guild), None, False
+        try:
+            for n in range(len(parts)):
+                if talk.off:
+                    break
+                if n + 1 < len(parts):
+                    following = asyncio.create_task(self.tts(parts[n + 1], guild))
+                await play(path)
+                said = True
+                if following and not talk.off:
+                    try:
+                        path, following = await following, None
+                    except Exception as e:  # noqa: BLE001 — начало уже прозвучало: молча обрываемся
+                        log.warning("Озвучка оборвалась: %s", e)
+                        break
+        finally:
+            if following:
+                following.cancel()
+        return said
+
+    async def announce(self, guild, channel_ids, text=None, siren=False, priority=False, firm=False):
         """Заходит в каналы по очереди и проигрывает сирену и/или озвученный текст. Музыку не ломает:
-        если играет музыка — объявление пропускается (кроме тревоги, она важнее)."""
+        если играет музыка — объявление пропускается (кроме тревоги, она важнее). firm — перебить нельзя."""
         if not self.dn or not self.dn.is_ready() or not channel_ids:
             return False
         lock = self.locks.setdefault(guild.id, asyncio.Lock())
         async with lock:
+            talk = Speech(firm)
+            if not siren and not priority:  # тревогу перебить нельзя
+                self.speech = {**self.speech, guild.id: talk}
+            try:
+                return await self._announce(guild, channel_ids, text, siren, priority, talk)
+            finally:
+                vc = self.vc(guild)
+                if talk.over is not None:  # отменили посреди фразы поверх музыки
+                    talk.over._finish()
+                if talk.paused and vc:  # перебили, и тут же слушателя выключили — музыка не должна остаться на паузе
+                    vc.resume()
+                if self.speech.get(guild.id) is talk:
+                    self.speech = {k: v for k, v in self.speech.items() if k != guild.id}
+
+    async def _over_music(self, guild, vc, text, talk):
+        """Фраза поверх музыки: музыка на паузу → фраза → музыка дальше."""
+        async def play(path):
+            src = vc.source
+            if not isinstance(src, Overlay):  # трек как раз сменился или музыку выключили
+                talk.off = True
+                return
+            talk.over = src
+            done = src.say(path, asyncio.get_running_loop())
+            try:
+                await asyncio.wait_for(done.wait(), timeout=60)
+            except asyncio.CancelledError:
+                raise  # фразу снимет announce
+            except BaseException:
+                src._finish()
+                raise
+            talk.over = None
+        try:
+            return await self._speak(guild, speech_parts(text), play, talk)
+        except Exception as e:  # noqa: BLE001
+            log.warning("Фраза поверх музыки: %s", e)
+            return False
+
+    async def _announce(self, guild, channel_ids, text, siren, priority, talk):
+        if True:
             rec = self.recording(guild)
             if rec:  # идёт запись собрания: с неё не уходим — говорим только там (тревогу — в любом случае)
                 channel_ids = [rec] if priority or rec in channel_ids else []
@@ -944,40 +1144,52 @@ class Music(commands.Cog):
             vc = self.vc(guild)
             if vc and vc.is_playing() and p.current:
                 if not priority:
-                    # в канале с музыкой говорим поверх: музыка на паузу → фраза → музыка дальше
+                    # в канале с музыкой говорим поверх
                     if text and not siren and vc.channel.id in channel_ids and Overlay and isinstance(vc.source, Overlay):
-                        try:
-                            done = vc.source.say(await self.tts(text, guild), asyncio.get_running_loop())
-                            await asyncio.wait_for(done.wait(), timeout=60)
-                        except Exception as e:
-                            log.warning("Фраза поверх музыки: %s", e)
-                            return False
-                        return True
+                        return await self._over_music(guild, vc, text, talk)
                     return False
                 p.reset()
                 vc.stop()
             elif p.starting and not priority and not (vc and vc.channel and vc.channel.id in channel_ids):
                 return False  # идёт подбор трека (пауза между песнями) — в чужой войс не уводим
             music_ch = vc.channel.id if vc and vc.channel and (p.current or p.queue or p.starting) else None
-            files = []
-            if siren:
-                files.append(config.ASSETS / "siren.wav")
-            if text:
+            parts = speech_parts(text) if text else []
+            if parts:
                 try:
-                    files.append(await self.tts(text, guild))
+                    await self.tts(parts[0], guild)  # голос молчит — в войс не заходим вовсе
                 except Exception as e:
                     log.warning("Озвучка не удалась: %s", e)
-            if not files:
+                    parts = []
+            if not siren and not parts:
                 return False
+            spoke = False
+
+            async def play(path):
+                talk.live = True
+                try:
+                    await self._play_file(self.vc(guild), path)
+                except asyncio.CancelledError:  # слушателя выключили — не договариваем в пустоту
+                    if vc := self.vc(guild):
+                        vc.stop()
+                    raise
+                finally:
+                    talk.live = False
             for cid in channel_ids:
                 ch = self.dn.get_channel(cid)
+                if talk.off:
+                    break
                 if not ch or self.recording(guild, cid):  # запись могла начаться, пока говорили в прошлом войсе
                     continue
                 try:
+                    was = self.vc(guild)
+                    here = bool(was and getattr(was, "channel", None) and was.channel.id == ch.id)
                     await self.go(guild, ch)
-                    await asyncio.sleep(0.8)
-                    for f in files:
-                        await self._play_file(self.vc(guild), f)
+                    if not here:
+                        await asyncio.sleep(0.8)  # только зашли: люди ещё не слышат. Уже сидим здесь — говорим сразу
+                    if siren:
+                        await self._play_file(self.vc(guild), config.ASSETS / "siren.wav")
+                    if (parts and await self._speak(guild, parts, play, talk)) or siren:
+                        spoke = True
                 except Exception as e:
                     log.warning("Объявление в %s: %s", cid, e)
             vc = self.vc(guild)
@@ -990,7 +1202,7 @@ class Music(commands.Cog):
                     await self.back(guild, self.dn.get_channel(music_ch))  # музыка ждёт — назад к слушателям
             elif vc and not p.current and not p.queue and not p.starting:
                 await vc.disconnect()
-            return True
+            return spoke
 
     async def alarm(self, guild, text, everywhere=True):
         targets = [c.id for c in self.voice_targets(guild, limit=6)]

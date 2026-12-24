@@ -272,6 +272,23 @@ class DB:
         finally:
             self._tx = False
 
+    @contextlib.contextmanager
+    def reader(self):
+        """Отдельное соединение «только читать» — для долгих подсчётов в потоке (`to_thread`): основное туда нельзя. Открывать
+        в том же потоке, где читаем. База в памяти второго соединения не даёт — вернём себя (считать в главном цикле)."""
+        if self.path == ":memory:":
+            yield self
+            return
+        r = DB.__new__(DB)
+        r.path, r._tx = self.path, False
+        r.c = sqlite3.connect(self.path, timeout=10)
+        try:
+            r.c.row_factory = sqlite3.Row
+            r.c.execute("PRAGMA query_only=1")
+            yield r
+        finally:
+            r.c.close()
+
     def one(self, sql, *args):
         return self.c.execute(sql, args).fetchone()
 

@@ -140,7 +140,7 @@ class BigDocs(unittest.TestCase):
         bot = MagicMock(db=kb.db, kb=kb)
         cog = lw.Lawyer(bot)
         inter = MagicMock()
-        inter.guild.id = 5
+        inter.guild.id, inter.client.kb = 5, kb
         inter.response.defer = inter.followup.send = AsyncMock()
         f = MagicMock(size=100, filename="a.txt")
         f.read = AsyncMock(return_value=b"x" * 1_000_001)
