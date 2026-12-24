@@ -379,5 +379,24 @@ class ProjectAsked(unittest.TestCase):
         self.assertIn("/семья профиль", ch.send.await_args.args[0])
 
 
+class PanelRoleError(unittest.TestCase):
+    """Р-14: роль выше бота — настройка сервера: человеку причина, разработчику — ничего."""
+
+    def press(self, err):
+        from cogs import hub
+        cmd = MagicMock(qualified_name="ранг", callback=AsyncMock(side_effect=err))
+        inter = MagicMock(response=AsyncMock(), followup=AsyncMock())
+        inter.response.is_done = MagicMock(return_value=True)
+        with patch.object(hub, "can_run", AsyncMock(return_value=True)), self.assertLogs("family-bot.hub") as logs:
+            asyncio.run(hub.execute(MagicMock(), inter, cmd, {}))
+        return inter.followup.send.await_args.args[0], [r.levelname for r in logs.records]
+
+    def test_levels(self):
+        from core.botcore import RoleError
+        text, levels = self.press(RoleError("роль «Совет» боту не подчиняется"))
+        self.assertEqual((text, set(levels)), ("❌ роль «Совет» боту не подчиняется", {"INFO"}))
+        self.assertIn("ERROR", self.press(ValueError("сбой"))[1])
+
+
 if __name__ == "__main__":
     unittest.main()
