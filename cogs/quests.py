@@ -173,11 +173,16 @@ class Quests(commands.Cog):
 
     def mark(self, g, parts, data):
         """По чему видно, что панель изменилась: данные картинки, весь текст (вопросы, вступление) и тумблер картинок."""
-        return {**data, "text": self.panel(g, parts).to_dict(), "boards": livepanel.on(self.bot, g)}
+        return {**data, "text": self.panel(g, parts).to_dict(), "boards": self.pics(g)}
+
+    def pics(self, g):
+        """Рисовать ли на панели: картинки включены и боту можно прикладывать файлы в этом канале."""
+        c = self.bot.ch(g, "quest")
+        return livepanel.on(self.bot, g) and (c is None or bool(c.permissions_for(g.me).attach_files))
 
     async def face(self, g, parts, data, edit=False):
         """Панель целиком: картинка и короткий текст под ней; без картинки — подробный текст."""
-        jpg = await livepanel.picture(self.bot, g, panelart.quest, data)
+        jpg = await livepanel.picture(self.bot, g, panelart.quest, data) if self.pics(g) else None
         return livepanel.attach({"embed": self.panel(g, parts, jpg is not None)}, jpg, "database.jpg", edit)
 
     async def post_panels(self, guild, repost):
@@ -450,7 +455,7 @@ class Quests(commands.Cog):
         if why:
             return await inter.response.send_message(why, ephemeral=True)
         other, items = by if m.id != by.id else None, quest.tasks(db, gid)
-        errs, new, was, have = [], 0, bool(quest.missing(db, gid, m.id, items)), quest.answers(db, gid, m.id, items)
+        errs, over, new, was, have = [], [], 0, bool(quest.missing(db, gid, m.id, items)), quest.answers(db, gid, m.id, items)
         for t in items:
             if t["kind"] == "task" or f"t:{t['id']}" not in vals:
                 continue
@@ -462,7 +467,11 @@ class Quests(commands.Cog):
             elif value != (old["value"][:quest.limit(t)].strip() if old else None):
                 quest.put(db, gid, m.id, t["id"], value, by=other.id if other else None, kind=t["kind"])
                 new += 1
-        self.bot.spawn(self.after(g, m, was, other if new else None))
+                if other and old and str(old["value"] or "").strip():
+                    over.append(t["q"])  # чужой ответ заменили — об этом скажем сразу, без паузы
+        if other is None:  # сам проверил и поправил: следующая правка за него — снова новость
+            self.notes = {k: ts for k, ts in self.notes.items() if k[:2] != (g.id, m.id)}
+        self.bot.spawn(self.after(g, m, was, other if new else None, over))
         try:
             await inter.response.defer(ephemeral=True, thinking=True)
         except discord.HTTPException as e:  # ответы уже в базе, не дошло только наше «сохранено»
@@ -486,14 +495,14 @@ class Quests(commands.Cog):
                 continue
             db.q("UPDATE quest_state SET message_id=NULL WHERE guild_id=? AND user_id=?", g.id, r["user_id"])
 
-    async def after(self, g, m, was_missing, by=None):
+    async def after(self, g, m, was_missing, by=None, over=()):
         """Обновить счётчик на панели, а если всё готово — сказать кадрам и вернуть решение о повышении. Сами данные в канал
         не выкладываем: их видит только тот, кто вводит или ищет человека. by — кто заполнил за него: сказать обоим."""
         db = self.bot.db
         quest.state(db, g.id, m.id)
         await self.changed(g)
         if by:
-            await self.told_other(g, m, by)
+            await self.told_other(g, m, by, over)
         if quest.missing(db, g.id, m.id):
             db.q("UPDATE quest_state SET done=0 WHERE guild_id=? AND user_id=?", g.id, m.id)
             return
@@ -505,13 +514,13 @@ class Quests(commands.Cog):
             # срок уже вышел и ждал только анкету — пусть решение (или автоперевод) сработает снова
             db.q("UPDATE mentorships SET asked=0 WHERE guild_id=? AND newbie_id=? AND status='active' AND asked=1", g.id, m.id)
 
-    async def told_other(self, g, m, by):
+    async def told_other(self, g, m, by, over=()):
         """Данные внёс другой: человеку — ЛС с кнопкой проверить, кадрам — кто за кого (без данных). Шагов несколько — говорим один раз."""
         key, now = (g.id, m.id, by.id), time.time()
-        if now - self.notes.get(key, 0) < NOTE_GAP:
+        if now - self.notes.get(key, 0) < NOTE_GAP and not over:
             return
         self.notes = {k: ts for k, ts in self.notes.items() if now - ts < NOTE_GAP} | {key: now}
-        await self.bot.log(g, f"✍️ {by.mention} заполнил данные за {m.mention}", "hrlog", config.GOLD)
+        await self.bot.log(g, f"✍️ {by.mention} заполнил данные за {m.mention}" + (f". Заменил ответы: {', '.join(over)[:300]}" if over else ""), "hrlog", config.GOLD)
         await self.tell(m, "✍️ Твои данные заполнили за тебя", f"{by.mention} внёс твои игровые данные в базу семьи. Проверь, всё ли верно: "
                                                                "кнопка ниже. Там же можно поправить.", g, "mine")
 
@@ -638,7 +647,8 @@ class Quests(commands.Cog):
         near = next((c for c in (self.bot.ch(g, k) for k in ("newbie_q", "mentoring", "guides", "chat")) if c), None)
         ids = self.bot.role_ids(g, config.FAMILY_RANKS)
         ow = {g.default_role: discord.PermissionOverwrite(view_channel=False),
-              g.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, embed_links=True, manage_messages=True)}
+              g.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, embed_links=True, manage_messages=True,
+                                                 **({"attach_files": True} if g.me.guild_permissions.attach_files else {}))}
         for r in g.roles:
             if r.id in ids:
                 ow[r] = discord.PermissionOverwrite(view_channel=True, read_message_history=True, send_messages=False)

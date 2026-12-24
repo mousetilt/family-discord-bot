@@ -233,7 +233,7 @@ class Access(RoomCase):
         self.assertIn("Спрятал", await self.click(OWNER, "hide"))
         await self.s.settle()
         self.assertEqual({u: self.can(u) for u in (OWNER, FRIEND, BOT, GUEST, OTHER, LEAD)},
-                         {OWNER: True, FRIEND: True, BOT: True, GUEST: True, OTHER: False, LEAD: False})
+                         {OWNER: True, FRIEND: True, BOT: True, GUEST: True, OTHER: False, LEAD: True})
         self.assertFalse(self.can(OTHER, "view_channel"))
         self.assertIn("Показать", self.buttons())
         self.assertTrue(self.draw.await_args.args[3]["hidden"])
@@ -252,7 +252,7 @@ class Access(RoomCase):
         await asyncio.gather(*(self.cog.act(self.s.guild, self.rid, self.s.guild.get_member(u), op)
                                for u, op in ((OWNER, "lock"), (LEAD, "hide"))))
         self.s.deliver()
-        self.assertTrue(rooms.shut(self.ch, "connect") and rooms.shut(self.ch, "view_channel"))
+        self.assertTrue(self.cog.shut(self.ch, "connect") and self.cog.shut(self.ch, "view_channel"))
 
     async def test_ban_survives_lock_and_unlock(self):
         """С-241: выгнали, закрыли, открыли — выгнанный так и не зайдёт, а кого пустили — зайдёт."""

@@ -19,13 +19,23 @@ HE = set("лев никита илья данила кузьма фома сав
          "степа жора алёша алеша лёва лева яша федя витя боря тёма тема рома даня валера мустафа муса иса "
          "luca nikola joshua mike george steve dave luke jake blake chase kyle pete joe lee charlie tommy tony jimmy johnny bobby billy danny "
          "harry larry jerry terry henry anthony jeremy gregory rocky ricky freddy eddie marco leo diego mario pedro pablo antonio roberto "
-         "francesco giovanni luigi vito carlo bruno angelo enrico matteo lorenzo bruce clyde andre pierre".split())
+         "francesco giovanni luigi vito carlo bruno angelo enrico matteo lorenzo bruce clyde andre pierre "
+         "john james robert michael william david richard joseph thomas charles christopher daniel matthew mark donald steven paul andrew "
+         "joshua kenneth kevin brian timothy ronald edward jason jeffrey ryan jacob nicholas eric jonathan stephen justin scott brandon "
+         "benjamin samuel frank alexander patrick jack dennis tyler aaron jose adam nathan zachary walter arthur roger jesse austin albert "
+         "ralph roy eugene vincent russell louis philip victor martin ezra akira hiro kenji max oscar oliver ethan logan lucas mason noah "
+         "ivan petr oleg igor sergey dmitry maxim artem roman anton pavel egor kirill denis ilya nikita alexey vladislav gleb timur "
+         "ruslan marat semen konstantin vadim stepan fedor viktor vladimir boris yuri".split())
 SHE = set("любовь николь адель кармен элис нинель "
           "kate alice mary emily nicole jane rose chloe zoe lucy sophie marie anne ann julie natalie stephanie valerie melanie grace claire "
           "charlotte scarlett elizabeth margaret judith ruth sarah hannah leah deborah rachel abigail megan karen carmen helen ellen vivian "
           "evelyn lauren jennifer esther heather amber ashley kelly molly polly betty nancy wendy cindy amy ivy daisy lily penny jenny katie "
-          "audrey hailey michelle".split())
-BOTH = set("саша женя слава паша валя шура sasha zhenya jenya slava pasha valya shura alex".split())  # бывают и те, и другие
+          "audrey hailey michelle maria violet madison harper april summer isabel isabella sophia olivia emma ava mia amelia ella aria "
+         "camila victoria stella hazel aurora ariana gabriella bella diana angelina monica jessica rebecca linda barbara patricia laura "
+         "anna elena olga natalia irina ekaterina svetlana tatiana marina daria polina alina ksenia valeria veronika karina yulia "
+         "julia anastasia nastya eva alisa margarita milana sofia".split())
+BOTH = set("саша женя слава паша валя шура sasha zhenya jenya slava pasha valya shura alex robin jordan taylor morgan casey riley avery "
+           "quinn andrea skyler dakota".split())  # бывают и те, и другие
 # знаменитые фамилии, которых нет в словаре или которые пишутся не по буквам
 FOREIGN = {"корлеоне": "Corleone", "капоне": "Capone", "шелби": "Shelby", "медичи": "Medici", "эскобар": "Escobar", "сопрано": "Soprano"}
 LATIN = dict(zip("абвгдеёжзийклмнопрстуфхцчшщъыьэюя",
@@ -169,6 +179,8 @@ def sex(name, old=""):
         return "f"
     if re.search(r"(ов|ев|ёв|ин|ын|[сц]кий|[сц]кой|ый|ov|ev|sky|skiy|skii|ski)$", last):
         return "m"
+    if not got and EN.fullmatch(low):
+        return None  # незнакомое имя латиницей: Violet и Akira по последней букве не угадать
     if re.search(r"[аяa]$", low):
         return "m" if got else "f"  # Саша и Женя без подсказки — не женские
     return "m" if hard and not got else None
@@ -177,6 +189,11 @@ def sex(name, old=""):
 # ---------- ник ----------
 CLEAR = r"(ов|ев|ёв|[сц]кий|[сц]кой|ова|ева|ёва|[сц]кая|ov|ev|sky|skiy|ova|eva|skaya)$"  # это точно фамилия
 LIKELY = r"(ин|ын|ина|ына|ко|in|yn|ina|yna|ko)$|" + CLEAR                                  # похоже на фамилию
+
+
+def _surname_too(low):
+    """Это имя бывает и фамилией."""
+    return low in ("kim", "smith", "lee", "li", "pak", "park", "ли", "пак") or any("Surn" in p.tag for p in _parse(low)[0])
 
 
 def split(nick):
@@ -199,11 +216,12 @@ def split(nick):
             if len(said[1]) == 1 and flat[ws[1][1]:ws[1][1] + 1] == ".":  # «Иван П.»
                 ws[1] = (ws[1][0], ws[1][1] + 1)
             one, two = said[0].lower(), said[1].lower()
-            if re.search(LIKELY, one) and not sexes(one):
-                if sexes(two):
-                    ws.reverse()  # «Петров Иван»
-                elif re.search(CLEAR, one) and not re.search(LIKELY, two):
-                    continue  # фамилия впереди, а второе слово — неизвестно что
+            if not sexes(one) and sexes(two):
+                ws.reverse()  # «Петров Иван», «Цой Виктор»
+            elif sexes(one) and sexes(two) and _surname_too(one):
+                continue  # «Ким Алексей», «Смит Джон»: где тут имя, не угадать
+            elif re.search(CLEAR, one) and not sexes(one) and not re.search(LIKELY, two):
+                continue  # фамилия впереди, а второе слово — неизвестно что
             pairs.append((ws[0], ws[1]))
         elif len(ws) == 1 and sexes(said[0]):
             single.append((ws[0], None))

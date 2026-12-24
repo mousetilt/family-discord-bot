@@ -279,7 +279,7 @@ class Appeals(commands.Cog):
             msg = await (th or base).send(content=lead_mentions(bot, g) if anon else f"{user.mention} {lead_mentions(bot, g)}",
                                           embed=self.card(g, row, None if anon else user), view=self.controls(row, False),
                                           allowed_mentions=discord.AllowedMentions(roles=True, users=not anon))
-        except (discord.DiscordException, OSError) as e:  # не дошло — значит, обращения нет: ни в счётчиках, ни в паузе на 10 минут
+        except livepanel.NET as e:  # не дошло — значит, обращения нет: ни в счётчиках, ни в паузе на 10 минут
             log.warning("Обращение №%s на «%s» не отправлено: %s", row["id"], g.name, str(e)[:150])
             bot.db.q("DELETE FROM appeals WHERE id=?", row["id"])
             if th is not None:  # ветка создалась, а писать в неё нельзя — пустую не оставляем

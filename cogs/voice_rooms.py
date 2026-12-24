@@ -358,12 +358,30 @@ class VoiceRooms(commands.Cog):
                 await self.maybe_delete(ch)
 
     # ---------- комната: все действия ----------
+    def lead(self, guild):
+        """Роли руководства: скрытую комнату они видят."""
+        return self.bot.role_ids(guild, config.LEAD)
+
+    def shut(self, ch, name):
+        return rooms.shut(ch, name, self.lead(ch.guild))
+
+    def may_own(self, member):
+        """Может ли человек быть хозяином комнаты: семья, друзья семьи и те, кому открыт канал «Создать комнату»."""
+        door = self.bot.ch(member.guild, "creator") if isinstance(member, discord.Member) else None
+        return bool(self.bot.has(member, config.FAMILY_PLUS)) or door is not None and door.permissions_for(member).connect
+
+    def settle(self, ch, row):
+        """Комната старше колонки private: закрытый стрим узнаём по красному кружку в имени или по личному праву стримить."""
+        if row is not None and row["private"] is None and ch is not None:
+            private = ch.name.startswith("🔴") or ch.overwrites_for(discord.Object(row["owner_id"])).stream is True
+            self.bot.db.q("UPDATE temp_voice SET private=? WHERE channel_id=?", int(private), ch.id)
+
     def refusal(self, guild, cid, by):
         """Почему этому человеку нельзя (текст) или None. Проверяется на каждое нажатие, окно, команду и просьбу."""
         row = self.row(cid)
         if guild is None or row is None or guild.get_channel(cid) is None:
             return "❌ Этой комнаты уже нет."
-        if row["owner_id"] != by.id and not self.bot.has(by, config.LEAD):
+        if not self.bot.has(by, config.LEAD) and (row["owner_id"] != by.id or not self.may_own(by)):  # исключили из семьи — уже не хозяин
             return "⛔ Это не твоя комната: ей управляют хозяин и руководство."
         return None
 
@@ -378,6 +396,7 @@ class VoiceRooms(commands.Cog):
             if no:
                 return no
             ch = guild.get_channel(cid)
+            self.settle(ch, self.row(cid))
             try:
                 text = await getattr(self, f"do_{op}")(ch, self.row(cid), by, value)
             except discord.NotFound:
@@ -394,7 +413,7 @@ class VoiceRooms(commands.Cog):
     async def rights(self, ch, row):
         """Права комнаты — свежие, прямо из Discord: память бота отстаёт, и два нажатия подряд затёрли бы друг друга."""
         fresh = await ch.guild.fetch_channel(ch.id)
-        return rooms.Rights(ch.guild, fresh.overwrites, row["owner_id"], bool(row["private"]))
+        return rooms.Rights(ch.guild, fresh.overwrites, row["owner_id"], bool(row["private"]), self.lead(ch.guild))
 
     @staticmethod
     async def save(ch, r, by, what):
@@ -420,18 +439,18 @@ class VoiceRooms(commands.Cog):
                     "зайди в «➕ Создать комнату».")
         if not await self._reopen(ch, row, by, "connect", "открыть"):
             return "❌ Не нашёл категорию личных комнат — не знаю, кому открывать. Скажи руководству."
-        return "🔓 Открыл." + (" Но комнаты не видно в списке: нажми «Показать»." if rooms.shut(ch, "view_channel") else "")
+        return "🔓 Открыл." + (" Но комнаты не видно в списке: нажми «Показать»." if self.shut(ch, "view_channel") else "")
 
     async def do_hide(self, ch, row, by, _):
         r = await self.rights(ch, row)
         r.close("view_channel", ch.members)
         await self.save(ch, r, by, "скрыть")
-        return "🙈 Спрятал: комнату видят только те, кто внутри, и те, кого ты пустил."
+        return "🙈 Спрятал: комнату видят только те, кто внутри, те, кого ты пустил, и руководство."
 
     async def do_show(self, ch, row, by, _):
         if not await self._reopen(ch, row, by, "view_channel", "показать"):
             return "❌ Не нашёл категорию личных комнат — не знаю, кому показывать. Скажи руководству."
-        return "👀 Комнату снова видно в списке." + (" Вход закрыт, как и был." if rooms.shut(ch, "connect") else "")
+        return "👀 Комнату снова видно в списке." + (" Вход закрыт, как и был." if self.shut(ch, "connect") else "")
 
     async def _reopen(self, ch, row, by, name, what):
         """Вернуть ролям право, как у категории: кому личные комнаты открыты, решает она."""
@@ -511,6 +530,8 @@ class VoiceRooms(commands.Cog):
             return "👑 Это и так хозяин комнаты."
         if new not in ch.members:
             return "❌ Передать можно тому, кто сейчас в комнате."
+        if not self.may_own(new):
+            return "❌ Передать можно только тому, кто в семье или друг семьи."
         r = await self.rights(ch, row)
         r.pass_to(new, ch.members)
         await self.save(ch, r, by, "новый хозяин")
@@ -574,7 +595,7 @@ class VoiceRooms(commands.Cog):
         data = {"name": ch.name, "owner": owner.display_name if owner else "ушёл с сервера", "private": private,
                 "people": [(m.display_name, faces.get(m.id), "хозяин" if m.id == row["owner_id"] else "бот" if m.bot else None)
                            for m in inside],
-                "limit": ch.user_limit, "locked": rooms.shut(ch, "connect"), "hidden": rooms.shut(ch, "view_channel"),
+                "limit": ch.user_limit, "locked": self.shut(ch, "connect"), "hidden": self.shut(ch, "view_channel"),
                 "bitrate": ch.bitrate // 1000}
         if livepanel.same(guild, key, {**data, "id": row["owner_id"], "pic": pic}) and row["panel_id"]:
             return False
@@ -591,7 +612,7 @@ class VoiceRooms(commands.Cog):
         except discord.NotFound:  # панель удалили руками (или уже нет самой комнаты)
             self.bot.db.q("UPDATE temp_voice SET panel_id=0 WHERE channel_id=?", cid)
             livepanel.forget(guild, key)
-        except discord.HTTPException as e:
+        except livepanel.NET as e:  # и обрыв связи: иначе решим, что новое состояние уже на панели
             livepanel.forget(guild, key)
             bot_log.warning("Панель комнаты %s: %s", cid, e)
         return True
@@ -603,7 +624,7 @@ class VoiceRooms(commands.Cog):
             n, limit = len(inside), data["limit"]
             lines += [f"**Хозяин:** <@{row['owner_id']}>",
                       f"**Вход:** {'закрыт' if data['locked'] else 'открыт'} · **Мест:** {f'{n} из {limit}' if limit else 'без лимита'} · "
-                      f"**Видят:** {'только свои' if data['hidden'] else 'все'} · **Звук:** {data['bitrate']} кбит/с",
+                      f"**Видят:** {'только свои и руководство' if data['hidden'] else 'все'} · **Звук:** {data['bitrate']} кбит/с",
                       f"**Сейчас в комнате:** {self.names(inside[:30]) or 'пока никого'}" + (f" и ещё {n - 30}" if n > 30 else ""), ""]
         if private:
             lines.append("Сами сюда никто не зайдёт — пусти, кого хочешь. Перенести сюда человека может и руководство.")
@@ -685,9 +706,7 @@ class VoiceRooms(commands.Cog):
         db, row, cid = self.bot.db, self.row(ch.id), ch.id
         if row is None:
             return
-        if row["private"] is None:  # комната старше этой колонки: стрим лично включён только у хозяина закрытого стрима
-            db.q("UPDATE temp_voice SET private=? WHERE channel_id=?",
-                 int(ch.overwrites_for(discord.Object(row["owner_id"])).stream is True), cid)
+        self.settle(ch, row)
         if row["panel_id"]:
             try:
                 await ch.fetch_message(row["panel_id"])
@@ -698,6 +717,37 @@ class VoiceRooms(commands.Cog):
         else:
             db.q("UPDATE temp_voice SET panel_id=NULL WHERE channel_id=?", cid)
         self.poke(cid)
+
+    @commands.Cog.listener()
+    async def on_family_event(self, guild, kind, data):
+        """Хозяина исключили из семьи — комната переходит к тому из своих, кто внутри; некому — удаляем."""
+        gone = data.get("member")
+        if kind != "expelled" or gone is None:
+            return
+        for r in self.bot.db.all("SELECT channel_id FROM temp_voice WHERE guild_id=? AND owner_id=?", guild.id, gone.id):
+            ch = guild.get_channel(r["channel_id"])
+            if ch is None:
+                self.forget(guild, r["channel_id"])
+                continue
+            async with self.mem(ch.id).lock:
+                row = self.row(ch.id)
+                if row is None or row["owner_id"] != gone.id or self.may_own(gone):
+                    continue
+                new = next((m for m in ch.members if not m.bot and m.id != gone.id and self.may_own(m)), None)
+                try:
+                    if new is None:
+                        await self.remove(ch, "Хозяина исключили из семьи")
+                        continue
+                    self.settle(ch, row)
+                    p = await self.rights(ch, self.row(ch.id))
+                    p.pass_to(new, [m for m in ch.members if m.id != gone.id])
+                    await self.save(ch, p, guild.me, "хозяина исключили из семьи")
+                except livepanel.NET as e:
+                    bot_log.warning("Комната %s исключённого: %s", ch.id, e)
+                    continue
+                self.bot.db.q("UPDATE temp_voice SET owner_id=? WHERE channel_id=?", new.id, ch.id)
+                self.drop_grants(ch.id, new.id)
+            self.poke(ch.id)
 
     @commands.Cog.listener()
     async def on_guild_channel_update(self, before, after):

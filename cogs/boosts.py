@@ -7,6 +7,7 @@
 • Раз в неделю — одно спокойное напоминание в общий чат, если до цели не хватает бустов. Прошлое при этом удаляется, а когда
   цель взята — убирается и последнее."""
 import asyncio
+import datetime as dt
 import logging
 import re
 import time
@@ -22,7 +23,7 @@ from core.botcore import answer_after, guarded, now
 log = logging.getLogger("family-bot.boosts")
 BOOST_COLOR = 0xF47FFF
 REMIND_DAYS = 7
-HISTORY = 500  # столько сообщений просматриваем, когда один раз ищем старые благодарности
+HISTORY, HISTORY_DAYS = 3000, 60  # как глубоко один раз ищем старые благодарности (у действующих бустеров — ещё и в день буста)
 COUNT_WAIT = 4  # сколько ждём после буста: новое число бустов приходит от Discord отдельным событием
 FACES = 8  # столько людей помещается на картинке — остальным аватарки не качаем
 # по этим заголовкам бот узнаёт свои сообщения в истории — менять нельзя
@@ -188,6 +189,8 @@ class Boosts(commands.Cog):
                          + f"Чтобы уровень не слетел, нужно держать не меньше **{keep}** бустов — сейчас запас: **{count - keep}**.")
         if not pic:
             lines += [""] + [f"{'✅' if count >= n else '🔒'} **{n}** — {what}" for n, _, what in GOALS]
+        if pic and len(self.boosters(guild)) > FACES:  # на картинку все не поместились
+            lines.append("💎 **Ещё в Зале почёта:** " + ", ".join(m.mention for m in self.boosters(guild)[FACES - 1:FACES + 29]))
         lines.append("\n**Бустерам от семьи:**\n"
                      "• личная роль со своим цветом и названием — кнопка «Личная роль»\n"
                      "• 💎 в семейном профиле\n• место в «Зале почёта» и запись в летописи")
@@ -207,20 +210,25 @@ class Boosts(commands.Cog):
     async def board(self, guild):
         """Данные для картинки (core/panelart.boosts)."""
         count, hall = guild.premium_subscription_count or 0, self.boosters(guild)
-        faces = await livepanel.avatars(hall[:FACES]) if livepanel.on(self.bot, guild) else {}
+        faces = await livepanel.avatars(hall[:FACES]) if self.pics(guild) else {}
         goal = self.next_goal(count)
         return {"count": count, "level": guild.premium_tier, "goal": goal and goal[:2], "goals": [g[:2] for g in GOALS],
                 "people": [(m.display_name, faces.get(m.id)) for m in hall]}
 
+    def pics(self, guild):
+        """Рисовать ли: картинки включены и боту можно прикладывать файлы в этом канале (канал мог быть привязан свой)."""
+        ch = self.bot.ch(guild, "boosts")
+        return livepanel.on(self.bot, guild) and (ch is None or bool(ch.permissions_for(guild.me).attach_files))
+
     def drawn(self, guild, data):
         """Это уже на панели? (Имена двух бустеров могут совпасть — сверяем и номера; включили картинки — перерисовать.)"""
-        return livepanel.same(guild, "boosts", {**data, "ids": [m.id for m in self.boosters(guild)], "pic": livepanel.on(self.bot, guild)})
+        return livepanel.same(guild, "boosts", {**data, "ids": [m.id for m in self.boosters(guild)], "pic": self.pics(guild)})
 
     async def _kw(self, guild, data=None, edit=False):
         if data is None:
             data = await self.board(guild)
             self.drawn(guild, data)
-        jpg = await livepanel.picture(self.bot, guild, panelart.boosts, data)
+        jpg = await livepanel.picture(self.bot, guild, panelart.boosts, data) if self.pics(guild) else None
         return livepanel.attach({"embed": self.panel_embed(guild, bool(jpg)), "view": self.view()}, jpg, edit=edit)
 
     async def post_panels(self, guild, repost):
@@ -240,7 +248,7 @@ class Boosts(commands.Cog):
             await ch.get_partial_message(int(mid)).edit(**await self._kw(guild, data, edit=True))
         except discord.NotFound:
             log.info("Панели бустов на %s нет — вернёт сборка", guild.id)
-        except discord.HTTPException as e:
+        except livepanel.NET as e:
             livepanel.forget(guild, "boosts")
             log.warning("Панель бустов на %s: %s", guild.id, e)
 
@@ -370,6 +378,15 @@ class Boosts(commands.Cog):
                 return
         self.bot.db.gdel(guild, key)
 
+    async def old_messages(self, guild, ch):
+        """История канала от новых к старым, а потом — минуты, когда бустили нынешние бустеры: их благодарность могла утонуть глубже."""
+        async for msg in ch.history(limit=HISTORY, after=now() - dt.timedelta(days=HISTORY_DAYS), oldest_first=False):
+            yield msg
+        for m in self.boosters(guild):
+            if m.premium_since and now() - m.premium_since > dt.timedelta(days=HISTORY_DAYS - 1):
+                async for msg in ch.history(limit=50, around=m.premium_since):
+                    yield msg
+
     async def adopt(self, guild):
         """Один раз: найти в истории благодарности и напоминания, отправленные до того, как бот стал запоминать их номера.
         Чьи удалить — решит обычная сверка."""
@@ -378,7 +395,7 @@ class Boosts(commands.Cog):
         me, last = self.bot.user.id, self.bot.db.gget(guild, "boost:remind_msg")
         for ch in self.places(guild):
             try:
-                async for msg in ch.history(limit=HISTORY):
+                async for msg in self.old_messages(guild, ch):
                     e = msg.embeds[0] if msg.author.id == me and msg.embeds else None
                     if e is None:
                         continue
@@ -391,7 +408,7 @@ class Boosts(commands.Cog):
                         self.bot.db.gset(guild, "boost:remind_msg", last)
                     elif e.title == REMINDER and str(msg.id) not in last.split(":"):
                         await self.erase(guild, ch.id, msg.id)
-            except discord.HTTPException as err:
+            except livepanel.NET as err:
                 log.warning("Старые благодарности в %s: %s", ch.id, err)
                 return  # попробуем при следующей сверке
         self.bot.db.gset(guild, "boost:adopted", 1)

@@ -22,13 +22,13 @@ def is_role(target):
     return isinstance(target, discord.Role) or getattr(target, "type", None) is discord.Role
 
 
-def closed(overwrites, default_role, name):
-    """Закрыто ли право всем ролям: connect — комната закрыта, view_channel — скрыта."""
-    return default_role in overwrites and all(getattr(p, name) is False for t, p in overwrites.items() if is_role(t))
+def closed(overwrites, default_role, name, lead=()):
+    """Закрыто ли право всем ролям: connect — комната закрыта, view_channel — скрыта (руководству, lead, её видно всегда)."""
+    return default_role in overwrites and all(getattr(p, name) is False for t, p in overwrites.items() if is_role(t) and t.id not in lead)
 
 
-def shut(ch, name):
-    return closed(ch.overwrites, ch.guild.default_role, name)
+def shut(ch, name, lead=()):
+    return closed(ch.overwrites, ch.guild.default_role, name, lead)
 
 
 def bare_name(name):
@@ -43,8 +43,9 @@ def full_name(name, private):
 class Rights:
     """Права комнаты, какими они станут. Берём текущие, меняем и отправляем `ow` одним edit(overwrites=…)."""
 
-    def __init__(self, guild, overwrites, owner_id, private=False):
-        self.guild, self.owner_id, self.private = guild, owner_id, private
+    def __init__(self, guild, overwrites, owner_id, private=False, lead=()):
+        """lead — номера ролей руководства: скрытую комнату они видят, иначе за порядком в ней следить некому."""
+        self.guild, self.owner_id, self.private, self.lead = guild, owner_id, private, set(lead)
         self.ow = {t: PO(**dict(p)) for t, p in overwrites.items()}  # копия: права категории портить нельзя
 
     def find(self, uid):
@@ -70,7 +71,7 @@ class Rights:
             self._add(self.guild.me, BOT_PERMS, force=True)
 
     def closed(self, name):
-        return closed(self.ow, self.guild.default_role, name)
+        return closed(self.ow, self.guild.default_role, name, self.lead)
 
     def close(self, name, inside):
         """Закрыть право (connect · view_channel) всем ролям. Бот, хозяин и те, кто внутри, его сохраняют."""
@@ -78,6 +79,9 @@ class Rights:
         for t, p in self.ow.items():
             if is_role(t):
                 setattr(p, name, False)
+        if name == "view_channel":
+            for r in [r for r in self.guild.roles if r.id in self.lead]:
+                self.ow.setdefault(self.find(r.id) or r, PO()).view_channel = True
         self.keep_bot()
         owner = self.find(self.owner_id) or self.guild.get_member(self.owner_id)
         if owner is not None:

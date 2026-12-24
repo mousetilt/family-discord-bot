@@ -139,6 +139,7 @@ class Staff(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self._roster_tasks = {}  # guild_id -> отложенное обновление состава
+        self._roster_locks = {}
         livepanel.register("roster", self.update_roster)
         self.vacation_loop.start()
 
@@ -151,7 +152,8 @@ class Staff(commands.Cog):
         await self.update_roster(guild)
 
     async def update_roster(self, guild):
-        await livepanel.update(self.bot, guild, "roster", "roster", functools.partial(self.roster, guild))
+        async with self._roster_locks.setdefault(guild.id, asyncio.Lock()):  # две пересборки не обгоняют друг друга
+            await livepanel.update(self.bot, guild, "roster", "roster", functools.partial(self.roster, guild))
 
     def holders(self, guild, key, pool):
         """Кто из pool носит роль бота key — основную или дополнительную с тем же значением (сайт → «Роли»)."""
@@ -197,6 +199,7 @@ class Staff(commands.Cog):
 
         async def later():
             await asyncio.sleep(20)
+            self._roster_tasks.pop(guild.id, None)  # роль сменят, пока рисуем, — назначится ещё одна правка
             await self.update_roster(guild)
         self._roster_tasks[guild.id] = self.bot.spawn(later(), name="roster")
 

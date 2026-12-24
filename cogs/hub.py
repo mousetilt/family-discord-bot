@@ -945,6 +945,10 @@ def channel_embed(bot, guild, key, short=False):
             e, t, _, acts = SECTIONS[sec]
             lines.append(f"{e} **{t}** — " + ", ".join(act_label(sec, a) for a in acts))
         lines += ["", "🗣 Или скажи: «Швейцар, …» — своими словами."]
+    gar = bot.get_cog("Garage") if key == "garage" and short else None
+    if gar:  # номера записей и владельцы: по ним выбирают машину в кнопках ниже
+        cars = gar.cars(guild)
+        lines += ["", livepanel.clip([gar.line(guild, v) for v in cars], 3000)] if cars else []
     if key == "game" and short:  # назвать источник рядом с данными велят условия API игры
         lines.append(gameapi.source(bot.db, guild.id))
     emb = bot.embed(None if short else title, "\n".join(lines), config.GOLD if key == "treasury_log" else config.COLOR, guild)

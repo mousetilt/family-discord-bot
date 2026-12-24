@@ -24,7 +24,9 @@ from core import newsart
 
 log = logging.getLogger("family-bot.livepanel")
 FEATURE = "service:boards"
-AVA_KEEP, AVA_SEC, SAME_HOURS = 300, 6, 3
+AVA_KEEP, AVA_SEC, AVA_MAX, SAME_HOURS = 300, 6, 200 * 1024, 3
+# всё, чем кончается неудачный запрос к Discord: и отказ, и обрыв связи
+NET = (discord.DiscordException, aiohttp.ClientError, OSError, ValueError)
 _reg: dict = {}               # ключ панели → корутина refresh(guild)
 _wait: set = set()           # (сервер, ключ), для которых правка уже назначена
 _seen: dict = {}              # (сервер, ключ) → (отпечаток данных, когда рисовали)
@@ -37,18 +39,19 @@ def on(bot, guild):
 
 
 async def _read(asset, key):
-    """Маленькая картинка из Discord с памятью; не отдал — None (нарисуем букву)."""
+    """Маленькая картинка из Discord с памятью; не отдал — None (нарисуем букву). Анимированную берём неподвижной: format, а не
+    static_format, иначе у людей с Nitro качался бы весь GIF."""
     if asset is None:
         return None
     if key in _ava:
         _ava.move_to_end(key)
         return _ava[key]
     try:
-        data = await asyncio.wait_for(asset.replace(size=128, static_format="webp").read(), AVA_SEC)
-    except (discord.HTTPException, discord.DiscordException, asyncio.TimeoutError, OSError, ValueError, TypeError) as e:
+        data = await asyncio.wait_for(asset.replace(size=128, format="webp").read(), AVA_SEC)
+    except (*NET, asyncio.TimeoutError, TypeError) as e:
         log.info("Аватар не загрузился: %s", str(e)[:100])
         return None
-    if not isinstance(data, (bytes, bytearray)):
+    if not isinstance(data, (bytes, bytearray)) or len(data) > AVA_MAX:
         return None
     _ava[key] = bytes(data)
     while len(_ava) > AVA_KEEP:
@@ -127,7 +130,7 @@ async def update(bot, guild, key, channel, make):
         await c.get_partial_message(int(mid)).edit(**kw)
     except discord.NotFound:
         return False
-    except (discord.DiscordException, aiohttp.ClientError, OSError, ValueError) as e:
+    except NET as e:
         forget(guild, key)  # не дошло — в следующий раз попробуем снова, а не решим, что уже нарисовано
         log.warning("Панель %s на «%s» не обновилась: %s", key, guild.name, str(e)[:150])
     return True
@@ -185,7 +188,7 @@ async def _run(guild, key):
 
 def touch(bot, guild, *names, delay=15):
     """Данные изменились: перерисовать через delay секунд. Повторные вызовы за это время ничего не добавляют."""
-    if not on(bot, guild):
+    if guild is None:  # картинки выключены — тоже обновляем: панель с текстом не должна врать, а same() не даст лишних правок
         return
 
     async def later(key):

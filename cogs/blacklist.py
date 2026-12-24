@@ -206,7 +206,9 @@ class Blacklist(commands.Cog):
         r = self.bot.db.one("SELECT * FROM blacklist WHERE guild_id=? AND id=? AND active=1", guild.id, int(bl_id))
         if not r:
             return None
-        self.bot.db.q("UPDATE blacklist SET active=0 WHERE id=?", r["id"])
+        # до 2026.12.24.2 повторное внесение делало вторую запись — снимаем все, иначе «убранный» останется в списке
+        self.bot.db.q("UPDATE blacklist SET active=0 WHERE guild_id=? AND active=1 AND (id=? OR discord_id=? OR static_id=?)",
+                      guild.id, r["id"], r["discord_id"], r["static_id"] or None)
         self.changed(guild)
         await self.publish(guild, "✅ Убран из чёрного списка", r, f"Убрал: {by.mention}", config.GREEN)
         await self.bot.log(guild, f"✅ Убран из ЧС №{r['id']}: {bl_text(r)} — {by.mention}", "hrlog", config.GREEN)

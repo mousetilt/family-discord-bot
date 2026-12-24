@@ -83,6 +83,7 @@ class ExamSession:
         self.conf = conf or {"n": config.EXAM_QUESTIONS, "pass": config.EXAM_PASS, "time": config.EXAM_TIME_MIN,
                              "retry": config.EXAM_RETRY_MIN}
         self.idx, self.answers, self.started = 0, [], now()
+        self.begun = False  # «Начать тест» уже нажимали: время идёт с первого нажатия, сколько бы окон ни открыли
 
     @property
     def time_min(self):
@@ -305,7 +306,12 @@ class StartExamView(discord.ui.View):
     async def go(self, inter: discord.Interaction, _):
         if getattr(self.s, "skipped", False):
             return await self.cog.show_skipped(inter, self.s)
-        self.s.started = now()
+        if not self.s.begun:
+            self.s.begun, self.s.started = True, now()
+        if self.s.idx >= len(self.s.questions):
+            return await inter.response.edit_message(content="Этот тест уже закончен.", embed=None, view=None)
+        if self.s.expired:
+            return await self.cog.time_up(inter, self.s)
         await inter.response.edit_message(embed=self.cog.question_embed(self.s, inter.guild),
                                           view=QuestionView(self.cog, self.s))
 
@@ -663,8 +669,9 @@ class Applications(commands.Cog):
             return await inter.response.send_message("К сожалению, мы не можем принять твою заявку.", ephemeral=True)
         s = self.sessions.get((inter.guild.id, u.id))
         if s and not s.expired and not s.training:  # окно с тестом закрыли или Discord перезапустился — показываем его снова
-            e = self.question_embed(s, inter.guild) if s.answers else self.exam_intro(s, inter.guild)
-            return await inter.response.send_message(embed=e, view=(QuestionView if s.answers else StartExamView)(self, s), ephemeral=True)
+            going = s.begun or s.answers
+            e = self.question_embed(s, inter.guild) if going else self.exam_intro(s, inter.guild)
+            return await inter.response.send_message(embed=e, view=(QuestionView if going else StartExamView)(self, s), ephemeral=True)
         gid = inter.guild.id
         half = db.one("SELECT * FROM applications WHERE guild_id=? AND user_id=? AND status='exam' "
                       "ORDER BY id DESC LIMIT 1", gid, u.id)
@@ -788,20 +795,24 @@ class Applications(commands.Cog):
         e.set_footer(text=f"Тема: {q['topic']} · осталось ~{left} мин · нужно {s.need()} из {total}")
         return e
 
+    async def time_up(self, inter, s):
+        """Время теста вышло: заявка брошена, начинать заново."""
+        key = (inter.guild.id if inter.guild else 0, s.user_id)
+        if self.sessions.get(key) is s:
+            self.sessions.pop(key, None)
+        if s.app_id:
+            self.bot.db.q("UPDATE applications SET status='abandoned' WHERE id=? AND status='exam'", s.app_id)
+        return await inter.response.edit_message(
+            embed=self.bot.embed("⌛ Время вышло", "Тест не завершён вовремя. Подай заявку заново.", config.RED),
+            view=None)
+
     async def answer(self, inter: discord.Interaction, s: ExamSession, i: int):
         if inter.user.id != s.user_id:
             return await inter.response.send_message("Это не твой тест.", ephemeral=True)
         if getattr(s, "skipped", False):
             return await self.show_skipped(inter, s)
         if s.expired:
-            key = (inter.guild.id if inter.guild else 0, s.user_id)
-            if self.sessions.get(key) is s:
-                self.sessions.pop(key, None)
-            if s.app_id:
-                self.bot.db.q("UPDATE applications SET status='abandoned' WHERE id=? AND status='exam'", s.app_id)
-            return await inter.response.edit_message(
-                embed=self.bot.embed("⌛ Время вышло", "Тест не завершён вовремя. Подай заявку заново.", config.RED),
-                view=None)
+            return await self.time_up(inter, s)
         s.answers.append(i)
         s.idx += 1
         if s.idx < len(s.questions):
