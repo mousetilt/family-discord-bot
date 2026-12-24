@@ -363,14 +363,76 @@ def _by_static(people, text):
     return None
 
 
+_W = r"[A-Za-zА-Яа-я]"
+_PATR = r"(?:\s+[А-Яа-я]+(?:вич|вн)[а-я]{0,2})?"  # отчество
+_INS = r"""[«"“„'(\[]([^«»"“”„()\[\]\n]{1,30})[»"”“')\]]"""  # прозвище в кавычках или скобках
+_LEFT = re.compile(rf"""(?<!{_W})({_W}{{2,}}){_PATR}(?:\s*{_INS}\s*|\s*[«"“„'(\[]\s*|-)$""")
+_LEFT_COMMA = re.compile(rf"(?:^|:)\s*({_W}{{2,}}){_PATR}\s*,\s*$")  # запятая — только когда в строке больше ничего нет
+_LEFT_INS = re.compile(rf"{_INS}\s*$")
+_RIGHT = [re.compile(rf"""\s*{sep}({_W}{{2,}})(?!{_W}){_PATR}(?=\s*(?:$|[^\sA-Za-zА-Яа-я]|(?:за|статик|static|id)(?!{_W})))""", re.I)
+          for sep in (rf"{_INS}\s*,?\s*", r"""(?:,|[«"“„'(\[]|(?<=[^\s])-)\s*""")]
+_NOT_NAME = re.compile(r"(?:ответчи|обвиняе|нарушител|подозрева|истец|истц|заявител|свидетел|очевид|потерпев|жалоб|иск|дел[оау]$|"
+                       r"граждан|господин|сотрудни|игрок|лидер|глав|член|ник|имя|статик|static|против|прошу|vs)", re.I)
+_SURNAME = re.compile(r"(?:[ое]в|[иы]н|ск(?:ий|ой)|цк(?:ий|ой)|енко|[oe]v|in|sk[iy]y?|enko)(?:а|у|ы|ым|ых|ой|е|a|u)?$", re.I)
+
+
+def _namelike(w):
+    """Слово похоже на чьё-то имя: с заглавной (но не «ФСБ» и не «Ответчик») или полное имя из списка."""
+    return bool(w) and (_full_name(w.lower()) or w[0].isupper() and not (w.isupper() and len(w) <= 5) and not _NOT_NAME.match(w))
+
+
+def _surnamelike(w):
+    return bool(_SURNAME.search(w)) and not _full_name(w.lower())
+
+
+def _apart(left, right):
+    """Имя, отделённое от фамилии запятой, скобкой, дефисом или прозвищем: «Ульянов, Ваня», «Ваня (Ульянов)»,
+    «Ваня «Ваньок» Ульянов». «Кротов Иван (Ульянов)» и «Ульянов, Иван Кротов» — чужие люди, их не берём."""
+    left, out = left[-120:], []
+    m = _LEFT.search(left) or _LEFT_COMMA.search(left)
+    if m:
+        before = re.search(rf"({_W}+)\s+$", left[:m.start(1)])
+        if not (before and _namelike(before.group(1))):
+            out.append(m.group(1))
+    ins = _LEFT_INS.search(left)
+    if ins and not (m and _namelike(m.group(1))):  # «Ваня» Ульянов — в кавычках само имя
+        out.append(ins.group(1).strip())
+    n = [x for x in (rx.match(right[:120]) for rx in _RIGHT) if x]
+    if n:
+        out.append(n[0].group(n[0].lastindex))
+    return [w for w in out if re.fullmatch(rf"{_W}{{2,}}", w) and not _surnamelike(w)]
+
+
+def _alone(left, right):
+    """«Ник нарушителя: Ваня, сотрудник ФСБ, Ульянов» — в строке с меткой названо ровно одно имя: оно и есть."""
+    label, colon, value = left.rpartition(":")
+    value = f"{value} | {right}"
+    if not colon or len(value) > 90 or not any(rx.search(left.split(":")[0]) for rx in (DEF_LABEL, PLA_LABEL, WIT_LABEL)):
+        return []
+    if any(rx.search(value) for rx in (DEF_LABEL, PLA_LABEL, WIT_LABEL, PLA_WORDS, WIT_WORDS)):
+        return []  # в строке есть и кто-то ещё: «Ульянов, свидетель Иван»
+    names = [w for w in re.findall(rf"{_W}{{2,}}", value) if _namelike(w)]
+    return names if len(names) == 1 and not _surnamelike(names[0]) else []
+
+
 def beside(full, start, end):
-    """Слова вплотную к фамилии в той же строке — там стоит имя: «Ваня Ульянов», «Ульянов Ваня», «Ваня Петрович Ульянов».
+    """Слова вплотную к фамилии в той же строке — там стоит имя: «Ваня Ульянов», «Ульянов Ваня», «Ваня Петрович Ульянов»,
+    а если вплотную никто не назван — «Ульянов, Ваня», «Ваня (Ульянов)», «Ваня «Ваньок» Ульянов».
     Чужое имя рядом («Истец Иван Мавроди подаёт на Ульянова») сюда не попадает. → [слово, …], как написаны."""
     left = full[full.rfind("\n", 0, start) + 1:start]
     right = full[end:].split("\n", 1)[0]
     m = re.search(r"([A-Za-zА-Яа-я]{2,})(?:\s+[А-Яа-я]+(?:вич|вн)[а-я]{0,2})?\s+$", left)
     n = re.match(r"\s+([A-Za-zА-Яа-я]{2,})", right)
-    return [x.group(1) for x in (m, n) if x]
+    near = [x.group(1) for x in (m, n) if x]
+    if any(_namelike(w) for w in near):
+        return near
+    return near + (_apart(left, right) or _alone(left, right))
+
+
+def named_near(text, rx):
+    """Как в тексте назван человек с фамилией семьи: слова рядом с ней, похожие на имя. [] — фамилия без имени."""
+    t = norm(text)
+    return [w for m in rx.finditer(t) for w in beside(t, m.start(), m.end()) if _namelike(w)]
 
 
 def find_person(people, text, rx=None):
@@ -416,7 +478,7 @@ def analyze(title, text, author, rx, people=(), head_rx=None, ignore=()):
                 who, many = match_name(people, [w.lower()], rx)
                 unsure = unsure or many
         name = full[max(0, s - 25):e].split("\n")[-1].split(":")[-1].strip()
-        if near and near[-1][:1].isupper() and full[e:].lstrip().startswith(near[-1]):
+        if near and near[-1][:1].isupper() and full[e:].lstrip(" ,-(«[\"“„'").startswith(near[-1]):
             name += " " + near[-1]  # «Ульянов Сергей»
         cands.append({"role": _role_at(full, s, e), "who": who, "name": name, "head": by_title or bool(who and who.get("head")),
                       "unsure": unsure and not who, "static": bool(preset),

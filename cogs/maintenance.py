@@ -14,7 +14,7 @@
 ставим отметку «этот коммит жив» (still_alive). Не дошёл до неё два запуска подряд — launcher сам вернул прежний код, а мы
 пишем об этом владельцу.
 
-Хостинг (платный, тариф надо продлевать вручную раз в host:days дней, по умолчанию 4):
+Хостинг (платный, тариф надо продлевать вручную раз в host:days дней, по умолчанию 30):
 • host:renewed — когда продлили (unix). Кнопка «✅ Продлил» (host:ok) в ЛС и в /бот статус ставит «сейчас»,
   «⚙️ Срок тарифа» (host:cfg) — модалка с числом дней. Напоминания владельцу домашнего сервера: за сутки, за 6 ч и
   за час до отключения (host:warned — какая ступень уже отправлена). Тумблер service:hosting.
@@ -122,7 +122,7 @@ class UpdateButton(discord.ui.DynamicItem[discord.ui.Button], template=r"upd:(?P
             await cog.publish(inter, self.v)
 
 
-HOST_DAYS = 4
+HOST_DAYS = 30  # тариф помесячный
 HOST_STAGES = ((1, 24 * 3600, "через сутки"), (2, 6 * 3600, "через 6 часов"), (3, 3600, "в течение часа"))
 MEM_ALERT = 0.85
 
@@ -215,7 +215,7 @@ class HostButton(discord.ui.DynamicItem[discord.ui.Button], template=r"host:(?P<
 
 
 class HostDays(discord.ui.Modal, title="Срок тарифа хостинга"):
-    days = discord.ui.TextInput(label="На сколько дней продлевается хостинг", placeholder="4", max_length=2)
+    days = discord.ui.TextInput(label="На сколько дней продлевается хостинг", placeholder="30", max_length=2)
 
     def __init__(self, cog):
         super().__init__()
@@ -226,7 +226,7 @@ class HostDays(discord.ui.Modal, title="Срок тарифа хостинга")
         try:
             d = max(1, min(60, int(self.days.value.strip())))
         except ValueError:
-            return await inter.response.send_message("Нужно число дней, например 4.", ephemeral=True)
+            return await inter.response.send_message("Нужно число дней, например 30.", ephemeral=True)
         self.cog.bot.db.set("host:days", d)
         self.cog.bot.db.set("host:warned", 0)
         await inter.response.send_message(f"⚙️ Срок тарифа: {d} дн. Отключение ≈ <t:{int(self.cog.host_until())}:R>.",
@@ -348,6 +348,8 @@ class Maintenance(commands.Cog):
         except (TypeError, ValueError):
             warned = 0
         stage = max((n for n, sec, _ in HOST_STAGES if left <= sec), default=0)
+        if not stage and warned:
+            db.set("host:warned", 0)  # срок отодвинулся (сменили число дней тарифа) — напоминаем заново
         if stage <= warned:
             return
         when = dict((n, w) for n, _, w in HOST_STAGES)[stage]
