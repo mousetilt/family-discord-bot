@@ -25,7 +25,7 @@ from core import config, projects
 from core.botcore import guarded
 from core.family import set_module
 from core.forum import (BASE, HEAD_TITLES, KIND_ICON, LAW_SECTIONS, ROLE_RANK, SECTIONS, STATUS, ForumClient,
-                        LoginError, analyze, case_number, beside, find_person, norm, same_name, status_from,
+                        LoginError, analyze, case_number, beside, find_person, named_near, norm, same_name, status_from,
                         surname_rx, surname_stem, thread_id, thread_url, titles_rx)
 from core.kb import FetchBlocked, LoginRequired, NoAccess, SiteError
 from core.secret import PREFIX, decrypt, encrypt
@@ -1130,6 +1130,22 @@ class ForumWatch(commands.Cog):
                 out.append((c, role))
         return out
 
+    def maybe_hits(self, g, names, statics, hits):
+        """Дела против «Ульянова» без имени: ни к кому не привязаны, и кто это — из текста не понять. Человеку из семьи
+        о таком говорим «возможно, про тебя», а не «чисто». Названо другое имя — дело не его."""
+        rx, people = surname_rx(self.stem(g)), self.people(g)
+        if not rx or not (any(rx.search(n) for n in names) or any(s == str(p["static"]) for p in people for s in statics)):
+            return []
+        known, out = {c["thread_id"] for c, _, _ in hits}, []
+        for c in self.bot.db.all("SELECT * FROM forum_cases WHERE guild_id=? AND role='defendant' AND member_id IS NULL AND "
+                                 "COALESCE(head, 0)=0 ORDER BY (status='pending') DESC, updated_ts DESC", g.id):
+            if c["thread_id"] in known or not rx.search(norm(c["defendant"] or "")) or named_near(c["defendant"], rx):
+                continue
+            res = analyze(c["title"] or "", c["body"] or "", c["applicant"] or "", rx, people)
+            if not res or not (res["who"] or named_near(res["name"], rx)):
+                out.append(c)
+        return out
+
     # ---------- статус дела для фильтра «не рассмотренные / рассмотренные» ----------
     def case_status(self, g, c):
         """Статус дела СЕЙЧАС. Раздел темы главнее: тему перенесли в «рассмотренные/отклонённые» — дело не открыто,
@@ -1197,8 +1213,19 @@ class ForumWatch(commands.Cog):
                 break
             lines.append(ln)
             size += len(ln) + 1
+        maybe = [(c, self.case_status(g, c)) for c in self.maybe_hits(g, names, statics, hits)]
+        maybe = [(c, st) for c, st in maybe if self.status_fits(st, status)]
+        asks = []
+        for i, (c, st) in enumerate(maybe):
+            ln = self._case_line(c, "defendant", st)
+            if i == 3 or (i or size) and size + len(ln) > 1350:
+                asks.append(f"… и ещё {len(maybe) - i} — в канале «суды и жалобы»")
+                break
+            asks.append(ln)
+            size += len(ln) + 1
+        asks = (f"❓ Возможно, про {you}: в деле только фамилия, без имени — уточните, кто это:\n" + "\n".join(asks)) if asks else ""
         titles = []
-        known = {c["thread_id"] for c, _, _ in hits}
+        known = {c["thread_id"] for c, _, _ in hits} | {c["thread_id"] for c, _ in maybe}
         for t in db.all("SELECT thread_id, title, forum_id FROM forum_threads WHERE guild_id=? ORDER BY last_ts DESC "
                         "LIMIT 2000", g.id):
             tt = norm(t["title"] or "")
@@ -1210,10 +1237,12 @@ class ForumWatch(commands.Cog):
             if len(titles) >= 5:
                 break
         if not last:
-            return (head + "\n" + ("\n".join(lines) + "\n" if lines else "") +
+            return (head + "\n" + "".join(x + "\n" for x in (*lines, asks) if x) +
                     f"{self.never(why)}, так что «чисто» сказать не могу.")
         if lines:
             body = "\n".join(lines) + (f"\n⚠️ Нового могу не знать: {why}." if why else "")
+        elif asks:
+            body = f"⚠️ Нового могу не знать: {why}." if why else f"Других дел против {you} не вижу."
         elif why:
             what = f"{WANT_RU[status]} " if status != "all" else ""
             body = (f"Точно не скажу: {why}. В том, что удалось прочитать, {what}жалоб, исков и обращений против {you} нет — "
@@ -1224,6 +1253,8 @@ class ForumWatch(commands.Cog):
             rest = len(hits) - len(fit)
             if rest:
                 body += " " + OTHER_RU[status].format(n=rest)
+        if asks:
+            body = f"{body}\n{asks}" if lines else f"{asks}\n{body}"
         if titles:
             body += "\nУпоминается в заголовках тем:\n" + "\n".join(titles)
         rx = surname_rx(self.stem(g))
