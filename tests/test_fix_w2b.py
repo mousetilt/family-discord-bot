@@ -134,6 +134,35 @@ class LauncherGit(LauncherCase):
         launcher.sync_git()
         self.assertEqual((self.code(), launcher.load_state()["skip"]), ("2", {}))
 
+    def panel(self):
+        """Панель хостинга сама поставила свежий код с GitHub — раньше нашего загрузчика."""
+        self.g(self.root, "fetch", "-q", "origin", "main")
+        self.g(self.root, "reset", "-q", "--hard", "origin/main")
+
+    def test_panel_installed_it_first(self):
+        self.push("2")
+        self.panel()
+        self.api = [RED]
+        launcher.sync_git()
+        self.assertEqual((self.code(), launcher.current()), ("1", self.v1))  # проверку не прошёл — вернули живой
+        self.assertEqual((launcher.load_state()["last"]["result"], launcher.load_state()["bad"]), ("back", ""))
+        self.api = [GREEN]  # проверку перезапустили, она прошла — код не под запретом
+        self.panel()
+        launcher.sync_git()
+        self.assertEqual(self.code(), "2")
+        launcher.mark_alive()
+        self.asked.clear()
+        self.panel()
+        launcher.sync_git()  # живой код лишний раз не проверяем
+        self.assertEqual((self.code(), self.asked), ("2", []))
+
+    def test_panel_installed_it_and_github_is_silent(self):
+        self.push("2")
+        self.panel()
+        self.api = [urllib.error.URLError("нет сети")]
+        launcher.sync_git()
+        self.assertEqual(self.code(), "2")
+
     def test_other_checks_do_not_matter(self):
         self.push("2")
         self.api = [runs(("implement", "completed", "failure"), ("check", "completed", "success"))]
