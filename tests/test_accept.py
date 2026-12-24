@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
-"""Приём в семью: ни карточка, ни опоздавшее нажатие, ни второй рекрутёр приём не ломают."""
+"""Приём в семью: фамилия семьи в нике (hr:surname), и чтобы ни ник, ни карточка, ни опоздавшее нажатие приём не ломали."""
 import asyncio
 import io
 import os
+import types
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -11,6 +12,7 @@ os.environ.setdefault("DISCORD_TOKEN", "test-token")
 import discord  # noqa: E402
 
 from cogs.applications import Applications, ExamSession  # noqa: E402
+from cogs.nickcheck import NickCheck, family_nick  # noqa: E402
 from tests.test_fix_d2 import GID, Family  # noqa: E402
 
 NO = discord.Forbidden(MagicMock(status=403, reason="Forbidden"), "Missing Permissions")
@@ -32,6 +34,10 @@ class Case(unittest.TestCase):
         self.m.display_avatar.replace.return_value.read = AsyncMock(return_value=None)
         self.m.created_at = discord.utils.utcnow()
         f.g.get_member.side_effect = {2: self.m}.get
+        self.on(True)
+
+    def on(self, yes):
+        self.db.gset(GID, "mod:hr:surname", "1" if yes else "0")
 
     def app(self, nick="Ivan_Petrov", static="77", status="new"):
         return self.db.q("INSERT INTO applications(guild_id,user_id,nick,static_id,status,created_at) VALUES(?,?,?,?,?,?)",
@@ -58,6 +64,118 @@ class Case(unittest.TestCase):
         return " ".join(str(c.args[1]) for c in self.f.bot.log.await_args_list)
 
 
+class FamilySurname(Case):
+    def test_both_ways(self):
+        """По карточке и вручную: имя и ID прежние, фамилия семьи; ник в заявке не меняется, проверка ников довольна."""
+        check = NickCheck.__new__(NickCheck)
+        check.bot = self.f.bot
+        for template, want in (("Имя Фамилия [ID]", "Ivan Ulyanov [77]"), ("Имя_Фамилия | ID", "Ivan_Ulyanov | 77"), (None, "Ivan Ulyanov [77]")):
+            (self.db.gset(GID, "nick:template", template) if template else self.db.gdel(GID, "nick:template"))
+            for manual in (False, True):
+                self.m.edit.reset_mock()
+                self.m.roles = []
+                self.db.q("DELETE FROM applications")
+                aid = self.app()
+                self.assertTrue(self.manual()[0]) if manual else self.press(aid)
+                self.assertEqual((self.nick(), self.row(aid)["status"], self.row(aid)["nick"]), (want, "accepted", "Ivan_Petrov"))
+                self.assertTrue(check.ok(self.f.g, self.nick()))
+                self.assertEqual(check.suggest(self.m), want)  # «готовый ник» — такой же
+        self.assertNotIn("вручную", self.logged().replace("вручную, минуя", ""))
+
+    def test_woman(self):
+        self.press(self.app("Мария Петрова"))
+        self.assertEqual(self.nick(), "Мария Ульянова [77]")
+
+    def test_other_family_and_own_name(self):
+        self.db.gset(GID, "family:name", "Вяземские")
+        self.press(self.app("Maria_Petrova"))
+        self.assertEqual(self.nick(), "Maria Vyazemskaya [77]")
+
+    def test_manual_without_nick(self):
+        """/принять без ника: фамилию меняем прямо в нике с сервера, остальное как было."""
+        self.m.display_name = "Иван Петров | 5"
+        self.assertTrue(self.manual()[0])
+        self.assertEqual(self.nick(), "Иван Ульянов | 5")
+
+    def test_off_keeps_own_surname(self):
+        self.on(False)
+        for template in ("Имя Фамилия [ID]", None):
+            (self.db.gset(GID, "nick:template", template) if template else self.db.gdel(GID, "nick:template"))
+            self.assertEqual(family_nick(self.f.bot, self.f.g, "Ivan_Petrov", "77"), ("Ivan Petrov [77]", ""))
+        long = family_nick(self.f.bot, self.f.g, "Константин_Константинопольский", "1234567")[0]
+        self.assertTrue(long.endswith(" [1234567]") and len(long) <= 32, long)  # ID не обрезан
+
+    def test_not_understood(self):
+        """Не понял — фамилию не трогает, человек принят, кадрам строка."""
+        self.press(aid := self.app("Kotik"))
+        self.assertEqual((self.nick(), self.row(aid)["status"]), ("Kotik [77]", "accepted"))
+        self.assertIn("Kotik", self.logged())
+        self.assertIn("вручную", self.logged())
+        self.db.gset(GID, "family:name", "Белые волки")
+        self.assertIn("Белые волки", family_nick(self.f.bot, self.f.g, "Ivan_Petrov", "77")[1])
+
+    def test_template_without_surname(self):
+        self.db.gset(GID, "nick:template", "Имя [ID]")
+        self.assertEqual(family_nick(self.f.bot, self.f.g, "Ivan_Petrov", "77"), ("Ivan [77]", ""))
+
+    def test_no_rights(self):
+        """Роль человека выше роли бота: приём проходит, в журнале — на какой ник поменять."""
+        self.m.edit.side_effect = NO
+        self.press(aid := self.app())
+        self.assertEqual((self.row(aid)["status"], [r.name for r in self.m.roles]), ("accepted", ["newbie"]))
+        self.assertIn("`Ivan Ulyanov [77]`", self.logged())
+        self.assertEqual(self.f.events(), ["rank", "accepted"])
+
+    def test_broken_nick_does_not_stop(self):
+        with patch("cogs.nickcheck.family_nick", side_effect=RuntimeError("сбой")), self.assertLogs("family-bot.apps", "ERROR"):
+            self.press(aid := self.app())
+        self.assertEqual((self.row(aid)["status"], self.f.events()), ("accepted", ["rank", "accepted"]))
+
+
+class Toggle(unittest.TestCase):
+    """Тумблер: по умолчанию выключен, у главного сервера включается сам один раз."""
+
+    def run_init(self, bot, gid, home):
+        cog = object.__new__(Applications)
+        cog.bot, bot.is_home = bot, lambda g: home
+        with patch.object(type(bot), "home_id", 1):
+            cog.surname_init(types.SimpleNamespace(id=gid, guild_id=gid))
+
+    def test_init(self):
+        f = Family()
+        bot, db = f.bot, f.bot.db
+        self.assertFalse(bot.feature(GID, "hr:surname"))
+        self.run_init(bot, GID, True)
+        self.assertTrue(bot.feature(GID, "hr:surname"))
+        db.gset(GID, "mod:hr:surname", "0")  # выключили руками — сам больше не включается
+        self.run_init(bot, GID, True)
+        self.assertFalse(bot.feature(GID, "hr:surname"))
+
+    def test_others(self):
+        """Чужая семья: новая — выключено; у которой бот и раньше ставил фамилию семьи — остаётся включённым."""
+        bot = Family().bot
+        db = bot.db
+        for gid, name, template, was, want in ((6, "Легасовы", None, True, True), (7, "Легасовы", None, False, False), (8, "Легасовы", "Имя_Фамилия", True, False),
+                                               (9, "Black Rose", None, True, False), (10, "Волки", None, True, False)):
+            db.gset(gid, "family:name", name)
+            if template:
+                db.gset(gid, "nick:template", template)
+            if was:
+                db.q("INSERT INTO applications(guild_id,user_id,status) VALUES(?,1,'accepted')", gid)
+            self.run_init(bot, gid, False)
+            self.assertIs(bot.feature(gid, "hr:surname"), want, (gid, name))
+
+    def test_health_note(self):
+        from core import health
+        f = Family()
+        f.bot.ch = MagicMock(return_value=None)
+        f.g.me.guild_permissions, f.g.roles = discord.Permissions.all(), []
+        for name, want in (("Ульяновы", False), ("Белые волки", True)):
+            f.bot.db.gset(GID, "mod:hr:surname", "1")
+            f.bot.db.gset(GID, "family:name", name)
+            self.assertIs(any("фамилию не вывести" in i.text for i in health.check(f.bot, f.g)), want, name)
+
+
 class Welcome(Case):
     """С-100: украшения — отдельно от приёма."""
 
@@ -73,7 +191,7 @@ class Welcome(Case):
         self.chans["chat"] = chat = MagicMock(send=AsyncMock())
         with patch("cogs.applications.images.welcome_card", return_value=io.BytesIO(b"png")) as draw:
             self.accept()
-        self.assertEqual(draw.call_args.args[2], "Ivan Ульянов")
+        self.assertEqual(draw.call_args.args[2], "Ivan Ulyanov")  # на карточке то же имя, что в нике
         self.assertEqual(chat.send.await_args.kwargs["file"].filename, "new_member.png")
         self.assertEqual(self.before, ["rank", "accepted"])  # журнал и событие — до поздравления
 

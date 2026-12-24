@@ -64,6 +64,7 @@ MODULES = {
         "ai_mentor": "ИИ-наставник: наставник не ответил новичку в ветке за 10 минут — бот отвечает по базе знаний",
         "sensor": "ТЕСТ: «🔎 Пробить» в заявке — серверы и роли человека с discord-sensor.com (сайт → «Набор»)",
         "nick": "Контроль ника по шаблону (/ник шаблон): ЛС, если ник не по форме",
+        "surname": "При приёме ставить в ник фамилию семьи: Ivan_Petrov → Ivan_Ulyanov, Мария Петрова → Мария Ульянова",
     }),
     "auto": ("🤖 Автоматизация", {
         "search": "Поиск в интернете для ответов Швейцара",
@@ -223,7 +224,7 @@ def situational(db, gid):
     return out if len(out) >= 2 else list(config.SITUATIONAL)
 
 
-DEFAULT_OFF = {"hr:quest", "hr:sensor", "hr:auto", "hr:nick", "game", "auto:relay", "moderation:automod", "forum", "lawyer:quiz"}  # "модуль" или "модуль:действие", которые по умолчанию выключены
+DEFAULT_OFF = {"hr:quest", "hr:sensor", "hr:auto", "hr:nick", "hr:surname", "game", "auto:relay", "moderation:automod", "forum", "lawyer:quiz"}  # "модуль" или "модуль:действие", которые по умолчанию выключены
 
 # старые ключи feat:* (до дерева) → новое место; старые значения читаются, если новое не задано
 LEGACY = {

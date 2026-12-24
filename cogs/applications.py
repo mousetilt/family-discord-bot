@@ -6,6 +6,7 @@ import json
 import logging
 import math
 import random
+import re
 import time
 import types
 
@@ -13,7 +14,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from core import config, images, layout, sensor, uploads
+from core import config, images, layout, sensor, surname, uploads
 from core.botcore import RoleError, guarded, now, now_iso, parse_dt, role_why, safe_dm, staff_only
 
 log = logging.getLogger("family-bot.apps")
@@ -229,29 +230,14 @@ def modal_values(data):
     return out
 
 
-MALE_A = {"никита", "илья", "данила", "кузьма", "фома", "савва", "лука", "саша", "миша", "женя", "ваня", "дима",
-          "паша", "коля", "серёжа", "сережа", "лёша", "леша", "вова", "петя", "гоша", "гриша", "юра", "слава", "толя",
-          "костя", "стёпа", "степа", "жора", "алёша", "алеша", "лёва", "лева", "яша", "федя", "витя", "боря", "тёма", "тема"}
-
-
 def card_name(fam, game_nick, server_nick=None, display=None):
     """Имя нового члена семьи: имя + фамилия СЕМЬИ («Андрей_Егоров» в семье «Легасовы» → «Андрей Легасов», женское имя —
     «Легасова»). Фамилию из названия семьи не вывести — ник на сервере без [ID], иначе как в анкете."""
-    import re as _re
-    words = [w for w in _re.split(r"[ _]+", str(game_nick or "").strip()) if w]
-    first = words[0] if words else ""
-    fname = str((fam or {}).get("name") or "").strip()
-    sur = ""
-    m = _re.fullmatch(r"([А-ЯЁA-Z][а-яёa-z\-]+?)(ы|и)", fname)
-    if m and len(fname.split()) == 1:
-        sur = m.group(1)
-        low = first.lower()
-        if low.endswith(("а", "я")) and low not in MALE_A:  # женское имя — Легасова, Ульянова
-            sur += "а" if sur.endswith(("ов", "ев", "ёв", "ин", "ын")) else ""
-    if first and sur:
-        return f"{first} {sur}"
+    words = [w for w in re.split(r"[ _]+", str(game_nick or "").strip()) if w]
+    if new := surname.change(" ".join(words), (fam or {}).get("name"), "Имя Фамилия"):
+        return new
     if server_nick:
-        return _re.sub(r"\s*[\[(][^\])]*[\])]\s*$", "", str(server_nick)).strip() or str(server_nick)
+        return re.sub(r"\s*[\[(][^\])]*[\])]\s*$", "", str(server_nick)).strip() or str(server_nick)
     return " ".join(words) or str(display or "")
 
 
@@ -519,6 +505,7 @@ class Applications(commands.Cog):
         db = self.bot.db
         sensor.prune(db)
         for g in list(self.bot.home_guilds):
+            self.surname_init(g)
             hours = self.bot.num(g, "app_ping_hours")
             if hours:
                 border = (now() - dt.timedelta(hours=hours)).isoformat()
@@ -547,6 +534,19 @@ class Applications(commands.Cog):
                     elif m:
                         await safe_dm(m, f"📨 Ты начал заявку в семью {config.FAMILY}, но не прошёл тест до конца. "
                                          "Вернись на сервер и нажми «📨 Подать заявку» — начнёшь заново, это быстро.")
+
+    def surname_init(self, g):
+        """Один раз на семью: главному серверу фамилия семьи в нике включается сразу (заказ владельца). Остальным — только если бот и
+        раньше ставил её при приёме (ник без шаблона, «Легасовы» → «Андрей Легасов»): тумблер показывает то, что уже есть."""
+        db = self.bot.db
+        if db.gget(g, "surname:init"):
+            return
+        db.gset(g, "surname:init", 1)
+        name = str(self.bot.family(g)["name"] or "").strip()
+        was = not db.gget(g, "nick:template") and re.fullmatch(r"[А-ЯЁ][а-яё-]+[ыи]", name) and surname.forms(name) and \
+            db.one("SELECT 1 FROM applications WHERE guild_id=? AND status='accepted' LIMIT 1", g.id)
+        if db.gget(g, "mod:hr:surname") is None and (self.bot.home_id and self.bot.is_home(g) or was):
+            db.gset(g, "mod:hr:surname", 1)
 
     async def ping_hr(self, g, a, hours):
         c = self.bot.ch(g, "hr_chat") or self.bot.ch(g, "review")
@@ -1219,19 +1219,7 @@ class Applications(commands.Cog):
         except (RoleError, discord.HTTPException) as e:
             log.warning("Заявка №%s: роль «%s» не выдана — %s", a["id"], rank, e)
             return f"❌ {member.display_name} не принят — роль {'члена семьи' if rank == 'member' else 'новичка'} не выдалась: {role_why(e)}. Исправь и прими ещё раз."
-        if a["nick"]:
-            # своя форма ника у семьи (/ник шаблон) — ник собираем по ней, чтобы новичку не прилетело «поправь ник»
-            nick = None
-            if bot.db.gget(g, "nick:template"):
-                from cogs.nickcheck import build_nick
-                nick = build_nick(bot.db.gget(g, "nick:template"), a["nick"], a["static_id"])
-            if not nick and a["static_id"]:  # без шаблона: имя + фамилия семьи + Static («Андрей Легасов [137700]»)
-                nick = f"{card_name(bot.family(g), a['nick'])} [{a['static_id']}]"
-            if nick:
-                try:
-                    await member.edit(nick=nick[:32])
-                except discord.HTTPException:
-                    pass
+        nick = await self.put_nick(g, a, member)
         await safe_dm(member, (bot.db.gget(g, "rt:accept") or "").strip() or ACCEPT_DM)
         manual = " **вручную, минуя экзамен**" if a["manual"] else ""
         await bot.log(g, f"✅ {member.mention} принят в семью{manual} (заявка №{a['id']}) — {by.mention}", "hrlog",
@@ -1239,7 +1227,30 @@ class Applications(commands.Cog):
         bot.emit(g, "accepted", member=member, by=by, nick=a["nick"], app_id=a["id"])
         self.refresh_panel(g)
         # поздравление в чате — последним и отдельно: не вышло нарисовать или написать — человек всё равно принят
-        bot.spawn(self.welcome(g, by, member, card_name(bot.family(g), a["nick"], None, member.display_name)), name="app-welcome")
+        bot.spawn(self.welcome(g, by, member, card_name(bot.family(g), a["nick"] or nick, None, member.display_name)), name="app-welcome")
+
+    async def put_nick(self, g, a, member):
+        """Ник принятого: имя и Static из заявки, фамилия семьи (hr:surname), вид — по шаблону. → новый ник или None.
+        Не вышло — приём идёт дальше, а в кадровом журнале строка, что поменять вручную. Ник в самой заявке не меняем."""
+        from cogs.nickcheck import family_nick
+        try:
+            nick, why = family_nick(self.bot, g, a["nick"], a["static_id"], member.display_name)
+        except Exception:  # noqa: BLE001 — в анкете и нике может быть что угодно, а роль уже выдана
+            log.exception("Заявка №%s: ник не собрался", a["id"])
+            nick, why = None, "ник не собрался, ошибка уже у разработчика"
+        if why:
+            why = f"✏️ {member.mention}: фамилию семьи в ник не поставил — {why}. Поменяйте вручную."
+        if nick and nick != member.display_name:
+            try:
+                await member.edit(nick=nick)
+            except discord.HTTPException as e:
+                log.info("Заявка №%s: ник не поставил — %s", a["id"], e)
+                why = (f"✏️ {member.mention}: ник поставить не смог — роль бота ниже или нет права «Управлять никами». "
+                       f"Поменяйте вручную на `{nick}`.")
+                nick = None
+        if why:
+            await self.bot.log(g, why, "hrlog", 0xFB8C00)
+        return nick
 
     async def welcome(self, g, by, member, name):
         """Карточка «Новый член семьи» в общий чат; картинка не вышла — поздравляем словами."""
