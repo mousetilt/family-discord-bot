@@ -14,7 +14,7 @@
 ставим отметку «этот коммит жив» (still_alive). Не дошёл до неё два запуска подряд — launcher сам вернул прежний код, а мы
 пишем об этом владельцу.
 
-Хостинг (бесплатный тариф надо продлевать вручную раз в host:days дней, по умолчанию 4):
+Хостинг (платный, тариф надо продлевать вручную раз в host:days дней, по умолчанию 4):
 • host:renewed — когда продлили (unix). Кнопка «✅ Продлил» (host:ok) в ЛС и в /бот статус ставит «сейчас»,
   «⚙️ Срок тарифа» (host:cfg) — модалка с числом дней. Напоминания владельцу домашнего сервера: за сутки, за 6 ч и
   за час до отключения (host:warned — какая ступень уже отправлена). Тумблер service:hosting.
@@ -214,7 +214,7 @@ class HostButton(discord.ui.DynamicItem[discord.ui.Button], template=r"host:(?P<
         await inter.response.send_modal(HostDays(cog))
 
 
-class HostDays(discord.ui.Modal, title="Срок бесплатного тарифа"):
+class HostDays(discord.ui.Modal, title="Срок тарифа хостинга"):
     days = discord.ui.TextInput(label="На сколько дней продлевается хостинг", placeholder="4", max_length=2)
 
     def __init__(self, cog):
@@ -338,7 +338,7 @@ class Maintenance(commands.Cog):
         db = self.bot.db
         if not db.get("host:renewed"):
             self.host_renewed()  # первый запуск: считаем от него; владелец поправит кнопкой
-            await self.host_dm(home, "🖥 Хостинг бота", "Бесплатный хостинг надо продлевать вручную. Я буду напоминать "
+            await self.host_dm(home, "🖥 Хостинг бота", "Хостинг надо продлевать вручную. Я буду напоминать "
                                f"за сутки до отключения (тариф — {self.host_days()} дн., считаю от сейчас).\n"
                                "Продлил — жми «✅ Продлил хостинг», и я начну отсчёт заново.")
             return
@@ -353,7 +353,7 @@ class Maintenance(commands.Cog):
         when = dict((n, w) for n, _, w in HOST_STAGES)[stage]
         db.set("host:warned", stage)
         await self.host_dm(home, "⏰ Продли хостинг бота",
-                           f"Бесплатный тариф закончится **{when}** (≈ <t:{int(self.host_until())}:t>). "
+                           f"Оплаченный срок закончится **{when}** (≈ <t:{int(self.host_until())}:t>). "
                            "Не продлишь — бот выключится у всех семей.\nЗайди на хостинг, продли сервер и нажми "
                            "«✅ Продлил хостинг».")
 

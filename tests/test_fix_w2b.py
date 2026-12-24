@@ -611,5 +611,14 @@ class EnvExample(unittest.TestCase):
             self.assertIn(part, text)
 
 
+class PaidHosting(unittest.TestCase):
+    """М-2: хостинг платный — ни сайт, ни напоминания не называют его бесплатным."""
+
+    def test_no_free_hosting(self):
+        for path in (("core", "webpub.py"), ("cogs", "maintenance.py"), ("README.md",)):
+            text = re.sub(r"[\s\"']+", " ", read(*path)).lower()  # строки в коде бывают разорваны переносом
+            self.assertNotRegex(text, r"бесплатн\w* (хостинг|тариф|план)|хостинг\w* 24/7 бесплатно", path)
+
+
 if __name__ == "__main__":
     unittest.main()
