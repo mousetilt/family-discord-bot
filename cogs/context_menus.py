@@ -11,7 +11,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from core import config, quest, sensor
-from core.botcore import RoleError, fmt_hours, now, now_iso, parse_dt, role_why
+from core.botcore import RoleError, fmt_hours, now, parse_dt, role_why
 from core.webmanage import more_power, no_new_power
 from cogs.lawyer import GUEST_NO
 
@@ -272,24 +272,14 @@ class ContextMenus(commands.Cog):
                 await i.followup.send(f"✅ Выговор ({n}/{bot.num(g, 'warn_limit')}).", ephemeral=True)
             return await inter.response.send_modal(ReasonModal(f"Выговор: {target.display_name}", done))
         if kind == "blacklist":
+            bl = bot.get_cog("Blacklist")
+            if not bl:
+                return await inter.response.send_message("Чёрный список не загружен.", ephemeral=True)
+
             async def done(i, reason):
                 await i.response.defer(ephemeral=True)
-                app = bot.db.one("SELECT static_id, nick FROM applications WHERE guild_id=? AND user_id=? ORDER BY id DESC",
-                                 g.id, target.id)
-                bot.db.q("INSERT INTO blacklist(guild_id, discord_id, static_id, nick, reason, added_by, created_at) "
-                         "VALUES(?,?,?,?,?,?,?)", g.id, target.id, app["static_id"] if app else None, app["nick"] if app else None, reason, i.user.id,
-                         now_iso())
-                note = ""
-                if bot.in_family(target):
-                    try:
-                        await bot.expel(target, i.user, f"Чёрный список: {reason}")
-                    except (RoleError, discord.HTTPException) as e:
-                        note = f"\n⚠️ Но из семьи не исключён: {role_why(e)}"
-                c = bot.ch(g, "blacklist_ch")
-                if c:
-                    await c.send(embed=bot.embed("⛔ Внесён в чёрный список", f"{target.mention} — {reason}\n\nВнёс: "
-                                                                            f"{i.user.mention}", 0x212121, g))
-                await i.followup.send("✅ Внесён в ЧС." + note, ephemeral=True)
+                r, notes = await bl.enter(g, i.user, reason, target)
+                await i.followup.send("\n".join([f"✅ В чёрном списке, запись №{r['id']}.", *notes]), ephemeral=True)
             return await inter.response.send_modal(ReasonModal(f"ЧС: {target.display_name}", done))
         if kind == "fine":
             tr = bot.get_cog("Treasury")
