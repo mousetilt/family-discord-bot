@@ -32,6 +32,7 @@ API = "https://api.github.com/repos/mousetilt/family-discord-bot/commits/"
 CHECK_NAME = "check"  # имя задания в check.yml: другие проверки на коммите (сторож, заказы) к коду не относятся
 WAIT_MAX, WAIT_STEP = 240, 15  # сколько ждать незаконченную проверку и как часто спрашивать (с)
 WAIT_NONE = 60  # проверка ещё не появилась на GitHub: столько ждём, потом считаем, что её нет
+RED = "проверка кода на GitHub не пройдена"
 TRIES = 2
 ROOT = os.path.dirname(os.path.abspath(__file__))
 
@@ -148,17 +149,22 @@ def _api(path, accept="application/vnd.github+json"):
 
 
 def check_state(sha):
-    """Прошёл ли коммит проверку: ok · bad · wait (идёт) · none (ещё не началась или её нет) · unknown (GitHub молчит)."""
+    """Прошёл ли коммит проверку: ok · bad · wait (идёт) · none (ещё не началась или её нет) · unknown (GitHub молчит).
+    Спрашиваем только своё задание: сторож каждые 10 минут добавляет к коммиту свой запуск, и за день они вытеснили бы
+    «check» с первой страницы ответа. Коммит, уже отмеченный упавшим, без свежего ответа остаётся упавшим."""
+    skip = load_state()["skip"]
+    red = skip.get("sha") == sha and skip.get("why") == RED
     try:
-        runs = [r for r in json.loads(_api(f"{sha}/check-runs?per_page=100"))["check_runs"] if r["name"] == CHECK_NAME]
+        found = json.loads(_api(f"{sha}/check-runs?check_name={CHECK_NAME}&per_page=100"))["check_runs"]
+        runs = [r for r in found if r["name"] == CHECK_NAME]
         if not runs:
-            return "none"
+            return "bad" if red else "none"
         if any(r["status"] != "completed" for r in runs):
             return "wait"
         return "ok" if all(r["conclusion"] in ("success", "neutral", "skipped") for r in runs) else "bad"
     except Exception as e:  # noqa: BLE001 — нет сети, лимит запросов, другой формат ответа: решает вызывающий
         log(f"⚠️ не узнал результат проверки на GitHub: {type(e).__name__}: {e}")
-        return "unknown"
+        return "bad" if red else "unknown"
 
 
 def may_install(sha):
@@ -169,7 +175,7 @@ def may_install(sha):
         if res == "ok":
             return ""
         if res == "bad":
-            return "проверка кода на GitHub не пройдена"
+            return RED
         if res == "unknown" and not waiting:
             log("ставлю без результата проверки")
             return ""
