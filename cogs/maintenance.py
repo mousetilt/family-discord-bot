@@ -188,6 +188,8 @@ def update_lines():
         out.append("⬆️ Последнее обновление: ещё не отмечено")
     if skip.get("why"):
         out.append(f"   ⏸ новый код `{str(skip.get('sha') or '')[:7]}` не поставлен: {skip['why']}")
+    if st["pip"]:
+        out.append("   ⚠️ библиотеки для нынешнего кода не поставились, работаю на прежних — повторю при перезапуске")
     return out
 
 
@@ -576,14 +578,23 @@ class Maintenance(commands.Cog):
                 pass
 
     async def still_alive(self):
-        """Минута после готовности прошла: этот код рабочий. Если launcher вернул прежний — один раз сказать владельцу."""
+        """Минута после готовности прошла: этот код рабочий. Если launcher вернул прежний или не смог поставить библиотеки
+        нового — один раз сказать владельцу."""
         await asyncio.sleep(ALIVE_SEC)
         if self.bot.is_closed():
             return
         await asyncio.to_thread(launcher.mark_alive)
-        last = (await asyncio.to_thread(launcher.load_state))["last"]
-        home = self.home()
-        if last.get("result") != "back" or last.get("told") or not home:
+        st, home = await asyncio.to_thread(launcher.load_state), self.home()
+        if not home:
+            return
+        last, libs = st["last"], st["libs"]
+        if libs.get("sha") and not libs.get("told"):
+            text = (f"Для нового кода `{str(libs['sha'])[:7]}` не установились библиотеки: кончилось место на диске хостинга или "
+                    "не ответил сервер библиотек. Я остался на прежней версии, все данные на месте.\nПроверь место в панели "
+                    "хостинга и нажми `/бот обновить` — попробую ещё раз. Чем кончилось — в `/бот статус`.")
+            if await self.tell_owner(home, "📦 Обновление не поставилось", text):
+                await asyncio.to_thread(launcher.mark_told, "libs")
+        if last.get("result") != "back" or last.get("told"):
             return
         cl = load_changelog()
         text = (f"Обновление не поднялось, вернул версию **{cl[0]['v'] if cl else '—'}** (код `{str(last.get('to'))[:7]}`).\n"
@@ -591,22 +602,31 @@ class Maintenance(commands.Cog):
                 + (f"Причина: {crash_reason(last)}\n" if last.get("why") else "")
                 + "Когда на GitHub появится исправленный, поставь его как обычно: `/бот обновить`. Дело было не в коде "
                 "(бота останавливали, кончилось место) — та же команда спросит и попробует этот ещё раз.")
-        e = self.bot.embed("↩️ Вернул прежнюю версию", text, config.GOLD, home)
+        if await self.tell_owner(home, "↩️ Вернул прежнюю версию", text):
+            await asyncio.to_thread(launcher.mark_told)
+
+    async def tell_owner(self, home, title, text):
+        """Владельцу в ЛС, а закрыты — в бот-команды. → дошло ли."""
+        e = self.bot.embed(title, text, config.GOLD, home)
         for target in (home.owner, self.bot.ch(home, "botcmd")):
             if target is None:
                 continue
             try:
                 await target.send(embed=e)
             except discord.HTTPException as err:
-                log.warning("Не сказал о возврате версии: %s", err)
+                log.warning("Не сказал владельцу об обновлении: %s", err)
                 continue
-            return await asyncio.to_thread(launcher.mark_told)
+            return True
+        return False
 
     async def close_update_notice(self, top):
         """Обновились — уведомление в ЛС владельца больше не актуально: убираем кнопку, следующее будет новым."""
         old = str(self.bot.db.get("update:msg") or "")
         if old.count(":") != 1:
             return
+        told = self.bot.db.get("update:notified")
+        if told and told not in {x["v"] for x in load_changelog()}:
+            return  # новая версия не встала, работаем на прежней — кнопка ещё нужна
         self.bot.db.set("update:msg", "")
         try:
             ch_id, msg_id = (int(x) for x in old.split(":"))

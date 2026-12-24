@@ -14,6 +14,8 @@
   и сам зовёт загрузчик (relaunch): хостинг после двух быстрых падений подряд контейнер больше не поднимает. Новый коммит
   упал TRIES раза → возвращаем последний живой, а плохой больше не берём, пока на main не появится другой или владелец не
   разрешит (lift_ban). Просто не дошёл до отметки (остановили, перезапустили) — не доказательство: терпим STARTS таких стартов;
+- библиотеки нового кода не поставились → сразу возвращаем прежний код: команда запуска хостинга сама делает pip install до
+  нас и с непоставленным списком бота не запустит. Коммит не запрещаем — пробуем снова при следующем обновлении;
 - возвращаться некуда — выходим с кодом 1, по кругу не запускаем.
 Память между запусками — .local/launcher.json (испорчена или пропала — начинаем её заново).
 """
@@ -36,6 +38,7 @@ CHECK_NAME = "check"  # имя задания в check.yml: другие про�
 WAIT_MAX, WAIT_STEP = 240, 15  # сколько ждать незаконченную проверку и как часто спрашивать (с)
 WAIT_NONE = 60  # проверка ещё не появилась на GitHub: столько ждём, потом считаем, что её нет
 RED = "проверка кода на GitHub не пройдена"
+LIBS = "библиотеки не поставились"
 TRIES = 2  # столько доказанных падений одного коммита — и возвращаем прежний
 STARTS = 5  # столько стартов без «жив» и без «упал» (остановили руками, перезапустили контейнер)
 HOME = "/home/container"  # папка бота на хостинге: там загрузчик есть всегда, даже если бота запустил ещё прежний
@@ -68,8 +71,10 @@ def _state_path():
 
 def load_state():
     """good — последний живой коммит, bad — который не поднялся, zip — что разложено из архива (когда нет git),
-    tried/n — новый коммит и сколько раз он не доработал до отметки, crash — доказанные падения {sha, n, why}, last — чем кончилось обновление, skip — почему не ставим новое."""
-    st = {"good": "", "bad": "", "zip": "", "tried": "", "n": 0, "crash": {}, "last": {}, "skip": {}}
+    tried/n — новый коммит и сколько раз он не доработал до отметки, crash — доказанные падения {sha, n, why}, last — чем кончилось обновление, skip — почему не ставим новое,
+    libs — для какого коммита не встали библиотеки и знает ли владелец, pip — их установка для кода на диске не закончена."""
+    st = {"good": "", "bad": "", "zip": "", "tried": "", "n": 0, "crash": {}, "last": {}, "skip": {}, "libs": {},
+          "pip": False}
     try:
         with open(_state_path(), encoding="utf-8") as f:
             raw = json.load(f)
@@ -183,6 +188,9 @@ def mark_alive():
     st, cur = load_state(), current()
     if not cur:
         return
+    if st["pip"] and cur != st["good"]:  # работает на прежних библиотеках: возвращаться к такому коду нельзя
+        st.update(tried="", n=0, crash={})
+        return save_state(st)
     if cur != st["good"]:
         st["last"] = {"result": "ok", "sha": cur, "ts": int(time.time())}
         st["bad"] = ""
@@ -190,10 +198,10 @@ def mark_alive():
     save_state(st)
 
 
-def mark_told():
-    """Владелец узнал о возврате — второй раз не пишем."""
+def mark_told(what="last"):
+    """Владелец узнал о возврате (last) или о непоставленных библиотеках (libs) — второй раз не пишем."""
     st = load_state()
-    st["last"]["told"] = True
+    st[what]["told"] = True
     save_state(st)
 
 
@@ -394,24 +402,67 @@ def req_hash():
         return ""
 
 
-def main():
-    before = req_hash()
+def _pip(upgrade=True):
+    """Поставить библиотеки из requirements.txt → получилось ли."""
     try:
+        p = subprocess.run([sys.executable, "-m", "pip", "install", "--disable-pip-version-check", *(["-U"] if upgrade else []),
+                            "--prefix", ".local", "-r", "requirements.txt"], cwd=ROOT, timeout=900)
+    except Exception as e:  # noqa: BLE001 — не дождались или pip не запустился: решает вызывающий
+        log(f"⚠️ pip не отработал: {e}")
+        return False
+    if p.returncode:
+        log(f"⚠️ pip закончил с ошибкой (код {p.returncode})")
+    return not p.returncode
+
+
+def _install(sha):
+    if _has_repo():
+        return _git_install(sha)
+    _zip_install(sha)
+    save_state({**load_state(), "zip": sha})
+
+
+def _install_libs(prev, own):
+    """Библиотеки для кода, который сейчас на диске. Не встали — вернуть прежний код (prev, а если он не запускался —
+    последний живой), чтобы requirements.txt снова совпадал с тем, что стоит."""
+    ok, st, cur = _pip(), load_state(), current()
+    if ok:
+        if st["pip"] or st["libs"]:
+            st.update(pip=False, libs={})
+            save_state(st)
+        return
+    back = st["good"] if prev == st["bad"] else prev
+    if back and back != cur:
+        try:
+            _go_back(_install, back, own)
+        except Exception as e:  # noqa: BLE001 — например, нет места: работаем на том, что есть
+            log(f"⚠️ не смог вернуть прежний код: {e}")
+        else:
+            log(f"{LIBS} — вернул прежний код: {cur[:7]} → {back[:7]}")
+            st = load_state()
+            told = st["libs"].get("told") is True and st["libs"].get("sha") == cur
+            # установка могла сорваться на полпути — проверяем, что прежние библиотеки целы; стоят — сеть не нужна
+            st.update(skip={"sha": cur, "why": LIBS}, libs={"sha": cur, "told": told}, tried="", n=0, pip=not _pip(upgrade=False))
+            save_state(st)
+            return count_start()
+    st["pip"] = True
+    save_state(st)
+    log("запускаюсь на тех библиотеках, что стоят; при следующем старте попробую ещё раз")
+
+
+def main():
+    own, prev, before = _own(), "", req_hash()
+    try:
+        prev = current()
         if shutil.which("git"):
             sync_git()
         else:
             sync_zip()
     except Exception as e:
         log(f"⚠️ обновиться не удалось, запускаюсь на текущем коде: {e}")
-    if req_hash() != before:
-        log("requirements.txt изменился — ставлю зависимости…")
-        try:
-            p = subprocess.run([sys.executable, "-m", "pip", "install", "--disable-pip-version-check", "-U",
-                                "--prefix", ".local", "-r", "requirements.txt"], cwd=ROOT, timeout=900)
-            if p.returncode:
-                log(f"⚠️ pip закончил с ошибкой (код {p.returncode}) — запускаюсь на том, что стоит")
-        except Exception as e:
-            log(f"⚠️ pip не отработал: {e}")
+    if req_hash() != before or load_state()["pip"]:
+        log("ставлю библиотеки из requirements.txt…")
+        _install_libs(prev, own)
     if _turn() and crashes(load_state(), current()) >= TRIES:
         log("бот упал снова, а вернуться не к чему — останавливаюсь, смотри ошибку выше")
         sys.exit(1)

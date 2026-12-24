@@ -121,7 +121,7 @@ def run(cmd, **k):
     if "pip" not in cmd:
         return real(cmd, **k)
     print("PIP", flush=True)
-    return types.SimpleNamespace(returncode=int(pip_rc))
+    return types.SimpleNamespace(returncode=int(pip_rc) if "-U" in cmd else 0)
 os.execv, time.sleep, subprocess.run = execv, lambda s: None, run
 urllib.request.urlopen = lambda *a, **k: io.BytesIO(
     b'{"check_runs": [{"name": "check", "status": "completed", "conclusion": "success"}]}')
@@ -442,6 +442,108 @@ class Unban(GitCase):
             with patch.object(launcher, "zip_latest", side_effect=OSError("нет сети")), \
                     self.assertLogs("family-bot.maintenance", "WARNING"):
                 self.assertTrue(asyncio.run(self.cog.fetch_update())[0])
+
+
+class LibsNotInstalled(Host):
+    """П-9: библиотеки не встали — на диске прежний код и прежний список, иначе хостинг бота больше не запустит."""
+
+    def test_back_and_retry(self):
+        old = self.push(core=fake_bot("GOOD", WORKS))
+        self.clone()
+        self.start()
+        new, self.pip_rc = self.push(core=fake_bot("FIXED", WORKS), req="a==2\n"), 1
+        self.assertEqual(self.start(), (0, ["GOOD"]), self.log)
+        st = self.state()
+        self.assertEqual((self.head(), self.disk("requirements.txt"), st["good"], st["bad"]), (old, "a==1\n", old, ""))
+        self.assertEqual((st["skip"], st["libs"], st["pip"]),
+                         ({"sha": new, "why": "библиотеки не поставились"}, {"sha": new, "told": False}, False))
+        self.pip_rc = 0
+        self.assertEqual(self.start(), (0, ["FIXED"]), self.log)
+        st = self.state()
+        self.assertEqual((st["good"], st["skip"], st["libs"]), (new, {}, {}))
+
+
+class LibsRare(GitCase):
+    def main(self, *pip):
+        """Старт загрузчика; pip — чем кончаются установки библиотек по очереди."""
+        with patch.object(launcher, "_pip", side_effect=pip) as m, patch.object(launcher.os, "execv") as ex, \
+                patch.object(launcher.os, "chdir"), patch.dict(os.environ):
+            launcher.main()
+        ex.assert_called_once()
+        self.assertEqual(m.call_count, len(pip))
+        return launcher.load_state()
+
+    def test_nowhere_to_return(self):
+        """Первая установка: прежнего кода нет — работаем, но живым не считаем и pip повторяем, пока не получится."""
+        self.push("2", requirements_txt="a==2")
+        shutil.rmtree(os.path.join(self.root, ".git"), onexc=lambda f, p, e: (os.chmod(p, 0o700), f(p)))
+        os.remove(os.path.join(self.root, ".local", "launcher.json"))
+        self.assertTrue(self.main(False)["pip"])
+        self.assertEqual(self.read(), "2")
+        launcher.mark_alive()
+        st = launcher.load_state()
+        self.assertEqual((st["good"], st["n"]), ("", 0))
+        self.assertFalse(self.main(True)["pip"])
+        launcher.mark_alive()
+        self.assertEqual(launcher.load_state()["good"], launcher.current())
+
+    def test_previous_was_bad(self):
+        """Исправление плохого кода не встало из-за библиотек — возвращаемся не на плохой, а на живой."""
+        self.push("2")
+        for _ in range(2):
+            launcher.sync_git()
+            launcher.mark_crash("ValueError: x")
+        v3 = self.push("3", requirements_txt="a==3")
+        st = self.main(False, False)
+        self.assertEqual((self.read(), launcher.current(), st["libs"]["sha"], st["pip"]), ("1", self.v1, v3, True))
+        launcher.mark_told("libs")
+        self.assertTrue(self.main(False, True)["libs"]["told"])  # тот же коммит — второй раз владельцу не пишем
+        launcher.mark_alive()
+        self.assertEqual(launcher.load_state()["good"], self.v1)
+
+    def test_rollback_disk_error(self):
+        self.push("2", requirements_txt="a==2")
+        with patch.object(launcher, "_go_back", side_effect=OSError("нет места")):
+            self.assertTrue(self.main(False)["pip"])
+        self.assertEqual(self.read(), "2")
+
+
+class LibsTold(w2b.LauncherCase):
+    """П-9: владелец узнаёт один раз, статус показывает причину, кнопка «Обновить бота» остаётся."""
+    alive = w2b.BotMarks.alive
+
+    def setUp(self):
+        super().setUp()
+        self.mt = w2b.importlib.import_module("cogs.maintenance")
+        self.cog = self.mt.Maintenance.__new__(self.mt.Maintenance)
+        self.home = w2b.SimpleNamespace(id=1, owner=w2b.SimpleNamespace(send=AsyncMock()))
+        self.cog.bot = w2b.SimpleNamespace(is_closed=lambda: False, guilds=[self.home], is_home=lambda g: True, ch=lambda g, k: None,
+                                           embed=lambda t, d, c, g: w2b.discord.Embed(title=t, description=d))
+
+    def test_told_and_shown(self):
+        sha = "b" * 40
+        self.state_file(json.dumps({"zip": "a" * 40, "good": "a" * 40, "skip": {"sha": sha, "why": "библиотеки не поставились"},
+                                    "libs": {"sha": sha, "told": False}}))
+        self.assertIn("не поставлен: библиотеки не поставились", "\n".join(self.mt.update_lines()))
+        self.alive()
+        self.alive()
+        self.home.owner.send.assert_awaited_once()
+        self.assertIn("не установились библиотеки", self.home.owner.send.await_args.kwargs["embed"].description)
+        self.state_file(json.dumps({"pip": True}))
+        self.assertIn("повторю при перезапуске", "\n".join(self.mt.update_lines()))
+
+    def test_update_button_stays(self):
+        msg = w2b.MagicMock(edit=AsyncMock())
+        store = {"update:msg": "7:8", "update:notified": "2099.01.01"}
+        self.cog.bot = w2b.MagicMock()
+        self.cog.bot.db.get, self.cog.bot.db.set = store.get, store.__setitem__
+        self.cog.bot.get_channel.return_value.get_partial_message.return_value = msg
+        asyncio.run(self.cog.close_update_notice("2026.12.23"))
+        msg.edit.assert_not_awaited()
+        self.assertEqual(store["update:msg"], "7:8")
+        store["update:notified"] = self.mt.load_changelog()[1]["v"]  # встала эта или более новая
+        asyncio.run(self.cog.close_update_notice("2026.12.23"))
+        msg.edit.assert_awaited_once()
 
 
 if __name__ == "__main__":
