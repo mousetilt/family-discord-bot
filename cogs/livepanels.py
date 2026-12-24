@@ -4,7 +4,7 @@ import asyncio
 
 from discord.ext import commands, tasks
 
-from core import livepanel
+from core import appemoji, livepanel
 from core.botcore import guarded
 
 STAFF_PANELS = ("ch_review", "ch_warns", "hub_lead", "hub_member", "apply")  # что меняют приёмы, ранги и выговоры
@@ -21,6 +21,7 @@ class LivePanels(commands.Cog):
     @tasks.loop(minutes=30)
     @guarded
     async def loop(self):
+        appemoji.want_all(self.bot)  # сменили оформление или цвет семьи — значки на кнопках тоже; заодно уборка ненужных
         for g in list(self.bot.home_guilds):
             if livepanel.on(self.bot, g):
                 await livepanel.refresh_all(self.bot, g)

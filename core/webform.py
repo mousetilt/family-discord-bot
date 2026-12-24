@@ -10,7 +10,7 @@ from aiohttp import http_exceptions, web
 
 SCHEMA = "CREATE TABLE IF NOT EXISTS web_gone(key TEXT PRIMARY KEY, ts REAL NOT NULL, e INTEGER NOT NULL)"
 BODY_MAX = 9 * 1024 * 1024  # весь запрос: картинка до 8 МБ и поля формы
-SAVE_TABS = {"rolemap": "roles", "chanmap": "channels", "send": "post", "redeem": "plan", "pay": "plan", "rolenew": "roles",
+SAVE_TABS = {"rolemap": "roles", "face": "design", "chanmap": "channels", "send": "post", "redeem": "plan", "pay": "plan", "rolenew": "roles",
              "persona_ai": "persona", "persona_hard": "persona", "ask": "assistant", "build": "setup", "aiscan": "setup"}
 
 

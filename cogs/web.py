@@ -51,6 +51,7 @@ from core.webwatch import WatchPages
 from core import tgonline
 from core.webtg import TgPages
 from core.webapi import ApiPages, DraftButton
+from core.webface import FacePages
 from core import webapi
 from core.webpersona import PersonaPages
 from core.webhelp import HelpPages
@@ -456,7 +457,7 @@ class SecretView(discord.ui.View):
 
 class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, SetupPages, PeoplePages, BillingPages,
           PersonaPages, HelpPages, ManagePages, RecruitPages, VerifyPages, ConsolePages, GamePages, WatchPages, TgPages,
-          ApiPages):
+          ApiPages, FacePages):
     def __init__(self, bot):
         self.bot = bot
         self.runner = None
@@ -572,6 +573,8 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         r.add_get("/g/{gid}", self.h_guild)
         r.add_get("/g/{gid}/img/{key}", self.h_img)
         r.add_post("/g/{gid}/img/{key}", self.h_img_post)
+        r.add_get("/g/{gid}/face", self.h_face_pic)
+        r.add_post("/g/{gid}/face", self.h_face)
         r.add_post("/g/{gid}/suggest", self.h_suggest)
         r.add_get("/setup/{gid}", self.h_setup)
         r.add_post("/me/{gid}/prefs", self.h_me_prefs)

@@ -150,11 +150,11 @@ class HelpSelect(discord.ui.Select):
     def __init__(self, bot, member, current=None):
         self.bot = bot
         staff = is_staff(bot, member)
-        opts = [discord.SelectOption(label="Главное", value="home", emoji=appemoji.get("🏠"), default=current is None)]
+        opts = [discord.SelectOption(label="Главное", value="home", emoji=appemoji.get("🏠", member.guild), default=current is None)]
         for key, (emoji, title, lead, _) in HELP.items():
             if lead and not staff:
                 continue
-            opts.append(discord.SelectOption(label=title, value=key, emoji=appemoji.get(emoji), default=current == key))
+            opts.append(discord.SelectOption(label=title, value=key, emoji=appemoji.get(emoji, member.guild), default=current == key))
         super().__init__(placeholder="Раздел помощи…", options=opts[:25])
 
     async def callback(self, inter: discord.Interaction):
@@ -442,7 +442,7 @@ def plabel(p):
 
 async def deny(inter, text="⛔ Недостаточно прав."):
     if not inter.response.is_done():
-        await inter.response.send_message(text, ephemeral=True, view=cando_view() if inter.guild else
+        await inter.response.send_message(text, ephemeral=True, view=cando_view(inter.guild) if inter.guild else
                                           discord.utils.MISSING)
 
 
@@ -474,13 +474,13 @@ def abilities_text(bot, member):
 class CanDoButton(discord.ui.DynamicItem[discord.ui.Button], template=r"hub:cando"):
     """«Что я могу?» под любым отказом «не по чину»: список того, что человеку доступно."""
 
-    def __init__(self):
-        super().__init__(discord.ui.Button(label="Что я могу?", emoji=appemoji.get("❓"), style=discord.ButtonStyle.secondary,
+    def __init__(self, guild=None):
+        super().__init__(discord.ui.Button(label="Что я могу?", emoji=appemoji.get("❓", guild), style=discord.ButtonStyle.secondary,
                                            custom_id="hub:cando"))
 
     @classmethod
     async def from_custom_id(cls, inter, item, match):
-        return cls()
+        return cls(inter.guild)
 
     async def callback(self, inter: discord.Interaction):
         if not isinstance(inter.user, discord.Member):
@@ -489,9 +489,9 @@ class CanDoButton(discord.ui.DynamicItem[discord.ui.Button], template=r"hub:cand
                                           allowed_mentions=discord.AllowedMentions.none())
 
 
-def cando_view():
+def cando_view(guild=None):
     v = discord.ui.View(timeout=None)
-    v.add_item(CanDoButton())
+    v.add_item(CanDoButton(guild))
     return v
 
 
@@ -796,30 +796,31 @@ def section_view(bot, sec, member=None):
     """Кнопки раздела; member — только те, что ему по должности."""
     v = discord.ui.View(timeout=None)
     for i, key in enumerate(k for k in SECTIONS[sec][3][:25] if member is None or may_use(bot, member, k)):
-        v.add_item(ActionButton(key, row=i // 4, label=act_label(sec, key)))
+        v.add_item(ActionButton(key, row=i // 4, label=act_label(sec, key), guild=getattr(member, "guild", None)))
     return v
 
 
-def panel_view(sections, member=None, bot=None, extra_help=False):
+def panel_view(sections, member=None, bot=None, extra_help=False, guild=None):
+    guild = guild or getattr(member, "guild", None)
     v = discord.ui.View(timeout=None)
     keys = [k for k, s in sections.items() if member is None or can_see(bot, member, s[2])]
     for i, k in enumerate(keys[:20]):
-        v.add_item(SectionButton(k, row=i // 4))
+        v.add_item(SectionButton(k, row=i // 4, guild=guild))
     if extra_help:
-        v.add_item(ActionButton("help", row=min(4, len(keys) // 4 + 1)))
+        v.add_item(ActionButton("help", row=min(4, len(keys) // 4 + 1), guild=guild))
     return v
 
 
 class SectionButton(discord.ui.DynamicItem[discord.ui.Button], template=r"hub:s:(?P<k>\w+)"):
-    def __init__(self, k, row=None):
+    def __init__(self, k, row=None, guild=None):
         emoji, title, *_ = SECTIONS.get(k, ("❔", k, None, []))
-        super().__init__(discord.ui.Button(label=title, emoji=appemoji.get(emoji), style=discord.ButtonStyle.primary,
+        super().__init__(discord.ui.Button(label=title, emoji=appemoji.get(emoji, guild), style=discord.ButtonStyle.primary,
                                            custom_id=f"hub:s:{k}", row=row))
         self.k = k
 
     @classmethod
     async def from_custom_id(cls, inter, item, match):
-        return cls(match["k"])
+        return cls(match["k"], guild=inter.guild)
 
     async def callback(self, inter: discord.Interaction):
         bot = inter.client
@@ -834,19 +835,19 @@ class SectionButton(discord.ui.DynamicItem[discord.ui.Button], template=r"hub:s:
         view = section_view(bot, self.k, inter.user)
         if not view.children:
             return await deny(inter, "Здесь для твоей должности пока ничего нет.")
-        await inter.response.send_message(f"**{appemoji.text(emoji)} {title}** — выбери действие:", view=view, ephemeral=True)
+        await inter.response.send_message(f"**{appemoji.text(emoji, inter.guild)} {title}** — выбери действие:", view=view, ephemeral=True)
 
 
 class ActionButton(discord.ui.DynamicItem[discord.ui.Button], template=r"hub:a:(?P<k>\w+)"):
-    def __init__(self, k, row=None, label=None):
+    def __init__(self, k, row=None, label=None, guild=None):
         emoji, name, *_ = ACTIONS.get(k, ("❔", k, None, {}))
-        super().__init__(discord.ui.Button(label=(label or name)[:80], emoji=appemoji.get(emoji), style=discord.ButtonStyle.secondary,
+        super().__init__(discord.ui.Button(label=(label or name)[:80], emoji=appemoji.get(emoji, guild), style=discord.ButtonStyle.secondary,
                                            custom_id=f"hub:a:{k}", row=row))
         self.k = k
 
     @classmethod
     async def from_custom_id(cls, inter, item, match):
-        return cls(match["k"])
+        return cls(match["k"], guild=inter.guild)
 
     async def callback(self, inter: discord.Interaction):
         await start_action(inter.client, inter, self.k)
@@ -956,12 +957,12 @@ def channel_embed(bot, guild, key, short=False):
     return emb
 
 
-def channel_view(key):
+def channel_view(key, guild=None):
     v, n = discord.ui.View(timeout=None), 0
     for sec in CHANNEL_PANELS[key][1]:
         for a in SECTIONS[sec][3]:
             if n < 25:
-                v.add_item(ActionButton(a, row=n // 5, label=act_label(sec, a)))
+                v.add_item(ActionButton(a, row=n // 5, label=act_label(sec, a), guild=guild))
                 n += 1
     return v
 
@@ -990,10 +991,10 @@ def panel_embed(bot, guild, key, short):
     return (member_embed if key == "hub_member" else lead_embed)(bot, guild)
 
 
-def panel_buttons(key):
+def panel_buttons(key, guild=None):
     if key == "hub_member":
-        return panel_view(MEMBER_SECTIONS, extra_help=True)
-    return panel_view(LEAD_SECTIONS) if key == "hub_lead" else channel_view(key[3:])
+        return panel_view(MEMBER_SECTIONS, extra_help=True, guild=guild)
+    return panel_view(LEAD_SECTIONS, guild=guild) if key == "hub_lead" else channel_view(key[3:], guild)
 
 
 EMBLEM = "family_emblem2"  # сменился герб — новое имя: Discord не даёт заменить картинку эмодзи
@@ -1185,7 +1186,7 @@ class Hub(commands.Cog):
             jpg = await self.bot.get_cog("Treasury").board_jpg(guild, data)
         elif data:
             jpg = await livepanel.picture(self.bot, guild, BOARDS[key][1], data)
-        return livepanel.attach({"embed": panel_embed(self.bot, guild, key, bool(jpg)), "view": panel_buttons(key)}, jpg, edit=edit)
+        return livepanel.attach({"embed": panel_embed(self.bot, guild, key, bool(jpg)), "view": panel_buttons(key, guild)}, jpg, edit=edit)
 
     async def redraw(self, guild, key):
         """Поправить стоящую панель. Ничего не изменилось — не рисуем и сообщение не трогаем. Панель удалили руками —
@@ -1196,7 +1197,7 @@ class Hub(commands.Cog):
             return
         data = await self.data(guild, key)
         text = panel_embed(self.bot, guild, key, data is not None).to_dict()
-        if livepanel.same(guild, key, [data, text, newsart.family_look(self.bot, guild)]):
+        if livepanel.same(guild, key, [data, text, newsart.family_look(self.bot, guild), appemoji.text("🎩", guild)]):
             return
         try:
             await c.get_partial_message(int(mid)).edit(**await self.content(guild, key, data, edit=True))
@@ -1205,6 +1206,12 @@ class Hub(commands.Cog):
         except NET as e:
             livepanel.forget(guild, key)  # попробуем в следующий раз
             log.warning("Панель %s на «%s» не обновилась: %s", key, guild.name, str(e)[:150])
+
+    async def restyle(self, guild):
+        """Сменились значки семьи (core/appemoji) — переставить их на кнопках стоящих панелей."""
+        for key in ("hub_member", "hub_lead", *(f"ch_{k}" for k in CHANNEL_PANELS)):
+            livepanel.forget(guild, key)
+            await self.redraw(guild, key)
 
     async def refresh_channel(self, guild, key):
         """Данные канала изменились (операция в казне, новая заявка, запись в ЧС…) — обновить его панель и панель руководства.
