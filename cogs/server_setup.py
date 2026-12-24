@@ -326,14 +326,18 @@ async def build_server(bot, guild, progress):
         pass
 
 
+BRAND_V = "2"  # новое оформление домашней семьи (assets/family, tools/brand_family.py): сменили — бот один раз обновит сам
+BRAND_COLOR = "C8080C"  # красный с герба — полоска сообщений семьи
+
+
 async def apply_branding(bot, guild, progress, force=False):
     if not bot.is_home(guild):
         return  # герб и аватар бота — домашней семьи; чужой сервер не трогаем
     if bot.db.gget(guild, "branding_done") and not force:
         return
-    emblem = (config.ASSETS / "emblem.png").read_bytes()
+    icon = (config.ASSETS / "family" / "icon.png").read_bytes()  # в круге и мелко читается портрет, а не весь герб
     try:
-        await guild.edit(icon=emblem)
+        await guild.edit(icon=icon)
         await progress("✅ Иконка сервера — герб семьи")
     except discord.HTTPException as e:
         log.warning("Иконка: %s", e)
@@ -668,6 +672,7 @@ class ServerSetup(commands.Cog):
                     if apps:
                         await apps.post_panels(g, False)  # панель заявок — тоже по версии
                         self.bot.spawn(apps.archive_old(g), name="app-archive-old")  # решённые — из «заявок» в архив
+                await self.refresh_brand(g)  # сменилось оформление домашней семьи — один раз поставить на сервер
             except Exception:
                 log.exception("Досоздание каналов на %s", g.name)
 
@@ -750,6 +755,34 @@ class ServerSetup(commands.Cog):
                 await msg.edit(embed=e)
             except (discord.HTTPException, ValueError):
                 pass
+
+    async def refresh_brand(self, guild):
+        """Сменилось оформление домашней семьи — один раз поставить его на сервер: иконка, баннер, цвет, картинки панелей.
+        Свои картинки и цвет, заданные на сайте, не трогаем."""
+        bot, db = self.bot, self.bot.db
+        if not bot.is_home(guild) or db.gget(guild, "brand:v") == BRAND_V:
+            return False
+        if not db.gget(guild, "family:color"):
+            db.gset(guild, "family:color", BRAND_COLOR)
+
+        async def quiet(_):
+            return None
+        await apply_branding(bot, guild, quiet, force=True)
+        for key in ("rules", "welcome"):
+            c, mid = bot.ch(guild, key), db.gget(guild, f"panel:{key}")
+            if not c or not mid:
+                continue
+            kw = self.text_panel(guild, key)
+            try:
+                await c.get_partial_message(int(mid)).edit(embed=kw["embed"], attachments=[kw["file"]] if "file" in kw else [])
+            except (discord.HTTPException, ValueError) as e:
+                log.warning("Новое оформление: панель %s не обновил — %s", key, e)
+        apps = bot.get_cog("Applications")
+        if apps:
+            await apps.post_panels(guild, True)
+        db.gset(guild, "brand:v", BRAND_V)
+        log.info("Новое оформление семьи поставлено на «%s»", guild.name)
+        return True
 
     def text_panel(self, guild, key):
         """Панель «Правила» / «О семье»: текст семьи + её картинка (своя с сайта, стандартная или без)."""
