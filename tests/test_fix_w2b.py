@@ -2,10 +2,12 @@
 """Исправления аудита, участок w2b: обновление и откат кода, закреплённые библиотеки, запуск на ПК, настройки в .env."""
 import asyncio
 import contextlib
+import datetime as dt
 import io
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 import time
@@ -22,6 +24,7 @@ import discord  # noqa: E402
 
 import bot as bot_main  # noqa: E402
 import launcher  # noqa: E402
+from tools import run_pc  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -449,6 +452,121 @@ class Requirements(LauncherCase):
         os.remove(os.path.join(self.root, "requirements.txt"))
         self.start(return_value=MagicMock(returncode=1))
         self.assertTrue(any("pip закончил с ошибкой" in x for x in self.said))
+
+
+class RunOnPc(unittest.TestCase):
+    """В-24: старая база — только по ключу; ожил хостинг — видно, какой файл перенести."""
+
+    def setUp(self):
+        d = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(d.cleanup)
+        self.dir, self.said = d.name, []
+        self.downloads = os.path.join(d.name, "dl")
+        os.makedirs(self.downloads)
+        self.db = os.path.join(d.name, "family.db")
+        for p in (patch.object(run_pc, "DB", self.db), patch.object(run_pc, "LOG", os.path.join(d.name, "run_pc.log")),
+                  patch.object(run_pc, "say", self.said.append)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def make(self, path, hours_ago, mark="база"):
+        c = sqlite3.connect(path)
+        c.execute("CREATE TABLE settings(key TEXT PRIMARY KEY, value)")
+        c.execute("CREATE TABLE guild_settings(guild_id, key, value)")
+        c.executemany("INSERT INTO settings VALUES(?,?)", [("home_guild", "1"), ("mark", mark), ("dev:gh_token", "СЕКРЕТ")])
+        c.executemany("INSERT INTO guild_settings VALUES(1,?,1)", [(str(i),) for i in range(20)])
+        if hours_ago is not None:
+            c.execute("INSERT INTO guild_settings VALUES(1,'voice:alive',?)", (str(int(time.time() - hours_ago * 3600)),))
+        c.commit()
+        c.close()
+
+    def copy(self, hours_ago, name=None):
+        p = os.path.join(self.dir, "x.db")
+        self.make(p, hours_ago, "копия")
+        day = dt.date.today() - dt.timedelta(hours=hours_ago)
+        with zipfile.ZipFile(os.path.join(self.downloads, name or f"family-{day}.zip"), "w") as z:
+            z.write(p, "family.db")
+        os.remove(p)
+
+    def mark(self):
+        c = sqlite3.connect(self.db)
+        try:
+            return c.execute("SELECT value FROM settings WHERE key='mark'").fetchone()[0]
+        finally:
+            c.close()
+
+    def test_old_base_needs_key(self):
+        self.make(self.db, 24 * 40)  # файл создан сейчас, но писали в него 40 дней назад
+        why = run_pc.take_db(self.downloads)
+        day = dt.datetime.now() - dt.timedelta(days=40)
+        for part in (f"{day:%d.%m.%Y}", "40 дн", "--old-base", "Загрузки"):
+            self.assertIn(part, why)
+        self.assertIsNone(run_pc.take_db(self.downloads, old_ok=True))
+        self.assertIn("старой базе", self.said[-1])
+
+    def test_fresh_base_ok(self):
+        self.make(self.db, 5)
+        self.copy(20)  # копия старше того, что уже записано на ПК, — не трогаем свою
+        self.assertIsNone(run_pc.take_db(self.downloads))
+        self.assertEqual(self.mark(), "база")
+
+    def test_newer_copy_replaces_and_keeps_previous(self):
+        self.make(self.db, 24 * 40)
+        with open(self.db + "-wal", "wb"):
+            pass
+        self.copy(3)
+        self.assertIsNone(run_pc.take_db(self.downloads))
+        self.assertEqual(self.mark(), "копия")
+        self.assertEqual(len([f for f in os.listdir(self.dir) if f.startswith("family-old-") and f.endswith(".db")]), 1)
+        self.assertFalse(os.path.exists(self.db + "-wal"))  # журнал чужой базы испортил бы новую
+        self.assertFalse(os.path.exists(self.db + ".tmp"))
+
+    def test_old_copy(self):
+        self.copy(24 * 5)
+        self.assertIn("копия старая", run_pc.take_db(self.downloads))
+        self.assertFalse(os.path.exists(self.db))
+        self.assertIsNone(run_pc.take_db(self.downloads, old_ok=True))
+
+    def test_broken_copy(self):
+        with open(os.path.join(self.downloads, f"family-{dt.date.today()}.zip"), "w") as f:
+            f.write("не архив")
+        self.assertIn("не читается", run_pc.take_db(self.downloads))
+        self.make(self.db, 1)
+        self.assertIsNone(run_pc.take_db(self.downloads))
+
+    def start(self, alive):
+        """main() с подставным ботом: alive — ответы хостинга по очереди."""
+        proc = MagicMock(returncode=None)
+        proc.poll.return_value = None
+        proc.wait.side_effect = lambda t=None: (_ for _ in ()).throw(subprocess.TimeoutExpired("bot", t)) if t == 60 else 0
+        with patch.object(run_pc, "host_alive", side_effect=alive), patch.object(run_pc, "has_token", return_value=True), \
+                patch.object(run_pc, "update"), patch.object(run_pc, "take_db", return_value=None), \
+                patch.object(run_pc.sys, "argv", ["run_pc.py"]), patch.object(run_pc.subprocess, "Popen", return_value=proc):
+            self.assertEqual(run_pc.main(), 0)
+        return proc
+
+    def log(self):
+        with open(run_pc.LOG, encoding="utf-8") as f:
+            return f.read()
+
+    def test_host_back_shows_what_to_move(self):
+        self.make(self.db, -0.05)  # бот на ПК писал после запуска
+        self.start([False, False, True, True]).terminate.assert_called_once()
+        folder = os.path.join(self.dir, "backups")
+        name = next(f for f in os.listdir(folder) if f.startswith("family-pc-"))
+        text = self.log()
+        for part in ("НОВЕЕ", os.path.join(folder, name), "/бот копия"):
+            self.assertIn(part, text)
+        with zipfile.ZipFile(os.path.join(folder, name)) as z:
+            data = z.read("family.db")
+        self.assertIn("база".encode(), data)
+        self.assertNotIn("СЕКРЕТ".encode(), data)  # файл пойдёт через Discord — ключей в нём быть не должно
+
+    def test_host_back_nothing_written(self):
+        self.make(self.db, 5)
+        self.start([False, False, True, True])
+        self.assertNotIn("НОВЕЕ", self.log())
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "backups")))
 
 
 if __name__ == "__main__":
