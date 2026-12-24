@@ -58,11 +58,14 @@ def focus_of(question, given=None):
     return "all"
 
 
-def case_lines(bot, guild, full=False):
-    """Дела семьи с форума: статус сейчас (раздел темы главнее), роль, стороны, итог; с full — суть и решение."""
+def case_lines(bot, guild, full=False, member=None):
+    """Дела семьи с форума: статус сейчас (раздел темы главнее), роль, стороны, итог; с full — суть и решение.
+    member — кто спрашивает: канал дел ему закрыт — только его собственные."""
     fw = bot.get_cog("ForumWatch")
     rows = bot.db.all("SELECT * FROM forum_cases WHERE guild_id=? ORDER BY (status='pending') DESC, updated_ts DESC "
                       "LIMIT 80", guild.id)
+    if fw and member is not None:
+        rows = fw.visible(guild, member, rows)
     out = []
     for c in rows:
         try:
@@ -118,14 +121,14 @@ def settings_text(bot, guild):
     return f"Семья: {fam.get('name')} · сервер: {fam.get('server')} · " + ", ".join(nums)
 
 
-async def collect(bot, guild, question, ai, focus=None, budget=None):
+async def collect(bot, guild, question, ai, focus=None, budget=None, member=None):
     """→ (текст контекста, источники базы). Разделы в доле бюджета по фокусу; пустой раздел отдаёт место базе."""
     focus = focus_of(question, focus)
     budget = budget or (BUDGET_CLAUDE if getattr(ai, "is_claude", False) else BUDGET_FREE)
     s_cases, s_people, s_kb, s_set = (int(budget * x) for x in SHARES[focus])
     parts, sources = [], []
     try:
-        cases = case_lines(bot, guild, full=getattr(ai, "is_claude", False) or focus == "forum")
+        cases = case_lines(bot, guild, full=getattr(ai, "is_claude", False) or focus == "forum", member=member)
     except Exception:  # noqa: BLE001
         log.exception("brief: дела")
         cases = []
@@ -147,12 +150,12 @@ async def collect(bot, guild, question, ai, focus=None, budget=None):
     return "\n\n".join(parts), sources
 
 
-async def answer(bot, guild, question, focus=None):
+async def answer(bot, guild, question, focus=None, member=None):
     """Сквозной ответ сильной моделью по собранному контексту → текст (≤1900)."""
     ai = bot.ai_for(guild)
     if not ai.on:
         return "ИИ не подключён — сквозной разбор не сделать. `/ии ключ`."
-    context, sources = await collect(bot, guild, question, ai, focus)
+    context, sources = await collect(bot, guild, question, ai, focus, member=member)
     fam = bot.family(guild)
     limit = 1700
     system = SYSTEM.format(family=fam.get("name"), server=fam.get("server"), limit=limit)

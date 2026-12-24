@@ -7,6 +7,7 @@ import logging
 import math
 import random
 import re
+import time
 from array import array
 from urllib.parse import urlsplit
 from collections import Counter
@@ -34,8 +35,10 @@ log = logging.getLogger("family-bot.kb")
 VEC_SCHEMA = """
 CREATE TABLE IF NOT EXISTS kb_vec(guild_id INTEGER NOT NULL, hash TEXT NOT NULL, vec BLOB NOT NULL,
                                   PRIMARY KEY(guild_id, hash));
+CREATE TABLE IF NOT EXISTS kb_skip(guild_id INTEGER NOT NULL, thread_id INTEGER NOT NULL, PRIMARY KEY(guild_id, thread_id));
 """
-INDEX_BATCH = 300   # за один вопрос доиндексируем не больше стольких кусков (остальное — со следующими вопросами)
+INDEX_BATCH = 100   # кусков в одном запросе: посчитанное сразу в базу, лимит посреди индексации ничего не сжигает
+INDEX_REST = 600    # Gemini ответил отказом — столько секунд не индексируем
 SMART_CHARS = 10000  # смысловой поиск точнее — ИИ хватает в 2 раза меньше текста, чем при поиске по словам
 SMART_CHARS_CLAUDE = 18000  # у Claude длинный контекст: больше найденных фрагментов — полнее ответ юриста
 SHARED_PROJECT = "ro"     # чьи общие документы (guild_id=0): правила и законы «России Онлайн»
@@ -110,6 +113,7 @@ class KnowledgeBase:
         self._chunks = {}  # guild_id -> (chunks, df, avg)
         self._seen = {}    # guild_id -> чьи документы вошли в куски (gids)
         self._vec = {}     # (guild_id куска, hash) -> вектор (array): кэш смыслового поиска
+        self._rest = float("-inf")  # до какого времени (monotonic) не индексируем: Gemini ответил отказом
         self._pruned = set()  # guild_id, у которых после пересборки уже почищены векторы удалённых кусков
         try:
             db.c.executescript(VEC_SCHEMA)
@@ -163,14 +167,42 @@ class KnowledgeBase:
                 self.invalidate()
                 return old["id"], False
         self.check_size(gid, content)
+        from .forum import thread_id
+        if tid := thread_id(url):  # добавили снова — монитору её опять можно обновлять
+            self.db.q("DELETE FROM kb_skip WHERE guild_id=? AND thread_id=?", gid, tid)
         cur = self.db.q("INSERT INTO kb_docs(guild_id,title,url,category,content,added_by,added_at,updated_at) "
                         "VALUES(?,?,?,?,?,?,?,?)", gid, title, url, category, content, by, now, now)
         self.invalidate()
         return cur.lastrowid, True
 
-    def delete(self, gid, doc_id):
-        self.db.q("DELETE FROM kb_docs WHERE guild_id=? AND id=?", gid, doc_id)
+    def same(self, gid, title, category):
+        """Документ семьи без ссылки с тем же названием и разделом (прошлая редакция файла) или None."""
+        key = " ".join(str(title or "").lower().split())
+        return next((r for r in self.db.all("SELECT * FROM kb_docs WHERE guild_id=? AND category=? AND url IS NULL ORDER BY id DESC",
+                                            gid, category) if " ".join((r["title"] or "").lower().split()) == key), None)
+
+    def replace(self, gid, doc_id, content, by):
+        """Новая редакция документа на месте старой. Не помещается — ValueError. → был ли такой документ."""
+        self.check_size(gid, content, doc_id)
+        n = self.db.q("UPDATE kb_docs SET content=?, added_by=?, updated_at=? WHERE guild_id=? AND id=?", content, by,
+                      discord.utils.utcnow().isoformat(), gid, doc_id).rowcount
         self.invalidate()
+        return bool(n)
+
+    def delete(self, gid, doc_id):
+        """Удалить документ. Тему форума запоминаем: иначе монитор вернул бы её в базу в следующую же проверку."""
+        from .forum import thread_id
+        r = self.db.one("SELECT url FROM kb_docs WHERE guild_id=? AND id=?", gid, doc_id)
+        tid = thread_id(r["url"]) if r else None
+        with self.db.tx():
+            self.db.q("DELETE FROM kb_docs WHERE guild_id=? AND id=?", gid, doc_id)
+            if tid:
+                self.db.q("INSERT OR IGNORE INTO kb_skip(guild_id, thread_id) VALUES(?,?)", gid, tid)
+        self.invalidate()
+
+    def skipped(self, gid, tid):
+        """Тему из базы удалили руками — сам монитор её не возвращает (добавить обратно — /база ссылка)."""
+        return bool(self.db.one("SELECT 1 FROM kb_skip WHERE guild_id=? AND thread_id=?", gid, tid))
 
     def invalidate(self):
         self._chunks = {}  # guild_id -> (chunks, df, avg)
@@ -295,22 +327,30 @@ class KnowledgeBase:
         chunks = self._ready(gid)[0]
         before = self.missing(gid)
         done = 0
-        while done < limit:
-            n = await self._index(chunks, ai, batch=min(INDEX_BATCH, limit - done))
-            if not n:
-                break
-            done += n
+        try:
+            while done < limit and time.monotonic() >= self._rest:
+                n = await self._index(chunks, ai, batch=min(INDEX_BATCH, limit - done))
+                if not n:
+                    break
+                done += n
+        except Exception as e:  # noqa: BLE001 — лимит, сеть: посчитанное уже в базе, остальное — в следующий раз
+            log.info("База знаний %s: индексация прервана — %s", gid, str(e)[:150])
         if before and done:
             log.info("База знаний %s: проиндексировано %d из %d кусков", gid, done, before)
         return done
 
     async def _index(self, chunks, ai, batch=INDEX_BATCH):
-        """Досчитать векторы кускам, у которых их ещё нет (порциями, чтобы не встать надолго). → сколько посчитано."""
+        """Досчитать векторы одной порции кусков, у которых их ещё нет, и сразу записать. → сколько посчитано.
+        Отказ Gemini — исключение и пауза INDEX_REST."""
         self._load_vecs(chunks)
         todo = [c for c in chunks if (c["gid"], c["hash"]) not in self._vec][:batch]
         if not todo:
             return 0
-        vecs = await ai.embed([f"{c['title']}\n{c['text']}" for c in todo])
+        try:
+            vecs = await ai.embed([f"{c['title']}\n{c['text']}" for c in todo])
+        except Exception:
+            self._rest = time.monotonic() + INDEX_REST
+            raise
         for c, v in zip(todo, vecs):
             if not v:
                 continue
@@ -328,8 +368,14 @@ class KnowledgeBase:
             chunks = [c for c in chunks if c["category"] in cats]
         if not chunks:
             return None
+        self._load_vecs(chunks)
+        left = sum((c["gid"], c["hash"]) not in self._vec for c in chunks)
         try:
-            await self._index(chunks, ai)
+            if left <= INDEX_BATCH and time.monotonic() >= self._rest:  # мелочь досчитаем тут же, базу целиком — в фоне (warm)
+                await self._index(chunks, ai)
+        except Exception as e:  # noqa: BLE001 — ищем по тому, что уже посчитано
+            log.info("Индексация на вопросе не вышла: %s", str(e)[:150])
+        try:
             q = unit((await ai.embed([query], query=True))[0])
         except Exception as e:  # noqa: BLE001 — лимит, сеть: молча откатываемся на поиск по словам
             log.info("Смысловой поиск недоступен: %s", str(e)[:150])
@@ -444,14 +490,36 @@ LAWS_SECTION = "https://forum.russia.online/forums/zakonodatel-naya-baza.1471/" 
 RETRY_CODES = (403, 429)       # временный анти-флуд форума — пробуем ещё раз с паузой
 RETRY_DELAYS = (3, 6, 12)      # 4 попытки: сразу, +3 с, +6 с, +12 с (плюс джиттер)
 PAGE_PAUSE = 1.5               # пауза между страницами одной темы
+FORUM_HOST = "forum.russia.online"
+FORUM_PAUSE = 2.0              # секунд между запросами к форуму — анти-флуд XenForo режет частые обращения кодом 403
+FORUM_REST = 1800              # форум попросил сбавить обороты — столько к нему не ходит никто
+# Адрес у бота один на все семьи, поэтому и очередь к форуму одна: монитор, юрист, ручная проверка, вход
+_forum = {"next": float("-inf"), "until": float("-inf")}
+
+
+def forum_rest():
+    """Сколько секунд ещё не ходить на форум (0 — можно)."""
+    return int(max(0, _forum["until"] - time.monotonic()))
+
+
+async def forum_turn():
+    """Дождаться своей очереди к форуму. Он просил сбавить обороты — FetchBlocked сразу, без запроса."""
+    if forum_rest():
+        raise FetchBlocked(429, forum_rest())
+    now = time.monotonic()
+    at = max(now, _forum["next"])
+    _forum["next"] = at + FORUM_PAUSE + random.uniform(0, 0.6)  # место занимаем до ожидания: двое разом не пойдут
+    if at > now:
+        await asyncio.sleep(at - now)
 
 
 class FetchBlocked(ValueError):
     """Сайт так и не пустил (403/429) после всех повторов — временно, стоит попробовать позже."""
 
-    def __init__(self, status):
-        super().__init__(f"Сайт ответил кодом {status} (анти-флуд) — временно недоступен, попробуй позже")
-        self.status = status
+    def __init__(self, status, left=0):
+        super().__init__(f"Форум попросил сбавить обороты — попробуй через {(left + 59) // 60} мин." if left else
+                         f"Сайт ответил кодом {status} (анти-флуд) — временно недоступен, попробуй позже")
+        self.status, self.left = status, left
 
 
 class SiteError(ValueError):
@@ -464,7 +532,7 @@ class SiteError(ValueError):
 
 def _headers(url):
     parts = urlsplit(url)
-    referer = LAWS_SECTION if parts.netloc == "forum.russia.online" else f"{parts.scheme}://{parts.netloc}/"
+    referer = LAWS_SECTION if parts.netloc == FORUM_HOST else f"{parts.scheme}://{parts.netloc}/"
     return {
         "User-Agent": UA,
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -504,6 +572,7 @@ def new_session():
 
 async def _get(session, url):
     status = None
+    host = urlsplit(url).hostname
     for attempt in range(len(RETRY_DELAYS) + 1):
         if attempt:
             await asyncio.sleep(RETRY_DELAYS[attempt - 1] + random.uniform(0, 1.5))
@@ -514,6 +583,8 @@ async def _get(session, url):
                     raise ValueError(f"по ссылке не страница с текстом ({kind[:60]}) — загрузи документ файлом: /база файл")
                 return await text_limited(r, PAGE_MAX)
             status = r.status
+            if status >= 500 and attempt < 2:  # сервер споткнулся — та же пауза и ещё раз
+                continue
             if status not in RETRY_CODES:
                 raise SiteError(status)
             page = await text_limited(r, PAGE_MAX) if status == 403 else ""
@@ -525,24 +596,25 @@ async def _get(session, url):
             retry_after = r.headers.get("Retry-After", "")
         if retry_after.isdigit() and attempt < len(RETRY_DELAYS):
             await asyncio.sleep(min(int(retry_after), 30))
+    if host == FORUM_HOST:
+        _forum["until"] = time.monotonic() + FORUM_REST
     raise FetchBlocked(status)
 
 
 async def _fetch(s, url, max_pages):
+    forum = urlsplit(url).hostname == FORUM_HOST
+    if forum:
+        await forum_turn()
     m = re.match(r"(https?://[^/]+/threads/[^/?#]+?)/?(?:page-\d+)?/?(?:\?.*)?$", url)
     if m:
         base = m.group(1) + "/"
         html = await _get(s, base)
         title, author, posts, pages = await asyncio.to_thread(parse_thread, html)  # разбор — не в цикле событий
         for p in range(2, min(pages, max_pages) + 1):
-            await asyncio.sleep(PAGE_PAUSE)
-            try:
-                _, _, more, _ = await asyncio.to_thread(parse_thread, await _get(s, f"{base}page-{p}"), author)
-                posts += more
-            except (FetchBlocked, TooBig):
-                raise  # не сохраняем полдокумента вместо целого — пусть останется старая версия
-            except Exception:
-                break
+            await (forum_turn() if forum else asyncio.sleep(PAGE_PAUSE))
+            # любая ошибка страницы — наверх: полдокумента вместо целого не сохраняем, пусть останется старая версия
+            _, _, more, _ = await asyncio.to_thread(parse_thread, await _get(s, f"{base}page-{p}"), author)
+            posts += more
         content = "\n\n".join(posts).strip()
         if not content:
             raise ValueError("Не нашёл текст в теме — возможно, она закрыта для гостей.")

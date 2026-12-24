@@ -15,6 +15,7 @@ import json
 import logging
 import re
 import time
+from typing import Optional
 
 import aiohttp
 import discord
@@ -25,14 +26,19 @@ from core import config, projects
 from core.botcore import guarded
 from core.family import set_module
 from core.forum import (BASE, HEAD_TITLES, KIND_ICON, LAW_SECTIONS, ROLE_RANK, SECTIONS, STATUS, ForumClient,
-                        LoginError, analyze, case_number, beside, find_person, named_near, norm, same_name, status_from,
-                        surname_rx, surname_stem, thread_id, thread_url, titles_rx)
-from core.kb import FetchBlocked, LoginRequired, NoAccess, SiteError
+                        LoginError, Stopped, analyze, case_number, beside, find_person, named_near, norm, same_name, status_from,
+                        surname_examples, surname_rx, surname_stem, thread_id, thread_url, titles_rx)
+from core.kb import FetchBlocked, LoginRequired, NoAccess, SiteError, forum_rest
 from core.secret import PREFIX, decrypt, encrypt
 from core.legal import SECTION_TEMPLATE, diff_line
 
 log = logging.getLogger("family-bot.forumwatch")
 MANAGERS = ["leader", "deputy"]
+CASE_EDITORS = config.LEAD + ["senior"]  # заводят дела вручную, поправляют и удаляют их
+PAGES_MAX = 8           # страниц раздела за проверку: после простоя листаем до уже виденного, но не дальше
+PAGE_BACK = 600         # запас: темы, поднявшиеся, пока шла прошлая проверка
+BLIND_SEC = 6 * 3600    # раздел не виден (гость, не те права) — столько не ходим
+H_TRIES, H_PAUSE = 5, 3 * 3600  # вердикт поставлен по словам, без ИИ: сколько раз и как часто спросить ИИ заново
 MAX_READS = 30          # тем за цикл (остальное — в следующий)
 FIRST_DAYS = 30         # при первом проходе старше этого не читаем
 CASE_POLL_H = 6         # активное дело, которое не видно в списках, проверяем напрямую раз в столько часов
@@ -66,6 +72,8 @@ CREATE INDEX IF NOT EXISTS ix_forum_cases_g ON forum_cases(guild_id, role, statu
 CREATE TABLE IF NOT EXISTS forum_people(
     guild_id INTEGER NOT NULL, name TEXT NOT NULL, static_id TEXT, user_id INTEGER, head INTEGER DEFAULT 0,
     PRIMARY KEY(guild_id, name));
+CREATE TABLE IF NOT EXISTS forum_skip(
+    guild_id INTEGER NOT NULL, thread_id INTEGER NOT NULL, PRIMARY KEY(guild_id, thread_id));
 """
 
 # известные дела семьи Ульяновых на момент запуска (домашний сервер, один раз)
@@ -164,6 +172,44 @@ def verdict_sig(text):
     return f"{len(t)}:{t[:40]}:{t[-40:]}" if t else ""
 
 
+def guess_mark(sig, n):
+    """Отметка «вердикт поставлен по словам» (n — сколько раз ИИ уже спрашивали)."""
+    return f"h{n}@{int(time.time())}:{sig}"
+
+
+def guess_tries(c, sig):
+    """Вердикт этого решения поставлен по словам → (сколько раз спрашивали ИИ, когда), иначе None."""
+    m = re.match(r"h(\d+)@(\d+):", c["verdict_for"] or "")
+    return (int(m.group(1)), int(m.group(2))) if m and c["verdict_for"][m.end():] == sig else None
+
+
+class Look:
+    """Текст дела, разобранный один раз: статики и имена рядом с фамилией ищем по готовому, а не заново на каждого."""
+
+    def __init__(self, text):
+        self.text = norm(text)
+        self.nums = set(re.findall(r"\d+", self.text))
+        low = self.text.lower()
+        self.heads = {w[:3] for w in re.findall(r"[а-я]+", low)}
+        self.latin = bool(re.search(r"[a-z]", low))
+        self.near = {}  # фамилия → слова рядом с ней
+
+    def has_name(self, name):
+        """«Имя Фамилия» (в любом падеже, латиницей): фамилия + имя рядом с ней."""
+        words = name.lower().split()
+        first, last = words[0], words[-1]
+        if last not in self.near:
+            rx = surname_rx(last) if self.latin or re.match(r"[a-z]", last) or last[:3] in self.heads or len(last) < 4 else None
+            self.near[last] = [w.lower() for m in rx.finditer(self.text) for w in beside(self.text, m.start(), m.end())] \
+                if rx else []
+        return any(same_name(first, w) for w in self.near[last])
+
+
+def looks(c):
+    """Дело → (на кого, заголовок и текст, кто подал) — для person_hits."""
+    return Look(c["defendant"] or ""), Look("\n".join([c["title"] or "", c["body"] or ""])), Look(c["applicant"] or "")
+
+
 def notified(c):
     """Статусы дела, о которых уже оповестили (старые записи без отметки — текущий статус считаем сказанным)."""
     raw = c["notified_status"]
@@ -208,11 +254,15 @@ class AccountModal(discord.ui.Modal, title="Общий аккаунт форум
 
     async def on_submit(self, inter: discord.Interaction):
         cog, g, db = self.cog, inter.guild, self.cog.bot.db
+        assert g  # окно открывает только команда сервера
         if self.login.value.strip() == "-":
-            for k in ("forum:login", "forum:pass", "forum:cookies", "forum:auth_fail"):
+            await inter.response.defer(ephemeral=True)
+            await cog.drop_client(g.id)  # сначала клиент: идущая проверка сразу остановится и куку уже не сохранит
+            for k in ("forum:login", "forum:pass", "forum:cookies", "forum:auth_fail", "forum:noaccess_told"):
                 db.gdel(g, k)
-            await cog.drop_client(g.id)
-            return await inter.response.send_message("🔌 Аккаунт форума отключён, слежка остановлена.", ephemeral=True)
+            set_module(db, g, "forum", False)
+            return await inter.followup.send("🔌 Аккаунт форума забыт, слежка остановлена — модуль «Суды и жалобы» выключен. "
+                                             "Вернуть — `/форум вход`.", ephemeral=True)
         if not self.password.value:
             return await inter.response.send_message("Нужен пароль.", ephemeral=True)
         await inter.response.defer(ephemeral=True, thinking=True)
@@ -235,8 +285,9 @@ class AccountModal(discord.ui.Modal, title="Общий аккаунт форум
             db.gset(g, "forum:cookies", encrypt(json.dumps(client.cookies)))  # дальше ходим кукой, пароль — запасной
         except RuntimeError as e:
             return await inter.followup.send(f"❌ Не могу зашифровать пароль: {e}. Ничего не сохранил.", ephemeral=True)
-        for k in ("forum:auth_fail", "forum:nologin_told"):
+        for k in ("forum:auth_fail", "forum:nologin_told", "forum:noaccess_told"):
             db.gdel(g, k)
+        cog.backoff.pop(g.id, None)
         set_module(db, g, "forum", True)
         await cog.drop_client(g.id)
         ch = await cog.ensure_channel(g)
@@ -248,6 +299,69 @@ class AccountModal(discord.ui.Modal, title="Общий аккаунт форум
             "Пароль и сессия хранятся зашифрованными (ключ — в окружении хоста, не в базе), бот только читает форум.",
             ephemeral=True)
         cog.bot.spawn(cog.check_safe(g, manual=True))
+
+
+# ─────────────────────────────── дело: поправить, закрыть, удалить ───────────────────────────────
+class CaseButton(discord.ui.DynamicItem[discord.ui.Button], template=r"fcase:(?P<id>\d+)"):
+    """Под карточкой дела, за темой которого бот не следит: статус и итог ставит руководство."""
+
+    def __init__(self, cid):
+        super().__init__(discord.ui.Button(label="Изменить дело", emoji="✏️", style=discord.ButtonStyle.secondary,
+                                           custom_id=f"fcase:{cid}"))
+        self.cid = cid
+
+    @classmethod
+    async def from_custom_id(cls, inter, item, match):
+        return cls(int(match["id"]))
+
+    async def callback(self, inter: discord.Interaction):
+        await inter.client.get_cog("ForumWatch").case_menu(inter, self.cid)
+
+
+class CaseEdit(discord.ui.Modal, title="Поправить дело"):
+    def __init__(self, cog, c):
+        super().__init__()
+        self.cog, self.cid = cog, c["id"]
+        self.items = {}
+        for key, label, long, need in (("defendant", "На кого (Имя Фамилия, статик)", False, True), ("applicant", "Кто подал", False, False),
+                                       ("summary", "Суть", True, False), ("result", "Итог (чем кончилось)", True, False)):
+            f = discord.ui.TextInput(label=label, default=str(c[key] or "")[:300] or None, required=need, max_length=300,
+                                     style=discord.TextStyle.paragraph if long else discord.TextStyle.short)
+            self.items[key] = f
+            self.add_item(f)
+
+    async def on_submit(self, inter: discord.Interaction):
+        new = {k: " ".join(f.value.split()) for k, f in self.items.items()}
+        await self.cog.case_change(inter, self.cid, new)
+
+
+class CaseMenu(discord.ui.View):
+    def __init__(self, cog, c):
+        super().__init__(timeout=600)
+        self.cog, self.cid, self.sure = cog, c["id"], False
+        if c["thread_id"] < 0:  # за темой форума бот следит сам — статус там
+            sel = discord.ui.Select(placeholder="Статус дела…", options=[
+                discord.SelectOption(label=v[2:].capitalize(), emoji=v[0], value=k, default=k == c["status"]) for k, v in STATUS.items()])
+            sel.callback = self.status
+            self.sel = sel
+            self.add_item(sel)
+
+    async def status(self, inter: discord.Interaction):
+        await self.cog.case_change(inter, self.cid, {"status": self.sel.values[0]})
+
+    @discord.ui.button(label="Поправить", emoji="✏️", style=discord.ButtonStyle.primary, row=1)
+    async def edit(self, inter: discord.Interaction, _):
+        c = self.cog.editable(inter, self.cid)
+        if not c:
+            return await inter.response.send_message("⛔ Дела нет или правит его руководство.", ephemeral=True)
+        await inter.response.send_modal(CaseEdit(self.cog, c))
+
+    @discord.ui.button(label="Удалить", emoji="🗑", style=discord.ButtonStyle.danger, row=1)
+    async def drop(self, inter: discord.Interaction, b):
+        if not self.sure:
+            self.sure, b.label = True, "Точно удалить?"
+            return await inter.response.edit_message(view=self)
+        await self.cog.case_delete(inter, self.cid)
 
 
 class ForumWatch(commands.Cog):
@@ -278,7 +392,8 @@ class ForumWatch(commands.Cog):
                 pass
         self.clients = {}           # guild_id -> (логин, пароль, ForumClient)
         self.net_lock = asyncio.Lock()  # к форуму ходим строго по очереди, даже если семей с аккаунтом несколько
-        self.backoff = {}           # guild_id -> до какого времени не ходить (анти-флуд)
+        self.card_locks = {}        # guild_id -> замок: карточку дела ставит кто-то один
+        self.backoff = {}           # guild_id -> до какого времени не ходить (раздел не виден; анти-флуд — kb.forum_rest)
         self.watch_loop.start()
 
     async def cog_unload(self):
@@ -318,6 +433,8 @@ class ForumWatch(commands.Cog):
             cookies = {}
 
         def save(ck, gid=g.id):
+            if c.closed:
+                return  # аккаунт уже отключили — его сессию обратно не записываем
             try:
                 db.gset(gid, "forum:cookies", encrypt(json.dumps(ck)))
             except RuntimeError:
@@ -340,6 +457,23 @@ class ForumWatch(commands.Cog):
     def stem(self, g):
         return self.bot.db.gget(g, "forum:surname") or surname_stem(self.bot.family(g).get("name")
                                                                    if hasattr(self.bot, "family") else config.FAMILY)
+
+    def sees_cases(self, g, member):
+        """Видит ли человек дела семьи: кому виден канал дел (канала нет — руководство и старший состав)."""
+        if member is None:
+            return False
+        ch = self.bot.ch(g, "forumwatch")
+        if ch is None:
+            return member.id == g.owner_id or self.bot.has(member, CASE_EDITORS)
+        return bool(ch.permissions_for(member).view_channel)
+
+    def own_cases(self, g, member, cases):
+        """Из этих дел — только дела самого человека."""
+        names, statics, _ = self.identity(g, member)
+        return [c for c, _ in self.person_hits(g, member, names, statics, cases)]
+
+    def visible(self, g, member, cases):
+        return cases if self.sees_cases(g, member) else self.own_cases(g, member, cases)
 
     def matchers(self, g):
         db = self.bot.db
@@ -460,7 +594,21 @@ class ForumWatch(commands.Cog):
                           f"{self.bot.brand(g, config.FOOTER)}")
         return e
 
+    @staticmethod
+    def case_view(c):
+        """Кнопка «Изменить дело» — у дел без темы форума: их статус бот сам не узнает."""
+        if c["thread_id"] > 0:
+            return None
+        v = discord.ui.View(timeout=None)
+        v.add_item(CaseButton(c["id"]))
+        return v
+
     async def post_card(self, g, case_id, ping=False):
+        """Карточка дела — одна: проверка идёт в фоне, а /форум канал ставит недостающие в то же время."""
+        async with self.card_locks.setdefault(g.id, asyncio.Lock()):
+            await self._post_card(g, case_id, ping)
+
+    async def _post_card(self, g, case_id, ping):
         db = self.bot.db
         c = db.one("SELECT * FROM forum_cases WHERE guild_id=? AND id=?", g.id, case_id)
         ch = self.bot.ch(g, "forumwatch")
@@ -472,7 +620,8 @@ class ForumWatch(commands.Cog):
             if targets:
                 content = " ".join(m.mention for m in targets) + " — на форуме дело против тебя, глянь."
         try:
-            msg = await ch.send(content, embed=self.card(g, c),
+            view = self.case_view(c)
+            msg = await ch.send(content, embed=self.card(g, c), **({"view": view} if view else {}),
                                 allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False))
         except discord.HTTPException as e:
             log.warning("forumwatch: карточка не ушла: %s", e)
@@ -489,8 +638,7 @@ class ForumWatch(commands.Cog):
             return "❌ Не понял, на кого дело."
         static = re.sub(r"\D", "", str(a.get("static") or ""))[:10]
         url = str(a.get("url") or "")
-        m = re.search(r"/threads/(?:[^/]*\.)?(\d+)", url)
-        tid = int(m.group(1)) if m else None
+        tid = thread_id(url)
         if tid and db.one("SELECT id FROM forum_cases WHERE guild_id=? AND (thread_id=? OR url=?)", g.id, tid, thread_url(tid)):
             return "ℹ️ Это дело уже есть в списке."
         case_no = str(a.get("case_no") or "").strip()[:20]
@@ -515,16 +663,90 @@ class ForumWatch(commands.Cog):
                    str(a.get("summary") or title)[:300], str(a.get("case_no") or "")[:20] or None, "pending",
                    f"{MANUAL} ({actor.display_name}). {str(a.get('section') or '')}"[:4000], now, now, now,
                    "pending")
-        if not cur.lastrowid:
+        if cur.rowcount != 1:  # lastrowid тут не годится: при пропущенной вставке он от прошлой записи
             return "ℹ️ Это дело уже есть в списке."
-        log.info("Форум «%s»: дело #%s заведено вручную (%s)", g.name, cur.lastrowid, actor)
+        db.q("DELETE FROM forum_skip WHERE guild_id=? AND thread_id=?", g.id, tid)
+        cid = self.case_id(g, tid)
+        log.info("Форум «%s»: дело #%s заведено вручную (%s)", g.name, cid, actor)
         try:
-            await self.post_card(g, cur.lastrowid)
+            await self.post_card(g, cid)
         except Exception:  # noqa: BLE001 — карточка не встала, но дело записано
             log.exception("Форум: карточка ручного дела")
         return f"⚖️ Дело заведено: {title}" + (" — тему форума буду отслеживать сам." if tid > 0 else
                                                " (ссылка не на тему жалоб или судов — статус обновляйте сами)." if link
-                                               else " (без ссылки на тему — статус обновляйте сами).")
+                                               else " (без ссылки на тему — статус обновляйте сами: кнопка «Изменить дело» под "
+                                                    "карточкой или `/форум дело`).")
+
+    def case_id(self, g, tid):
+        r = self.bot.db.one("SELECT id FROM forum_cases WHERE guild_id=? AND thread_id=?", g.id, tid)
+        return r["id"] if r else None
+
+    # ---------- правка дела руководством ----------
+    def editable(self, inter, cid):
+        """Дело, которое этот человек может править, или None."""
+        g = inter.guild
+        if not g or not (inter.user.id == g.owner_id or self.bot.has(inter.user, CASE_EDITORS)):
+            return None
+        return self.bot.db.one("SELECT * FROM forum_cases WHERE guild_id=? AND id=?", g.id, cid)
+
+    async def case_menu(self, inter, cid):
+        c = self.editable(inter, cid)
+        if not c:
+            return await inter.response.send_message("⛔ Дела нет или правит его руководство.", ephemeral=True)
+        note = "" if c["thread_id"] < 0 else "\n-# Статус и итог этого дела бот берёт с форума сам."
+        await inter.response.send_message(f"⚖️ **{discord.utils.escape_markdown(c['title'][:150])}** · {c['defendant'] or '?'}\n"
+                                          f"Статус: {STATUS.get(c['status'], c['status'])}{note}", view=CaseMenu(self, c),
+                                          ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+
+    async def case_change(self, inter, cid, new):
+        """Правка дела: поля формы или статус. Записываем, правим карточку, пишем в журнал — кто и что."""
+        c, g, db = self.editable(inter, cid), inter.guild, self.bot.db
+        if not c:
+            return await inter.response.send_message("⛔ Дела нет или правит его руководство.", ephemeral=True)
+        new = {k: v for k, v in new.items() if v != str(c[k] or "") and (k != "status" or v in STATUS and c["thread_id"] < 0)}
+        if not new:
+            return await inter.response.send_message("Ничего не поменялось.", ephemeral=True)
+        await inter.response.defer(ephemeral=True)
+        sets = {k: v or None for k, v in new.items()}
+        if "defendant" in new:
+            rx = surname_rx(self.stem(g))
+            who = find_person(self.people(g), new["defendant"], rx)
+            sets.update(member_id=who.get("user_id") if who else None, head=int(bool(who and who.get("head"))))
+        if "status" in new or "result" in new:  # решения с форума у такого дела нет — вердикт по словам руководства
+            status, result = new.get("status", c["status"]), new.get("result", c["result"]) or ""
+            out, v = guess_verdict(result, status, c["role"], c["kind"])
+            final = status in FINAL
+            sets.update(outcome=(result[:120] or out) if final else None, verdict=v if final else None, verdict_for=None)
+            if "status" in new:
+                sets["notified_status"] = ",".join(sorted(notified(c) | {status}))
+        c = {**dict(c), **sets}
+        db.q("UPDATE forum_cases SET defendant=?, member_id=?, head=?, applicant=?, summary=?, result=?, outcome=?, verdict=?, "
+             "verdict_for=?, status=?, notified_status=?, updated_ts=? WHERE guild_id=? AND id=?", *(c[k] for k in (
+                 "defendant", "member_id", "head", "applicant", "summary", "result", "outcome", "verdict", "verdict_for", "status",
+                 "notified_status")), int(time.time()), g.id, cid)
+        await self.refresh_card(g, cid)
+        names = {"defendant": "на кого", "applicant": "кто подал", "summary": "суть", "result": "итог", "status": "статус"}
+        what = "; ".join(f"{names[k]}: {STATUS.get(v, v) if k == 'status' else v[:150] or '—'}" for k, v in new.items())
+        await self.bot.log(g, f"⚖️ {inter.user.mention} поправил дело «{c['title'][:100]}» — {what}")
+        await inter.followup.send("✅ Записал, карточку обновил.", ephemeral=True)
+
+    async def case_delete(self, inter, cid):
+        c, g, db = self.editable(inter, cid), inter.guild, self.bot.db
+        if not c:
+            return await inter.response.send_message("⛔ Дела нет или правит его руководство.", ephemeral=True)
+        await inter.response.defer()
+        with db.tx():
+            db.q("DELETE FROM forum_cases WHERE guild_id=? AND id=?", g.id, cid)
+            if c["thread_id"] > 0:  # иначе первый же ответ в теме завёл бы дело снова
+                db.q("INSERT OR IGNORE INTO forum_skip(guild_id, thread_id) VALUES(?,?)", g.id, c["thread_id"])
+        msg = await self.card_message(g, c)
+        try:
+            if msg:
+                await msg.delete()
+        except discord.HTTPException:
+            pass
+        await self.bot.log(g, f"⚖️ {inter.user.mention} удалил дело «{c['title'][:100]}» (на {c['defendant'] or '?'})")
+        await inter.edit_original_response(content=f"🗑 Дело «{c['title'][:100]}» удалено.", view=None)
 
     def free_id(self, g):
         """Номер для дела без темы форума — отрицательный: такие цикл форума не читает."""
@@ -601,7 +823,8 @@ class ForumWatch(commands.Cog):
         msg = await self.card_message(g, c)
         if msg:
             try:
-                await msg.edit(embed=self.card(g, c))
+                view = self.case_view(c)
+                await msg.edit(embed=self.card(g, c), **({"view": view} if view else {}))
             except discord.HTTPException:
                 pass
         if not note:
@@ -675,6 +898,8 @@ class ForumWatch(commands.Cog):
         creds = self.creds(g)  # None — гость: смотрим то, что видно без входа
         if db.gget(g, "forum:auth_fail") and not manual:
             return f"Вход на форум не работает: {db.gget(g, 'forum:auth_fail')}"
+        if forum_rest():  # просил сбавить обороты: пауза общая для всех семей и ручных проверок
+            return f"⏳ Форум попросил сбавить обороты — продолжу через {(forum_rest() + 59) // 60} мин."
         self.seed(g)
         rx, hrx, people, ignore = self.matchers(g)
         if not rx and not hrx:
@@ -682,14 +907,16 @@ class ForumWatch(commands.Cog):
         client = self.client(g, creds)
         now = int(time.time())
         db.gset(g, "forum:last", now)
-        first = not db.one("SELECT 1 FROM forum_threads WHERE guild_id=? LIMIT 1", g.id)
+        before = int(db.gget(g, "forum:last_ok") or 0)  # разделам без своей отметки (прежняя версия)
         st = {"lists": 0, "read": 0, "new": 0, "upd": 0}
         err = None
         async with self.net_lock:
             try:
                 changes, sticky, hidden, bad, row = [], {}, [], [], 0
                 for fid in SECTIONS:
-                    for page in range(1, 3 if first else 2):
+                    # после простоя листаем, пока не дойдём до прошлого прохода по этому разделу; самый первый раз — 2 страницы
+                    since, known = int(db.gget(g, f"forum:sec:{fid}") or before), set()
+                    for page in range(1, (PAGES_MAX if since else 2) + 1):
                         try:
                             items = await client.forum_page(fid, page)
                         except (LoginRequired, NoAccess):
@@ -712,8 +939,13 @@ class ForumWatch(commands.Cog):
                         for it in items:
                             if not it.get("sticky"):
                                 changes += self.remember(g, fid, it, now - FIRST_DAYS * 86400)
-                        if len(items) < 10:
+                        usual = [it for it in items if not it.get("sticky")]
+                        new = {it["id"] for it in usual} - known  # страниц меньше, чем просим, — форум повторяет последнюю
+                        known |= new
+                        if len(items) < 10 or not new or since and min(it["last_ts"] or 0 for it in usual) < since - PAGE_BACK:
                             break
+                    if fid not in hidden and fid not in bad:
+                        db.gset(g, f"forum:sec:{fid}", now)
                 if len(hidden) == len(SECTIONS):
                     raise LoginRequired("ни один раздел не виден")
                 if hidden:
@@ -722,6 +954,7 @@ class ForumWatch(commands.Cog):
                     err = "не открылись разделы: " + ", ".join(SECTIONS[f][0] for f in bad[:5]) + (f"; {err}" if err else "")
                 else:
                     db.gset(g, "forum:last_ok", now)
+                db.gdel(g, "forum:noaccess_told")
                 moved = set()
                 for case_id, status, fid in changes:
                     # статус в карточке правим молча; оповещение (один раз) и итог — при чтении темы ниже
@@ -770,6 +1003,8 @@ class ForumWatch(commands.Cog):
                     err = (f"{err}; " if err else "") + f"ещё не прочитано тем: {left} — дочитаю в следующие проверки"
                 if self.bot.feature(g, "lawyer"):
                     await self.harvest(g, client, sticky, st)
+            except Stopped:
+                err = "аккаунт форума отключили или сменили — проверка прервана"
             except LoginError as e:
                 err = f"не вхожу на форум: {e}"
                 db.gset(g, "forum:auth_fail", str(e)[:200])
@@ -784,10 +1019,15 @@ class ForumWatch(commands.Cog):
             except LoginRequired:
                 if creds:
                     err = "аккаунт не видит разделы жалоб и судов"
-                    await self.alert(g, "⚖️ Форум-монитор: аккаунт форума вошёл, но не видит разделы жалоб и судов.")
+                    self.backoff[g.id] = time.time() + BLIND_SEC
+                    if not db.gget(g, "forum:noaccess_told"):  # один раз, пока не заработает
+                        db.gset(g, "forum:noaccess_told", "1")
+                        await self.alert(g, "⚖️ Форум-монитор: аккаунт форума вошёл, но не видит разделы жалоб и судов. Проверь его "
+                                            "права на форуме или введи другой: `/форум вход`. Пробую раз в 6 часов; заработает — "
+                                            "продолжу сам.")
                 else:
                     err = "без входа разделы жалоб и судов не видны — владелец сервера: `/форум вход`"
-                    self.backoff[g.id] = time.time() + 6 * 3600  # гостем раз в 6 часов, не чаще
+                    self.backoff[g.id] = time.time() + BLIND_SEC  # гостем раз в 6 часов, не чаще
                     await self.tell_owner(g)
         db.gset(g, "forum:last_err", err or "")
         await self.post_missing_cards(g)
@@ -844,6 +1084,8 @@ class ForumWatch(commands.Cog):
         все семьи, поэтому его правит только главный сервер и только законом; практика и формы — всегда в свою базу.
         → старый текст (None — документа не было)."""
         old = self.kb_doc_by_thread(g, tid, shared=category == "laws")
+        if not old and self.bot.kb.skipped(g.id, tid):
+            return content  # руководство удалило этот документ из базы — сам не возвращаем
         if old and not old["guild_id"] and not self.bot.is_home(g):
             return content  # закон у семьи уже есть — общий, его обновит главный сервер
         try:
@@ -992,7 +1234,7 @@ class ForumWatch(commands.Cog):
                 ch = self.bot.ch(g, key)
                 if ch:
                     try:
-                        await ch.send(text[:1900])
+                        await ch.send(text[:1900], allowed_mentions=discord.AllowedMentions.none())
                     except discord.HTTPException:
                         pass
         parts = [f"{k} +{v}" for k, v in (("практика", got["practice"]), ("формы", got["forms"]),
@@ -1000,11 +1242,13 @@ class ForumWatch(commands.Cog):
         if parts:
             st["kb"] = ", ".join(parts)
 
-    def cases_context(self, g, question):
-        """Дела против семьи для юриста. → (текст для ИИ, просят ли защиту по конкретному делу)."""
+    def cases_context(self, g, question, member=None):
+        """Дела против семьи для юриста. member — кто спрашивает: канал дел ему закрыт — только его собственные.
+        → (текст для ИИ, просят ли защиту по конкретному делу)."""
         db = self.bot.db
         rows = db.all("SELECT * FROM forum_cases WHERE guild_id=? AND role='defendant' ORDER BY (status='pending') "
-                      "DESC, updated_ts DESC LIMIT 12", g.id)
+                      "DESC, updated_ts DESC", g.id)
+        rows = (self.visible(g, member, rows) if member is not None else rows)[:12]
         if not rows:
             return "", False
         q = norm(question)
@@ -1100,15 +1344,11 @@ class ForumWatch(commands.Cog):
     @staticmethod
     def _names_in(text, name):
         """«Имя Фамилия» (в любом падеже, латиницей) в тексте: фамилия + имя рядом с ней."""
-        last = name.split()[-1].lower()
-        rx = surname_rx(re.sub(r"(а|ой|ая|ий)$", "", last) if len(last) > 5 else last)
-        first = name.split()[0].lower()
-        return any(same_name(first, w.lower()) for m in (rx.finditer(text) if rx else [])
-                   for w in beside(text, m.start(), m.end()))
+        return Look(text).has_name(name)
 
-    def person_hits(self, g, member, names, statics, cases=None, heads=None):
+    def person_hits(self, g, member, names, statics, cases=None, heads=None, seen=None):
         """Дела форума, где фигурирует человек. → [(дело, роль)]: роль относительно ЭТОГО человека.
-        cases/heads — заранее выбранные (сводка по семье проверяет многих подряд)."""
+        cases/heads/seen — заранее выбранные (сводка по семье проверяет многих подряд); seen — {id дела: looks(дело)}."""
         db = self.bot.db
         if heads is None:
             heads = {p["user_id"] for p in self.people(g) if p["head"] and p["user_id"]}
@@ -1117,27 +1357,23 @@ class ForumWatch(commands.Cog):
                            "updated_ts DESC", g.id)
         out = []
         for c in cases:
-            dfd = norm(c["defendant"] or "")
-            text = norm("\n".join([c["title"] or "", c["body"] or ""]))
+            dfd, text, author = (seen or {}).get(c["id"]) or looks(c)
             role = None
             if member is not None and (c["member_id"] == member.id or (c["head"] and member.id in heads)):
                 role = c["role"]
-            elif any(re.search(rf"(?<!\d){re.escape(s)}(?!\d)", dfd) for s in statics) or \
-                    any(self._names_in(dfd, n) for n in names):
+            elif any(s in dfd.nums for s in statics) or any(dfd.has_name(n) for n in names):
                 role = c["role"]  # он и есть тот, на кого дело
             else:
                 for s in statics:
-                    if re.search(rf"(?<!\d){re.escape(s)}(?!\d)", text):
+                    if s in text.nums:
                         res = analyze(c["title"] or "", c["body"] or "", c["applicant"] or "", None,
                                       [{"name": names[0] if names else "", "static": s}])
                         role = res["role"] if res else "mention"
                         break
                 if role is None:
                     for n in names:
-                        if self._names_in(text, n) or self._names_in(norm(c["applicant"] or ""), n):
-                            last = n.split()[-1].lower()
-                            rx = surname_rx(re.sub(r"(а|ой|ая|ий)$", "", last) if len(last) > 5 else last)
-                            res = analyze(c["title"] or "", c["body"] or "", c["applicant"] or "", rx,
+                        if text.has_name(n) or author.has_name(n):
+                            res = analyze(c["title"] or "", c["body"] or "", c["applicant"] or "", surname_rx(n.split()[-1].lower()),
                                           [{"name": n, "static": None}])
                             role = res["role"] if res else "mention"
                             break
@@ -1298,6 +1534,7 @@ class ForumWatch(commands.Cog):
                        g.id)
         people = self.people(g)
         heads = {p["user_id"] for p in people if p["head"] and p["user_id"]}
+        seen = {c["id"]: looks(c) for c in cases}  # текст каждого дела разбираем один раз на всю семью
         groups, taken = {}, set()
         checked = 0
 
@@ -1312,7 +1549,7 @@ class ForumWatch(commands.Cog):
         for m in members:
             names, statics, label = self.identity(g, m)
             checked += 1
-            for c, role in self.person_hits(g, m, names, statics, cases, heads):
+            for c, role in self.person_hits(g, m, names, statics, cases, heads, seen):
                 add(label, c, role)
         for r in db.all("SELECT name, static_id, user_id FROM forum_people WHERE guild_id=?", g.id):
             if r["user_id"] and r["user_id"] in ids:
@@ -1321,7 +1558,7 @@ class ForumWatch(commands.Cog):
             if not names and not statics:
                 continue
             checked += 1
-            for c, role in self.person_hits(g, None, names, statics, cases, heads):
+            for c, role in self.person_hits(g, None, names, statics, cases, heads, seen):
                 add(label, c, role)
         for c in cases:  # монитор хранит только дела, где фигурирует семья, — ничего не теряем
             if c["thread_id"] not in taken:
@@ -1374,6 +1611,8 @@ class ForumWatch(commands.Cog):
         семье), иначе отчёт по человеку."""
         if self.net_lock.locked():
             return "⏳ Форум как раз проверяется — если что-то всплывёт, придёт в канал дел."
+        if forum_rest():
+            return f"-# Форум попросил сбавить обороты — свежую проверку смогу через {(forum_rest() + 59) // 60} мин."
         last = int(self.bot.db.gget(g, "forum:last") or 0)
         if time.time() - last < 180:
             return ("-# Форум проверял пару минут назад — данные свежие." if self.last_try_ok(g) else
@@ -1385,7 +1624,7 @@ class ForumWatch(commands.Cog):
                 text = report() if report else self.person_report(g, member, game_name, static, self_check, status)
                 top = "🔄 Свежая проверка:" if self.last_try_ok(g) else \
                     "⚠️ Свежая проверка не удалась, вот что известно с прошлых раз:"
-                await channel.send(f"{top}\n{text}"[:1900])
+                await channel.send(f"{top}\n{text}"[:1900], allowed_mentions=discord.AllowedMentions.none())
             except discord.HTTPException:
                 pass
             except Exception:  # noqa: BLE001
@@ -1476,6 +1715,9 @@ class ForumWatch(commands.Cog):
                 st["upd"] += 1
             await self.refresh_card(g, c["id"], "\n\n".join(notes) if notes else None)
             return
+        if db.one("SELECT 1 FROM forum_skip WHERE guild_id=? AND thread_id=?", g.id, tid):  # дело удалило руководство
+            db.q("UPDATE forum_threads SET seen_ts=last_ts, tries=0 WHERE guild_id=? AND thread_id=?", g.id, tid)
+            return
         again = bool(trow and trow["seen_ts"])
         meta, posts = await client.thread(tid, latest=again)
         st["read"] += 1
@@ -1508,19 +1750,22 @@ class ForumWatch(commands.Cog):
                    status_from(fid, meta["prefix"], meta["locked"]), text[:4000],
                    max([p["ts"] for p in posts] or [now]), now, now, now)
         db.q(*done)  # «прочитано» — только когда дело записано: перезапуск посреди разбора тему не теряет
-        if info["role"] == "defendant" and cur.lastrowid:
+        if cur.rowcount != 1:  # пока ИИ читал тему, дело по ней завели вручную
+            return
+        cid = self.case_id(g, tid)
+        if info["role"] == "defendant":
             st["new"] += 1
             status = status_from(fid, meta["prefix"], meta["locked"])
-            db.q("UPDATE forum_cases SET notified_status=? WHERE id=?", status, cur.lastrowid)
+            db.q("UPDATE forum_cases SET notified_status=? WHERE id=?", status, cid)
             if status in FINAL:  # дело уже решено — итог сразу в карточку (одно сообщение, без отдельного поста)
-                c = db.one("SELECT * FROM forum_cases WHERE id=?", cur.lastrowid)
+                c = db.one("SELECT * FROM forum_cases WHERE id=?", cid)
                 dp = decision_post(posts, c["applicant"], final=True)
                 if dp:
                     res = await self.extract_result(g, c, posts, dp, status)
                     db.q("UPDATE forum_cases SET result_post=?, result=? WHERE id=?", dp["id"], res, c["id"])
-            await self.post_card(g, cur.lastrowid, ping=True)
-        elif cur.lastrowid:
-            db.q("UPDATE forum_cases SET notified_status=status WHERE id=?", cur.lastrowid)
+            await self.post_card(g, cid, ping=True)
+        else:
+            db.q("UPDATE forum_cases SET notified_status=status WHERE id=?", cid)
 
     async def extract_result(self, g, c, posts, dp, status):
         """Итог дела из поста с решением: ИИ (строгий JSON) → «что решили · наказание · кто». Без ИИ / решения нет —
@@ -1532,7 +1777,8 @@ class ForumWatch(commands.Cog):
         sig = verdict_sig(c["decision"] or dp["text"])
         if not isinstance(data, dict) or not data.get("decided"):
             if status in FINAL:  # решение есть по разделу/замку, а ИИ нет или не понял — эвристика по ответу
-                self.save_verdict(c, *guess_verdict(dp["text"], status, c["role"], c["kind"]), sig)
+                self.save_verdict(c, *guess_verdict(dp["text"], status, c["role"], c["kind"]),
+                                  sig if isinstance(data, dict) else guess_mark(sig, 1))
             return plain if (status in FINAL or not isinstance(data, dict)) else None
         self.save_verdict(c, *self.verdict_from(data, dp["text"], status, c), sig)
         parts = [str(data.get("outcome") or "").strip()[:300]]
@@ -1586,11 +1832,18 @@ class ForumWatch(commands.Cog):
             sig = verdict_sig(c["decision"])
             if st not in FINAL or (c["verdict"] and c["verdict_for"] == sig):
                 continue
+            tries = guess_tries(c, sig) if c["verdict"] else None  # поставлен по словам: ИИ тогда не ответил
+            on = bool(getattr(self.bot.ai_for(g), "on", False))
+            if tries and (not on or tries[0] >= H_TRIES or time.time() - tries[1] < H_PAUSE):
+                continue
             data = await self.ask_verdict(g, c, f"[ответ]: {c['decision'][:3000]}", st)
             if isinstance(data, dict) and data.get("decided"):
                 self.save_verdict(c, *self.verdict_from(data, c["decision"], st, c), sig)
+                if tries:
+                    await self.refresh_card(g, c["id"])
             else:
-                self.save_verdict(c, *guess_verdict(c["decision"], st, c["role"], c["kind"]), sig)
+                self.save_verdict(c, *guess_verdict(c["decision"], st, c["role"], c["kind"]),
+                                  sig if isinstance(data, dict) else guess_mark(sig, (tries[0] if tries else 0) + on))
             done += 1
             if done >= limit:
                 break
@@ -1653,7 +1906,7 @@ class ForumWatch(commands.Cog):
         ch = self.bot.ch(g, "botcmd") or self.bot.ch(g, "council_chat")
         if ch:
             try:
-                await ch.send(text)
+                await ch.send(text, allowed_mentions=discord.AllowedMentions.none())
             except discord.HTTPException:
                 pass
 
@@ -1661,6 +1914,8 @@ class ForumWatch(commands.Cog):
     @guarded
     async def watch_loop(self):
         db = self.bot.db
+        if forum_rest():
+            return  # форум попросил сбавить обороты — ни одна семья не ходит
         for g in list(self.bot.home_guilds):
             if not self.bot.feature(g, "forum:watch") or db.gget(g, "forum:auth_fail"):
                 continue
@@ -1697,6 +1952,7 @@ class ForumWatch(commands.Cog):
             return await self.deny(inter)
         await inter.response.defer(ephemeral=True, thinking=True)
         g, db = inter.guild, self.bot.db
+        assert g  # группа — только на сервере
         if channel:
             db.gset(g, "ch:forumwatch", channel.id)
             db.gset(g, "chmap:forumwatch", "1")  # своё — сборка сервера не трогает
@@ -1708,24 +1964,21 @@ class ForumWatch(commands.Cog):
                                              ephemeral=True)
         if lead_only:
             try:
-                for key in config.FAMILY_PLUS:
-                    if key in config.LEAD:
-                        continue
-                    r = self.bot.role(g, key)
-                    if r:
-                        await ch.set_permissions(r, view_channel=False, reason="Суды и жалобы — только руководство")
-                for key in config.LEAD:
-                    r = self.bot.role(g, key)
-                    if r:
-                        await ch.set_permissions(r, view_channel=True, reason="Суды и жалобы — руководство")
+                lead = self.bot.role_ids(g, config.LEAD)  # с дополнительными ролями (сайт → «Роли»)
+                rest = self.bot.role_ids(g, [k for k in config.FAMILY_PLUS if k not in config.LEAD]) - lead
+                for target, see in [(g.me, True), *((g.get_role(i), True) for i in lead), (g.default_role, False),
+                                    *((g.get_role(i), False) for i in rest)]:
+                    if target:  # сначала себе и руководству, потом закрываем остальным
+                        await ch.set_permissions(target, view_channel=see, reason="Суды и жалобы — только руководство")
                 db.gset(g, "chmap:forumwatch", "1")
             except discord.HTTPException:
                 return await inter.followup.send(f"⚠️ Канал {ch.mention} задан, но права поменять не смог.",
                                                  ephemeral=True)
         self.seed(g)
         await self.post_missing_cards(g)
-        await inter.followup.send(f"✅ Карточки дел — в {ch.mention}" + (" (видит только руководство)." if lead_only
-                                                                         else "."), ephemeral=True)
+        await inter.followup.send(f"✅ Карточки дел — в {ch.mention}" + (
+            " (видит только руководство; остальным и Швейцар ответит только про их собственные дела)." if lead_only else "."),
+            ephemeral=True)
 
     @group.command(name="интервал", description="Как часто проверять форум (минут, 5–120)")
     @app_commands.rename(minutes="минут")
@@ -1741,6 +1994,9 @@ class ForumWatch(commands.Cog):
             return await self.deny(inter)
         if not self.creds(inter.guild):
             return await inter.response.send_message("Аккаунт форума не подключён: `/форум вход`.", ephemeral=True)
+        if forum_rest():
+            return await inter.response.send_message("⏳ Форум попросил сбавить обороты — проверить можно через "
+                                                     f"{(forum_rest() + 59) // 60} мин.", ephemeral=True)
         if self.net_lock.locked():
             return await inter.response.send_message("⏳ Проверка уже идёт — результат будет в канале дел.",
                                                       ephemeral=True)
@@ -1755,6 +2011,9 @@ class ForumWatch(commands.Cog):
             return await inter.response.send_message("⛔ Только для семьи.", ephemeral=True)
         g, db = inter.guild, self.bot.db
         self.seed(g)
+        if not self.sees_cases(g, inter.user):
+            return await inter.response.send_message(("Дела семьи видны тем, кому открыт канал дел. Твои:\n" + self.person_report(
+                g, inter.user))[:1990], ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
         rows = db.all("SELECT * FROM forum_cases WHERE guild_id=? AND role='defendant' ORDER BY "
                       "(status='pending') DESC, updated_ts DESC LIMIT 20", g.id)
         lines = []
@@ -1778,6 +2037,42 @@ class ForumWatch(commands.Cog):
             head += f"\n⚠️ {db.gget(g, 'forum:last_err')}"
         await inter.response.send_message(embed=self.bot.embed("⚖️ Дела на форуме", head + "\n\n" + (
             "\n".join(lines) or "Дел против семьи не найдено."), config.COLOR, g), ephemeral=True)
+
+    @group.command(name="дело", description="Поправить дело: статус, итог, на кого — или удалить (руководство)")
+    @app_commands.rename(case="дело")
+    async def case_cmd(self, inter: discord.Interaction, case: str):
+        await self.case_menu(inter, int(case) if case.isdigit() and len(case) < 12 else 0)
+
+    @case_cmd.autocomplete("case")
+    async def case_ac(self, inter: discord.Interaction, current: str):
+        g = inter.guild
+        if not g or not (inter.user.id == g.owner_id or self.bot.has(inter.user, CASE_EDITORS)):
+            return []
+        cur, out = (current or "").lower(), []
+        for r in self.bot.db.all("SELECT id, title, defendant, status FROM forum_cases WHERE guild_id=? ORDER BY (thread_id<0) DESC, "
+                                 "(status='pending') DESC, updated_ts DESC LIMIT 300", g.id):
+            name = f"{STATUS.get(r['status'], '⚪')[:1]} {r['title'] or 'дело'} — {r['defendant'] or '?'}"
+            if cur in name.lower():
+                out.append(app_commands.Choice(name=name[:100], value=str(r["id"])))
+        return out[:25]
+
+    @group.command(name="фамилия", description="Какую фамилию искать на форуме (варианты через запятую; «-» — по названию семьи)")
+    @app_commands.rename(words="фамилия")
+    async def surname_cmd(self, inter: discord.Interaction, words: Optional[str] = None):
+        if not is_manager(self.bot, inter):
+            return await self.deny(inter)
+        g, db = inter.guild, self.bot.db
+        if words:
+            spec = ", ".join(x for x in (" ".join(w.split()) for w in words[:200].split(",")) if x)
+            if spec == "-":
+                db.gdel(g, "forum:surname")
+            elif not surname_rx(spec) or not re.fullmatch(r"[A-Za-zА-Яа-яЁё\- ,']+", spec):
+                return await inter.response.send_message("❌ Нужна фамилия буквами, например `Ковальский` или `Corleone, Корлеоне`.",
+                                                         ephemeral=True)
+            else:
+                db.gset(g, "forum:surname", spec)
+        await inter.response.send_message(f"🔎 Ищу на форуме: {', '.join(surname_examples(self.stem(g))) or '—'}… и другие формы, "
+                                          "латиницей тоже.", ephemeral=True)
 
     @group.command(name="исключения", description="Кого/что не отслеживать (через запятую; «-» — очистить)")
     @app_commands.rename(words="слова")
@@ -1809,8 +2104,8 @@ class ForumWatch(commands.Cog):
         lines = [f"{'👑 ' if p['head'] else '· '}{p['name']} · `{p['static'] or '—'}`"
                  + (f" · <@{p['user_id']}>" if p["user_id"] else "") for p in ps]
         await inter.response.send_message(embed=self.bot.embed(
-            f"👥 Ищу на форуме: фамилия «{self.stem(inter.guild)}» во всех формах",
-            ("\n".join(lines) or "Список пуст — ищу просто по фамилии.") +
+            f"👥 Ищу на форуме: фамилия «{self.stem(inter.guild)}» во всех формах"[:256],
+            f"-# Например: {', '.join(surname_examples(self.stem(inter.guild)))}. Не то — `/форум фамилия`.\n" + ("\n".join(lines) or "Список пуст — ищу просто по фамилии.") +
             "\n\n-# Ростер берётся из ников и анкет семьи; добавить вручную — `/форум участники добавить`.",
             config.COLOR, inter.guild), ephemeral=True)
 
@@ -1847,4 +2142,5 @@ class ForumWatch(commands.Cog):
 
 
 async def setup(bot):
+    bot.add_dynamic_items(CaseButton)
     await bot.add_cog(ForumWatch(bot))

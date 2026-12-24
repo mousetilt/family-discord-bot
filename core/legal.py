@@ -18,7 +18,14 @@ CODES = {  # код в ссылке → (что должно быть в наз�
     "кап": (("административ",), ()), "тк": (("трудов",), ()), "пдд": (("дорожн",), ()), "гк": (("граждан",), ()),
     "конституци": (("конституци",), ("закон",)),
 }
-CODE_RX = r"(?P<code>УК|УПК|КоАП|КАП|ТК|ПДД|ГК|Конституци\w*)"
+_KODEX = r"\w*\s+кодекс\w{0,3}"
+FULL_CODES = (  # полное название в любом падеже → код
+    (r"уголовно[- ]процессуальн" + _KODEX, "упк"), (r"уголовн" + _KODEX, "ук"), (r"административн" + _KODEX, "коап"),
+    (r"кодекс\w{0,3}\s+(?:РО\s+)?об\s+административн\w+(?:\s+правонарушени\w+)?", "коап"), (r"трудов" + _KODEX, "тк"),
+    (r"гражданск" + _KODEX, "гк"), (r"правил\w{0,3}\s+дорожн\w+(?:\s+движени\w+)?", "пдд"), (r"конституци\w*", "конституци"))
+CODE_RX = "(?P<code>УК|УПК|КоАП|КАП|ТК|ПДД|ГК|" + "|".join(rx for rx, _ in FULL_CODES) + ")"
+NO_CODE = "этого документа в базе нет, проверить не могу"
+NOT_LAW = ("practice", "forms")  # в жалобах и бланках чужие ссылки — они ничего не доказывают
 CITE = re.compile(
     r"(?:(?:ч\.|часть|части|частью)\s*\d+\s*)?"
     r"(?P<kind>ст\.|стать[яиеюй]|статьей|статьёй|п\.|пункт[а-я]*|пп\.)\s*(?P<num>\d+(?:\.\d+)*)(?!\d)"
@@ -62,7 +69,7 @@ def citations(text):
     for m in CITE.finditer(norm(text)):
         kind = "article" if m.group("kind").lower().startswith("ст") else "point"
         code = (m.group("code") or "").lower()
-        code = "конституци" if code.startswith("конституци") else code
+        code = next((c for rx, c in FULL_CODES if re.fullmatch(rx, code, re.I)), code)
         key = (kind, m.group("num"), code)
         if key in seen:
             continue
@@ -81,8 +88,8 @@ def title_fits(code, title):
 
 
 def _docs_for(code, docs):
-    sel = [d for d in docs if title_fits(code, d.get("title") or "")]
-    return sel or docs  # документа с таким названием нет — ищем по всей базе
+    """Где искать ссылку: документ этого кода, без кода — вся база (без жалоб и бланков)."""
+    return [d for d in docs if d.get("category") not in NOT_LAW and title_fits(code, d.get("title") or "")]
 
 
 def exists(c, docs):
@@ -96,7 +103,7 @@ def exists(c, docs):
 
 
 def verify(text, docs):
-    """Самопроверка ответа юриста: ссылки, которых нет в базе, помечаются ⚠️. → (текст, [непроверенные raw])."""
+    """Самопроверка ответа юриста: ссылки, которых нет в базе (или нет самого кодекса), помечаются ⚠️. → (текст, [непроверенные raw])."""
     missing = [c for c in citations(text) if not exists(c, docs)]
     if not missing:
         return text, []
@@ -104,7 +111,7 @@ def verify(text, docs):
     for c in missing:  # raw найден в тексте с «е» вместо «ё» — ищем в исходном с любой из двух
         pat = re.escape(c["raw"]).replace("е", "[её]").replace("Е", "[ЕЁ]")
         out = re.sub(rf"(?<![\w.]){pat}(?![\d])", lambda m: m.group(0) + " ⚠️", out)
-    return out, [c["raw"] for c in missing]
+    return out, [c["raw"] + ("" if _docs_for(c["code"], docs) else f" ({NO_CODE})") for c in missing]
 
 
 def asked_refs(q):

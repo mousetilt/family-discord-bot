@@ -245,5 +245,416 @@ class Pictures(Base):
         self.assertEqual(newsart._cover_crop(Image.open(io.BytesIO(picture(900, 1600)))).size, (newsart.W, newsart.H))
 
 
+class Page:
+    """Вместо ForumClient: темы раздела 1513 постранично."""
+    closed = False
+
+    def __init__(self, pages=(), error=None):
+        self.pages, self.error, self.asked = list(pages), error, []
+
+    async def forum_page(self, fid, page=1):
+        self.asked.append((fid, page))
+        if self.error:
+            raise self.error
+        return self.pages[page - 1] if fid == 1513 and page <= len(self.pages) else []
+
+    async def thread(self, tid, latest=False):
+        return {"title": "Жалоба", "prefix": "", "forum_id": 1513, "locked": False, "pages": 1}, [
+            {"id": tid, "author": "Кто-то", "ts": 5, "text": "Ник нарушителя: Ваня Ульянов"}]
+
+
+def threads(first, n, ts):
+    return [{"id": first + i, "title": f"Тема {first + i}", "author": "А", "last_ts": ts - i, "prefix": "", "locked": False,
+             "sticky": False} for i in range(n)]
+
+
+class Forum(Base):
+    def setUp(self):
+        super().setUp()
+        from cogs import forumwatch
+        self.mod = forumwatch
+        with patch.object(forumwatch.tasks.Loop, "start"):
+            self.fw = forumwatch.ForumWatch(self.bot)
+        self.bot.get_cog = lambda n: self.fw if n == "ForumWatch" else None
+        self.bot.db.gset(GID, "family:name", "Ульяновы")
+        self.bot.db.gset(GID, "forum:seeded", "1")
+        self.cases = text_channel(71, "дела")
+        self.bot.db.gset(GID, "ch:forumwatch", 71)
+        self.g.get_channel.side_effect = {70: self.news, 71: self.cases}.get
+        self.boy.display_name = "Петя Ульянов [55555]"
+
+    def case(self, tid=100, who="Ваня Ульянов", **kw):
+        d = {"guild_id": GID, "thread_id": tid, "title": f"Жалоба {tid}", "url": f"u{tid}", "kind": "жалоба", "role": "defendant",
+             "defendant": who, "status": "pending", "updated_ts": tid, **kw}
+        return self.bot.db.q(f"INSERT INTO forum_cases({','.join(d)}) VALUES({','.join('?' * len(d))})", *d.values()).lastrowid
+
+    def row(self, cid):
+        return self.bot.db.one("SELECT * FROM forum_cases WHERE id=?", cid)
+
+    async def check(self, client):
+        self.fw.client, self.fw.creds = lambda g, c: client, lambda g: ("a", "b")
+        return await self.fw.check(self.g, manual=True)
+
+    async def test_closed_channel_hides_cases(self):
+        """С-24: канал дел закрыт человеку — Швейцар, команда, юрист и аналитик говорят только о его собственных делах."""
+        from cogs.assistant import Assistant
+        from core import analyst, brief
+        self.case(100, "Ваня Ульянов")
+        self.case(101, "Петя Ульянов (55555)")
+        self.bot.db.gset(GID, "forum:last_ok", int(time.time()))
+        self.cases.permissions_for.side_effect = lambda m: discord.Permissions(view_channel=m is self.lead)
+        a = Assistant.__new__(Assistant)
+        a.bot = self.bot
+        for who, sees in ((self.boy, False), (self.lead, True)):
+            text = await a.forum_check(MagicMock(), self.g, who, {"scope": "family"})
+            i = press(who, guild=self.g)
+            await self.fw.cases.callback(self.fw, i)
+            kw = i.response.send_message.await_args
+            shown = kw.kwargs["embed"].description if "embed" in kw.kwargs else kw.args[0]
+            law = self.fw.cases_context(self.g, "какие дела?", who)[0]
+            own = "\n".join(brief.case_lines(self.bot, self.g, member=who))
+            space = analyst.Space(self.bot, self.g, who)
+            data = str(space.l_forum_cases())
+            space.close()
+            for said in (text, shown, law, own, data):
+                self.assertEqual(("Жалоба 101" in said, "Жалоба 100" in said), (True, sees), said)
+
+    async def test_lead_only_channel(self):
+        """С-24: «только руководство» закрывает канал и @everyone, и ролям с дополнительными значениями."""
+        self.bot.db.gset(GID, "rolex:member", str(self.p.roles["mentor"].id))
+        self.cases.set_permissions = AsyncMock()
+        self.g.default_role = MagicMock()
+        i = press(self.lead, guild=self.g)
+        await self.fw.set_channel.callback(self.fw, i, self.cases, True)
+        see = {id(c.args[0]): c.kwargs["view_channel"] for c in self.cases.set_permissions.await_args_list}
+        self.assertIs(see[id(self.g.default_role)], False)
+        self.assertIs(see[id(self.p.roles["mentor"])], False)
+        self.assertIs(see[id(self.p.roles["leader"])], True)
+
+    async def test_family_report_is_fast(self):
+        """С-208: сводка по большой семье не держит бота: текст каждого дела разбирается один раз."""
+        for n in range(3, 103):
+            self.p.add(n, "member").display_name = f"Имя{n} Ульянов [{70000 + n}]"
+        self.p.members[50].display_name = "Феликс Ульянов [70050]"
+        body = "Истец Иса Мавроди. Нарушитель Феликс Ульянов стрелял. " * 70
+        for n in range(200):
+            self.case(1000 + n, "Феликс Ульянов", body=body)
+        self.bot.db.gset(GID, "forum:last_ok", int(time.time()))
+        with patch.object(self.mod, "norm", wraps=self.mod.norm) as norm:
+            text = self.fw.family_report(self.g)
+        self.assertIn("**Феликс Ульянов [70050]**", text)
+        self.assertLess(norm.call_count, 3000)  # было — по разу на пару «человек × дело»: больше сорока тысяч
+
+    async def test_one_card(self):
+        """С-135: проверка и /форум канал ставят карточку одновременно — в канале одна."""
+        cid = self.case()
+
+        async def slow(*a, **k):
+            await asyncio.sleep(0.01)
+            return MagicMock(id=900)
+        self.cases.send.side_effect = slow
+        await asyncio.gather(self.fw.post_card(self.g, cid), self.fw.post_missing_cards(self.g))
+        self.cases.send.assert_awaited_once()
+
+    async def test_manual_case(self):
+        """С-232: дело без ссылки руководство закрывает, правит и удаляет; рядовой — нет; всё — в журнал."""
+        self.cases.send.return_value = MagicMock(id=900)
+        self.assertIn("Изменить дело", await self.fw.add_manual_case(self.g, {"defendant": "Ваня Ульянов"}, self.lead))
+        cid = self.bot.db.one("SELECT id FROM forum_cases")["id"]
+        self.assertEqual(self.cases.send.await_args.kwargs["view"].children[0].custom_id, f"fcase:{cid}")
+        card = MagicMock(edit=AsyncMock(), delete=AsyncMock())
+        self.cases.fetch_message = AsyncMock(return_value=card)
+        no = press(self.boy, guild=self.g)
+        await self.fw.case_menu(no, cid)
+        await self.fw.case_change(no, cid, {"status": "closed"})
+        self.assertTrue(all("⛔" in x for x in no.said))
+        yes = press(self.lead, guild=self.g)
+        await self.fw.case_change(yes, cid, {"status": "reviewed", "result": "Жалоба отклонена", "defendant": "Петя Ульянов"})
+        r = self.row(cid)
+        self.assertEqual((r["status"], r["verdict"], r["member_id"]), ("reviewed", "good", 2))
+        self.assertIn("Жалоба отклонена", str(card.edit.await_args.kwargs["embed"].to_dict()))
+        self.assertIn("🟢 рассмотрено", self.bot.log.await_args.args[1])
+        await self.fw.case_delete(yes, cid)
+        card.delete.assert_awaited_once()
+        self.assertIsNone(self.row(cid))
+
+    async def test_deleted_case_stays_deleted(self):
+        """С-232: удалённое дело с темой форума не заводится заново от нового ответа."""
+        cid = self.case(100)
+        await self.fw.case_delete(press(self.lead, guild=self.g), cid)
+        await self.check(Page([threads(100, 1, int(time.time()))]))
+        self.assertIsNone(self.bot.db.one("SELECT 1 FROM forum_cases"))
+
+    async def test_no_mentions(self):
+        """С-183: чужой текст с форума никого не зовёт."""
+        ch = text_channel(5)
+        self.fw.check_safe = AsyncMock()
+        self.fw.fresh_later(self.g, ch, None, report=lambda: "Жалоба <@&1> @everyone")
+        await self.bg()
+        self.assertEqual(ch.send.await_args.kwargs["allowed_mentions"].to_dict(), {"parse": []})
+
+    async def test_pages_after_downtime(self):
+        """С-70: после простоя раздел листаем до прошлого прохода; обычная проверка — одна страница."""
+        now = int(time.time())
+        pages = [threads(1000 * p, 20, now - p * 40000) for p in range(1, 6)]
+        for fid in self.mod.SECTIONS:
+            self.bot.db.gset(GID, f"forum:sec:{fid}", now - 100000)
+        c = Page(pages)
+        with patch.object(self.fw, "read", AsyncMock()):
+            await self.check(c)
+            self.assertEqual([p for f, p in c.asked if f == 1513], [1, 2, 3])
+            c.asked.clear()
+            await self.check(c)
+        self.assertEqual([p for f, p in c.asked if f == 1513], [1])
+        with patch.object(self.fw, "read", AsyncMock()):
+            for fid in self.mod.SECTIONS:
+                self.bot.db.gset(GID, f"forum:sec:{fid}", 5)
+            c = Page([threads(9000, 20, now)] * 30)  # форум на лишние страницы отдаёт последнюю
+            await self.check(c)
+        self.assertEqual([p for f, p in c.asked if f == 1513], [1, 2])
+
+    async def test_no_access_told_once(self):
+        """С-134: аккаунту не видны разделы — сказали один раз и отдыхаем 6 часов."""
+        from core.kb import NoAccess
+        self.fw.alert = AsyncMock()
+        for _ in range(3):
+            await self.check(Page(error=NoAccess("нет прав")))
+        self.fw.alert.assert_awaited_once()
+        self.assertGreater(self.fw.backoff[GID] - time.time(), 5 * 3600)
+        await self.check(Page([threads(1, 1, 1)]))
+        self.assertIsNone(self.bot.db.gget(GID, "forum:noaccess_told"))
+
+    async def test_forum_rest_is_common(self):
+        """М-39: форум попросил сбавить обороты — не ходит никто, ручная проверка говорит, сколько ждать."""
+        from core import kb
+        from core.forum import ForumClient
+        with patch.dict(kb._forum, {"until": time.monotonic() + 600}):
+            c = Page()
+            self.assertIn("мин", await self.check(c))
+            self.assertEqual(c.asked, [])
+            i = press(self.lead, guild=self.g)
+            await self.fw.check_now.callback(self.fw, i)
+            self.assertIn("через 10 мин", i.said[0])
+            for go in (ForumClient().get("https://forum.russia.online/forums/1/"),
+                       kb._fetch(None, "https://forum.russia.online/threads/x.1/", 1)):
+                with self.assertRaises(kb.FetchBlocked):
+                    await go
+        slept = []
+        with patch.dict(kb._forum, {"next": float("-inf"), "until": float("-inf")}), \
+                patch.object(kb.asyncio, "sleep", AsyncMock(side_effect=slept.append)):
+            await kb.forum_turn()
+            await kb.forum_turn()  # другой клиент, а очередь та же
+        self.assertEqual((len(slept), slept[0] >= 1.9), (1, True))
+
+    async def test_forget_account(self):
+        """М-79: «-» в /форум вход выключает модуль, а начатая проверка останавливается и куку не сохраняет."""
+        from core.forum import Stopped
+        from core import secret
+        with patch.dict("os.environ", DISCORD_TOKEN="т"):
+            self.bot.db.gset(GID, "forum:login", "a")
+            self.bot.db.gset(GID, "forum:pass", secret.encrypt("p"))
+            old = self.fw.client(self.g, self.fw.creds(self.g))
+            m = self.mod.AccountModal(self.fw)
+            m.login._value = "-"
+            i = press(self.lead, guild=self.g)
+            await m.on_submit(i)
+            old.on_cookies({"xf_user": "1"})
+        self.assertIn("выключен", i.said[-1])
+        self.assertFalse(self.bot.feature(self.g, "forum:watch"))
+        self.assertIsNone(self.bot.db.gget(GID, "forum:cookies"))
+        with self.assertRaises(Stopped):
+            await old.get("https://forum.russia.online/")
+        self.assertIn("прервана", await self.check(Page(error=Stopped("x"))))
+        self.assertIsNone(self.bot.db.gget(GID, "forum:auth_fail"))
+
+    async def test_id_of_new_case(self):
+        """М-21: пока ИИ читал тему, дело завели вручную — чужой номер (lastrowid прошлой вставки) не берём."""
+        other = self.case(7)
+        manual = []
+
+        async def classify(*a):
+            manual.append(self.case(100, "Ваня Ульянов"))
+            self.bot.db.q("INSERT INTO forum_people(guild_id, name) VALUES(?, 'Кто')", GID)
+            return {"role": "defendant", "who": "Ваня Ульянов"}
+        self.fw.classify, self.fw.post_card = classify, AsyncMock()
+        rx, hrx, people, ignore = self.fw.matchers(self.g)
+        await self.fw.read(self.g, Page(), 100, None, rx, hrx, people, ignore, {"read": 0, "new": 0, "upd": 0})
+        self.fw.post_card.assert_not_awaited()
+        self.assertIsNone(self.row(other)["notified_status"])
+        self.assertIn("уже есть", await self.fw.add_manual_case(
+            self.g, {"defendant": "Ваня Ульянов", "url": "https://forum.russia.online/threads/x.100/"}, self.lead))
+
+    async def test_guess_is_not_forever(self):
+        """М-20: вердикт поставлен по словам, пока ИИ не отвечал, — позже ИИ его пересчитает, но не бесконечно."""
+        cid = self.case(100, status="reviewed", decision="В удовлетворении отказано")
+        ai = MagicMock(on=True, ask_json=AsyncMock(side_effect=RuntimeError("лимит")))
+        self.bot.ai_for = lambda g: ai
+        await self.fw.fill_verdicts(self.g)
+        self.assertEqual(self.row(cid)["verdict"], "good")
+        await self.fw.fill_verdicts(self.g)
+        self.assertEqual(ai.ask_json.await_count, 1)  # не сразу же
+        ai.ask_json = AsyncMock(return_value={"decided": True, "short": "штраф 5к", "verdict": "bad"})
+        with patch.object(self.mod, "H_PAUSE", 0):
+            await self.fw.fill_verdicts(self.g)
+            await self.fw.fill_verdicts(self.g)
+        self.assertEqual((self.row(cid)["verdict"], self.row(cid)["outcome"], ai.ask_json.await_count), ("bad", "штраф 5к", 1))
+
+    async def test_surname(self):
+        """С-231: фамилии на -ский, -ый, не склоняемые, короткие и латиницей; своя — /форум фамилия."""
+        from core.forum import surname_rx, surname_stem
+        for fam, yes, no in (("Ульяновы", "Ульянова Ulyanov ульяновым", "Ульяновск"),
+                             ("Ковальские", "Ковальский Ковальского Ковальской Kovalsky", "Ковальчук"),
+                             ("Чёрные", "Чёрный Черного Черных", "черный"), ("Трубецкие", "Трубецкой Трубецкому", "Трубец"),
+                             ("Шелби", "Шелби Shelby", "Шелб"), ("Corleone", "Корлеоне Corleone", "Корлеон"), ("Ли", "Ли Li", "ли"),
+                             ("Корлеоне", "Корлеоне Corleone", "Корлеон"), ("Новики", "Новик Новику Новики", "Новиков")):
+            rx = surname_rx(surname_stem(fam))
+            for w in yes.split():
+                self.assertTrue(rx.search(f"на {w}".replace("ё", "е")), (fam, w))
+            self.assertFalse(rx.search(f"на {no}"), (fam, no))
+        i = press(self.lead, guild=self.g)
+        await self.fw.surname_cmd.callback(self.fw, i, "Ковальский, Corleone")
+        self.assertIn("Ковальского", i.said[0])
+        self.assertTrue(self.fw.matchers(self.g)[0].search("жалоба на Корлеоне"))
+        bad = press(self.lead, guild=self.g)
+        await self.fw.surname_cmd.callback(self.fw, bad, "123")
+        self.assertIn("❌", bad.said[0])
+
+
+class LawBase(Base):
+    def setUp(self):
+        super().setUp()
+        from cogs import lawyer
+        self.mod, self.law = lawyer, lawyer.Lawyer(self.bot)
+        self.kb = self.bot.kb
+
+    def doc(self, title="УК", url="https://forum.russia.online/threads/x.12345/", text="", cat="laws"):
+        return self.kb.add(GID, title, url, cat, text, 0)[0]
+
+    def text(self, i):
+        return self.bot.db.one("SELECT content FROM kb_docs WHERE id=?", i)["content"]
+
+
+class LawDocs(LawBase):
+    async def test_foreign_forum(self):
+        """С-77: тема 12345 чужого форума — не тема 12345 нашего."""
+        from core.forum import thread_id
+        self.assertIsNone(thread_id("https://other.example/threads/ustav.12345/"))
+        self.assertEqual([thread_id(x) for x in ("/threads/ustav.12345/", "https://forum.russia.online/threads/12345/")], [12345] * 2)
+        fw = MagicMock(fetch_doc=AsyncMock(return_value=("чужое", "чужой текст", "u")))
+        self.bot.get_cog = lambda n: fw if n == "ForumWatch" else None
+        self.law.fetch = AsyncMock(return_value=("Устав", "наш текст", "u"))
+        r = {"url": "https://other.example/threads/ustav.12345/", "category": "family"}
+        self.assertEqual(await self.law.fetch_for(self.g, r, None, True), "наш текст")
+
+    async def test_shrunk_law(self):
+        """С-75: тему форума берём и сократившейся — с пометкой; короткий ответ обычного сайта — нет, и это видно в отчёте."""
+        long = "\n".join(f"Статья {n}. Норма номер {n} о порядке в городе." for n in range(200))
+        gone = "Документ утратил силу, новая редакция закона — по ссылке в соседней теме."
+        a, b = self.doc(text=long), self.doc("Сайт", "https://site.example/law", long)
+        for i, changed in ((a, True), (b, False)):
+            self.assertIs(self.law.save_fetched(self.bot.db.one("SELECT * FROM kb_docs WHERE id=?", i), gone), changed)
+        self.assertEqual((self.text(a), self.text(b)), (gone, long))
+        self.assertIn("сильно сократился", self.bot.db.one("SELECT report FROM kb_changes")["report"])
+        self.law.fetch_for = AsyncMock(return_value=gone)
+        rows = [self.bot.db.one("SELECT * FROM kb_docs WHERE id=?", b)]
+        await self.law.refresh_run(self.g, self.lead, rows, 1)
+        self.assertIn("**0** из 1", self.lead.send.await_args.args[0])
+        self.assertIn("прежний текст оставлен", self.lead.send.await_args.args[0])
+
+    async def test_second_page_fails(self):
+        """С-76: не открылась вторая страница — ошибка, а не обрезанный закон."""
+        from core import kb
+        html = '<h1 class="p-title-value">УК</h1><article class="message--post" data-author="А"><div class="bbWrapper">' \
+               'Статья 1</div></article><ul class="pageNav-main"><a>1</a><a>2</a></ul>'
+        with patch.object(kb, "_get", AsyncMock(side_effect=[html, kb.SiteError(500)])), patch.object(kb.asyncio, "sleep", AsyncMock()):
+            with self.assertRaises(kb.SiteError):
+                await kb._fetch(None, "https://site.example/threads/uk.1/", 10)
+
+    async def test_deleted_practice(self):
+        """С-237: удалённую из базы «практику» монитор сам не возвращает; добавили ссылкой — снова можно."""
+        from cogs import forumwatch
+        with patch.object(forumwatch.tasks.Loop, "start"):
+            fw = forumwatch.ForumWatch(self.bot)
+        fw.kb_put(self.g, 77, "Практика: дело", "practice", "Раздел: суд")
+        n = lambda: self.bot.db.one("SELECT COUNT(*) n FROM kb_docs WHERE url LIKE '%77%'")["n"]  # noqa: E731
+        self.assertEqual(n(), 1)
+        self.kb.delete(GID, self.bot.db.one("SELECT id FROM kb_docs")["id"])
+        fw.kb_put(self.g, 77, "Практика: дело", "practice", "Раздел: суд")
+        self.assertEqual(n(), 0)
+        self.doc("Дело", "https://forum.russia.online/threads/77/", "Раздел: суд", "practice")
+        self.assertFalse(self.kb.skipped(GID, 77))
+
+    async def test_same_title(self):
+        """М-24: файл с тем же названием — спрашиваем: заменить или оставить оба."""
+        i = press(self.lead, guild=self.g, client=self.bot)
+        await self.mod.add_document(i, i.followup.send, "Устав", "family", "первая редакция")
+        await self.mod.add_document(i, i.followup.send, "устав ", "family", "вторая редакция")
+        self.assertIn("уже есть", i.said[-1])
+        rows = lambda: [r["content"] for r in self.bot.db.all("SELECT content FROM kb_docs ORDER BY id")]  # noqa: E731
+        self.assertEqual(rows(), ["первая редакция"])
+        v = i.followup.send.await_args.kwargs["view"]
+        await v.swap.callback(i)
+        self.assertEqual(rows(), ["вторая редакция"])
+        await v.both.callback(i)
+        self.assertEqual(len(rows()), 2)
+
+    async def test_index_keeps_done(self):
+        """С-212: лимит посреди индексации не сжигает посчитанное, а вопрос человека базу целиком не индексирует."""
+        for n in range(250):
+            self.doc(f"Закон {n}", f"https://x.example/{n}", f"Статья {n}. Норма.")
+        calls = []
+
+        async def embed(texts, query=False):
+            calls.append(len(texts))
+            if len(calls) == 3:
+                raise RuntimeError("429")
+            return [[1.0, 0.5]] * len(texts)
+        ai = MagicMock(keys={"gemini": "k"}, embed=embed)
+        await self.kb.semantic(GID, "норма", ai)
+        self.assertEqual(calls, [1])  # только сам вопрос
+        self.assertEqual(await self.kb.warm(GID, ai), 100)
+        self.assertEqual(self.bot.db.one("SELECT COUNT(*) n FROM kb_vec")["n"], 100)
+        self.assertEqual(await self.kb.warm(GID, ai), 0)  # отдыхаем
+        self.assertEqual(len(calls), 3)
+
+    def test_full_code_names(self):
+        """С-149: полные названия кодексов; кодекса нет в базе — так и говорим; чужие жалобы ссылку не подтверждают."""
+        from core.legal import NO_CODE, verify
+        docs = [{"title": "Уголовный кодекс", "content": "Статья 5. Кража.", "category": "laws"},
+                {"title": "КоАП: административные правонарушения", "content": "Статья 105. Парковка.", "category": "laws"},
+                {"title": "Практика: дело", "content": "по ст. 7 ТК уволен, ст. 77", "category": "practice"}]
+        for said, bad in (("ст. 105 Уголовного кодекса", True), ("ст. 5 Уголовного кодекса", False), ("ст. 77", True),
+                          ("ст. 105 Кодекса об административных правонарушениях", False), ("ст. 7 Трудового кодекса", True)):
+            text, missing = verify(f"Грозит {said} — срок.", docs)
+            self.assertEqual(bool(missing), bad, said)
+        self.assertIn(NO_CODE, missing[0])
+        self.assertIn("ст. 7 Трудового кодекса ⚠️", text)
+
+
+class LawAsks(LawBase):
+    async def test_questions_survive(self):
+        """С-238: уточнения — кнопками из базы: переживают перезапуск, разбор один, про ветку — только в ветке."""
+        sent = AsyncMock()
+        res = {"mode": "case", "questions": ["Когда?", "Есть видео?"]}
+        await self.law.ask_back(sent, "Меня уволили", res, 2, GID)
+        self.assertNotIn("ветке", sent.await_args.kwargs["embed"].description)
+        ids = [c.custom_id for c in sent.await_args.kwargs["view"].children]
+        await self.law.ask_back(sent, "Меня уволили", res, 2, GID, thread=True)
+        self.assertIn("ветке", sent.await_args.kwargs["embed"].description)
+        fresh = self.mod.Lawyer(self.bot)  # перезапуск
+        self.bot.get_cog = lambda n: fresh if n == "Lawyer" else None
+        fresh.safe_full = AsyncMock(return_value={"text": "ответ", "sources": [], "mode": "case"})
+        import re
+        btn = self.mod.AskButton(*re.fullmatch(self.mod.AskButton.__discord_ui_compiled_template__, ids[1]).group("a", "id"))
+        alien, me = press(self.lead, guild=self.g, client=self.bot), press(self.boy, guild=self.g, client=self.bot)
+        me.message.edit = AsyncMock()
+        await btn.callback(alien)
+        self.assertIn("не твой", alien.said[0])
+        await btn.callback(me)
+        await btn.callback(me)
+        fresh.safe_full.assert_awaited_once()
+        self.assertIn("устарел", me.said[-1])
+
+
 if __name__ == "__main__":
     unittest.main()

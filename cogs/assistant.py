@@ -2014,8 +2014,8 @@ class Assistant(commands.Cog):
 
     async def forum_check(self, message, g, me, a):
         """«Проверь меня/Петю по форуму», «на кого-то из семьи есть не рассмотренные жалобы?».
-        scope: self — себя (любой из семьи), member — другого (руководство и старший состав), family — сводка по всем
-        (любой из семьи: те же дела и так видны в канале «суды и жалобы»). status: open | reviewed | all.
+        scope: self — себя (любой из семьи), member — другого (руководство и старший состав), family — сводка по всем.
+        Чужие дела — только тем, кому виден канал дел (sees_cases); остальным — их собственные. status: open | reviewed | all.
         Себя бот узнаёт сам (анкета, ник, прозвища, ручной список форума) и не переспрашивает без нужды."""
         fw = self.bot.get_cog("ForumWatch")
         if not fw:
@@ -2029,7 +2029,10 @@ class Assistant(commands.Cog):
         self_words = {"", "я", "меня", "мне", "себя", "мой", "моё", "мое"}
         named = str(a.get("target_name") or "").strip()
         scope = str(a.get("scope") or "").lower()
+        sees = fw.sees_cases(g, me)
         if scope == "family" and not (a.get("users") or a.get("user")):
+            if not sees:
+                return "Дела семьи видны тем, кому открыт канал дел. Про тебя:\n" + fw.person_report(g, me, status=status)
             report = fw.family_report(g, status)
             if a.get("fresh"):
                 report += "\n" + fw.fresh_later(g, message.channel, None, report=lambda: fw.family_report(g, status))
@@ -2045,6 +2048,8 @@ class Assistant(commands.Cog):
         elevated = me.id == g.owner_id or self.bot.has(me, config.LEAD + ["senior"])
         if (target is None or target.id != me.id) and not elevated:
             return "Пробивать других по форуму могут руководство и старший состав. Себя — пожалуйста: «проверь меня»."
+        if (target is None or target.id != me.id) and not sees:
+            return "Канал дел тебе закрыт, поэтому отвечаю только про тебя: «проверь меня»."
         report = fw.person_report(g, target, game_name=game, static=a.get("static"),
                                   self_check=target is not None and target.id == me.id, status=status)
         if a.get("fresh") and not report.endswith("?"):
@@ -2079,7 +2084,7 @@ class Assistant(commands.Cog):
                 return "Сквозной разбор выключен в /настройки → Швейцар."
             from core import brief
             q = str(a.get("question") or message.content or "")[:800]
-            return await brief.answer(bot, g, q, a.get("focus"))
+            return await brief.answer(bot, g, q, a.get("focus"), me)
         if t == "law_doc":
             law = bot.get_cog("Lawyer")
             if not law:
