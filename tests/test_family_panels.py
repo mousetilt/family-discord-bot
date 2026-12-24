@@ -894,6 +894,34 @@ class Roster(Case):
         self.member.send.assert_awaited_once()
 
 
+class Switches(Case):
+    """Переключили в /настройки или на сайте — панели меняются сразу, а не через полчаса."""
+    CHANNELS = ("apply",)
+
+    async def test_hr_and_service(self):
+        from cogs import control
+        with patch.object(applications.Applications, "watch_loop", MagicMock()):
+            cog = applications.Applications(self.bot)
+        self.bot.get_cog = MagicMock(side_effect={"Applications": cog}.get)
+        await cog.post_panels(self.g, False)
+        edits = self.chans["apply"].edits
+
+        async def change(mod, act, on):
+            family.set_action(self.db, GID, mod, act, on)
+            with patch.object(livepanel.asyncio, "sleep", AsyncMock()):
+                control.module_changed(self.bot, self.g, mod)
+                await asyncio.gather(*self.bot._bg_tasks)
+        await change("hr", "exam", False)
+        self.assertEqual(buttons(edits[0]), ["apply:open", "apply:status"])
+        await change("service", "boards", False)  # картинку убрали — вернулся полный текст
+        self.assertEqual(edits[1]["attachments"], [])
+        self.assertIn("**Шаг 1.**", words(edits[1]))
+        await change("service", "boards", True)
+        self.assertEqual(picture(edits[2]).width, panelart.W)
+        await change("garage", "log", False)  # к панелям не относится
+        self.assertEqual(len(edits), 3)
+
+
 class Usual(unittest.TestCase):
     def test_words(self):
         h = 3600

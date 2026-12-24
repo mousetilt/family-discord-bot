@@ -12,7 +12,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from core import config, secret
+from core import config, livepanel, secret
 from core.ai import AI, KEYED, NAMES
 from core.family import MODULES, NUMBER_GROUPS, NUMBERS, TEXTS, action_on, module_on, set_action, set_module
 from core.family import text as family_text
@@ -109,6 +109,12 @@ def module_changed(bot, guild, mod):
         jb = bot.get_cog("Jobs")
         if jb and jb.on(guild):
             bot.spawn(jb.refresh(guild), name="jobs-refresh")
+    elif mod == "hr":  # «Подать заявку» показывает шаги: экзамен могли выключить
+        apps = bot.get_cog("Applications")
+        if apps:
+            bot.spawn(apps.refresh_apply(guild), name="apply-refresh")
+    elif mod == "service":  # живые картинки включили или выключили — панели не ждут получаса
+        bot.spawn(livepanel.refresh_all(bot, guild), name="panels-refresh")
 
 
 class ModulePick(discord.ui.Select):
