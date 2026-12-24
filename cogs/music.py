@@ -771,8 +771,9 @@ class Music(commands.Cog):
                 pass
             p.queue.appendleft(track)
             p.current, p.kept = None, True
-            await self.tell(guild, "⚠️ Связь с голосовым каналом оборвалась — трек оставил в очереди. "
-                                   "Зайди в войс и нажми «Включить песню» ещё раз.", track)
+            if not track.waits:
+                await self.tell(guild, "⚠️ Связь с голосовым каналом оборвалась — трек оставил в очереди. "
+                                       "Зайди в войс и нажми «Включить песню» ещё раз.", track)
             await self.update_panel(guild)
             return
         self.ears_on(guild, track.requester)
@@ -1037,6 +1038,8 @@ class Music(commands.Cog):
                 first.waits = False
             if first.dead:
                 return False, f"Не получилось включить {what} — попробуй другую песню или ссылку."
+            if p.current is None and first in p.queue:
+                return False, "Связь с голосовым каналом оборвалась — трек оставил в очереди. Зайди в войс и включи ещё раз."
         else:
             return True, f"➕ В очередь: {what}"
         return True, f"🎵 Включаю {what}"

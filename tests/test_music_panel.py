@@ -352,6 +352,20 @@ class Player(MusicStand):
             await self.m.perform(self.g, self.g.get_member(HERE), "play", "ария")
         self.assertEqual((p.current.title, p.queue[0].title), ("кино", "ария"))
 
+    async def test_link_lost(self):
+        """Связь пропала, пока включали, — говорим об этом один раз, а не «включаю»; трек остаётся в очереди."""
+        i, p = MagicMock(guild=self.g, user=self.g.get_member(HERE), followup=AsyncMock()), self.m.player(self.g)
+
+        async def source(g, t, v):
+            self.vc.left = True
+            return NS(volume=v, frames=0, still=False, cleanup=lambda: None)
+        self.m.source.side_effect = source
+        with patch.object(self.mod, "disnake", NS(ClientException=RuntimeError)), patch.object(self.mod.asyncio, "sleep", AsyncMock()), \
+                self.assertLogs("family-bot.music", "WARNING"):
+            self.assertFalse(await self.m.add(i, "кино"))
+        self.assertEqual((i.followup.send.await_count, len(p.queue), p.current), (1, 1, None))
+        self.assertIn("оборвалась", i.followup.send.await_args.args[0])
+
     async def test_play_now_while_loading(self):
         """Прежний трек ещё загружается — он не должен включиться вместо нового."""
         gate, p = asyncio.Event(), self.m.player(self.g)
