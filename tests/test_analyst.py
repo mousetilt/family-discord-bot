@@ -187,7 +187,8 @@ def fill_game(db, gid=5):
     """Данные из игры — так, как их пишет настоящий сбор (core/gameapi)."""
     from core import gameapi as ga
     ga.ensure(db)
-    iso = "2026-12-13T17:%02d:00.000Z"
+    # данные игры хранятся 90 дней от сегодня: дату считаем от текущей, иначе тесты однажды упадут сами
+    iso = time.strftime("%Y-%m-%d", time.gmtime(time.time() - 10 * 86400)) + "T17:%02d:00.000Z"
     ga.save_market(db, gid, "vehicles", {"vehicleStatistics": [{"model": "sultan", "modelName": "Sultan", "soldCount": 5, "averagePrice": 250}]})
     for p in ga.PERIODS:
         ga.save_rating(db, gid, p, {"organizations": [{"rank": 1, "familyId": 7, "name": "Ульяновы", "tag": "УЛН", "influence": "900"},
