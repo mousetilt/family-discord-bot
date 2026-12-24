@@ -5,7 +5,9 @@ followup — продолжение разговора без имени: чел
 решает по смыслу, ему ли новое сообщение (light, ≤60 токенов).
 Свои имена бота у семьи — own(bot, guild): поле «Как ещё его звать» на сайте и ник бота на сервере. Имя из нескольких слов («Валерий
 Алексеевич Легасов») узнаём по имени, отчеству и короткой форме («Валера»); фамилия семьи отдельно — не обращение: она у всех одна.
-Имя из поля ловим в любом месте фразы (его ввели нарочно), из ника — только на месте обращения: «Валера, включи», а не «видел Валеру»."""
+Имя из поля ловим в любом месте фразы (его ввели нарочно), из ника — только на месте обращения: «Валера, включи», а не «видел Валеру».
+Ввели в поле фамилию семьи («Легасов») — она тоже имя только на месте обращения и только в том виде, как ввели: «Легасов, включи», а не
+«Легасовы, в войс» и не «у Легасова»."""
 import re
 from functools import lru_cache
 
@@ -75,7 +77,8 @@ class Names(list):
     """Слова, на которые бот отзывается. sets — по каждому полному имени все его слова («… Легасов» — часть обращения только рядом с именем);
     full — первое полное имя, title — как звать его коротко."""
     sets, full, title = (), "", ""
-    soft: dict[str, str] = {}  # слова из ника: "name" — имя человека, "word" — просто слово; считаются только на месте обращения
+    # считаются только на месте обращения. Из ника: "name" — имя человека, "word" — просто слово; "kin" — ввели фамилию семьи
+    soft: dict[str, str] = {}
 
     def mates(self, word):
         """Слова того же полного имени, что и word."""
@@ -152,7 +155,8 @@ def _from_nick(nick, surnames):
 def names_of(raw, surnames=(), nick=""):
     """Свои имена бота у семьи (сайт → «Профиль», ключ bot:names; nick — его ник на сервере): «Барон, Кеша» → ["барон", "кеша"]."""
     out, sets, soft = Names(), [], {}
-    given = [(n, *_split(n, surnames), "") for n in full_names(raw)]
+    kin = _kin(surnames)
+    given = [(n, *_split(n, surnames), "kin" if " " not in n and _ENDING.sub("", _low(n)) in kin else "") for n in full_names(raw)]
     words, tail, level = _from_nick(nick, surnames)
     if words:
         given.append((" ".join(_WORD.findall(str(nick))), words, tail, level))
@@ -168,17 +172,22 @@ def names_of(raw, surnames=(), nick=""):
 
 
 def _hit(text, m, names):
-    """Слово m во фразе — обращение по одному из своих имён? Слово из ника — только у запятой, имя человека из ника — ещё и в начале фразы."""
+    """Слово m во фразе — обращение по одному из своих имён? Слово из ника — только у запятой, имя человека из ника и фамилия семьи из
+    поля — ещё и в начале фразы."""
     if not is_extra(m.group(0), names):
         return False
     soft = getattr(names, "soft", None) or {}
-    levels = [soft.get(n) for n in names if is_extra(m.group(0), (n,))]
+    word = _low(m.group(0))
+    # фамилия семьи в другом виде («Легасовы», «Легасова») — это о людях, а не к боту
+    levels = [soft.get(n) for n in names if is_extra(word, (n,)) and (soft.get(n) != "kin" or len(word) == len(n))]
+    if not levels:
+        return False
     if not all(levels):
         return True
     before, after = text[:m.start()], text[m.end():]
     if re.match(r"\s*[,!]", after) or re.search(r"[,!?]\s*$", before):
         return True
-    return "name" in levels and (not _WORD.search(before) or bool(_HEY.fullmatch(before)))
+    return ("name" in levels or "kin" in levels) and (not _WORD.search(before) or bool(_HEY.fullmatch(before)))
 
 
 def own(bot, guild):
