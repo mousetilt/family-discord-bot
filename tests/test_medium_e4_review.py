@@ -252,7 +252,8 @@ class Starting(Voices):
     async def test_limit_said_when_heard(self):
         """Лимит кончился, пока бота в войсе не было, — скажет, когда будет кому."""
         self.jv.say = AsyncMock()
-        self.db.set(self.jv.whisper_counter(self.g), self.J.DAILY_LIMIT)
+        for m in self.J.WHISPER_MODELS:
+            self.db.set(f"{self.jv.whisper_counter(self.g)}:{m}", self.J.DAILY_LIMIT)
         for _ in range(3):
             await self.jv._whisper(self.g, "k", b"", "a", "b", False)
             await asyncio.sleep(0.02)

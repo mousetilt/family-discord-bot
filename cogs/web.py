@@ -51,6 +51,7 @@ from core.webwatch import WatchPages
 from core import tgonline
 from core.webtg import TgPages
 from core.webapi import ApiPages, DraftButton
+from core.webface import FacePages
 from core import webapi
 from core.webpersona import PersonaPages
 from core.webhelp import HelpPages
@@ -59,6 +60,8 @@ from core.webrecruit import RecruitPages
 from core.webverify import PREFIX as VERIFY, VerifyPages
 from core.webconsole import ConsolePages
 from core.webgame import GamePages
+from core import webdesign
+from core.webdesign import DesignPages
 from core.webdm import ensure as dm_ensure
 from core.family import (FIELDS, MODULES, NUMBER_GROUPS, NUMBERS, TEXTS, action_on, module_on, set_action,
                          set_module)
@@ -86,7 +89,7 @@ MOD_NUMBERS = {  # числа, которые показываем прямо в
 TABS = (("overview", "🏠", "Обзор"), ("setup", "🚀", "Мастер"), ("check", "🩺", "Проверка"), ("modules", "🧩", "Модули"),
         ("numbers", "🔢", "Числа"), ("texts", "📜", "Тексты"), ("roles", "🎭", "Роли"), ("channels", "💬", "Каналы"),
         ("roster", "👥", "Состав"), ("stats", "📊", "Статистика"), ("voice", "🎙", "Войс"), ("journal", "🗒", "Журнал"),
-        ("post", "📢", "Сообщения"), ("game", "🎮", "Игра"), ("more", "🧰", "Ещё"), ("profile", "🪪", "Профиль семьи"), ("persona", "🗣", "Характер"), ("ai", "🤖", "ИИ"), ("plan", "💎", "Тариф"), ("assistant", "💬", "Помощник"), ("recruit", "🎯", "Набор"), ("exam", "🧠", "Экзамен"))
+        ("post", "📢", "Сообщения"), ("game", "🎮", "Игра"), ("more", "🧰", "Ещё"), ("profile", "🪪", "Профиль семьи"), ("design", "🎨", "Оформление"), ("persona", "🗣", "Характер"), ("ai", "🤖", "ИИ"), ("plan", "💎", "Тариф"), ("assistant", "💬", "Помощник"), ("recruit", "🎯", "Набор"), ("exam", "🧠", "Экзамен"))
 MANAGE = 0x8 | 0x20  # administrator | manage_guild — где человек может добавить бота
 INVITE_PERMS = 8     # бот собирает сервер (роли, каналы, права) — просим администратора, человек может снять галочки
 MAGIC_MIN = 10  # ссылка входа из /семья сайт живёт столько минут и срабатывает один раз
@@ -456,7 +459,7 @@ class SecretView(discord.ui.View):
 
 class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, SetupPages, PeoplePages, BillingPages,
           PersonaPages, HelpPages, ManagePages, RecruitPages, VerifyPages, ConsolePages, GamePages, WatchPages, TgPages,
-          ApiPages):
+          ApiPages, DesignPages, FacePages):
     def __init__(self, bot):
         self.bot = bot
         self.runner = None
@@ -473,6 +476,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         self.con_ver, self.con_typing = {}, {}  # пульт: канал → версия; канал → кто печатает
         self.ears, self.ear_notes = {}, {}  # кто слушает войс с пульта; предупреждения людям в войсе
         self.rec_ts = {}  # сервер → когда ИИ придумывал вопросы (вкладка «Набор»)
+        self.dz_jobs, self.dz_next, self.dz_style = {}, {}, asyncio.Lock()  # оформление: сервер → рисование картинки; человек → когда можно следующий просмотр
         self.updating = None  # задача «обновиться и перезапуститься» (кнопка на главной)
         self.scan = {"on": False, "done": 0, "total": 0, "found": 0}  # поиск старых переписок
         if getattr(bot, "db", None) is not None:
@@ -482,6 +486,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
             from core import stats
             stats.ensure(bot.db)
             webform.ensure(bot.db)
+            webdesign.ensure(bot.db)
             from core import billing
             billing.ensure(bot.db)
             from core import payments
@@ -552,12 +557,21 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         r.add_get("/admin/tg", self.h_tg)
         r.add_post("/admin/tg", self.h_tg)
         r.add_post("/admin/apikey", self.h_apikey)
-        for pat in ("/api/v1/{what}", "/api/v1/{what}/{did:\\d+}", "/api/v1/{what}/{did:\\d+}/{act}"):
+        for pat in ("/api/v1/{what}", "/api/v1/{what}/{did:\\d+}", "/api/v1/{what}/{did:\\d+}/{act}",
+                    "/api/v1/{what}/{did:\\d+}/{act}/{name}"):
             r.add_get(pat, self.h_api)
             r.add_post(pat, self.h_api)
         r.add_post("/admin/watch/{act}", self.h_watch_post)
         r.add_post("/g/{gid}/recruit/{what}", self.h_recruit)
         r.add_post("/g/{gid}/game/{what}", self.h_game)
+        r.add_post("/g/{gid}/design", self.h_design)
+        r.add_get("/g/{gid}/design/{what}", self.h_design_get)
+        r.add_get("/g/{gid}/design/{what}/{name}", self.h_design_get)
+        for act, h in (("preview", self.h_design_preview), ("say", self.h_design_say), ("take", self.h_design_take), ("close", self.h_design_close)):
+            r.add_post(f"/g/{{gid}}/design/{act}", h)
+        r.add_get("/admin/design", self.h_design_admin)
+        r.add_post("/admin/design/{rid}", self.h_design_admin_post)
+        r.add_get("/admin/design/{rid}/{what}/{name}", self.h_design_admin_get)
         r.add_get("/admin/update", self.h_update)
         r.add_post("/admin/update", self.h_update)
         r.add_get("/admin/console", self.h_console)
@@ -572,6 +586,8 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         r.add_get("/g/{gid}", self.h_guild)
         r.add_get("/g/{gid}/img/{key}", self.h_img)
         r.add_post("/g/{gid}/img/{key}", self.h_img_post)
+        r.add_get("/g/{gid}/face", self.h_face_pic)
+        r.add_post("/g/{gid}/face", self.h_face)
         r.add_post("/g/{gid}/suggest", self.h_suggest)
         r.add_get("/setup/{gid}", self.h_setup)
         r.add_post("/me/{gid}/prefs", self.h_me_prefs)
@@ -2604,6 +2620,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
                 f'<div class="btns"><a class="btn" href="/admin/billing">💎 Подписки и промокоды</a>'
                 f'<a class="btn" href="/admin/console">🎮 Пульт бота: личка, каналы, войс{f" · новых: {self.dm_unread()}" if self.dm_unread() else ""}'
                 f'</a><a class="btn" href="/admin/watch">👁 Слежка за онлайном</a>'
+                f'<a class="btn" href="/admin/design">🎨 Запросы на дизайн</a>'
                 f'<a class="btn" href="/admin/tg">🕒 Мой онлайн: Telegram и Discord</a></div>'
                 f'<h2 class="section">Серверы</h2><div class="grid">{"".join(cards)}</div>'
                 f'<div class="card" style="margin-top:16px"><h2>Последние ошибки</h2><table><tr>'

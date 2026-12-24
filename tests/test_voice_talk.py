@@ -52,6 +52,18 @@ class Names(unittest.TestCase):
         from core import portable
         self.assertEqual(portable._names("Валерий Алексеевич Легасов"), "Валерий Алексеевич Легасов")
 
+    def test_surname_typed_as_name(self):
+        """Семья Легасовы ввела «Легасов, Валерий, Валера»: фамилия у всех одна — она имя бота только на месте обращения."""
+        n = ad.names_of("Легасов, Валерий, Валера", FAM)
+        for t in ("Легасов, включи музыку", "Легасов включи музыку", "Слушай, Легасов, кто в войсе?", "эй Легасов, ты где", "видел сегодня Валеру", "ну что скажет Валерий"):
+            self.assertTrue(ad.called(t, n), t)
+        for t in ("видел сегодня Легасова", "у Легасовых новый гараж", "Петя Легасов приехал", "это к Легасову идите", "Легасовы, все в войс", "Легасовы победили", "а где сейчас Легасов"):
+            self.assertFalse(ad.called(t, n), t)
+            self.assertEqual(ad.spans(t, n), [], t)  # голос — по тем же правилам
+        self.assertEqual(ad.spans("Легасов, включи музыку", n), [(0, 7)])
+        self.assertTrue(ad.called("а где сейчас Легасов", ad.names_of("Легасов", ("Ульяновы",))))  # чужая фамилия — обычное имя
+        self.assertTrue(ad.called("видел Легасова", ad.names_of("Легасов", ())))
+
     def test_words(self):
         for t in ("Стоп", "всё, хватит", "ладно, хватит уже", "замолчи пожалуйста", "Тихо, тихо", "всё, понял, спасибо", "Не надо"):
             self.assertTrue(j.hush_cmd(t), t)
@@ -387,8 +399,72 @@ class Limits(JarvisCase):
         self.assertEqual(self.naps, [])
         self.assertEqual(await self.ask(wait=True), "привет")  # протокол ждёт: в нём важна каждая фраза
 
+    DAY = '{"error":{"message":"Rate limit reached for model `m` on requests per day (RPD): Limit 40, Used 40. Please try again in 14m24s."}}'
+
+    def used(self, *n):
+        for m, k in zip(self.J.WHISPER_MODELS, n):
+            self.db.set(f"{self.jv.whisper_counter(self.g)}:{m}", k)
+
+    async def test_day_limit_is_per_model(self):
+        """Groq даёт 100 распознаваний в сутки каждой модели, а не 1800 на всё."""
+        big, small = self.J.WHISPER_MODELS
+        self.assertEqual(self.jv.left_today(self.g), 200)
+        self.used(100, 99)
+        self.assertEqual((await self.ask(), self.asked, self.jv.left_today(self.g)), ("привет", [small], 1))
+        self.used(100, 100)
+        self.assertIsNone(await self.ask(wait=True))
+        self.assertEqual((len(self.asked), self.naps), (1, []))  # протокол не ждёт того, чего сегодня уже не будет
+        self.assertIn("кончилось бесплатное распознавание", self.jv.diagnose(self.g))
+        self.jv.whisper_dead.add(("k", big))
+        self.used(0, 0)
+        self.assertEqual(self.jv.left_today(self.g), 100)
+
+    async def test_day_refusal_teaches(self):
+        """Настоящий предел суток узнаём из отказа; место появится, когда велел Groq, а не через минуту."""
+        self.BODY = self.DAY
+        self.busy.update(self.J.WHISPER_MODELS)
+        self.assertIsNone(await self.ask())
+        self.assertEqual((len(self.asked), self.naps, self.jv.left_today(self.g), self.jv.daily_cap("k")), (2, [], 0, 80))
+        self.assertIn("14 мин", self.jv.back_text("k"))
+        self.jv.whisper_out.clear()
+        self.assertEqual(self.jv.left_today(self.g), 80)
+
+    async def test_chatter_stops_early(self):
+        self.used(50, 50)
+        self.assertIsNone(await self.ask(low=True))
+        self.assertEqual(self.asked, [])
+        self.assertEqual(await self.ask(), "привет")
+
+    async def test_real_counter(self):
+        """Удачное распознавание считается у своей модели, предел суток — из заголовка ответа."""
+        del self.jv._whisper_call
+        big = self.J.WHISPER_MODELS[0]
+
+        class Answer:
+            status, headers = 200, {"x-ratelimit-limit-requests": "2000"}
+            __aenter__ = AsyncMock(side_effect=lambda: Answer())
+            __aexit__ = AsyncMock(return_value=False)
+            json = AsyncMock(return_value={"text": "привет"})
+
+            def post(self, *a, **k):
+                return Answer()
+        with patch.object(self.J.aiohttp, "ClientSession", lambda **k: Answer()):
+            self.assertEqual(await self.ask(), "привет")
+        self.assertEqual((self.jv.used_today(self.g), self.jv.whisper_rpd[("k", big)], self.jv.left_today(self.g)), (1, 2000, 2099))
+
     def test_pause(self):
         self.assertEqual([self.J.limit_pause(x) for x in ("try again in 5.9s", "try again in 1m12s", "try again in 750ms", "")], [5.9, 72, 20, 20])
+
+
+class Enough(JarvisCase):
+    async def test_meeting_warned_in_advance(self):
+        self.jv.say, self.a.send = AsyncMock(return_value=True), AsyncMock()
+        res = await self.jv.minutes_start(self.g, self.boss)
+        self.assertIn("примерно на 26 мин", res)
+        self.assertIn("примерно на 26 мин", self.a.send.await_args_list[0].args[0])  # видят все, и когда бот включил запись сам
+        self.jv.whisper_rpd.update({("k", m): 2000 for m in self.J.WHISPER_MODELS})
+        self.assertEqual(self.jv.enough_for(self.g), "")
+        self.assertIn("из 4000", self.jv.left_text(self.g))
 
 
 class Cache(unittest.IsolatedAsyncioTestCase):

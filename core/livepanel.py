@@ -3,10 +3,11 @@
 
 Как подключить панель:
   1) в `__init__` кога: `livepanel.register("ключ", self.refresh)` — корутина refresh(guild), она правит сообщение панели;
-  2) при сборке: `jpg = await livepanel.picture(bot, guild, panelart.room, data)` и `livepanel.attach(kw, jpg, edit=True)`;
+  2) при сборке: `jpg = await livepanel.picture(bot, guild, panelart.room, data, "ключ")` и `livepanel.attach(kw, jpg, edit=True)`;
      картинка идёт отдельным вложением НАД текстом (так Discord показывает её крупнее, чем внутри эмбеда);
   3) данные изменились: `livepanel.touch(bot, guild, "ключ")` — частые изменения склеиваются в одну правку;
-  4) перед правкой: `if livepanel.same(guild, "ключ", data): return` — те же цифры второй раз не рисуем;
+  4) перед правкой: `if livepanel.same(guild, "ключ", [data, livepanel.style(bot, guild, "ключ")]): return` — те же цифры в том же
+     оформлении второй раз не рисуем;
   5) раз в полчаса все панели проходит cogs/livepanels.py.
 Шаги 2 и 4 вместе — `build` (картинка + короткий или полный текст), правка сообщения — `update`.
 Тумблер семьи — `service:boards`. Выключен или рисование не вышло — панель остаётся с текстом и кнопками."""
@@ -20,7 +21,7 @@ from collections import OrderedDict
 import aiohttp
 import discord
 
-from core import newsart
+from core import design, design_demo, newsart, uploads
 
 log = logging.getLogger("family-bot.livepanel")
 FEATURE = "service:boards"
@@ -28,9 +29,10 @@ AVA_KEEP, AVA_SEC, AVA_MAX, SAME_HOURS = 300, 6, 200 * 1024, 3
 # всё, чем кончается неудачный запрос к Discord: и отказ, и обрыв связи
 NET = (discord.DiscordException, aiohttp.ClientError, OSError, ValueError)
 _reg: dict = {}               # ключ панели → корутина refresh(guild)
-_wait: set = set()           # (сервер, ключ), для которых правка уже назначена
+_wait: dict = {}              # (сервер, ключ) → когда назначена ближайшая правка (time.monotonic)
 _seen: dict = {}              # (сервер, ключ) → (отпечаток данных, когда рисовали)
 _ava: OrderedDict = OrderedDict()    # (id, ключ картинки) → байты
+_paint: dict = {}             # сервер → нужен ли ещё один проход repaint
 _draw: dict = {}              # цикл событий → замок: рисуем по одной, процессор у хостинга слабый
 
 
@@ -70,20 +72,31 @@ async def avatars(members):
     return dict(await asyncio.gather(*(one(m) for m in {m.id: m for m in members}.values())))
 
 
-async def look(bot, guild):
-    """Оформление семьи для panelart: своя хохлома с гербом — только у главного сервера."""
+async def look(bot, guild, panel=None):
+    """Оформление семьи для panelart: своя тема (core/design, сайт → «Оформление») с её картинками. Хохлома с гербом — только у главного
+    сервера. panel — ключ панели из design_demo.PANELS: у неё может быть своё оформление и свой заголовок."""
     name, accent = newsart.family_look(bot, guild)
     home = bool(bot.is_home(guild))
-    return {"name": name, "accent": accent, "home": home,
-            "crest": None if home else await _read(guild.icon, ("icon", guild.id, getattr(guild.icon, "key", None)))}
+    theme = design.load(bot.db, guild.id, panel, home, design.hexed(accent))
+    if panel in design_demo.PANELS and not design_demo.PANELS[panel][3]:  # там в заголовке имя человека или комнаты
+        theme.pop("title", None), theme.pop("sub", None)
+    pics = {k: await asyncio.to_thread(uploads.read_design, guild.id, theme[k]) if theme.get(k) else None for k in ("image", "emblem")}
+    icon = None if home and theme["crest"] == "own" else await _read(guild.icon, ("icon", guild.id, getattr(guild.icon, "key", None)))
+    return {"name": name, "accent": accent, "home": home, "crest": icon, "design": theme, **pics}
 
 
-async def picture(bot, guild, draw, data):
-    """draw — функция core/panelart. → JPEG или None (панель останется с текстом)."""
+def style(bot, guild, panel=None):
+    """Отпечаток оформления для same(): сменили тему, цвет, название или иконку — панель рисуем заново, хотя цифры те же."""
+    return [newsart.family_look(bot, guild), str(getattr(guild.icon, "key", None)),
+            [str(bot.db.gget(guild.id, k) or "") for k in (design.BASE, *([design.PANEL + panel] if panel else []))]]
+
+
+async def picture(bot, guild, draw, data, panel=None):
+    """draw — функция core/panelart, panel — ключ панели (её оформление). → JPEG или None (панель останется с текстом)."""
     if not on(bot, guild):
         return None
     try:
-        style = await look(bot, guild)
+        style = await look(bot, guild, panel)
         async with _draw.setdefault(id(asyncio.get_running_loop()), asyncio.Lock()):
             return await asyncio.to_thread(draw, style, {"updated": int(time.time()), **data})
     except Exception:  # noqa: BLE001 — картинка не должна ломать панель; причина — в журнале ошибок
@@ -101,16 +114,21 @@ def attach(kw, jpg, name="panel.jpg", edit=False):
     return kw
 
 
+def _place(bot, guild, channel):
+    """channel — ключ канала семьи («jobs») или сам канал (музыка стоит и там, где её включили)."""
+    return bot.ch(guild, channel) if channel is None or isinstance(channel, str) else channel
+
+
 async def build(bot, guild, key, channel, draw, data, embed, view=None, edit=False):
     """Панель целиком — аргументы send или edit. embed(pic) → Embed: pic=True — короткий, под картинку, False — полный.
     draw=None — без живой картинки. Нет права прикладывать файлы или рисование не вышло — полный текст.
-    При правке None: на панели уже всё это есть (сравниваем цифры, текст, кнопки, название и цвет семьи)."""
-    c = bot.ch(guild, channel)
+    При правке None: на панели уже всё это есть (сравниваем цифры, текст, кнопки и оформление семьи)."""
+    c = _place(bot, guild, channel)
     pic = draw is not None and on(bot, guild) and bool(c and c.permissions_for(guild.me).attach_files)
     e = embed(pic)
-    if same(guild, key, [newsart.family_look(bot, guild), data, e.to_dict(), view.to_components() if view is not None else None]) and edit:
+    if same(guild, key, [style(bot, guild, key), data, e.to_dict(), view.to_components() if view is not None else None]) and edit:
         return None
-    jpg = await picture(bot, guild, draw, data) if pic else None
+    jpg = await picture(bot, guild, draw, data, key) if pic else None
     if pic and not jpg:
         e = embed(False)
     if not jpg:
@@ -120,7 +138,7 @@ async def build(bot, guild, key, channel, draw, data, embed, view=None, edit=Fal
 
 async def update(bot, guild, key, channel, make):
     """Поправить сообщение панели: make(edit=True) → аргументы edit или None. → False, если панель удалили руками."""
-    c, mid = bot.ch(guild, channel), bot.db.gget(guild, f"panel:{key}")
+    c, mid = _place(bot, guild, channel), bot.db.gget(guild, f"panel:{key}")
     if not c or not mid:
         return True
     kw = await make(edit=True)
@@ -187,19 +205,25 @@ async def _run(guild, key):
 
 
 def touch(bot, guild, *names, delay=15):
-    """Данные изменились: перерисовать через delay секунд. Повторные вызовы за это время ничего не добавляют."""
+    """Данные изменились: перерисовать через delay секунд. Повторные вызовы за это время ничего не добавляют, кроме тех, кому нужно
+    раньше: нажали кнопку, пока ждём пять секунд из-за вошедшего в войс, — панель не должна тормозить."""
     if guild is None:  # картинки выключены — тоже обновляем: панель с текстом не должна врать, а same() не даст лишних правок
         return
+
+    moment = time.monotonic()
+    due = moment + delay
 
     async def later(key):
         try:
             await asyncio.sleep(delay)
         finally:
-            _wait.discard((guild.id, key))
+            if _wait.get((guild.id, key)) == due:
+                _wait.pop((guild.id, key))
         await _run(guild, key)
     for key in names:
-        if key in _reg and (guild.id, key) not in _wait:
-            _wait.add((guild.id, key))
+        planned = _wait.get((guild.id, key))
+        if key in _reg and (planned is None or planned > due or planned < moment - 60):  # давно прошла — задачу оборвали
+            _wait[(guild.id, key)] = due
             bot.spawn(later(key), name=f"panel-{key}")
 
 
@@ -208,3 +232,21 @@ async def refresh_all(bot, guild, pause=2.0):
     for key in keys():
         await _run(guild, key)
         await asyncio.sleep(pause)
+
+
+def repaint(bot, guild):
+    """Сменили оформление — пройти все панели в фоне (правятся только те, что выглядят иначе). Нажали ещё раз, пока идёт прошлый
+    проход, — начнём сначала один раз, а не запустим второй рядом."""
+    if guild.id in _paint:
+        _paint[guild.id] = True
+        return
+
+    async def run():
+        try:
+            while _paint[guild.id]:
+                _paint[guild.id] = False
+                await refresh_all(bot, guild, pause=0.5)
+        finally:
+            _paint.pop(guild.id, None)
+    _paint[guild.id] = True
+    bot.spawn(run(), name="panels-repaint")

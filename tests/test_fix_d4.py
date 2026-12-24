@@ -54,7 +54,8 @@ class SlowSite:
 def music_cog():
     mod = importlib.import_module("cogs.music")
     with patch.object(mod, "disnake", None):
-        return mod, mod.Music(MagicMock())
+        # spawn — как настоящий: запускает и возвращает задачу
+        return mod, mod.Music(MagicMock(spawn=lambda c, name=None: asyncio.get_running_loop().create_task(c)))
 
 
 class SlowLinks(unittest.IsolatedAsyncioTestCase):

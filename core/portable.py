@@ -11,7 +11,7 @@ import time
 FORMAT = "family-bot-settings"
 VERSION = 1
 PREFIXES = ("mod:", "set:", "text:", "salary:", "recruit:rate:", "alias:", "persona:novisit:", "persona:catchup:", "relay:filter",
-            "relay:mode", "relay:rss")
+            "relay:mode", "relay:rss", "design:base", "design:panel:")
 KEYS = {"family:name", "family:gen", "family:server", "family:title", "family:project", "nick:template",
         "probation:days", "tts:voice", "ai:primary", "dues:amount", "dues:period", "forum:titles", "forum:ignore",
         "forum:interval", "forum:surname", "music:autoplay", "jobs:list", "game:zones", "quest:form", "quest:who", "sensor:bad", "sensor:must", "apply:form", "rt:apply", "rt:accept", "rt:quest", "bot:names", "site:public", "family:color", "family:footer"}
@@ -29,6 +29,11 @@ def export(db, gid, name="", people=True):
     """people — вместе с прозвищами и личными настройками людей (в ключах — их ID)."""
     rows = db.all("SELECT key, value FROM guild_settings WHERE guild_id=? ORDER BY key", gid)
     data = {r["key"]: r["value"] for r in rows if portable(r["key"]) and (people or not r["key"].startswith(PEOPLE))}
+    for k in [k for k in data if k.startswith("design:")]:
+        try:
+            data[k] = _design(k, data[k])
+        except (ValueError, TypeError):  # в теме были только картинки — переносить нечего
+            del data[k]
     return {"format": FORMAT, "version": VERSION, "family": name, "exported": int(time.time()), "settings": data}
 
 
@@ -147,6 +152,18 @@ CHECKS = {"family:color": lambda v: _match(r"[0-9a-f]{6}")(v.strip().lstrip("#")
           "relay:filter": lambda v: _line(v, 300), "relay:mode": _one_of("draft", "auto")}
 
 
+def _design(key, v):
+    """Тема панелей: картинки лежат на этом хосте, в файл их имена не идут; хохлома главного сервера другим не достаётся."""
+    from . import design, design_demo
+    panel = key[len(design.PANEL):] if key.startswith(design.PANEL) else None
+    if panel is not None and panel not in design_demo.PANELS:
+        raise ValueError("такой панели нет")
+    t = {k: x for k, x in design.clean(json.loads(v), panel is not None).items() if k not in ("image", "emblem")}
+    if not t:
+        raise ValueError("пусто")
+    return json.dumps(t, ensure_ascii=False)
+
+
 def _number(name, v):
     from .family import NUMBERS
     _, _, lo, hi = NUMBERS[name][:4]
@@ -168,6 +185,8 @@ def check(key, v):
         if mod not in MODULES or act and act not in MODULES[mod][1]:
             raise ValueError("такого модуля нет")
         return _flag(v)
+    if head == "design":
+        return _design(key, v)
     if head == "set" or key == "probation:days":
         return _number(rest if head == "set" else "probation_days", v)
     if head == "text":
@@ -216,7 +235,7 @@ class Applied(int):
 
 def describe(data):
     groups = {"mod:": "модули", "set:": "числа", "text:": "тексты", "family:": "профиль", "salary:": "зарплаты",
-              "alias:": "прозвища"}
+              "alias:": "прозвища", "design:": "оформление"}
     counts = {}
     for k in data:
         name = next((v for p, v in groups.items() if k.startswith(p)), "прочее")

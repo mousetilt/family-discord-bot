@@ -54,6 +54,9 @@ PANELS = {
                                          "members": 44, "month": 6, "wait": "за 3 часа"}, True),
     "room": ("Личная комната", p.room, {"name": "Кухня Никиты", "owner": "Никита", "owner_avatar": None, "people": [(x, None, "хозяин" if not i else None)
                                         for i, x in enumerate(_P[:4])], "limit": 5, "locked": False, "hidden": False, "bitrate": 128}, False),
+    "music": ("Музыка", p.music, {"state": "play", "title": "Группа крови", "artist": "Кино", "who": "Никита", "where": "🍻 С друзьями", "ears": 4, "duration": 285, "pos": 104,
+        "volume": 60, "loop": "выкл", "auto": True, "mic": True, "total": 6, "next": [("Кино — Пачка сигарет", 268), ("Сплин — Выхода нет", 227), ("Би-2 — Полковнику никто не пишет", 292),
+                                                                                       ("Мумий Тролль — Владивосток 2000", 159)]}, True),
     "roster": ("Состав семьи", p.summary, _sum(
         "Состав семьи", "crown", "Кто с нами и кто за что отвечает", [("В семье", "48"), ("Новичков", "5", p.GREEN), ("В отпуске", "3", p.BLUE)],
         {"kind": "bars", "title": "По рангам", "items": [("Руководство", 9), ("Старший состав", 6), ("Члены семьи", 28)]},

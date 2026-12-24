@@ -9,7 +9,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from core import config, images, layout, livepanel, panelart, uploads
+from core import appemoji, config, images, layout, livepanel, panelart, uploads
 from core.botcore import answer_after, role_why, staff_only
 
 log = logging.getLogger("family-bot.setup")
@@ -724,6 +724,7 @@ class ServerSetup(commands.Cog):
         if self._ensured:
             return
         self._ensured = True
+        appemoji.want_all(self.bot)  # до панелей: кнопки сразу в стиле семьи
         hub = self.bot.get_cog("Hub")
         for g in list(self.bot.home_guilds):
             try:

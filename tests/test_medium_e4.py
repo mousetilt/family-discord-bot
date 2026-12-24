@@ -863,14 +863,15 @@ class Meeting(VoiceBase):
         self.jv.say = AsyncMock()
         self.jv._whisper_call = AsyncMock(return_value="привет")
 
-        async def ask(used, low):
-            self.db.set(self.jv.whisper_counter(self.g), used)
+        async def ask(left, low):
+            for m in self.J.WHISPER_MODELS:
+                self.db.set(f"{self.jv.whisper_counter(self.g)}:{m}", self.J.DAILY_LIMIT - left // 2)
             self.jv._whisper_by_key.clear()
             return await self.jv._whisper(self.g, "k", b"", "a", "b", low)
-        chat = self.J.DAILY_LIMIT - self.J.DAILY_KEEP
+        chat = self.J.DAILY_LIMIT  # половина от двух моделей
         self.assertEqual([await ask(chat, True), await ask(chat, False)], [None, "привет"])
         for _ in range(3):
-            self.assertIsNone(await ask(self.J.DAILY_LIMIT, False))
+            self.assertIsNone(await ask(0, False))
             self.assertIsNone(await ask(chat, True))
         await asyncio.sleep(0.02)
         said = [c.args[1] for c in self.jv.say.await_args_list]
