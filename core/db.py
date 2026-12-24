@@ -114,6 +114,8 @@ MIGRATIONS = {
     "exam_attempts": {"details": "TEXT", "app_id": "INTEGER"},  # details — JSON: вопрос, варианты, ответ, верный  # 1 — карточка перенесена из «заявок» в архив  # 1 — принят вручную, минуя экзамен
     "mentorships": {"reminded": "INTEGER DEFAULT 0",  # 1 — напомнили на середине срока, 2 — за сутки до конца
                     "asked_ts": "INTEGER DEFAULT 0",  # когда последний раз просили решить судьбу новичка
+                    # сколько раз напоминали о решении и где стоит последняя карточка с кнопками
+                    "asks": "INTEGER DEFAULT 0", "card_ch": "INTEGER", "card_msg": "INTEGER",
                     # вопрос новичка ждёт наставника: ответить в (unix; 0 — вопросов нет) и id первого вопроса без ответа
                     "ask_at": "INTEGER DEFAULT 0", "ask_msg": "INTEGER"},
     "warns": {"closed": "TEXT"},  # почему не действует: removed — сняло руководство, expired — сгорел сам; пусто — старая запись

@@ -95,8 +95,9 @@ def sweep(folder=BACKUP_DIR):
             log.warning("Не убрал остаток прошлой копии %s: %s", f, e)
 
 
-def host_backup(path, folder=BACKUP_DIR, name=None, keep=KEEP_HOST):
-    """Полная копия базы на хосте (вместе с ключами — она лежит там же, где сама база). Старше keep дней — удаляем."""
+def host_backup(path, folder=BACKUP_DIR, name=None, keep=KEEP_HOST, spare=None):
+    """Полная копия базы на хосте (вместе с ключами — она лежит там же, где сама база). Старше keep дней — удаляем.
+    spare — файл, который трогать нельзя: из него сейчас будут восстанавливать."""
     os.makedirs(folder, exist_ok=True)
     name = name or f"family-{now().date().isoformat()}.db"
     dst_path = os.path.join(folder, name)
@@ -111,9 +112,11 @@ def host_backup(path, folder=BACKUP_DIR, name=None, keep=KEEP_HOST):
     finally:
         src.close()
     os.replace(tmp, dst_path)
-    for prefix, n in (("family-", keep), ("prerestore-", 2)):  # две: восстанавливают и из прошлого снимка — он нужен до конца
+    for prefix, n in (("family-", keep), ("prerestore-", 2)):
         old = sorted(f for f in os.listdir(folder) if f.startswith(prefix) and f.endswith(".db"))
         for f in old[:-n]:
+            if spare and os.path.abspath(os.path.join(folder, f)) == os.path.abspath(spare):
+                continue
             try:
                 os.remove(os.path.join(folder, f))
             except OSError:
@@ -487,7 +490,7 @@ class Daily(commands.Cog):
     async def do_restore(self, inter, path, label, folder=None):
         try:
             await asyncio.to_thread(host_backup, config.DB_PATH, BACKUP_DIR,
-                                    f"prerestore-{now().strftime('%Y%m%d-%H%M%S')}.db")
+                                    f"prerestore-{now().strftime('%Y%m%d-%H%M%S')}.db", spare=path)
             restore_into(self.bot.db.c, path)
         except (ValueError, OSError, sqlite3.Error) as e:
             log.error("Восстановление базы из «%s» не удалось: %s", label, e)

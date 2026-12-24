@@ -22,6 +22,7 @@ MASS_MENTIONS = 6                      # упоминаний в одном со
 RAID_JOINS, RAID_WINDOW = 8, 30        # 8 входов за 30 секунд → режим рейда
 RAID_MIN_AGE_DAYS = 7                  # в рейд выкидываем аккаунты младше 7 дней
 NUKE_LIMIT, NUKE_WINDOW = 4, 60        # 4 удаления каналов/ролей или бана за минуту
+NAMELESS_SEC = 600  # виновника не видно — об одном и том же тревожим не чаще
 KICK_LIMIT = 8                         # киков за минуту: чистку неактивных руками за снос сервера не принимаем
 BOSSES = ["leader", "deputy"]
 
@@ -72,6 +73,7 @@ class Security(commands.Cog):
         self.joins = defaultdict(deque)      # guild_id -> (время входа, участник)
         self.raid_until = {}                 # guild_id -> monotonic, до какого момента режим рейда
         self.actions = defaultdict(deque)    # (guild_id, user_id) -> времена «разрушительных» действий
+        self.nameless = {}                   # (guild_id, что делали) -> когда предупредили, не зная виновника
         self._raid_tasks = {}                # guild_id -> задача «выключить рейд по таймеру»
 
     # ---------- режим рейда ----------
@@ -297,7 +299,9 @@ class Security(commands.Cog):
                 return
             user = entry.user
         except livepanel.NET:
-            if self.count((guild.id, 0), NUKE_LIMIT):  # кто — не знаем: никого не наказываем, но молчать нельзя
+            t = time.monotonic()
+            if self.count((guild.id, 0), NUKE_LIMIT) and t - self.nameless.get((guild.id, kind), float("-inf")) > NAMELESS_SEC:
+                self.nameless[guild.id, kind] = t  # кто — не знаем: никого не наказываем, но молчать нельзя
                 await self.alarm(guild, "Похоже, сервер сносят", f"За минуту: {kind} ×{NUKE_LIMIT}. Кто это делает — не вижу: "
                                  "журнал аудита мне закрыт. **Остановить не могу** — проверьте его сами и дайте мне право "
                                  "«Просмотр журнала аудита».")
@@ -375,14 +379,20 @@ class Security(commands.Cog):
 
     @commands.Cog.listener()
     async def on_guild_channel_delete(self, channel):
+        if self.bot.did_it(channel.id):  # опустевшая комната, пересборка
+            return
         await self.track(channel.guild, discord.AuditLogAction.channel_delete, "удаление каналов")
 
     @commands.Cog.listener()
     async def on_guild_role_delete(self, role):
+        if self.bot.did_it(role.id):
+            return
         await self.track(role.guild, discord.AuditLogAction.role_delete, "удаление ролей")
 
     @commands.Cog.listener()
     async def on_member_ban(self, guild, user):
+        if self.bot.did_it(user.id):
+            return
         await self.track(guild, discord.AuditLogAction.ban, "баны")
 
     @commands.Cog.listener()

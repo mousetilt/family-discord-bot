@@ -105,6 +105,9 @@ def sees(guild, viewer, row, boss):
     return can_see(ch, viewer)
 
 
+OLD_CHANNEL = re.compile(r" в (?:<#(\d{1,20})>|(\d{15,20})$)")
+
+
 class Gone:
     """Участник, которого уже нет на сервере: в журнале он остаётся по ID."""
     bot, display_name = False, "ушёл с сервера"
@@ -130,6 +133,10 @@ class Journal(commands.Cog):
         bot.db.c.executescript(SCHEMA)
         if "channel_id" not in {r[1] for r in bot.db.c.execute("PRAGMA table_info(member_log)")}:  # база прежней версии
             bot.db.c.execute("ALTER TABLE member_log ADD COLUMN channel_id INTEGER")
+            # канал старых записей назван в самом тексте; без него кадры не увидели бы и то, что было в открытых им каналах
+            old = [(int(m[1] or m[2]), r[0]) for r in bot.db.c.execute("SELECT id, text FROM member_log WHERE kind='messages'").fetchall()
+                   if (m := OLD_CHANNEL.search(r[1] or ""))]
+            bot.db.c.executemany("UPDATE member_log SET channel_id=? WHERE id=?", old)
         bot.db.c.commit()
         self.buf = {}       # (guild_id, ключ канала) → [строки]
         self.sus, self.sus_alerted = {}, {}  # (guild_id, actor_id, что) → [monotonic]; когда последний раз тревожили

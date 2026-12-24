@@ -28,6 +28,7 @@ DECISIONS = {
 }
 BULK_MAX = 50       # за один массовый перевод — не больше (лимиты Discord на роли)
 ASK_AGAIN = 3 * 86400  # решение по новичку так и не приняли — напоминаем раз в столько секунд
+ASK_MAX = 2            # …и не больше стольких раз: дальше он виден на панели руководства
 AUTO_RETRY = 6 * 3600  # автоперевод не вышел (роль бота ниже нужной) — пробуем снова не раньше
 
 
@@ -94,6 +95,34 @@ class MentorDecision(discord.ui.DynamicItem[discord.ui.Button], template=r"mdec:
 
     async def callback(self, inter):
         await inter.client.get_cog("Mentorship").decide(inter, self.mid, self.action)
+
+
+class MentorAsk(discord.ui.DynamicItem[discord.ui.Button], template=r"mask:(?P<mid>\d+)"):
+    """Кнопка с именем под общим списком «ждут решения»: открывает нажавшему решение по одному новичку."""
+
+    def __init__(self, mid, name="Решить"):
+        super().__init__(discord.ui.Button(label=name[:80], emoji="⚖️", style=discord.ButtonStyle.secondary, custom_id=f"mask:{mid}"))
+        self.mid = mid
+
+    @classmethod
+    async def from_custom_id(cls, inter, item, match):
+        return cls(int(match["mid"]))
+
+    async def callback(self, inter):
+        cog = inter.client.get_cog("Mentorship")
+        row = inter.client.db.one("SELECT * FROM mentorships WHERE id=? AND guild_id=?", self.mid, inter.guild.id)
+        if not row or row["status"] != "active" or not row["asked"]:
+            return await inter.response.send_message("Решение уже принято.", ephemeral=True)
+        if not cog.can_manage(inter.user, row):
+            return await inter.response.send_message("Решение принимает наставник или руководство.", ephemeral=True)
+        await inter.response.send_message(f"Что решаем по <@{row['newbie_id']}>?", view=decisions(self.mid), ephemeral=True)
+
+
+def decisions(mid):
+    v = discord.ui.View(timeout=None)
+    for a in DECISIONS:
+        v.add_item(MentorDecision(mid, a))
+    return v
 
 
 class MentorSuggest(discord.ui.DynamicItem[discord.ui.Button], template=r"msug:(?P<mid>\d+):(?P<i>\d+)"):
@@ -671,11 +700,12 @@ class Mentorship(commands.Cog):
             # от «сейчас», если срок уже прошёл (бот был выключен); напоминания по продлению — заново
             due = max(parse_dt(row["due_at"]), now()) + dt.timedelta(days=3)
             # «половина срока позади» уже была: reminded=1 — остаётся только «за сутки до конца»
-            if not db.q("UPDATE mentorships SET due_at=?, asked=0, asked_ts=0, reminded=1 WHERE id=? AND asked=1", due.isoformat(),
-                        mid).rowcount:
+            if not db.q("UPDATE mentorships SET due_at=?, asked=0, asked_ts=0, asks=0, reminded=1 WHERE id=? AND asked=1",
+                        due.isoformat(), mid).rowcount:
                 return await inter.response.send_message("Срок уже продлили.", ephemeral=True)
             livepanel.touch(bot, g, "hub_lead")
             await inter.response.edit_message(view=None)
+            await self.redraw(g, row["card_ch"], row["card_msg"])
             return await inter.followup.send(f"⏳ Испытательный срок продлён до {discord.utils.format_dt(due, 'D')} "
                                              f"({inter.user.mention}).")
         # до первого ожидания: двое нажали разное одновременно — выполнится только первое
@@ -705,6 +735,7 @@ class Mentorship(commands.Cog):
         except discord.HTTPException:
             pass
         await inter.followup.send(text)
+        await self.redraw(g, row["card_ch"], row["card_msg"])
         row = db.one("SELECT * FROM mentorships WHERE id=?", mid)
         th = await self.get_thread(inter.guild, row["thread_id"])
         if th and row["message_id"]:
@@ -719,20 +750,25 @@ class Mentorship(commands.Cog):
     @tasks.loop(minutes=30)
     @guarded
     async def due_loop(self):
-        db = self.bot.db
+        db, waiting = self.bot.db, {}  # waiting: сервер → по кому спросить ещё раз — одним сообщением
         for row in db.all("SELECT * FROM mentorships WHERE status='active'"):
             guild = self.bot.get_guild(row["guild_id"])
             if not guild or guild.unavailable or not self.bot.is_family(guild):
                 continue
             try:
                 if row["asked"]:
-                    await self.still_waiting(guild, row)
+                    await self.still_waiting(guild, row, waiting.setdefault(guild, []))
                 elif parse_dt(row["due_at"]) <= now():
                     await self.term_over(guild, row)
                 elif self.bot.feature(guild, "hr:remind"):
                     await self.remind(guild, row)
             except Exception:
                 log.exception("Испытательный срок №%s", row["id"])
+        for guild, items in waiting.items():
+            try:
+                await self.ask_again(guild, items)
+            except Exception:
+                log.exception("Повторный вопрос по испытательным срокам")
 
     async def where(self, guild, row):
         """Куда писать по сроку: ветка наставника, иначе кадровый журнал."""
@@ -774,16 +810,77 @@ class Mentorship(commands.Cog):
             return
         self.bot.db.q("UPDATE mentorships SET reminded=? WHERE id=?", stage, row["id"])
 
-    async def still_waiting(self, guild, row):
+    async def still_waiting(self, guild, row, items=None):
         """Решение спросили, а его нет: мешавшее автопереводу могло уйти (сдал экзамен, вернулся) — проверяем снова;
-        иначе раз в несколько дней спрашиваем ещё раз."""
-        if not row["asked_ts"]:  # спросили ещё до этой версии — отсчёт с сегодняшнего дня
-            return self.bot.db.q("UPDATE mentorships SET asked_ts=? WHERE id=?", int(time.time()), row["id"])
-        again = time.time() - row["asked_ts"] >= ASK_AGAIN
+        иначе раз в несколько дней спрашиваем ещё раз (ASK_MAX раз). items — куда сложить тех, о ком спросить одним сообщением."""
+        if not row["asked_ts"]:  # спросили ещё до этой версии — отсчёт с сегодняшнего дня, но не всем разом
+            return self.bot.db.q("UPDATE mentorships SET asked_ts=? WHERE id=?", int(time.time()) - row["id"] % 3 * 86400, row["id"])
         newbie = guild.get_member(row["newbie_id"])
+        again = time.time() - row["asked_ts"] >= ASK_AGAIN and (newbie is None or (row["asks"] or 0) < ASK_MAX)
         if again or (newbie and self.bot.feature(guild, "hr:auto") and not self.blockers(guild, row, newbie)
                      and time.time() - self.auto_failed.get(row["id"], float("-inf")) > AUTO_RETRY):
-            await self.term_over(guild, row)
+            await self.term_over(guild, row, items)
+
+    async def ask_again(self, guild, items):
+        """Решения так и нет — напомнить: один новичок — своей карточкой, несколько — одним сообщением со списком и одним пингом."""
+        items = [x for x in items if (x[0]["asks"] or 0) < ASK_MAX]
+        if len(items) < 2:
+            for row, newbie, why in items:
+                await self.ask(guild, row, newbie, why, repeat=True)
+            return
+        hr = self.bot.role(guild, "hr_head")
+        c = self.bot.ch(guild, "hrlog") or await self.where(guild, items[0][0])
+        if not c:
+            return
+        v = discord.ui.View(timeout=None)
+        for row, newbie, _ in items[:25]:
+            v.add_item(MentorAsk(row["id"], newbie.display_name))
+        text = "Срок вышел, а решения нет. Кнопка с именем — перевести, продлить или исключить."
+        for n, (_, newbie, why) in enumerate(items):
+            line = f"\n• <@{newbie.id}>" + (" — " + " ".join(why) if why else "")
+            if len(text) + len(line) > 3800:
+                text += f"\n…и ещё {len(items) - n} — на панели руководства."
+                break
+            text += line
+        who = hr.mention if hr else " ".join(dict.fromkeys(f"<@{r['mentor_id']}>" for r, _, _ in items if r["mentor_id"]))[:1900]
+        try:
+            m = await c.send(content=who or None, embed=self.bot.embed(f"⏰ Ждут решения: {len(items)}", text, config.GOLD, guild), view=v,
+                             allowed_mentions=discord.AllowedMentions(users=True, roles=True))
+        except livepanel.NET as e:
+            return log.info("Повторный вопрос по срокам не ушёл — %s", e)
+        await self.asked(guild, [r for r, _, _ in items], c, m, repeat=True)
+
+    async def asked(self, guild, rows, c, m, repeat):
+        """Вопрос ушёл сообщением m: запомнить и снять кнопки у прошлых карточек тех же людей."""
+        for r in rows:
+            self.bot.db.q("UPDATE mentorships SET asked=1, asked_ts=?, asks=COALESCE(asks, 0)+?, card_ch=?, card_msg=? WHERE id=?",
+                          int(time.time()), int(repeat), c.id, m.id, r["id"])
+        livepanel.touch(self.bot, guild, "hub_lead")  # решение ждёт руководство — оно видно на панели
+        for ch, mid in {(r["card_ch"], r["card_msg"]) for r in rows if r["card_msg"]}:
+            await self.redraw(guild, ch, mid)
+        old = {r["id"]: r for r in rows if repeat and not r["card_msg"]}  # спрашивали до этой версии — ищем карточку сами
+        for ch in {x.id: x for x in [await self.where(guild, r) for r in old.values()] if x}.values():
+            try:
+                async for x in ch.history(limit=200):
+                    mine = {getattr(b, "custom_id", None) for row in x.components for b in getattr(row, "children", ())}
+                    if x.id != m.id and any(f"mdec:{i}:extend" in mine or f"mdec:{i}:promote" in mine for i in old):
+                        await x.edit(view=None)
+            except livepanel.NET as e:
+                log.info("Старые карточки сроков не нашёл — %s", e)
+
+    async def redraw(self, guild, ch, mid):
+        """Карточка с вопросом: оставить кнопки только тех, по кому решения ещё ждут именно на ней."""
+        c = guild.get_channel_or_thread(ch) if ch and mid else None
+        if c is None:
+            return
+        v = discord.ui.View(timeout=None)
+        for r in self.bot.db.all("SELECT id, newbie_id FROM mentorships WHERE guild_id=? AND card_msg=? AND status='active' AND asked=1 "
+                                 "ORDER BY id LIMIT 25", guild.id, mid):
+            v.add_item(MentorAsk(r["id"], getattr(guild.get_member(r["newbie_id"]), "display_name", "Решить")))
+        try:
+            await c.get_partial_message(mid).edit(view=v if v.children else None)
+        except livepanel.NET as e:
+            log.info("Карточку срока не поправил — %s", e)
 
     def blockers(self, guild, row, newbie):
         """Что мешает перевести новичка → [причины словами]."""
@@ -802,7 +899,8 @@ class Mentorship(commands.Cog):
             why.append(f"💤 не появлялся {idle_days}+ дн.")
         return why
 
-    async def term_over(self, guild, row):
+    async def term_over(self, guild, row, items=None):
+        """Срок вышел: перевести самим или спросить. items — не спрашивать сразу, а сложить сюда (спросим одним сообщением)."""
         bot, db = self.bot, self.bot.db
         newbie, sure = await self.find(guild, row["newbie_id"])
         if newbie is None:
@@ -821,24 +919,27 @@ class Mentorship(commands.Cog):
                 why.append(f"🔧 {role_why(e)}")
         if bot.feature(guild, "hr:auto") and why:
             why.insert(0, "Автоперевод не сработал:")
+        if items is not None:
+            return items.append((row, newbie, why))
+        await self.ask(guild, row, newbie, why)
+
+    async def ask(self, guild, row, newbie, why, repeat=False):
+        """Карточка «пора решить» по одному новичку — в ветку наставника или кадровый журнал."""
+        bot = self.bot
         c = await self.where(guild, row)
         if not c:
             return
-        v = discord.ui.View(timeout=None)
-        for a in DECISIONS:
-            v.add_item(MentorDecision(row["id"], a))
         hr = bot.role(guild, "hr_head")
         mention = (f"<@{row['mentor_id']}> " if row["mentor_id"] else "") + (hr.mention if hr else "")
         try:
-            await c.send(content=mention or None,
-                         embed=bot.embed("⏰ Испытательный срок закончился",
-                                         f"Пора решить судьбу <@{row['newbie_id']}>. Решение принимает наставник или "
-                                         "руководство." + ("\n" + " ".join(why) if why else ""), config.GOLD, guild),
-                         view=v, allowed_mentions=discord.AllowedMentions(users=True, roles=True))
-        except discord.HTTPException:
+            m = await c.send(content=mention or None,
+                             embed=bot.embed("⏰ Испытательный срок закончился",
+                                             f"Пора решить судьбу <@{newbie.id}>. Решение принимает наставник или "
+                                             "руководство." + ("\n" + " ".join(why) if why else ""), config.GOLD, guild),
+                             view=decisions(row["id"]), allowed_mentions=discord.AllowedMentions(users=True, roles=True))
+        except livepanel.NET:
             return
-        db.q("UPDATE mentorships SET asked=1, asked_ts=? WHERE id=?", int(time.time()), row["id"])
-        livepanel.touch(bot, guild, "hub_lead")  # решение ждёт руководство — оно видно на панели
+        await self.asked(guild, [row], c, m, repeat)
 
     async def promote(self, guild, row, newbie, by, auto=False, decided=False):
         """Перевод в Члены семьи по итогам срока (кнопкой или автоматически). decided — решение уже занято кнопкой."""
@@ -1128,5 +1229,5 @@ class Mentorship(commands.Cog):
 
 
 async def setup(bot):
-    bot.add_dynamic_items(MentorCheck, MentorStat, MentorDecision, MentorSuggest)
+    bot.add_dynamic_items(MentorCheck, MentorStat, MentorDecision, MentorSuggest, MentorAsk)
     await bot.add_cog(Mentorship(bot))

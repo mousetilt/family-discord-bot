@@ -2,15 +2,20 @@
 """Враждебная проверка средних исправлений: сроки, зависший ИИ, помощник, казна, копии, защита, наставники, журнал. Без сети."""
 import asyncio
 import datetime as dt
+import json
+import os
+import sqlite3
+import tempfile
+import time
 import types
 import unittest
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from core import ai as ai_mod
 from core.db import DB
 from core.parse import MSK, parse_period
-from tests import test_medium_e1 as e1
-from tests.discord_stand import CHAT, Stand, fail
+from tests import test_medium_e1 as e1, test_medium_e2 as e2
+from tests.discord_stand import CATEGORY, CHAT, GID, LOGS, ROLES, Stand, fail
 
 BASE = dt.datetime(2026, 12, 24, 12, tzinfo=dt.timezone.utc)
 
@@ -265,6 +270,194 @@ class Late(unittest.TestCase):
             self.assertEqual(a["_picked"], [11])
             return [f.await_count for f in (cog.resume, cog.relay_send, cog.dm_talk)]
         self.assertEqual(self.on_stand(work, fail(404, 10062, "Unknown interaction")), [1, 1, 1])
+
+
+class Money(unittest.TestCase):
+    """Казна (подготовка — из test_medium_e2): подтвердить некому; деньги записаны, а сообщение упало."""
+    setUp, go, rows, decide = (getattr(e2.Money, n) for n in ("setUp", "go", "rows", "decide"))
+
+    def alone(self):
+        for m in (self.cash, self.worker):
+            m.roles = [r for r in m.roles if r is not self.p.roles["treasurer"]]
+        self.g.owner_id = self.boss.id
+
+    def test_nobody_to_confirm(self):
+        """Доступ к казне у одного: свой взнос записан сразу, с пометкой; висящая заявка не запирается."""
+        self.db.gset(GID, "dues:amount", 100)
+        self.assertTrue(self.go(self.tr.take_due(self.g, self.boss, self.boss)).startswith("🔐"))  # пока есть казначей
+        self.alone()
+        self.assertIn("закрыт ✅", self.decide(self.boss))
+        self.db.q("DELETE FROM treasury_tx")
+        self.assertIn("закрыт ✅", self.go(self.tr.take_due(self.g, self.boss, self.boss)))
+        self.assertEqual(self.rows("due"), [100])
+        self.assertIn("подтвердить некому", self.db.one("SELECT reason FROM treasury_tx")["reason"])
+        self.assertIn("подтвердить некому", str(self.bot.log.await_args))
+        self.go(self.tr.payout(self.g, self.boss, [(self.boss, 5)], "себе"))
+        self.assertIn("Себе подтвердить нельзя", self.decide(self.boss))  # на выплаты себе послабления нет
+
+    def test_written_but_message_failed(self):
+        """Премия записана, а дальше — непредвиденная ошибка: повтор не предлагаем, отметка «выдана» остаётся."""
+        self.db.q("INSERT INTO events(message_id, guild_id, data) VALUES(70, ?, ?)", GID, json.dumps({"bonus_paid": 2}))
+
+        def ask(**kw):
+            self.go(self.tr.payout(self.g, self.cash, [(self.cash, 500)], "премия", event=70, **kw))
+            return self.db.one("SELECT MAX(id) m FROM treasury_pending")["m"]
+
+        def state(pid):
+            return (self.db.one("SELECT status FROM treasury_pending WHERE id=?", pid)["status"],
+                    json.loads(self.db.one("SELECT data FROM events")["data"])["bonus_paid"], len(self.rows("out")))
+        pid = ask()
+        with patch.object(type(self.tr), "tell", AsyncMock(side_effect=RuntimeError("чек"))), self.assertLogs("family-bot.treasury", "ERROR"):
+            said = self.decide(self.boss)
+        self.assertIn("записана", said)
+        self.assertIn("Повторять не нужно", said)
+        self.assertEqual(state(pid), ("ok", 2, 1))
+        with patch.object(self.tr, "draw", AsyncMock(side_effect=RuntimeError("чек"))), self.assertLogs("family-bot.treasury", "ERROR"):
+            self.assertIn("Выплачено", self.go(self.tr.payout(self.g, self.boss, [(self.worker, 5)], "роли")))  # и прямая команда — не «ошибка»
+        pid = ask()
+        with patch.object(self.tr, "record", side_effect=sqlite3.OperationalError("диск")), self.assertLogs("family-bot.treasury", "ERROR"):
+            self.assertIn("казна не тронута", self.decide(self.boss))
+        self.assertEqual(state(pid), ("fail", None, 2))
+
+
+class Copies(unittest.TestCase):
+    def test_source_snapshot_stays(self):
+        """Два снимка «до восстановления», восстанавливаем из старшего — он не удаляется раньше времени."""
+        from cogs import daily
+        with tempfile.TemporaryDirectory() as folder:
+            live = os.path.join(folder, "live.db")
+            c = sqlite3.connect(live)
+            c.execute("CREATE TABLE t(x)")
+            c.commit()
+            for n in ("100000", "110000"):
+                daily.host_backup(live, folder, f"prerestore-20261224-{n}.db")
+            old = os.path.join(folder, "prerestore-20261224-100000.db")
+            cog, seen = daily.Daily.__new__(daily.Daily), []
+            cog.bot = MagicMock(close=AsyncMock())
+            with patch.object(daily, "restore_into", lambda _, path: seen.append(os.path.exists(path))), patch.object(daily, "BACKUP_DIR", folder), \
+                    patch.object(daily.config, "DB_PATH", live), patch.object(daily.asyncio, "sleep", AsyncMock()), \
+                    patch("cogs.maintenance._restart_in_place"), self.assertLogs("family-bot.daily", "WARNING"):
+                asyncio.run(cog.do_restore(MagicMock(followup=AsyncMock()), old, "снимок"))
+            c.close()
+            self.assertEqual((seen, os.path.exists(old)), ([True], True))
+            self.assertEqual(len(daily.undo_points(folder)), 3)
+            daily.host_backup(live, folder, "prerestore-20991224-100000.db")  # в следующий раз лишние уйдут
+            self.assertEqual(len(daily.undo_points(folder)), 2)
+
+
+class OldJournal(unittest.TestCase):
+    def test_channel_from_text(self):
+        """База прежней версии: канал старых записей о сообщениях берём из текста — один раз, при добавлении колонки."""
+        from cogs import journal
+        db = DB(":memory:")
+        db.c.executescript(journal.SCHEMA.replace(", channel_id INTEGER);\n", ");\n", 1))
+        for kind, text in (("messages", "🗑 удалено сообщение <@5> в <#30> (сам):\n> см. <#77>"), ("messages", "📝 <@5> изменил сообщение в <#31> ([к"),
+                           ("messages", "🧹 массово удалено сообщений: 3 в 123456789012345678"), ("messages", "что-то"), ("voice", "зашёл в <#9>")):
+            db.q("INSERT INTO member_log(guild_id,user_id,kind,text,ts) VALUES(5,5,?,?,1)", kind, text)
+        with patch.object(journal.Journal, "flush", MagicMock()), patch.object(journal.Journal, "cleanup", MagicMock()):
+            journal.Journal(MagicMock(db=db))
+        self.assertEqual([r["channel_id"] for r in db.all("SELECT channel_id FROM member_log ORDER BY id")], [30, 31, 123456789012345678, None, None])
+
+
+class Guard(unittest.TestCase):
+    def test_own_deletes(self):
+        """Журнал аудита закрыт: свои удаления — не тревога; чужие — одна тревога в 10 минут, а не каждые 4 удаления."""
+        async def go():
+            s = await Stand().start()
+            try:
+                await s.bot.load_extension("cogs.security")
+                sec = s.bot.get_cog("Security")
+                sec.alarm = AsyncMock()
+                s.broken[("GET", "audit-logs")] = fail(403, 50013)
+
+                async def rooms(n, own):
+                    chans = [await s.guild.create_voice_channel(f"К{i}", category=s.guild.get_channel(CATEGORY)) for i in range(n)]
+                    await s.settle()
+                    for c in chans:
+                        if own:
+                            await c.delete()
+                        else:
+                            s.event("channel_delete", s.channels.pop(c.id))
+                    await s.settle()
+                    return sec.alarm.await_count
+                out = [await rooms(5, True), await rooms(4, False), await rooms(8, False)]
+                sec.nameless = {k: t - 601 for k, t in sec.nameless.items()}
+                return [*out, await rooms(4, False)]
+            finally:
+                await s.stop()
+        self.assertEqual(asyncio.run(go()), [0, 1, 1, 2])
+
+
+class Terms(unittest.TestCase):
+    """Испытательные сроки, по которым решение уже спрашивали."""
+
+    def on_stand(self, work, n=5):
+        async def go():
+            s = Stand()
+            s.person(10, "Кадры", ["leader"])
+            for i in range(20, 20 + n):
+                s.person(i, f"Новик{i}", ["member"])
+            await s.start()
+            try:
+                db = s.bot.db
+                db.gset(GID, "ch:hrlog", LOGS)
+                db.gset(GID, "role:hr_head", ROLES["leader"])
+                await s.bot.load_extension("cogs.mentorship")
+                cog = s.bot.get_cog("Mentorship")
+                cog.due_loop.cancel()
+                s.bot.feature = lambda g, k: k in ("hr", "hr:auto", "hr:exam")
+                cog.exam_ok = lambda *a: False
+                ago = lambda d: (e2.now() - dt.timedelta(days=d)).isoformat()  # noqa: E731
+                for i in range(20, 20 + n):
+                    db.q("INSERT INTO mentorships(guild_id,mentor_id,newbie_id,started_at,due_at,checklist,status,asked,reminded,thread_id) "
+                         "VALUES(?,0,?,?,?,'[]','active',1,2,0)", GID, i, ago(12), ago(5))
+                real = time.time
+
+                async def tick(days):
+                    k = len(s.sent("POST", f"/channels/{LOGS}/messages"))
+                    with patch("cogs.mentorship.time.time", lambda: real() + days * 86400):
+                        await cog.due_loop.coro(cog)
+                    await s.settle()
+                    return [b for b, _ in s.sent("POST", f"/channels/{LOGS}/messages")[k:]]
+                return await work(s, cog, tick)
+            finally:
+                await s.stop()
+        return asyncio.run(go())
+
+    def test_one_message_two_repeats(self):
+        async def work(s, cog, tick):
+            s.message(LOGS, {"components": [{"type": 1, "components": [{"type": 2, "style": 1, "label": "x", "custom_id": "mdec:1:promote"}]}]}, 3)
+            self.assertEqual(await tick(0), [])
+            self.assertGreater(len({r["asked_ts"] for r in s.bot.db.all("SELECT asked_ts FROM mentorships")}), 1)  # отсчёт разнесён
+            got = [await tick(d / 2) for d in range(1, 60)]
+            self.assertLessEqual(max(map(len, got)), 1)  # за раз — одно сообщение на сервер
+            posts = [b for x in got for b in x]
+            for uid in range(20, 25):
+                self.assertEqual(sum(f"<@{uid}>" in json.dumps(b["embeds"]) for b in posts), 2, uid)  # не больше двух повторов
+            self.assertTrue(all(b["content"].count("<@&") == 1 for b in posts))
+            self.assertEqual(s.messages[3]["components"], [])  # карточка прежней версии
+            left = [m for m in s.messages.values() if m["components"]]
+            ids = [c["custom_id"].split(":")[1] for m in left for r in m["components"] for c in r["components"]]
+            self.assertEqual(sorted(set(ids)), ["1", "2", "3", "4", "5"])
+            for i in set(ids):  # у каждого кнопки остались только на одной карточке
+                self.assertEqual(sum(f":{i}\"" in json.dumps(m["components"]) or f":{i}:" in json.dumps(m["components"]) for m in left), 1)
+        self.on_stand(work)
+
+    def test_decide_from_list(self):
+        """Кнопка из общего списка → личное окно с решением; решили — кнопка из списка уходит."""
+        async def work(s, cog, tick):
+            s.bot.db.q("UPDATE mentorships SET asked_ts=1")
+            posts = await tick(0)
+            self.assertEqual(len(posts), 1)
+            s.bot.set_rank = AsyncMock()
+            cog.exam_ok = lambda *a: True
+            await s.click(10, "mask:2")
+            said = await s.click(10, "mdec:2:promote")
+            self.assertIn("прошёл испытательный срок", said)
+            shown = json.dumps([m["components"] for m in s.messages.values()])
+            self.assertNotIn("mask:2\"", shown)
+            self.assertIn("mask:1\"", shown)
+        self.on_stand(work, 3)
 
 
 if __name__ == "__main__":

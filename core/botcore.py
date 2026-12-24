@@ -4,6 +4,7 @@ import asyncio
 import datetime as dt
 import functools
 import logging
+import time
 
 import discord
 from discord import app_commands
@@ -260,8 +261,31 @@ class FamilyBot(commands.Bot):
         self._synced_ids = set()
         billing.ensure(self.db)
         self._ai_cache = {}  # guild_id -> (ключи, AI) для семей со своими ключами
+        self.own_removed = {}  # что удалил или забанил сам бот: id → monotonic (защита от сноса таким не тревожит)
+        for name in ("delete_channel", "delete_role", "ban"):
+            self._mark_own(name)
         global _BRAND
         _BRAND = self.brand
+
+    def _mark_own(self, name):
+        """Запомнить id канала, роли или человека, которых удаляет сам бот, — откуда бы его ни попросили. Помечаем до запроса:
+        событие об удалении приходит раньше ответа."""
+        call = getattr(self.http, name)
+
+        async def marked(*a, **kw):
+            uid, t = int(a[1] if name == "delete_role" else a[0]), time.monotonic()
+            self.own_removed = {k: v for k, v in self.own_removed.items() if t - v < 120}
+            self.own_removed[uid] = t
+            try:
+                return await call(*a, **kw)
+            except Exception:  # не удалили — если это сейчас сделает кто-то другой, считать надо
+                self.own_removed.pop(uid, None)
+                raise
+        setattr(self.http, name, marked)
+
+    def did_it(self, uid):
+        """Это удаление (бан) — дело рук самого бота? Отметка одноразовая."""
+        return self.own_removed.pop(uid, None) is not None
 
     # ---------- фоновые задачи ----------
     def spawn(self, coro, name=None):
