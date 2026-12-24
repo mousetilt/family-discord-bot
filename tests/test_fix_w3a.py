@@ -225,5 +225,32 @@ class BonusAfterFailure(unittest.TestCase):
         self.assertEqual(self.b.paid(), 2)
 
 
+class ReplyToPicture(unittest.TestCase):
+    """Р-8: ответ на сообщение с картинкой, ИИ без зрения — дело делаем, а содержимое картинки не выдумываем."""
+
+    def ask(self, text, vision=False):
+        from tests.test_fix_d2 import Pictures
+        p = Pictures()
+        msg = MagicMock(spec=discord.Message, embeds=[], id=77, attachments=[
+            MagicMock(content_type="image/png", size=10, read=AsyncMock(return_value=b"x"))])
+        return p.go(text, vision, attach=False, reference=MagicMock(message_id=77, resolved=msg)), p.prompt
+
+    def test_requests_done(self):
+        for text in ("нарисуй ещё одну картинку, только с котом", "классная картинка, спасибо", "есть что здесь поесть?",
+                     "найди в чате, кто скидывал фото машины вчера", "напомни через 10 минут скинуть скрин",
+                     "нарисуй то же, что на картинке, но ночью"):
+            for vision in (False, True):  # нет зрения · зрение есть, но картинка не разобралась
+                said, prompt = self.ask(text, vision)
+                self.assertIn("Отвечаю", said, text)
+                self.assertIn("НЕ ВИДИШЬ", prompt or "", text)
+
+    def test_content_not_invented(self):
+        for text in ("что на скрине?", "Швейцар, что на картинке", "кто на этом фото?", "разбери", "разбери скрин и скажи, кто прав",
+                     "прочитай, пожалуйста", "что здесь написано?", "сколько денег на скрине?", "опиши картинку"):
+            said, prompt = self.ask(text)
+            self.assertIn("перескажи", said, text)
+            self.assertIsNone(prompt, text)
+
+
 if __name__ == "__main__":
     unittest.main()
