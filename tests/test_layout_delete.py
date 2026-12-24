@@ -45,6 +45,21 @@ class Delete(unittest.TestCase):
         for i in range(5):
             asyncio.run(self.cog.on_guild_channel_delete(self.chan(200 + i)))
         self.assertFalse(layout.chan_off(self.db, self.g, "logs"))  # 4-е и дальше — похоже на снос
+        # С-142: и первые три, помеченные до того, как стало ясно, что это снос, — снова создаются
+        self.assertEqual(self.db.all("SELECT key FROM guild_settings WHERE key LIKE 'choff:%'"), [])
+        self.assertIn("похоже на снос", str(self.bot.log.await_args_list[-1]))
+
+    def test_other_roles_are_not_counted(self):
+        for i in range(5):  # роли, которых бот не знает: удаляют свои старые — это не снос
+            asyncio.run(self.cog.on_guild_role_delete(self.role(800 + i)))
+        self.db.gset(7, "role:senior", 300)
+        asyncio.run(self.cog.on_guild_role_delete(self.role(300)))
+        self.assertTrue(layout.role_off(self.db, self.g, "senior"))
+
+    def role(self, rid):
+        r = MagicMock()
+        r.id, r.name, r.guild = rid, "Роль", self.g
+        return r
 
     def test_role(self):
         self.db.gset(7, "role:senior", 300)
