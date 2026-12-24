@@ -415,7 +415,7 @@ class FillForOther(Base):
         self.assertEqual(len(said), 1)  # кадрам — кто за кого, без самих данных
         self.assertIn("<@50> заполнил данные за <@7>", said[0].args[1])
         self.assertEqual(said[0].args[2], "hrlog")
-        self.assertNotIn("777", str(said))
+        self.assertNotIn("777", str([c.args[1:] for c in said]))  # без самого сервера: в номере заглушки бывает любое число
         dm = self.m.send.await_args.kwargs
         self.assertIn("<@50>", dm["embed"].description)
         self.assertNotIn("777", str(dm["embed"].to_dict()))
