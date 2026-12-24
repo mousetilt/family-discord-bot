@@ -64,7 +64,7 @@ class Risk(unittest.TestCase):
         from core.people import at_risk
         db = DB(":memory:")
         g = NS(id=3)
-        bot = NS(db=db, role=lambda guild, k: None)
+        bot = NS(db=db, role=lambda guild, k: None, role_ids=lambda guild, keys: set())
         m = NS(id=1, voice=None, roles=[], joined_at=now() - dt.timedelta(days=60))
         db.q("INSERT INTO activity(guild_id, user_id, last_seen, voice_seconds, week_voice) VALUES(3,1,?,?,0)",
              (now() - dt.timedelta(days=4)).isoformat(), 40 * 3600)

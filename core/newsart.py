@@ -13,9 +13,8 @@ import datetime as dt
 import io
 import logging
 import re
-import textwrap
 
-from core import config, net
+from core import config, net, plots
 
 log = logging.getLogger("family-bot.newsart")
 W, H = 1280, 720
@@ -133,13 +132,23 @@ def _shade(img):
     return Image.composite(Image.new("RGB", (W, H), (6, 7, 12)), img, mask)
 
 
+def _pieces(draw, word, font, width):
+    """Слово длиннее строки — кусками: иначе оно уехало бы за край обложки."""
+    out = [""]
+    for ch in word:
+        if out[-1] and draw.textlength(out[-1] + ch, font=font) > width:
+            out.append("")
+        out[-1] += ch
+    return out
+
+
 def _wrap(draw, text, font, width):
     # короткие предлоги/союзы не оставляем в конце строки: «в\u00a0субботу»
     text = re.sub(r"(?<![\w])([А-Яа-яЁёA-Za-z]{1,2}) ", "\\1\u00a0", " ".join(text.split()))
     text = text.replace(" — ", "\u00a0— ").replace(" – ", "\u00a0– ")  # тире не уходит в начало строки
     text = re.sub(r"(\d) (?=[а-яё])", "\\1\u00a0", text)  # «23 декабря» — вместе
-    words, lines, cur = text.split(" "), [], ""
-    for w in words:
+    lines, cur = [], ""
+    for w in (part for word in text.split(" ") for part in _pieces(draw, word, font, width)):
         t = (cur + " " + w).strip()
         if draw.textlength(t, font=font) <= width or not cur:
             cur = t
@@ -159,13 +168,16 @@ def _fit_title(draw, title, width, max_lines=3):
             return f, lines, size
     f = _font("Montserrat-ExtraBold.ttf", 38)
     lines = _wrap(draw, title, f, width)[:max_lines]
-    lines[-1] = textwrap.shorten(lines[-1] + " …", 60, placeholder="…")
+    while len(lines[-1]) > 1 and draw.textlength(lines[-1] + "…", font=f) > width:
+        lines[-1] = lines[-1][:-1].rstrip()
+    lines[-1] += "…"
     return f, lines, 38
 
 
 def clean_title(title):
     t = re.sub(r"<[@#:&!][^>]*>|\*\*|__|~~|`", "", str(title or ""))
-    t = re.sub(r"^[^\wА-Яа-яЁё«\"(]+", "", t)  # эмодзи и значки в начале (📢, 📰) шрифт не рисует
+    t = plots.clean(t, 1000) if t.strip() else ""  # эмодзи и значки шрифт не рисует — вместо них были бы квадраты
+    t = re.sub(r"^[^\w«\"(]+", "", t)
     return " ".join(t.split())[:140] or "Новости"
 
 

@@ -4,8 +4,10 @@
 import re
 
 # действия «на одного» (в плане — по одному на человека)
-SINGLE = {"warn", "unwarn", "rank", "post", "fine_add", "expel", "kick", "ban"}
-# где перечень из сообщения дополняем сами; исключение и бан — только тех, кого назвал ИИ
+SINGLE = {"warn", "unwarn", "rank", "post", "fine_add", "expel", "kick", "ban", "bl_add", "accept", "mentor_assign", "treasury_due",
+          "fine_paid", "vacation", "vacation_end"}
+OWN = ("nick", "static", "id")  # данные одного человека: на перечень не размножаем
+# где перечень из сообщения дополняем сами; исключение, ЧС и бан — только тех, кого назвал ИИ
 FILL = {"warn", "unwarn", "rank", "post", "fine_add"}
 MAX = 40
 # настоящее упоминание или ник со статиком, вставленный текстом: «@Имя Фамилия [12345]»
@@ -64,5 +66,5 @@ def expand(plan, text, guild, pool, find):
             if key in seen:
                 continue
             seen.add(key)
-            out.append({**{k: v for k, v in a.items() if k not in ("users", "names")}, "user": uid})
+            out.append({**{k: v for k, v in a.items() if k not in ("users", "names") and not (k in OWN and len(ids) > 1)}, "user": uid})
     return out

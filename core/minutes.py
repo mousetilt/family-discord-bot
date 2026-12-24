@@ -142,9 +142,14 @@ async def report(ai, family, raw, budget=14000, max_parts=10):
                         max_tokens=2000, smart=True)
 
 
-def cleanup(db):
-    old = int(time.time()) - KEEP_DAYS * 86400
-    ids = [r["id"] for r in db.all("SELECT id FROM meetings WHERE started_at<? AND status<>'open'", old)]
+def cleanup(db, live=()):
+    """Убрать расшифровки старше срока. live — собрания, которые пишутся прямо сейчас: остальные «открытые» дольше суток
+    никто не ведёт (бота убрали с сервера) — закрываем."""
+    now = int(time.time())
+    for r in db.all("SELECT id FROM meetings WHERE status='open' AND started_at<?", now - 86400):
+        if r["id"] not in live:
+            db.q("UPDATE meetings SET status='done', ended_at=COALESCE(ended_at, started_at) WHERE id=?", r["id"])
+    ids = [r["id"] for r in db.all("SELECT id FROM meetings WHERE started_at<? AND status<>'open'", now - KEEP_DAYS * 86400)]
     for i in ids:
         db.q("DELETE FROM meeting_lines WHERE meeting_id=?", i)
         db.q("DELETE FROM meetings WHERE id=?", i)

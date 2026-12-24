@@ -13,7 +13,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from core import config
+from core import config, livepanel
 from core.botcore import now, now_iso, parse_dt
 
 log = logging.getLogger("family-bot.streams")
@@ -148,6 +148,23 @@ class Streams(commands.Cog):
             except (discord.HTTPException, AttributeError):
                 pass
 
+    async def relive(self, member, row):
+        """Эфир вернулся после паузы: анонс снова «🔴 в эфире» — без пинга; удалили — ставим новый, тоже без пинга."""
+        g, kw = member.guild, {"embed": self.embed(member, row), "view": self.link_view(row["url"])}
+        try:
+            ch = g.get_channel_or_thread(row["channel_id"] or 0)
+            if ch and row["message_id"]:
+                try:
+                    return await ch.get_partial_message(row["message_id"]).edit(content=None, **kw)
+                except discord.NotFound:
+                    pass
+            ch = ch or self.bot.ch(g, "streams") or self.bot.ch(g, "chat")
+            if ch:
+                msg = await ch.send(**kw)
+                self.bot.db.q("UPDATE streams SET message_id=?, channel_id=? WHERE id=?", msg.id, ch.id, row["id"])
+        except livepanel.NET as e:
+            log.warning("Эфир вернулся, анонс не обновлён: %s", e)
+
     # ---------- статус «Стримит» ----------
     @staticmethod
     def streaming(member):
@@ -172,6 +189,8 @@ class Streams(commands.Cog):
                 self.bot.db.q("UPDATE streams SET ended_at=NULL WHERE id=?", last["id"])
                 self.live[uid] = last["id"]
                 await self.set_live_role(member, True)
+                if last["ended_at"] is not None:
+                    await self.relive(member, dict(last, ended_at=None))
                 return
             plat = st.platform or platform_of(st.url)[0]
             sid = await self.announce(member, st.url, st.name or st.details, st.game, plat,

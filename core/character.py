@@ -11,6 +11,8 @@
 """
 import re
 
+from . import family
+
 KEY = "persona:character"
 MAX = 2000
 MARK = "§ХАРАКТЕР§"
@@ -42,6 +44,12 @@ SAFETY_HARD = """ЖЁСТКИЙ РЕЖИМ (включил владелец се
 ADULT_ON = ("Этот канал отмечен 18+: можно пошлый юмор и взрослые темы словами, без порнографических подробностей и "
             "НИКОГДА — ничего сексуального с несовершеннолетними.")
 ADULT_OFF = "Ничего 18+ — для этого нужен канал с отметкой 18+ в Discord."
+
+# «подколы» (persona:tease) выключило руководство: действует во ВСЕХ промптах, где есть характер, и в голосе
+CALM = """ХАРАКТЕР: вежливый и спокойный швейцар, знаешь тут всех. Говоришь на «ты», коротко, по-доброму и по делу. Без мата, без
+язвительности и подколов; на грубость отвечаешь спокойно. Без канцелярита и без «чем могу помочь»."""
+CALM_NOTE = ("""ВАЖНО (главнее характера выше): подколы выключены руководством семьи — без мата, грубости, язвительности и """
+             """подколов, вежливо и по-доброму.""")
 
 PRESETS = {  # ключ → (название, текст)
     "classic": ("🎩 Дерзкий швейцар (стандартный)", DEFAULT),
@@ -90,8 +98,15 @@ def hard(db, gid):
     return str(db.gget(gid, HARD_KEY) or "") == "1"
 
 
+def tease(db, gid):
+    """Можно ли дерзить и подкалывать (тумблер «подколы»)."""
+    return family.feature(db, gid, "persona:tease")
+
+
 def rules(db, gid, nsfw=False):
     """Правила под характером: обычные или жёсткого режима (18+ — только в канале с отметкой 18+)."""
+    if not tease(db, gid):
+        return SAFETY + "\n" + CALM_NOTE
     if not hard(db, gid):
         return SAFETY
     return SAFETY_HARD.format(adult=ADULT_ON if nsfw else ADULT_OFF)
@@ -99,7 +114,7 @@ def rules(db, gid, nsfw=False):
 
 def block(db, gid, nsfw=False):
     """Что подставить в промпт: характер семьи (или стандартный) + правила."""
-    return (get(db, gid) or DEFAULT) + "\n" + rules(db, gid, nsfw)
+    return (get(db, gid) or (DEFAULT if tease(db, gid) else CALM)) + "\n" + rules(db, gid, nsfw)
 
 
 def apply(system, db, gid, nsfw=False):
@@ -110,7 +125,7 @@ def apply(system, db, gid, nsfw=False):
 
 def voice(db, gid):
     """Короткий характер для голосовых реплик (None — стандартный голос). В войсе 18+ нет."""
-    t = get(db, gid)
+    t = get(db, gid) or (None if tease(db, gid) else CALM)
     return (t[:700] + "\n" + rules(db, gid)) if t else None
 
 

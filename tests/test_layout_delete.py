@@ -42,8 +42,11 @@ class Delete(unittest.TestCase):
     def test_mass_delete_not_marked(self):
         for i, k in enumerate(("meeting", "news", "rules", "afk", "logs")):
             self.db.gset(7, f"ch:{k}", 200 + i)
-        for i in range(5):
-            asyncio.run(self.cog.on_guild_channel_delete(self.chan(200 + i)))
+        # журнал — себе, а не в вывод: переполненный вывод замирал посреди теста, и «за минуту» превращалось в «за две»
+        with self.assertLogs("family-bot.setup", "WARNING") as log:
+            for i in range(5):
+                asyncio.run(self.cog.on_guild_channel_delete(self.chan(200 + i)))
+        self.assertIn("подряд", log.output[0])
         self.assertFalse(layout.chan_off(self.db, self.g, "logs"))  # 4-е и дальше — похоже на снос
         # С-142: и первые три, помеченные до того, как стало ясно, что это снос, — снова создаются
         self.assertEqual(self.db.all("SELECT key FROM guild_settings WHERE key LIKE 'choff:%'"), [])

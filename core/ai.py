@@ -35,6 +35,11 @@ DEFAULTS = {
 NAMES = {"groq": "Groq (бесплатно)", "gemini": "Google Gemini (бесплатно)", "ollama": "Ollama (локально)",
          "claude": "Claude (Anthropic, платно)"}
 FREE = ("gemini", "groq")             # бесплатные — запасные для всех
+SHORT = {"groq": "Groq", "gemini": "Gemini", "ollama": "Ollama", "claude": "Claude"}
+REST_SEC = 90        # не ответил вовремя или 5xx — столько секунд к нему не ходим
+REFUSED_SEC = 3600   # отвергнутый ключ или пустой счёт: проверяем раз в час
+HUNG = "не отвечает"
+ASK_SEC = 60         # дольше этого запрос не держим: пробуем только провайдеров, до которых ещё не дошли
 KEYED = ("groq", "gemini", "claude")  # провайдеры с ключом семьи (guild_settings ai:<провайдер>)
 VISION = ("gemini", "claude")         # кто читает картинки
 CLAUDE_URL = "https://api.anthropic.com/v1/messages"
@@ -89,6 +94,9 @@ class AI:
         self.models = ([own] if own else []) + [m for m in DEFAULTS.get(self.provider, []) if m != own]
         self.cool = {}    # (провайдер, модель) -> до какого момента не трогаем: лимит исчерпан
         self.dead = set() # (провайдер, модель), которых у провайдера больше нет
+        self.rest = {}    # провайдер или (провайдер, модель) -> (до какого момента не трогаем, почему): завис, ключ, счёт
+        self.good = set()  # кто уже отвечал
+        self.refused = {}  # провайдер -> почему отказал ключу (сторож один раз скажет руководству)
         self._no_json = set()  # модели Groq без JSON-режима — им шлём обычный запрос
         self._no_search = set()  # модели Gemini без поиска Google (для grounded)
         # дневной лимит вызовов Claude (платный): ставит bot.ai_for из «Чисел» семьи; 0 — без лимита.
@@ -130,6 +138,11 @@ class AI:
     def is_claude(self):
         """Основной ИИ семьи — Claude (под него помечены smart-вызовы, агент, разбор картинок)."""
         return self.provider == "claude"
+
+    @property
+    def tight(self):
+        """Первым отвечает Groq: у бесплатного ключа 8000 токенов в минуту на запрос вместе с ответом — подсказки короче."""
+        return self.provider == "groq"
 
     @property
     def vision(self):
@@ -241,14 +254,28 @@ class AI:
             if not chain:
                 raise AIUnavailable("Картинки разбирают Gemini (бесплатный ключ) или Claude — /ии ключ. "
                                     "Или пришли текстом.")
-        last_err, limited, now = None, False, time.monotonic()
-        for prov, model in chain:
-            key = (prov, model)
-            if key in self.dead:
+        last_err, limited, why, tried, start = None, set(), {}, set(), time.monotonic()
+        # завис один — сперва пробуем других провайдеров, а его нетронутые модели (later) — если больше никто не ответил
+        queue, later, hung, last = list(chain), [], set(), False
+        while queue or later:
+            if not queue:
+                queue, later, last = later, [], True
+            prov, model = queue.pop(0)
+            key, now = (prov, model), time.monotonic()
+            if key in self.dead or (prov in tried and now - start > ASK_SEC):
                 continue
+            own, whole = ((r if r and r[0] > now else None) for r in (self.rest.get(key), self.rest.get(prov)))
+            if own or whole:
+                why[prov] = (own or whole)[1]
+                if own or whole[1] != HUNG:
+                    continue
+                if not last:
+                    later.append(key)
+                    continue
             if self.cool.get(key, 0) > now:
-                limited = True
+                limited.add(prov)
                 continue
+            tried.add(prov)
             try:
                 opts = {"json_mode": json_mode} if prov in ("groq", "gemini") else {}
                 if prov == "claude":
@@ -259,26 +286,54 @@ class AI:
                 self._bump(self._day_key())
                 if prov == "claude":
                     self._bump(self._claude_key())
+                self.refused.pop(prov, None)
+                self.good.add(prov)
+                if self.rest.get(prov, (0, ""))[1] == HUNG:
+                    del self.rest[prov]
+                for p in hung - {prov}:  # есть кому ответить вместо него — отдыхает весь провайдер, а не одна модель
+                    self.rest[p] = (time.monotonic() + REST_SEC, HUNG)
                 return (text or "").strip()
             except _ModelMissing as e:
                 last_err = e
                 self.dead.add(key)
                 log.warning("Модель %s недоступна (%s) — больше её не пробую", model, str(e)[:120])
             except _RateLimited as e:  # у бесплатных ИИ лимит свой на каждую модель — пробуем запасную
-                last_err, limited = e, True
+                last_err = e
+                limited.add(prov)
                 wait = retry_after(str(e))
                 self.cool[key] = now + wait
                 log.warning("Модель %s: лимит исчерпан, не трогаю её %d мин, пробую следующую", model, wait // 60 or 1)
+            except _Refused as e:  # ключ не подходит или счёт пуст — другие модели этого провайдера ответят так же
+                last_err, why[prov] = e, str(e)
+                self.rest[prov], self.refused[prov] = (now + REFUSED_SEC, str(e)), str(e)
+                log.warning("%s отказал: %s — час к нему не хожу", SHORT[prov], str(e)[:120])
+            except _Down as e:
+                last_err, why[prov] = e, "сервер сбоит"
+                self.rest[key] = (time.monotonic() + REST_SEC, why[prov])
+                log.warning("Модель %s: %s — пробую следующую", model, str(e)[:120])
             except AIUnavailable as e:
                 last_err = e
-                if (prov, model) == chain[-1]:
+                if not queue and not later and not why and not limited:
                     raise
+                why[prov] = str(e)[:150]
                 log.warning("Модель %s: %s — пробую следующую", model, str(e)[:120])
             except (aiohttp.ClientError, asyncio.TimeoutError, json.JSONDecodeError, KeyError, IndexError) as e:
                 last_err = e
+                if isinstance(e, (aiohttp.ClientError, asyncio.TimeoutError)):
+                    why[prov] = HUNG
+                    self.rest[key] = (time.monotonic() + REST_SEC, HUNG)
+                    hung.add(prov)
+                    if not last:
+                        later += [pm for pm in queue if pm[0] == prov]
+                        queue = [pm for pm in queue if pm[0] != prov]
                 log.warning("Модель %s не ответила (%s) — пробую следующую", model, type(e).__name__)
-        if limited:
-            raise AIUnavailable("Лимит бесплатного ИИ исчерпан — попробуй через несколько минут или завтра")
+        if limited and not why:
+            if limited <= set(FREE):
+                raise AIUnavailable("Лимит бесплатного ИИ исчерпан — попробуй через несколько минут или завтра")
+            raise AIUnavailable(f"Лимит исчерпан ({', '.join(SHORT[p] for p in sorted(limited))}) — попробуй через несколько минут")
+        if why:
+            raise AIUnavailable("ИИ не ответил. " + "; ".join([f"{SHORT[p]}: {t}" for p, t in why.items()] + [
+                f"{SHORT[p]}: лимит исчерпан, попробуй через несколько минут" for p in sorted(limited - set(why))]))
         raise AIUnavailable(f"Ни одна модель не ответила: {str(last_err)[:150]}")
 
     def chain(self, smart=False, light=False):
@@ -306,10 +361,14 @@ class AI:
                 text = await r.text()
                 if r.status in (429, 529):  # 529 — Anthropic перегружен: та же пауза, что и при лимите
                     raise _RateLimited(text[:400])
-                if r.status == 400 and "credit balance" in text.lower():  # у ключа Claude кончились деньги
-                    raise _RateLimited("credit balance too low - try again in 1h")
+                if r.status == 402 or (r.status == 400 and "credit balance" in text.lower()):
+                    raise _Refused("на счёте нет средств — пополни его у провайдера или выбери другой ИИ (/ии основной)")
                 if r.status in (401, 403) or (r.status == 400 and "api key" in text.lower()):
-                    raise AIUnavailable("Ключ ИИ не подходит — проверь его (/ии ключ)")
+                    raise _Refused("Ключ ИИ не подходит — проверь его (/ии ключ)")
+                if r.status == 413:
+                    raise _TooLarge(f"запрос не помещается в лимит: {text[:300]}")
+                if r.status >= 500:
+                    raise _Down(f"ИИ ответил ошибкой {r.status}: {text[:200]}")
                 low = text.lower()
                 # «модели нет» — только явно: 404 или 400 «не найдена / снята». Раньше любое 400 со словом «model»
                 # (например, «This model's maximum context length…») выключало основную модель до перезапуска.
@@ -325,13 +384,18 @@ class AI:
                    "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}]}
         if "gpt-oss" in model:
             payload["reasoning_effort"] = "low"
-            payload["max_completion_tokens"] = max_tokens + 1500
+            payload["max_completion_tokens"] = max_tokens + (800 if max_tokens <= 900 else 1500)  # запас на мысли тоже ест лимит
         else:
             payload["max_tokens"] = max_tokens
         if json_mode and model not in self._no_json:
             payload["response_format"] = {"type": "json_object"}
         headers = {"Authorization": f"Bearer {self.keys.get('groq', '')}"}
         try:
+            data = await self._post("https://api.groq.com/openai/v1/chat/completions", payload, headers)
+        except _TooLarge as e:  # у бесплатного ключа запрос больше минутного лимита не пройдёт никогда — ужимаем один раз
+            field = next(k for k in ("max_completion_tokens", "max_tokens") if k in payload)
+            old, payload[field] = payload[field], min(payload[field], max_tokens + 300)
+            payload["messages"][1]["content"] = shrink(system, prompt, str(e), old, payload[field])
             data = await self._post("https://api.groq.com/openai/v1/chat/completions", payload, headers)
         except AIUnavailable as e:
             # JSON-режим не поддержан моделью или ответ не прошёл его проверку — повторяем обычным запросом
@@ -459,6 +523,31 @@ class _ModelMissing(Exception):
 
 class _RateLimited(Exception):
     pass
+
+
+class _Refused(AIUnavailable):
+    """Провайдер отверг ключ или на счёте нет денег: повторять бессмысленно, пока человек не поправит."""
+
+
+class _Down(AIUnavailable):
+    """Сбой на стороне провайдера (5xx)."""
+
+
+class _TooLarge(AIUnavailable):
+    """Запрос больше, чем провайдер разрешает за раз (413)."""
+
+
+def shrink(system, prompt, error, old_out, new_out):
+    """Запрос не влез («Limit 8000, Requested 9500») → prompt с вырезанной серединой: начало и сама просьба (в конце) остаются."""
+    limit, asked = (re.search(rf"{w}\D{{0,3}}(\d+)", error) for w in ("Limit", "Requested"))
+    room = (int(limit[1]) if limit else 8000) - new_out - 200
+    used = int(asked[1]) - old_out if asked else 0
+    per = used / max(1, len(system) + len(prompt)) if used > 0 else 0.4  # токенов на знак
+    keep = max(1500, int(room / per * 0.95) - len(system))
+    if keep >= len(prompt):
+        return prompt
+    head = keep * 2 // 5
+    return prompt[:head] + "\n…(середина сокращена)…\n" + prompt[len(prompt) - (keep - head):]
 
 
 def retry_after(text):

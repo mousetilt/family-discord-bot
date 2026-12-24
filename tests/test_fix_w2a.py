@@ -377,6 +377,7 @@ class SmallJoints(unittest.TestCase):
         from cogs.moderation import Moderation
         from core.people import PeopleView
         bot = offline_bot()
+        bot.is_family = MagicMock(return_value=True)  # без GUILD_ID и на пустой базе «своим» больше не считается любой сервер
         bot.has, bot.feature = MagicMock(return_value=False), MagicMock(return_value=False)
         bot.ch, bot.log = MagicMock(return_value=None), AsyncMock()
         mod = Moderation.__new__(Moderation)

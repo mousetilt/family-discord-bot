@@ -98,8 +98,9 @@ class OnlineWatch(commands.Cog):
     async def beat(self):
         now = int(time.time())
         self.bot.db.set(ALIVE, now)
-        if now // 300 % 288 == 0:  # раз в сутки
+        if self.bot.db.get("presence:pruned") != str(now // 86400):  # раз в сутки — и если в полночь бот был выключен
             pr.prune(self.bot.db)
+            self.bot.db.set("presence:pruned", now // 86400)
 
     @beat.before_loop
     async def _before(self):

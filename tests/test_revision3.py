@@ -371,6 +371,7 @@ class Issue3and4(unittest.TestCase):
         cog.bot = mock.MagicMock()
         s = types.SimpleNamespace(user_id=5, expired=False, answers=[], idx=0, time_min=10, training=False,
                                   questions=[{"q": "a", "options": ["1", "2"], "topic": "t", "correct": 0}] * 3)
+        cog.sessions = {(0, 5): s}  # тест идёт сейчас: закрытому ответы не засчитываются
         inter = types.SimpleNamespace(user=types.SimpleNamespace(id=5), guild=None, response=Resp())
 
         async def go():

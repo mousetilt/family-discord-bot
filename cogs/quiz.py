@@ -14,7 +14,7 @@ import time
 import discord
 from discord.ext import commands, tasks
 
-from core import config
+from core import config, livepanel
 from core.botcore import guarded
 
 log = logging.getLogger("family-bot.quiz")
@@ -25,11 +25,12 @@ CREATE TABLE IF NOT EXISTS quizzes(
 CREATE INDEX IF NOT EXISTS ix_quizzes_g ON quizzes(guild_id, status);
 CREATE TABLE IF NOT EXISTS quiz_answers(
     quiz_id INTEGER NOT NULL, guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL, score INTEGER, total INTEGER,
-    ts INTEGER, UNIQUE(quiz_id, user_id));
-"""
+    ts INTEGER, run TEXT, UNIQUE(quiz_id, user_id));
+"""  # score пусто — ещё отвечает; run — JSON начатой попытки: с неё и продолжит
 QUESTIONS = 5
 OPEN_DAYS = 3
 WEEKDAY, HOUR_UTC = 5, 15  # суббота, 18:00 по Москве
+LAST_HOUR_UTC, RETRY_SEC = 20, 1800  # ИИ не ответил — пробуем каждые полчаса, после 23:00 МСК сдаёмся и говорим руководству
 CATS = ["laws", "ooc", "family"]
 PROMPT = ("Ты составляешь короткий развлекательный квиз для RP-семьи (игра «Россия Онлайн») по тексту законов и правил "
           "ниже. Составь {n} вопросов с 4 вариантами ответа, ровно один верный. Вопросы однозначные, полезные в игре, "
@@ -92,15 +93,21 @@ class QuestionView(discord.ui.View):
             self.add_item(b)
 
     def pick(self, idx):
+        n = self.run["i"]  # кнопка отвечает только на свой вопрос: второе нажатие не должно ответить и на следующий
+
         async def cb(inter):
-            await self.cog.answer(inter, self.run, idx)
+            await self.cog.answer(inter, self.run, idx, n)
         return cb
 
 
 class Quiz(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
+        self.tried = {}  # guild_id → когда последний раз не вышло выпустить квиз (monotonic)
         bot.db.c.executescript(SCHEMA)
+        if "run" not in {r[1] for r in bot.db.c.execute("PRAGMA table_info(quiz_answers)")}:  # база прежней версии
+            bot.db.c.execute("ALTER TABLE quiz_answers ADD COLUMN run TEXT")
+            bot.db.c.commit()
         self.loop.start()
 
     def cog_unload(self):
@@ -151,26 +158,42 @@ class Quiz(commands.Cog):
         row = db.one("SELECT * FROM quizzes WHERE id=? AND guild_id=?", qid, inter.guild.id) if inter.guild else None
         if not row:
             return await inter.response.send_message("Квиз не найден.", ephemeral=True)
-        mine = db.one("SELECT score, total FROM quiz_answers WHERE quiz_id=? AND user_id=?", qid, inter.user.id)
-        if mine:
+        mine = db.one("SELECT score, total, run FROM quiz_answers WHERE quiz_id=? AND user_id=?", qid, inter.user.id)
+        if mine and mine["score"] is not None:
             return await inter.response.send_message(f"Ты уже прошёл: **{mine['score']}/{mine['total']}**. Итоги — "
                                                      f"<t:{row['closes']}:R>.", ephemeral=True)
         if row["status"] != "open" or time.time() > row["closes"]:
             return await inter.response.send_message("Квиз закрыт — итоги " + (
                 "вот-вот будут" if row["status"] == "open" else "уже") + " в объявлениях.", ephemeral=True)
-        qs = json.loads(row["questions"])
-        random.shuffle(qs)
-        run = {"qid": qid, "qs": qs, "i": 0, "score": 0, "wrong": [],
-               "orders": [random.sample(range(4), 4) for _ in qs], "user": inter.user.id}
+        if mine and mine["run"]:  # закрыл окно на середине — продолжаем с того же вопроса, а не заново
+            run = json.loads(mine["run"])
+        else:
+            qs = json.loads(row["questions"])
+            random.shuffle(qs)
+            run = {"qid": qid, "qs": qs, "i": 0, "score": 0, "wrong": [],
+                   "orders": [random.sample(range(4), 4) for _ in qs], "user": inter.user.id}
+            db.q("INSERT INTO quiz_answers(quiz_id, guild_id, user_id, ts, run) VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING", qid,
+                 inter.guild.id, inter.user.id, int(time.time()), json.dumps(run, ensure_ascii=False))
         await inter.response.send_message(self.render(run), view=QuestionView(self, run), ephemeral=True)
 
     def render(self, run):
         q = run["qs"][run["i"]]
         return f"**Вопрос {run['i'] + 1}/{len(run['qs'])}**\n{q['q']}"
 
-    async def answer(self, inter, run, idx):
+    def keep(self, run):
+        """Запомнить, где человек остановился."""
+        self.bot.db.q("UPDATE quiz_answers SET run=? WHERE quiz_id=? AND user_id=? AND score IS NULL",
+                      json.dumps(run, ensure_ascii=False), run["qid"], run["user"])
+
+    async def answer(self, inter, run, idx, n=None):
+        """n — номер вопроса, под которым стояла кнопка (None — текущий)."""
         if inter.user.id != run["user"]:
             return await inter.response.send_message("Это не твой квиз.", ephemeral=True)
+        kept = self.bot.db.one("SELECT run, score FROM quiz_answers WHERE quiz_id=? AND user_id=?", run["qid"], run["user"])
+        if kept and kept["score"] is not None:
+            return await inter.response.edit_message(content="Ты уже прошёл этот квиз.", view=None)
+        if (n is not None and n != run["i"]) or (kept and kept["run"] and json.loads(kept["run"])["i"] != run["i"]):
+            return await inter.response.defer()  # второе нажатие или старое окно: на этот вопрос уже отвечено
         q = run["qs"][run["i"]]
         before = (run["score"], len(run["wrong"]))
         if idx == 0:
@@ -179,20 +202,20 @@ class Quiz(commands.Cog):
             run["wrong"].append(f"❌ {q['q'][:120]}\n✅ {q['options'][0]}" + (f" — {q['why']}" if q.get("why") else ""))
         run["i"] += 1
         if run["i"] < len(run["qs"]):
+            self.keep(run)
             try:
                 return await inter.response.edit_message(content=("✅ Верно!\n\n" if idx == 0 else "❌ Мимо.\n\n")
                                                          + self.render(run), view=QuestionView(self, run))
-            except discord.NotFound:  # 10062: экран не сменился — откат, человек нажмёт ещё раз
+            except livepanel.NET:  # экран не сменился — откат, человек нажмёт ещё раз
                 run["i"] -= 1
                 run["score"] = before[0]
                 del run["wrong"][before[1]:]
+                self.keep(run)
                 return
         total = len(run["qs"])
-        try:
-            self.bot.db.q("INSERT INTO quiz_answers(quiz_id, guild_id, user_id, score, total, ts) VALUES(?,?,?,?,?,?)",
-                          run["qid"], inter.guild.id, inter.user.id, run["score"], total, int(time.time()))
-        except Exception:  # noqa: BLE001 — второй заход из старого окна
-            return await inter.response.edit_message(content="Ты уже прошёл этот квиз.", view=None)
+        self.bot.db.q("INSERT INTO quiz_answers(quiz_id, guild_id, user_id, score, total, ts) VALUES(?,?,?,?,?,?) "
+                      "ON CONFLICT(quiz_id, user_id) DO UPDATE SET score=excluded.score, total=excluded.total, ts=excluded.ts, run=NULL",
+                      run["qid"], inter.guild.id, inter.user.id, run["score"], total, int(time.time()))
         text = f"🏁 Готово: **{run['score']}/{total}**." + (" Идеально! 🏆" if run["score"] == total else "")
         if run["wrong"]:
             text += "\n\n**Разбор ошибок:**\n" + "\n\n".join(run["wrong"])
@@ -208,11 +231,17 @@ class Quiz(commands.Cog):
             if not self.bot.feature(g, "lawyer:quiz"):  # тумблер — только про выпуск по субботам
                 continue
             week = f"{t.isocalendar()[0]}-{t.isocalendar()[1]}"
-            if t.weekday() == WEEKDAY and t.hour >= HOUR_UTC and self.bot.db.gget(g, "quiz:week") != week:
-                self.bot.db.gset(g, "quiz:week", week)
-                ok, why = await self.make(g)
-                if not ok:
-                    log.info("Квиз недели на «%s» не вышел: %s", g.name, why)
+            if t.weekday() != WEEKDAY or t.hour < HOUR_UTC or self.bot.db.gget(g, "quiz:week") == week or \
+                    time.monotonic() - self.tried.get(g.id, float("-inf")) < RETRY_SEC:
+                continue
+            ok, why = await self.make(g)
+            if not ok:
+                self.tried[g.id] = time.monotonic()
+                log.info("Квиз недели на «%s» не вышел: %s", g.name, why)
+                if t.hour < LAST_HOUR_UTC:
+                    continue  # попробуем ещё
+                await self.bot.log(g, f"🧠 Квиз недели сегодня не вышел: {why}\nЗапустить вручную — `/база квиз`.", "botcmd")
+            self.bot.db.gset(g, "quiz:week", week)
 
     @loop.before_loop
     async def _before(self):
@@ -222,7 +251,7 @@ class Quiz(commands.Cog):
         db = self.bot.db
         for q in db.all("SELECT * FROM quizzes WHERE guild_id=? AND status='open' AND closes<=?", g.id, int(time.time())):
             db.q("UPDATE quizzes SET status='closed' WHERE id=?", q["id"])
-            rows = db.all("SELECT user_id, score, total FROM quiz_answers WHERE quiz_id=? ORDER BY score DESC, ts",
+            rows = db.all("SELECT user_id, score, total FROM quiz_answers WHERE quiz_id=? AND score IS NOT NULL ORDER BY score DESC, ts",
                           q["id"])
             e = self.bot.embed("🏆 Итоги квиза недели", score_line(rows, g), config.GOLD, g)
             ch = self.bot.ch(g, "news") or g.get_channel(q["channel_id"] or 0)

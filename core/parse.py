@@ -8,7 +8,7 @@ from . import config
 
 MAX_AMOUNT = 10 ** 12
 _MULT = [("ккк", 10 ** 9), ("kkk", 10 ** 9), ("млрд", 10 ** 9), ("кк", 10 ** 6), ("kk", 10 ** 6), ("млн", 10 ** 6),
-         ("лям", 10 ** 6), ("м", 10 ** 6), ("m", 10 ** 6), ("к", 10 ** 3), ("k", 10 ** 3), ("тыс", 10 ** 3)]
+         ("лям", 10 ** 6), ("м", 10 ** 6), ("m", 10 ** 6), ("к", 10 ** 3), ("k", 10 ** 3), ("тыс", 10 ** 3), ("тыщ", 10 ** 3)]
 MSK = dt.timezone(dt.timedelta(hours=config.GATHER_UTC_OFFSET))  # часовой пояс семьи (по умолчанию Москва)
 
 
@@ -49,14 +49,29 @@ def parse_amount(s):
     return n if 0 < n <= MAX_AMOUNT else None
 
 
+def is_zero(s):
+    """Явный ноль («0», «0к», «убрать», «нет») — а не непонятная сумма: у обоих parse_amount даёт None."""
+    t = str(s).strip().lower()
+    return t in ("-", "ноль", "нет", "убрать", "убери", "отключить", "выключить") or bool(re.fullmatch(r"0+([.,]0+)?\s*[a-zа-я]*", t))
+
+
+_SUF = r"(?:ккк|kkk|млрд|кк|kk|млн|лям\w*|тыс\w*|тыщ\w*|к|k|м|m)"
+_RANGE = re.compile(rf"(?<![\d.,])(\d+(?:[.,]\d+)?)\s*(?:-|–|—|до)\s*(\d+(?:[.,]\d+)?)\s*({_SUF})(?![а-яa-z])")
+
+
 def find_amount(text):
-    """Первая сумма в свободном тексте: «1.5кк, торг» → 1500000, «договорная» → None (для цены на рынке)."""
-    for m in re.finditer(r"\d[\d\s., ]*\s*(?:ккк|kkk|млрд|кк|kk|млн|лям\w*|тыс|к|k|м|m)?(?![а-яa-z])",
-                         str(text or "").lower()):
-        n = parse_amount(m.group(0).strip(" .,"))
-        if n:
-            return n
-    return None
+    """Сумма в свободном тексте: «1.5кк, торг» → 1500000, «договорная» → None (для цены на рынке). Сначала — числа с «к/кк»,
+    потом от четырёх знаков, потом любые: «2 машины по 50к» — это 50 000. «от 2 до 3кк» — от двух миллионов."""
+    s, found = str(text or "").lower(), []
+    if m := _RANGE.search(s):
+        lo, hi = parse_amount(m[1] + m[3]), parse_amount(m[2] + m[3])
+        return lo if lo and hi and lo <= hi else hi
+    for m in re.finditer(rf"\d[\d\s., ]*\s*{_SUF}?(?![а-яa-z])", s):
+        raw = m.group(0).strip(" .,")
+        if n := parse_amount(raw):
+            year = re.fullmatch(r"(?:19|20)\d\d", raw)  # «Elegy 2023 года» — не цена, если есть что-то ещё
+            found.append((0 if re.search(r"[a-zа-я]$", raw) else 1 if n >= 1000 and not year else 2, n))
+    return min(found, key=lambda x: x[0])[1] if found else None
 
 
 def fmt_amount(n):
@@ -308,44 +323,169 @@ def _on_date(day, hh, mm, base, grace):
 
 # ─────────────────────────────── срок (отпуск и т.п.) ───────────────────────────────
 FOREVER_DAYS = 3650  # «бессрочно / до возвращения» — 10 лет, снимается вручную («вернулся»)
-_UNITS = [(r"д(ен|н|ня|ней)?|сут\w*", 1), (r"нед\w*", 7), (r"мес\w*", 30), (r"(год|года|лет)", 365)]
+_UNITS = [(re.compile(p), n) for p, n in ((r"д|дн|ден[ьё]к|день|дня|дней|сут\w*", 1), (r"нед\w*", 7), (r"мес\w*", 30),
+                                          (r"год|года|году|годик|лет", 365))]
+# числа словами в сроке: «две недели», «около двух недель», «полтора месяца», «двадцать пять дней»
+_COUNT = {**_NUM, "одна": 1, "одно": 1, "одного": 1, "двух": 2, "пара": 2, "пары": 2, "трех": 3, "четырех": 4, "пяти": 5, "шести": 6,
+          "семи": 7, "восьми": 8, "девяти": 9, "десяти": 10, "тринадцать": 13, "четырнадцать": 14, "пятнадцать": 15, "шестнадцать": 16,
+          "семнадцать": 17, "восемнадцать": 18, "девятнадцать": 19, "двадцать": 20, "тридцать": 30, "сорок": 40, "пятьдесят": 50,
+          "шестьдесят": 60, "девяносто": 90, "сто": 100, "полтора": 1.5, "полторы": 1.5, "пол": 0.5}
+_FULL = re.compile(r"рабоч|календарн|полн|цел")  # «7 рабочих дней»
+
+
+def _duration(s):
+    """«2 недели», «три месяца», «1.5 месяца», «год и 2 месяца» → дней или None («несколько дней» — не срок)."""
+    total, n, was = 0.0, None, False
+    for w in re.findall(r"\d+(?:[.,]\d+)?|[а-яa-z]+", s):
+        if w[0].isdigit():
+            n = float(w.replace(",", "."))
+            continue
+        if w in _COUNT:
+            n = n + _COUNT[w] if n and n >= 20 and _COUNT[w] < 10 else _COUNT[w]  # «двадцать пять»
+            continue
+        half = w.startswith("пол") and len(w) > 5  # «полмесяца», «полгода»
+        k = next((k for rx, k in _UNITS if rx.fullmatch(w[3:] if half else w)), None)
+        if k:
+            if n is not None and n < 0:
+                return None
+            total, n, was = total + k * (0.5 if half else 1 if n is None else n), None, True
+        elif w in ("несколько", "много", "неск"):
+            n = -1.0
+        elif not _FULL.match(w):
+            n = None
+    return max(1, round(total)) if was and total > 0 else None
+
+
+_DOTTED = re.compile(r"(?<![\d.,])(\d{1,2})[./](\d{1,2})(?:[./](\d{2,4}))?(?!\d)")
+_UNIT_NEXT = re.compile(r"\s*(?:нед|мес|год|лет|дн|сут)")
+_TO = r"(?:\s*[-–—]\s*|\s*,?\s+(?:по|до)\s+)"  # «с 25 декабря по 8 января», «25.12-08.01»
+_FROM = re.compile(r"(?<![а-яa-z\d])[сc]о?\s+(?=\S)")
+_BARE = re.compile(rf"(?<![\w.,])(?:{_DOTTED.pattern}|{_DATE_WORD.pattern}|\d{{1,2}}(?=\s*[-–—]\s*\d{{1,2}}\s+{_MONTH}))"
+                   rf"(?={_TO}\d|\s+на\s)")  # начало без «с»: «28 декабря на неделю», «25-28 декабря»
+
+
+def _start_day(t, local):
+    """Начало срока в начале строки t: «28 декабря», «28.12», «завтра», «понедельника», «5 числа» → (дата, год назван?, остаток) или None."""
+    if (m := _DOTTED.match(t)) and (m[3] or not _UNIT_NEXT.match(t[m.end():])) or (m := _DATE_WORD.match(t)):
+        day = _until_day(m[0], local)
+        return day and (day, bool(m[3]), t[m.end():])
+    if m := re.match(r"(сегодня|завтра|послезавтра)(?:шн\w+(?:\s+дня)?)?(?![а-я])", t):
+        return local.date() + dt.timedelta(days=_DAY_WORDS[m[1]]), True, t[m.end():]
+    if m := re.match(r"следующей\s+недели", t):
+        return local.date() + dt.timedelta(days=7 - local.weekday()), True, t[m.end():]
+    if m := re.match(rf"(?:конца\s+(?:недели|месяца|года|{_MONTH})|нов\w+\s+года)", t):
+        day = _until_day("до " + m[0], local)
+        return day and (day, True, t[m.end():])
+    if (m := re.match(r"(следующ\w+\s+)?([а-я]+)", t)) and (wd := _weekday(m[2])) is not None:
+        days = (wd - local.weekday()) % 7
+        return local.date() + dt.timedelta(days=(days or 7) if m[1] else days), True, t[m.end():]
+    if (m := re.match(r"(\d{1,2})(?:-?(?:го|е|ое))?(?:\s+числа)?", t)) and (
+            m[0] != m[1] or re.match(rf"{_TO}\d|\s+на\s|\s*$", t[m.end():])):
+        day = _until_day("до " + m[1], local)
+        return day and (day, True, t[m.end():])
+    return None
+
+
+def _from_day(s, local):
+    """Срок с названным началом: «с 28 декабря на 10 дней», «на 2 недели с завтра», «с 25.12 по 08.01» → последний день. Начала в
+    тексте нет — None, начало есть, а конца нет — False. Уже начавшийся отпуск («с 20-го», а сегодня 24-е) считаем от его начала."""
+    for m in [*_FROM.finditer(s), *_BARE.finditer(s)]:
+        bare = m.re is _BARE
+        if bare and re.search(r"(?:^|\s)(?:до|по|к)\s*$", s[:m.start()]):
+            continue
+        got = _start_day(s[m.start() if bare else m.end():], local)
+        if not got:
+            continue
+        day, exact, tail = got
+        rest = s[:m.start()] + (" | " if s[:m.start()].strip() else " ") + tail
+        starts = [day]
+        if not exact and (day - local.date()).days > 300:  # ближайшая такая дата прошла недавно — отпуск уже идёт
+            starts.insert(0, day - dt.timedelta(days=365 + ((day - dt.timedelta(days=365)).day != day.day)))
+        for at in starts:
+            if e := re.search(r"(?:(?<![а-я])(?:до|по)\s+|^\s*[-–—]\s*)(.+)", rest):
+                to = "до " + re.sub(r"\s+(?:число|числа)\b", "", e[1])
+                soon = re.match(r"до\s+(?:завтра|послезавтра|сегодня)\b", to)
+                end = _until_day(to, local if soon else dt.datetime(at.year, at.month, at.day, tzinfo=MSK))
+            else:
+                n = _duration(rest)
+                end = at + dt.timedelta(days=n) if n else _until_day(rest, dt.datetime(at.year, at.month, at.day, tzinfo=MSK))
+            if end and end >= max(at, local.date()):
+                return end
+        if not bare:
+            return False
+    return None
+
+
+def _until_day(s, local):
+    """«до 15 марта», «до конца месяца», «до марта», «до 15 числа», «до понедельника», «до завтра» → дата или None."""
+    def month(raw):
+        return next(i for i, p in enumerate(_MONTHS, 1) if re.match(p if p != "ма[йя]" else "ма[йяе]", raw))
+
+    def ahead(mo, d, y=None):
+        day = dt.date(y or local.year, mo, d)
+        return day.replace(year=day.year + 1) if y is None and day < local.date() else day
+
+    def end_of(mo):
+        first = ahead(mo % 12 + 1, 1)
+        day = first - dt.timedelta(days=1)
+        return day if day >= local.date() else first.replace(year=first.year + 1) - dt.timedelta(days=1)
+    try:
+        if (m := _DOTTED.search(s)) and (m[3] or not _UNIT_NEXT.match(s[m.end():])):  # «1.5 месяца» — срок, а не первое мая
+            return ahead(int(m[2]), int(m[1]), (int(m[3]) + 2000 if len(m[3]) == 2 else int(m[3])) if m[3] else None)
+        if m := _DATE_WORD.search(s):
+            return ahead(month(m[2]), int(m[1]), int(m[3]) if m[3] else None)
+        if m := re.search(rf"\bконца\s+{_MONTH}", s):
+            return end_of(month(m[1]))
+        if m := re.search(r"\bконца\s+(недели|месяца|года)", s):
+            return end_of(local.month) if m[1] == "месяца" else end_of(12) if m[1] == "года" else \
+                local.date() + dt.timedelta(days=6 - local.weekday())
+        if re.search(r"\bдо\s+нов\w+\s+год", s):
+            return ahead(1, 1)
+        if m := re.search(rf"\bдо\s+{_MONTH}", s):
+            return ahead(month(m[1]), 1)
+        if m := re.search(r"\bдо\s+(\d{1,2})(?:-?го)?(?:\s+числа)?\s*$", s):
+            day = local.date().replace(day=1)
+            for _ in range(12):
+                try:
+                    if (x := day.replace(day=int(m[1]))) >= local.date():
+                        return x
+                except ValueError:
+                    pass
+                day = (day + dt.timedelta(days=32)).replace(day=1)
+    except ValueError:  # 31 февраля
+        return None
+    if m := re.search(r"\bдо\s+(завтра|послезавтра)\b", s):
+        return local.date() + dt.timedelta(days=_DAY_WORDS[m[1]])
+    if re.search(r"\bдо\b", s) and (wd := _weekday(s)) is not None:
+        return local.date() + dt.timedelta(days=(wd - local.weekday()) % 7 or 7)
+    return None
 
 
 def parse_period(text, base=None, max_days=FOREVER_DAYS):
     """Срок до даты (конец дня МСК) → datetime UTC или None. Понимает: число дней (7), «2 недели», «3 месяца»,
-    «год», «полгода», «до 15.03», «до 15.03.2027», «15.03.27», «бессрочно», «до возвращения», «армия».
+    «год», «полгода», «до 15.03», «до 15.03.2027», «15.03.27», «бессрочно», «до возвращения», «армия»,
+    числа словами («три месяца», «полтора месяца») и дни словами («до 15 марта», «до конца месяца», «до понедельника»),
+    срок с началом («с 28 декабря на 10 дней», «с 25.12 по 08.01», «с завтра на неделю») и ISO-даты.
     Прошедшая дата без года — следующий год. Больше max_days — max_days."""
     base = base or dt.datetime.now(dt.timezone.utc)
     if isinstance(text, (int, float)) and not isinstance(text, bool):
         days = int(text)
         return base + dt.timedelta(days=max(1, min(max_days, days))) if days > 0 else None
     s = " ".join(str(text or "").lower().replace("ё", "е").split())
+    s = re.sub(r"(?<!\d)(20\d\d)-(\d\d)-(\d\d)(?!\d)", r"\3.\2.\1", s)  # ISO: так дату любит писать ИИ
     if not s:
         return None
     if re.search(r"бессроч|до возвращ|пока не верн|неопредел|навсегда|арми|служб", s):
         return base + dt.timedelta(days=max_days)
-    m = re.search(r"(\d{1,2})[./](\d{1,2})(?:[./](\d{2,4}))?", s)
-    if m:
-        d, mo, y = int(m.group(1)), int(m.group(2)), m.group(3)
-        local = base.astimezone(MSK)
-        year = (int(y) + 2000 if len(y) == 2 else int(y)) if y else local.year
-        try:
-            day = dt.datetime(year, mo, d, 23, 59, tzinfo=MSK)
-        except ValueError:
-            return None
-        if not y and day < local:
-            day = day.replace(year=year + 1)
-        if day <= base:
-            return None
-        return min(day.astimezone(dt.timezone.utc), base + dt.timedelta(days=max_days))
-    if "полгода" in s or "пол года" in s:
-        return base + dt.timedelta(days=182)
-    m = re.search(r"(\d+)?\s*(" + "|".join(u for u, _n in _UNITS) + r")\b", s)
-    if m:
-        n = int(m.group(1) or 1)
-        unit = next(k for u, k in _UNITS if re.fullmatch(u, m.group(2)))
-        days = n * unit
-        return base + dt.timedelta(days=max(1, min(max_days, days)))
+    local = base.astimezone(MSK)
+    day = _from_day(s, local)
+    if day is False:
+        return None
+    if day := day or _until_day(s, local):
+        end = dt.datetime(day.year, day.month, day.day, 23, 59, tzinfo=MSK).astimezone(dt.timezone.utc)
+        return min(end, base + dt.timedelta(days=max_days)) if end > base else None
+    if days := _duration(s):
+        return base + dt.timedelta(days=min(max_days, days))
     m = re.fullmatch(r"\d+", s)
     if m:
         return base + dt.timedelta(days=max(1, min(max_days, int(s))))

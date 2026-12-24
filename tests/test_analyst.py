@@ -136,7 +136,7 @@ class Access(unittest.TestCase):
         self.assertEqual(set(s.allowed), set(analyst.TABLES))
         for t, spec in analyst.TABLES.items():
             q(s, f"SELECT * FROM {t}")
-            for row in getattr(s, f"l_{t}")()[:1]:
+            for row in list(getattr(s, f"l_{t}")())[:1]:
                 self.assertEqual(set(row), set(spec[1]), t)
 
     def test_every_loader_matches_real_schema(self):

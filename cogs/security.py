@@ -11,7 +11,8 @@ from discord import app_commands
 from discord.ext import commands
 
 from core import config, livepanel
-from core.botcore import now, safe_dm, staff_only
+from core.botcore import now, role_why, safe_dm, staff_only
+from core.layout import gives_power, may_give
 
 log = logging.getLogger("family-bot.security")
 
@@ -21,6 +22,46 @@ MASS_MENTIONS = 6                      # упоминаний в одном со
 RAID_JOINS, RAID_WINDOW = 8, 30        # 8 входов за 30 секунд → режим рейда
 RAID_MIN_AGE_DAYS = 7                  # в рейд выкидываем аккаунты младше 7 дней
 NUKE_LIMIT, NUKE_WINDOW = 4, 60        # 4 удаления каналов/ролей или бана за минуту
+NAMELESS_SEC = 600  # виновника не видно — об одном и том же тревожим не чаще
+KICK_LIMIT = 8                         # киков за минуту: чистку неактивных руками за снос сервера не принимаем
+BOSSES = ["leader", "deputy"]
+
+
+class KickBot(discord.ui.DynamicItem[discord.ui.Button], template=r"sec:kickbot:(?P<uid>\d+)"):
+    """Под тревогой «на сервере новый бот, а кто добавил — не знаю»: решает человек."""
+
+    def __init__(self, uid):
+        super().__init__(discord.ui.Button(label="Выгнать бота", emoji="🚪", style=discord.ButtonStyle.danger,
+                                           custom_id=f"sec:kickbot:{uid}"))
+        self.uid = int(uid)
+
+    @classmethod
+    async def from_custom_id(cls, inter, item, match):
+        return cls(match["uid"])
+
+    async def callback(self, inter):
+        await inter.client.get_cog("Security").kick_bot(inter, self.uid)
+
+
+class GiveBack(discord.ui.DynamicItem[discord.ui.Button], template=r"sec:roles:(?P<uid>\d+)"):
+    """Под тревогой анти-нюка: вернуть снятые роли, если это была ошибка."""
+
+    def __init__(self, uid):
+        super().__init__(discord.ui.Button(label="Это ошибка — вернуть роли", emoji="↩️", custom_id=f"sec:roles:{uid}"))
+        self.uid = int(uid)
+
+    @classmethod
+    async def from_custom_id(cls, inter, item, match):
+        return cls(match["uid"])
+
+    async def callback(self, inter):
+        await inter.client.get_cog("Security").give_back(inter, self.uid)
+
+
+def one_button(item):
+    v = discord.ui.View(timeout=None)
+    v.add_item(item)
+    return v
 
 
 class Security(commands.Cog):
@@ -29,9 +70,10 @@ class Security(commands.Cog):
         # всё — по серверу: бот обслуживает несколько семей, рейд/флуд на одном сервере не касается других
         self.msgs = defaultdict(deque)       # (guild_id, user_id) -> времена сообщений
         self.last_text = {}                  # (guild_id, user_id) -> (текст, сколько подряд)
-        self.joins = defaultdict(deque)      # guild_id -> времена входов
+        self.joins = defaultdict(deque)      # guild_id -> (время входа, участник)
         self.raid_until = {}                 # guild_id -> monotonic, до какого момента режим рейда
         self.actions = defaultdict(deque)    # (guild_id, user_id) -> времена «разрушительных» действий
+        self.nameless = {}                   # (guild_id, что делали) -> когда предупредили, не зная виновника
         self._raid_tasks = {}                # guild_id -> задача «выключить рейд по таймеру»
 
     # ---------- режим рейда ----------
@@ -97,7 +139,7 @@ class Security(commands.Cog):
         return member.id == member.guild.owner_id or member.bot and member.id == self.bot.user.id or \
             self.bot.has(member, config.MOD_EXEMPT)
 
-    async def alarm(self, guild, title, text):
+    async def alarm(self, guild, title, text, view=None):
         council = self.bot.ch(guild, "council_chat") or self.bot.ch(guild, "logs")
         lead = self.bot.role(guild, "leader")
         dep = self.bot.role(guild, "deputy")
@@ -106,16 +148,19 @@ class Security(commands.Cog):
         if council:
             try:
                 await council.send(content=" ".join(r.mention for r in (lead, dep) if r), embed=e,
-                                   allowed_mentions=discord.AllowedMentions(roles=True))
-            except discord.HTTPException:
-                pass
+                                   allowed_mentions=discord.AllowedMentions(roles=True), **({"view": view} if view else {}))
+            except livepanel.NET as ex:
+                log.warning("Тревога «%s» до совета не дошла: %s", title, ex)
         await self.bot.log(guild, f"🚨 **{title}** — {text}", color=0xE53935)
 
     async def punish(self, member, minutes, reason):
+        """Мут. → вышло ли."""
         try:
             await member.timeout(dt.timedelta(minutes=minutes), reason=reason)
-        except discord.HTTPException:
-            pass
+            return True
+        except livepanel.NET as e:
+            log.info("Мут %s не выдан: %s", member.id, str(e)[:150])
+            return False
 
     # ---------- анти-спам ----------
     @commands.Cog.listener()
@@ -160,31 +205,18 @@ class Security(commands.Cog):
     async def on_member_join(self, member):
         g = member.guild
         if member.bot:
-            adder = None
-            try:
-                async for entry in g.audit_logs(limit=5, action=discord.AuditLogAction.bot_add):
-                    if entry.target and entry.target.id == member.id:
-                        adder = entry.user
-                        break
-            except discord.HTTPException:
-                pass
-            if adder is None or adder.id != g.owner_id:
-                try:
-                    await member.kick(reason="Ботов может добавлять только владелец сервера")
-                except discord.HTTPException:
-                    pass
-                await self.alarm(g, "Попытка добавить бота",
-                                 f"{member.mention} добавил {adder.mention if adder else 'неизвестный'} — бот выгнан. "
-                                 "Ботов может добавлять только владелец сервера.")
-            return
+            return await self.new_bot(g, member)
         if not self.bot.feature(g, "moderation:raid"):
             return  # анти-рейд выключен в /настройки (проверка ботов выше — работает всегда)
         t = time.monotonic()
         joins = self.joins[g.id]
-        joins.append(t)
-        while joins and t - joins[0] > RAID_WINDOW:
+        joins.append((t, member))
+        while joins and t - joins[0][0] > RAID_WINDOW:
             joins.popleft()
-        if len(joins) >= RAID_JOINS and not self.raid_active(g):
+        if self.raid_active(g):
+            await self.meet_raider(member)
+        elif len(joins) >= RAID_JOINS:
+            wave = [m for _, m in joins]  # рейд начался с первого из них, а не с того, на ком мы его заметили
             await self.set_raid(g, True, 600, reason="Анти-рейд")
             await self.alarm(g, "РЕЙД!", f"За {RAID_WINDOW} сек зашло {len(joins)} человек. Режим рейда на 10 минут: "
                                          f"новичков мутим, аккаунты младше {RAID_MIN_AGE_DAYS} дн. выкидываем, проверка "
@@ -193,15 +225,66 @@ class Security(commands.Cog):
             if music:
                 self.bot.spawn(music.alarm(g, "Внимание! Тревога! На сервер семьи идёт рейд. "
                                                    "Руководству срочно проверить Discord."))
-        if self.raid_active(g):
-            age = (now() - member.created_at).days
-            if age < RAID_MIN_AGE_DAYS:
-                try:
-                    await member.kick(reason="Анти-рейд: свежий аккаунт")
-                except discord.HTTPException:
-                    pass
-            else:
-                await self.punish(member, 30, "Анти-рейд: режим рейда")
+            res = [await self.meet_raider(m) for m in wave]
+            left = [m.mention for m, r in zip(wave, res, strict=True) if r == "не вышло"]
+            await self.bot.log(g, f"🛡 Зашедшие с начала рейда: выгнано {res.count('кик')}, мут {res.count('мут')}"
+                                  + (f". Не смог остановить: {', '.join(left)}" if left else "."), color=0xFB8C00)
+
+    async def meet_raider(self, member):
+        """Правила рейда для зашедшего: свежий аккаунт — вон, остальным мут. Своих (роль семьи уже есть) не трогаем."""
+        if self.trusted(member) or self.bot.in_family(member):
+            return "свой"
+        if (now() - member.created_at).days >= RAID_MIN_AGE_DAYS:
+            return "мут" if await self.punish(member, 30, "Анти-рейд: режим рейда") else "не вышло"
+        try:
+            await member.kick(reason="Анти-рейд: свежий аккаунт")
+            return "кик"
+        except livepanel.NET as e:
+            log.info("Анти-рейд: %s не выгнан — %s", member.id, str(e)[:150])
+            return "не вышло"
+
+    async def who_added(self, g, member):
+        """Кто добавил бота: запись в журнале аудита появляется не сразу. → человек или None (не узнали)."""
+        for wait in (0, 3):
+            await asyncio.sleep(wait)
+            try:
+                async for entry in g.audit_logs(limit=5, action=discord.AuditLogAction.bot_add):
+                    if entry.target and entry.target.id == member.id:
+                        return entry.user
+            except livepanel.NET as e:
+                log.info("Кто добавил бота %s: журнал аудита не прочитан — %s", member.id, str(e)[:150])
+        return None
+
+    async def new_bot(self, g, member):
+        """Ботов добавляет только владелец сервера. Кто добавил — неизвестно: не выгоняем, решает руководство."""
+        adder = await self.who_added(g, member)
+        if adder is None:
+            return await self.alarm(g, "На сервере новый бот",
+                                    f"{member.mention} — кто его добавил, я не узнал (дай мне право «Просмотр журнала аудита»). "
+                                    "Не трогаю: если это не ваш бот — выгоните его.", one_button(KickBot(member.id)))
+        if adder.id == g.owner_id:
+            return
+        try:
+            await member.kick(reason="Ботов может добавлять только владелец сервера")
+            out = "бот выгнан"
+        except livepanel.NET as e:
+            out = f"**выгнать не смог** ({role_why(e)}) — уберите его вручную"
+        await self.alarm(g, "Попытка добавить бота", f"{adder.mention} добавил {member.mention} — {out}. "
+                                                     "Ботов может добавлять только владелец сервера.")
+
+    async def kick_bot(self, inter, uid):
+        g = inter.guild
+        if inter.user.id != g.owner_id and not self.bot.has(inter.user, BOSSES):
+            return await inter.response.send_message("⛔ Решают владелец сервера, Глава и заместитель.", ephemeral=True)
+        m = g.get_member(uid)
+        await inter.response.defer()
+        try:
+            if m is not None and m.bot:
+                await m.kick(reason=f"Чужой бот — решил {inter.user}")
+        except livepanel.NET as e:
+            return await inter.followup.send(f"❌ Не выгнал: {role_why(e)}", ephemeral=True)
+        await inter.edit_original_response(view=None)
+        await inter.followup.send(f"🚪 Бот выгнан ({inter.user.mention})." if m else "Этого бота уже нет на сервере.")
 
     # ---------- анти-нюк ----------
     async def track(self, guild, action, kind):
@@ -215,40 +298,101 @@ class Security(commands.Cog):
             if not entry or (now() - entry.created_at).total_seconds() > 15:
                 return
             user = entry.user
-        except discord.HTTPException:
+        except livepanel.NET:
+            t = time.monotonic()
+            if self.count((guild.id, 0), NUKE_LIMIT) and t - self.nameless.get((guild.id, kind), float("-inf")) > NAMELESS_SEC:
+                self.nameless[guild.id, kind] = t  # кто — не знаем: никого не наказываем, но молчать нельзя
+                await self.alarm(guild, "Похоже, сервер сносят", f"За минуту: {kind} ×{NUKE_LIMIT}. Кто это делает — не вижу: "
+                                 "журнал аудита мне закрыт. **Остановить не могу** — проверьте его сами и дайте мне право "
+                                 "«Просмотр журнала аудита».")
             return
-        member = guild.get_member(user.id) if user else None
-        if not member or member.id in (guild.owner_id, self.bot.user.id):
-            return
-        t = time.monotonic()
-        q = self.actions[(guild.id, member.id)]
+        await self.strike(guild, user, kind, NUKE_LIMIT)
+
+    def count(self, key, limit):
+        """Ещё одно действие за последнюю минуту. → True, если набрался предел (счёт начинается заново)."""
+        t, q = time.monotonic(), self.actions[key]
         q.append(t)
         while q and t - q[0] > NUKE_WINDOW:
             q.popleft()
-        if len(q) < NUKE_LIMIT:
-            return
+        if len(q) < limit:
+            return False
         q.clear()
-        removable = [r for r in member.roles if not r.is_default() and r < guild.me.top_role and not r.managed]
+        return True
+
+    async def strike(self, guild, user, kind, limit):
+        member = guild.get_member(user.id) if user else None
+        if not member or member.id in (guild.owner_id, self.bot.user.id) or \
+                not self.count((guild.id, member.id) if limit == NUKE_LIMIT else (guild.id, member.id, kind), limit):
+            return
+        mine = [r for r in member.roles if not r.is_default()]
+        gone = [r for r in mine if r < guild.me.top_role and not r.managed]
+        facts, bad = [], []
+        if gone:
+            try:  # одним запросом: либо сняты все, либо ни одной
+                await member.edit(roles=[r for r in mine if r not in gone], reason="Анти-нюк")
+                facts.append("сняты роли: " + ", ".join(r.mention for r in gone))
+                self.bot.db.gset(guild, f"nuke:{member.id}", ",".join(str(r.id) for r in gone))
+            except livepanel.NET as e:
+                bad.append(f"роли не сняты ({role_why(e)})")
+                gone = []
+        if left := [r for r in mine if r not in gone and gives_power(self.bot.db, guild, r)]:
+            bad.append("остались роли с властью: " + ", ".join(r.mention for r in left))
+        if await self.punish(member, 60 * 24, "Анти-нюк"):
+            facts.append("мут на сутки")
+        else:
+            bad.append("мут не выдан")
+        text = f"{member.mention} за минуту: {kind} ×{limit}."
+        if facts:
+            text += " Сделано: " + "; ".join(facts) + "."
+        if bad:
+            text += "\n**НЕ СМОГ остановить полностью** — уберите ему права вручную: " + "; ".join(bad) + "."
+        await self.alarm(guild, "Попытка снести сервер", (text + "\nПодробности — в журнале аудита Discord.")[:4000],
+                         one_button(GiveBack(member.id)) if gone else None)
+
+    async def give_back(self, inter, uid):
+        """Вернуть снятое анти-нюком: владелец — всё, Глава и заместитель — роли не сильнее собственных."""
+        g, db = inter.guild, self.bot.db
+        if inter.user.id != g.owner_id and (inter.user.id == uid or not self.bot.has(inter.user, BOSSES)):
+            return await inter.response.send_message("⛔ Решают владелец сервера, Глава и заместитель.", ephemeral=True)
+        roles = [r for x in str(db.gget(g, f"nuke:{uid}") or "").split(",") if x and (r := g.get_role(int(x)))]
+        m = g.get_member(uid)
+        if not roles or m is None:
+            return await inter.response.send_message("Возвращать нечего: роли уже вернули или человека нет на сервере.", ephemeral=True)
+        if any(not may_give(self.bot.db, g, inter.user, r) for r in roles):
+            return await inter.response.send_message("⛔ Среди них есть роль сильнее твоих — вернуть может владелец сервера.",
+                                                     ephemeral=True)
+        await inter.response.defer()
         try:
-            if removable:
-                await member.remove_roles(*removable, reason="Анти-нюк")
-            await self.punish(member, 60 * 24, "Анти-нюк")
-        except discord.HTTPException:
-            pass
-        await self.alarm(guild, "Попытка снести сервер",
-                         f"{member.mention} за минуту: {kind} ×{NUKE_LIMIT}. С него сняты все роли и выдан мут на сутки. "
-                         "Проверьте журнал аудита и верните роли, если это ошибка.")
+            await m.add_roles(*roles, reason=f"Анти-нюк: ошибка — {inter.user}")
+            await m.timeout(None, reason="Анти-нюк: ошибка")
+        except livepanel.NET as e:
+            return await inter.followup.send(f"❌ Не вернул: {role_why(e)}", ephemeral=True)
+        db.gdel(g, f"nuke:{uid}")
+        await inter.edit_original_response(view=None)
+        await inter.followup.send(f"↩️ {m.mention}: роли возвращены, мут снят ({inter.user.mention}).")
+
+    @commands.Cog.listener()
+    async def on_audit_log_entry_create(self, entry):
+        """Кики: отдельного события у Discord нет — только запись в журнале аудита."""
+        if entry.action == discord.AuditLogAction.kick and self.bot.feature(entry.guild, "moderation:nuke"):
+            await self.strike(entry.guild, entry.user, "кики", KICK_LIMIT)
 
     @commands.Cog.listener()
     async def on_guild_channel_delete(self, channel):
+        if self.bot.did_it(channel.id):  # опустевшая комната, пересборка
+            return
         await self.track(channel.guild, discord.AuditLogAction.channel_delete, "удаление каналов")
 
     @commands.Cog.listener()
     async def on_guild_role_delete(self, role):
+        if self.bot.did_it(role.id):
+            return
         await self.track(role.guild, discord.AuditLogAction.role_delete, "удаление ролей")
 
     @commands.Cog.listener()
     async def on_member_ban(self, guild, user):
+        if self.bot.did_it(user.id):
+            return
         await self.track(guild, discord.AuditLogAction.ban, "баны")
 
     @commands.Cog.listener()
@@ -269,8 +413,8 @@ class Security(commands.Cog):
                            f"• Анти-спам: {SPAM_MSGS} сообщений за {SPAM_WINDOW} сек, {DUP_COUNT} одинаковых подряд, "
                            f"{MASS_MENTIONS}+ упоминаний → мут 10 мин\n"
                            f"• Анти-рейд: {RAID_JOINS} входов за {RAID_WINDOW} сек → режим рейда\n"
-                           f"• Анти-нюк: {NUKE_LIMIT} удаления каналов/ролей или бана за минуту → снятие ролей\n"
-                           "• Ботов добавляет только владелец сервера\n"
+                           f"• Анти-нюк: {NUKE_LIMIT} удаления каналов/ролей или бана (или {KICK_LIMIT} киков) за минуту → снятие ролей\n"
+                           "• Ботов добавляет только владелец сервера; кто добавил, не видно — тревога с кнопкой\n"
                            "• Руководство, Нач. отдела кадров и Старший состав под анти-спам не попадают",
                            config.COLOR, inter.guild)
         await inter.response.send_message(embed=e, ephemeral=True)
@@ -286,4 +430,5 @@ class Security(commands.Cog):
 
 
 async def setup(bot):
+    bot.add_dynamic_items(KickBot, GiveBack)
     await bot.add_cog(Security(bot))

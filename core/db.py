@@ -2,6 +2,7 @@
 """SQLite. Почти все данные привязаны к серверу семьи (guild_id) — так один бот обслуживает несколько семей.
 Глобальное: settings (служебное: home_guild, whisper:*, tts:*…), ai_usage.
 Настройки сервера (роли, каналы, панели…) — guild_settings, доступ через gget/gset."""
+import contextlib
 import logging
 import os
 import shutil
@@ -111,7 +112,13 @@ MIGRATIONS = {
                      "exam_skipped": "INTEGER DEFAULT 0", "exam_skip_by": "INTEGER",
                      "sensor": "TEXT"},  # итог «Подтвердить Discord» (core/webverify): {t, n, hits, bad, asked}; тест пропущен по решению HR
     "exam_attempts": {"details": "TEXT", "app_id": "INTEGER"},  # details — JSON: вопрос, варианты, ответ, верный  # 1 — карточка перенесена из «заявок» в архив  # 1 — принят вручную, минуя экзамен
-    "mentorships": {"reminded": "INTEGER DEFAULT 0"},  # 1 — напомнили на середине срока, 2 — за сутки до конца
+    "mentorships": {"reminded": "INTEGER DEFAULT 0",  # 1 — напомнили на середине срока, 2 — за сутки до конца
+                    "asked_ts": "INTEGER DEFAULT 0",  # когда последний раз просили решить судьбу новичка
+                    # сколько раз напоминали о решении и где стоит последняя карточка с кнопками
+                    "asks": "INTEGER DEFAULT 0", "card_ch": "INTEGER", "card_msg": "INTEGER",
+                    # вопрос новичка ждёт наставника: ответить в (unix; 0 — вопросов нет) и id первого вопроса без ответа
+                    "ask_at": "INTEGER DEFAULT 0", "ask_msg": "INTEGER"},
+    "warns": {"closed": "TEXT"},  # почему не действует: removed — сняло руководство, expired — сгорел сам; пусто — старая запись
     "events": {"created_at": "TEXT"},
     # private: 1 — закрытый стрим, пусто — комната старше этой колонки; panel_id: сообщение с кнопками, пусто — ещё не
     # ставили, 0 — удалили руками
@@ -146,6 +153,7 @@ def is_global_key(key):
 class DB:
     def __init__(self, path, home_gid=0):
         self.path = path
+        self._tx = False  # идёт блок tx(): отдельные записи не фиксируем
         self.c = sqlite3.connect(path)
         self.c.row_factory = sqlite3.Row
         if path != ":memory:":
@@ -241,8 +249,28 @@ class DB:
     # ---------- запросы ----------
     def q(self, sql, *args):
         cur = self.c.execute(sql, args)
-        self.c.commit()
+        if not self._tx:
+            self.c.commit()
         return cur
+
+    @contextlib.contextmanager
+    def tx(self):
+        """Несколько записей как одна: либо все, либо ни одной. Внутри — НИКАКИХ await: соединение у бота одно, и чужая запись,
+        сделанная за это время, попала бы в эту же операцию (и откатилась бы вместе с ней)."""
+        if self._tx:  # вложенный блок — часть внешнего
+            yield
+            return
+        self.c.commit()
+        self.c.execute("BEGIN IMMEDIATE")
+        self._tx = True
+        try:
+            yield
+            self.c.commit()
+        except BaseException:
+            self.c.rollback()
+            raise
+        finally:
+            self._tx = False
 
     def one(self, sql, *args):
         return self.c.execute(sql, args).fetchone()

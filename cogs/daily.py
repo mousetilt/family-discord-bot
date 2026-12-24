@@ -25,8 +25,8 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from core import config, secret
-from core.botcore import guarded, now, now_iso, parse_dt, safe_dm, staff_only
+from core import config, livepanel, secret
+from core.botcore import guarded, now, parse_dt, safe_dm, staff_only
 
 LZMA = importlib.util.find_spec("_lzma") is not None  # Python изредка собирают без него
 if LZMA:
@@ -95,8 +95,9 @@ def sweep(folder=BACKUP_DIR):
             log.warning("Не убрал остаток прошлой копии %s: %s", f, e)
 
 
-def host_backup(path, folder=BACKUP_DIR, name=None, keep=KEEP_HOST):
-    """Полная копия базы на хосте (вместе с ключами — она лежит там же, где сама база). Старше keep дней — удаляем."""
+def host_backup(path, folder=BACKUP_DIR, name=None, keep=KEEP_HOST, spare=None):
+    """Полная копия базы на хосте (вместе с ключами — она лежит там же, где сама база). Старше keep дней — удаляем.
+    spare — файл, который трогать нельзя: из него сейчас будут восстанавливать."""
     os.makedirs(folder, exist_ok=True)
     name = name or f"family-{now().date().isoformat()}.db"
     dst_path = os.path.join(folder, name)
@@ -111,9 +112,11 @@ def host_backup(path, folder=BACKUP_DIR, name=None, keep=KEEP_HOST):
     finally:
         src.close()
     os.replace(tmp, dst_path)
-    for prefix, n in (("family-", keep), ("prerestore-", 1)):
+    for prefix, n in (("family-", keep), ("prerestore-", 2)):
         old = sorted(f for f in os.listdir(folder) if f.startswith(prefix) and f.endswith(".db"))
         for f in old[:-n]:
+            if spare and os.path.abspath(os.path.join(folder, f)) == os.path.abspath(spare):
+                continue
             try:
                 os.remove(os.path.join(folder, f))
             except OSError:
@@ -128,6 +131,27 @@ def host_backups(folder=BACKUP_DIR):
     except OSError:
         return []
     return [(f, f[len("family-"):-3]) for f in files]
+
+
+def undo_points(folder=BACKUP_DIR):
+    """Снимки «до восстановления», новые первыми: [(имя файла, когда сделан)]."""
+    try:
+        files = sorted((f for f in os.listdir(folder) if f.startswith("prerestore-") and f.endswith(".db")), reverse=True)
+    except OSError:
+        return []
+    return [(f, f[len("prerestore-"):-3]) for f in files]
+
+
+def one_family(path):
+    """Это копия, где оставлены данные одной семьи? У копий без пометки (прежних версий) в settings пусто: в полной базе там
+    хотя бы номер главного сервера."""
+    c = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        if c.execute("SELECT 1 FROM sqlite_master WHERE name=?", (INFO,)).fetchone():
+            return c.execute("SELECT kind FROM backup_info").fetchone()[0] == "family"
+        return not c.execute("SELECT 1 FROM settings LIMIT 1").fetchone()
+    finally:
+        c.close()
 
 
 def check_copy(path):
@@ -164,6 +188,7 @@ def restore_into(conn, path):
         src.backup(conn)
     finally:
         src.close()
+    conn.execute(f"DROP TABLE IF EXISTS {INFO}")  # пометка копии — живой базе она ни к чему
     for (gid, key), value in now_g.items():
         if key not in SECRET_GUILD_KEYS or not secret.decrypt(value) and conn.execute(
                 "SELECT 1 FROM guild_settings WHERE guild_id=? AND key=?", (gid, key)).fetchone():
@@ -198,10 +223,19 @@ def unpack_upload(data: bytes, folder):
     return path
 
 
+def drop(folder):
+    """Убрать папку с загруженной копией: в ней вся база."""
+    if folder:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
 class RestoreConfirm(discord.ui.View):
-    def __init__(self, cog, user_id, path, label):
+    def __init__(self, cog, user_id, path, label, folder=None):
         super().__init__(timeout=120)
-        self.cog, self.user_id, self.path, self.label = cog, user_id, path, label
+        self.cog, self.user_id, self.path, self.label, self.folder = cog, user_id, path, label, folder
+
+    async def on_timeout(self):
+        drop(self.folder)
 
     async def interaction_check(self, inter):
         return inter.user.id == self.user_id
@@ -210,11 +244,12 @@ class RestoreConfirm(discord.ui.View):
     async def yes(self, inter: discord.Interaction, _):
         self.stop()
         await inter.response.edit_message(content=f"♻️ Восстанавливаю базу из «{self.label}»…", view=None)
-        await self.cog.do_restore(inter, self.path, self.label)
+        await self.cog.do_restore(inter, self.path, self.label, self.folder)
 
     @discord.ui.button(label="Отмена", style=discord.ButtonStyle.secondary)
     async def no(self, inter: discord.Interaction, _):
         self.stop()
+        drop(self.folder)
         await inter.response.edit_message(content="Отменил — база не тронута.", view=None)
 
 
@@ -223,6 +258,8 @@ SECRET_GUILD_KEYS = ("forum:pass", "forum:cookies", "ai:groq", "ai:gemini", "ai:
 SECRET_WITH = {"forum:pass": ("forum:login", "forum:cookies", "forum:auth_fail"), "game:key": ("game:bad", "game:bad_ts")}
 SECRET_KEYS = ("dev:gh_token", "forum:pass", "forum:cookies", "web:secret", "bill:cryptopay", "bill:polar")
 
+
+INFO = "backup_info"  # пометка внутри копии: full — вся база бота, family — выгрузка одной семьи
 
 # из копии для ЛС: бот скачает или посчитает это заново сам, а места занимает больше всего остального
 REFETCH = ("msg_cache", "kb_vec", "game_arena")
@@ -269,6 +306,8 @@ def make_backup(path, only_gid=None, home_gid=None):
                         dst.execute(f"DELETE FROM {table} WHERE key IN ({','.join('?' * len(keys))})", keys)
                 if only_gid:
                     strip_foreign(dst, only_gid)
+                dst.execute(f"CREATE TABLE {INFO}(kind TEXT, guild_id INTEGER, ts INTEGER)")
+                dst.execute(f"INSERT INTO {INFO} VALUES(?,?,?)", ("family" if only_gid else "full", only_gid or home_gid, int(time.time())))
                 dst.commit()
                 # DELETE и UPDATE оставляют старые данные в файле — их можно было прочесть; в новый файл они не попадают
                 dst.execute("VACUUM INTO ?", (tmp,))
@@ -285,18 +324,17 @@ def strip_foreign(conn, gid):
     tables = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table' "
                                          "AND name NOT LIKE 'sqlite_%'")]
     for t in tables:
-        cols = {r[1] for r in conn.execute(f"PRAGMA table_info({t})")}
-        if t in ("settings", "ai_usage", "bot_errors", "promos", "dm_peers", "watch_targets", "presence_log",
-                 "tg_sessions", "tg_gaps", "tg_state"):
-            conn.execute(f"DELETE FROM {t}")
-        elif "guild_id" in cols:
+        if "guild_id" in {r[1] for r in conn.execute(f"PRAGMA table_info({t})")}:
             conn.execute(f"DELETE FROM {t} WHERE guild_id<>?", (gid,))
+        else:  # чьи это данные, по таблице не видно — значит, не этой семьи (личное владельца бота, общие настройки, чужие ID)
+            conn.execute(f"DELETE FROM {t}")
     conn.commit()
 
 
 class Daily(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
+        self.digest_fails = {}  # (guild_id, день) → сколько раз сводка не собралась
         self.hourly.start()
 
     def cog_unload(self):
@@ -337,10 +375,11 @@ class Daily(commands.Cog):
         if size > 9 * 1024 * 1024:
             return await safe_dm(owner, f"💾 База семьи {config.FAMILY} выросла до {size // 1024 // 1024} МБ — в ЛС уже не "
                                         "помещается. Скачай файл family.db с хостинга вручную.")
-        name = f"family-{now().strftime('%Y-%m-%d')}.zip"
-        sent = await safe_dm(owner, f"💾 Резервная копия базы семьи {config.FAMILY} за {now().strftime('%d.%m.%Y')}. "
-                                    "Храни её у себя: если хостинг потеряет данные, базу можно вернуть из этого файла. "
-                                    "Никому не пересылай — внутри заявки, выговоры и обращения.",
+        name = f"{'family-data' if only else 'family'}-{now().strftime('%Y-%m-%d')}.zip"
+        what = ("Это выгрузка данных только вашей семьи — чтобы они были и у вас, а не полная база бота: восстановить из неё бота нельзя. "
+                if only else "Храни её у себя: если хостинг потеряет данные, базу можно вернуть из этого файла. ")
+        sent = await safe_dm(owner, f"💾 {'Данные' if only else 'Резервная копия базы'} семьи {config.FAMILY} за "
+                                    f"{now().strftime('%d.%m.%Y')}. {what}Никому не пересылай — внутри заявки, выговоры и обращения.",
                              file=discord.File(buf, filename=name))
         if sent and not only:  # когда ушла последняя полная копия и сколько весила — для «Статуса»
             self.bot.db.set("backup:last", json.dumps({"ts": int(time.time()), "size": size}))
@@ -348,20 +387,26 @@ class Daily(commands.Cog):
 
     async def backup(self, guild):
         t = now()
-        if self.bot.is_home(guild) and t.hour >= BACKUP_HOUR and self.bot.db.get("backup:host") != str(t.date()):
-            self.bot.db.set("backup:host", str(t.date()))
+        db, day = self.bot.db, str(t.date())
+        if self.bot.is_home(guild) and t.hour >= BACKUP_HOUR and db.get("backup:host") != day:
             try:
                 await asyncio.to_thread(host_backup, config.DB_PATH)
+                db.set("backup:host", day)
             except (OSError, sqlite3.Error) as e:
                 log.error("Копия базы на хосте не сделана: %s", e)
-        key = f"backup:{t.date()}"
-        if t.hour < BACKUP_HOUR or self.bot.db.gget(guild, key) or not self.bot.feature(guild, "service:backup"):
+                was, _, n = str(db.get("backup:host_fails") or "").partition("=")
+                n = int(n) + 1 if was == day and n.isdigit() else 1
+                db.set("backup:host_fails", f"{day}={n}")
+                if n >= BACKUP_TRIES:  # через час — ещё раз, но не весь день
+                    db.set("backup:host", day)
+        if t.hour < BACKUP_HOUR or db.gget(guild, "backup:day") == day or not self.bot.feature(guild, "service:backup"):
             return
-        self.bot.db.gset(guild, key, 1)
+        db.q("DELETE FROM guild_settings WHERE guild_id=? AND key GLOB 'backup:20*'", guild.id)  # прежде — по ключу на каждый день
+        db.gset(guild, "backup:day", day)
         try:
             sent = await self.send_backup(guild)
         except Exception as e:  # noqa: BLE001 — нет места, база занята, сбой сети: копия за день пропасть не должна
-            return await self.backup_failed(guild, key, e)
+            return await self.backup_failed(guild, day, e)
         self.bot.db.gdel(guild, "backup:fails")
         if not sent:
             await self.bot.log(guild, "💾 Не смог отправить владельцу сервера резервную копию базы — открой ЛС от "
@@ -375,7 +420,7 @@ class Daily(commands.Cog):
         n = int(n) + 1 if day == key and n.isdigit() else 1
         db.gset(guild, "backup:fails", f"{key}={n}")
         if n < BACKUP_TRIES:
-            db.gdel(guild, key)
+            db.gdel(guild, "backup:day")
         if n > 1:
             return
         full = isinstance(e, OSError) and e.errno == errno.ENOSPC or "disk is full" in str(e)
@@ -408,14 +453,16 @@ class Daily(commands.Cog):
 
     @backup_cmd.autocomplete("src")
     async def _src_auto(self, inter: discord.Interaction, current: str):
-        return [app_commands.Choice(name=f"Копия за {d}", value=f) for f, d in host_backups()
-                if current.lower() in d][:25]
+        found = [(f"Копия за {d}", f) for f, d in host_backups()] + \
+                [(f"До восстановления {d[6:8]}.{d[4:6]} {d[9:11]}:{d[11:13]} UTC", f) for f, d in undo_points()]
+        return [app_commands.Choice(name=n, value=f) for n, f in found if current.lower() in n.lower()][:25]
 
     async def ask_restore(self, inter, src, upload):
         if not self.bot.is_home(inter.guild):
             return await inter.response.send_message("⛔ Восстановить базу можно только на домашнем сервере бота — "
                                                      "она общая на все семьи.", ephemeral=True)
         await inter.response.defer(ephemeral=True, thinking=True)
+        folder = None
         try:
             if upload:
                 if upload.size > 25 * 1024 * 1024:
@@ -426,25 +473,30 @@ class Daily(commands.Cog):
             else:
                 name = os.path.basename(src)
                 path = os.path.join(BACKUP_DIR, name)
-                if not (name.startswith("family-") and os.path.isfile(path)):
+                if not (name.startswith(("family-", "prerestore-")) and os.path.isfile(path)):
                     raise ValueError("такой копии на хосте нет")
-                label = f"копия за {name[len('family-'):-3]}"
+                label = f"копия за {name[len('family-'):-3]}" if name.startswith("family-") else "база до прошлого восстановления"
             await asyncio.to_thread(check_copy, path)
+            if await asyncio.to_thread(one_family, path):
+                raise ValueError("это выгрузка данных одной семьи, а не полная база: остальные семьи и настройки бота пропали бы")
         except (ValueError, OSError, zipfile.BadZipFile) as e:
+            drop(folder)
             return await inter.followup.send(f"❌ Не могу восстановить: {e}.", ephemeral=True)
         await inter.followup.send(
             f"⚠️ Заменить ВСЮ базу бота копией «{label}»? Всё, что было после неё (заявки, выговоры, казна…), "
             "пропадёт. Текущую базу сохраню рядом на всякий случай, ключи ИИ и форума останутся. Потом бот "
-            "перезапустится.", view=RestoreConfirm(self, inter.user.id, path, label), ephemeral=True)
+            "перезапустится.", view=RestoreConfirm(self, inter.user.id, path, label, folder), ephemeral=True)
 
-    async def do_restore(self, inter, path, label):
+    async def do_restore(self, inter, path, label, folder=None):
         try:
             await asyncio.to_thread(host_backup, config.DB_PATH, BACKUP_DIR,
-                                    f"prerestore-{now().strftime('%Y%m%d-%H%M%S')}.db")
+                                    f"prerestore-{now().strftime('%Y%m%d-%H%M%S')}.db", spare=path)
             restore_into(self.bot.db.c, path)
         except (ValueError, OSError, sqlite3.Error) as e:
             log.error("Восстановление базы из «%s» не удалось: %s", label, e)
             return await inter.followup.send(f"❌ Не получилось: {e}. База не изменилась.", ephemeral=True)
+        finally:
+            drop(folder)
         log.warning("База восстановлена из «%s» (%s)", label, inter.user)
         await inter.followup.send(f"✅ База восстановлена из «{label}». Перезапускаюсь…", ephemeral=True)
         await asyncio.sleep(1.5)
@@ -485,7 +537,7 @@ class Daily(commands.Cog):
         rows = db.all("SELECT user_id, COUNT(*) n, MAX(created_at) last FROM warns WHERE guild_id=? AND active=1 "
                       "GROUP BY user_id HAVING MAX(created_at)<?", guild.id, border)
         for r in rows:
-            db.q("UPDATE warns SET active=0 WHERE guild_id=? AND user_id=? AND active=1", guild.id, r["user_id"])
+            db.q("UPDATE warns SET active=0, closed='expired' WHERE guild_id=? AND user_id=? AND active=1", guild.id, r["user_id"])
             await self.bot.log(guild, f"⚪ С <@{r['user_id']}> автоматически сняты выговоры ({r['n']}): "
                                       f"{days} дн. без новых нарушений.", "warns")
             m = guild.get_member(r["user_id"])
@@ -634,15 +686,27 @@ class Daily(commands.Cog):
         last = self.bot.db.gget(guild, "digest:last")
         if t.hour < DIGEST_HOUR or (last and (t - parse_dt(last)).total_seconds() < every * 86400 - 3600):
             return
-        self.bot.db.gset(guild, "digest:last", now_iso())
+        key = (guild.id, t.date())
+        try:
+            e, v = self.build_digest(guild), self.digest_view(guild)
+        except Exception:
+            self.digest_fails[key] = self.digest_fails.get(key, 0) + 1
+            if self.digest_fails[key] >= BACKUP_TRIES:  # до этого — ещё попытка через час
+                self.bot.db.gset(guild, "digest:last", t.isoformat())
+            raise
+        kw = {"embed": e, **({"view": v} if v else {})}
         role = self.bot.role(guild, "leader")
         targets = [m for m in (role.members if role else []) if not m.bot]
         if not targets and guild.owner:
             targets = [guild.owner]
-        e = self.build_digest(guild)
-        v = self.digest_view(guild)
-        for m in targets:
-            await safe_dm(m, embed=e, **({"view": v} if v else {}))
+        got = [await safe_dm(m, **kw) for m in targets]
+        c = None if any(got) else self.bot.ch(guild, "council_chat") or self.bot.ch(guild, "botcmd")
+        if c:  # ЛС закрыты у всех — сводка в канал руководства
+            try:
+                await c.send(**kw, allowed_mentions=discord.AllowedMentions.none())
+            except livepanel.NET as ex:
+                log.warning("Сводка «%s» не дошла никуда: %s", guild.name, ex)
+        self.bot.db.gset(guild, "digest:last", t.isoformat())
 
     @app_commands.command(name="сводка", description="Сводка по семье: заявки, обращения, сроки, неактив, выговоры")
     @app_commands.default_permissions(manage_messages=True)

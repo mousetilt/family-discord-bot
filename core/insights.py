@@ -4,6 +4,9 @@ collect() считает цифры из базы (никакого ИИ), rende
 поверх тех же цифр (smart; без ИИ — сухая сводка). ИИ запрещено добавлять числа и имена, которых нет в сводке."""
 import datetime as dt
 import logging
+import time
+
+from .analyst import APP_STATUS
 
 log = logging.getLogger("family-bot.insights")
 
@@ -19,7 +22,8 @@ def _hours(sec):
 
 
 def collect(bot, guild, days=7, topic="all"):
-    """→ словарь с цифрами (только из базы). days — период для заявок/выговоров/рекрутинга; активность — недельная."""
+    """→ словарь с цифрами (только из базы). days — период для заявок/выговоров/рекрутинга; активность — за последние 7 дней
+    (по сессиям войса и сообщениям, а не по недельному счётчику: он обнуляется в воскресенье, и в понедельник «молчали все»)."""
     db, gid = bot.db, guild.id
     days = max(1, min(90, int(days or 7)))
     since = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=days)).isoformat()
@@ -33,8 +37,11 @@ def collect(bot, guild, days=7, topic="all"):
     out["members"] = len(members)
     out["ranks"] = ranks
     if out["topic"] in ("activity", "all"):
-        rows = [r for r in db.all("SELECT user_id, week_voice, week_messages FROM activity WHERE guild_id=?", gid)
-                if r["user_id"] in ids]
+        from core import stats
+        stats.ensure(db)
+        to = int(time.time())
+        week = stats.totals(db, gid, to - 7 * 86400, to, stats.live_sessions(bot, guild, to - 7 * 86400, to))
+        rows = [{"user_id": u, "week_voice": r["voice"], "week_messages": r["msgs"]} for u, r in week.items() if u in ids]
         out["week_voice_h"] = _hours(sum(r["week_voice"] or 0 for r in rows))
         out["week_messages"] = sum(r["week_messages"] or 0 for r in rows)
         active = {r["user_id"] for r in rows if (r["week_voice"] or 0) > 0 or (r["week_messages"] or 0) > 0}
@@ -62,13 +69,9 @@ def collect(bot, guild, days=7, topic="all"):
     return out
 
 
-APP_RU = {"exam": "на экзамене", "verify": "подтверждают Discord", "pending": "ждут решения", "accepted": "приняты", "denied": "отклонены",
-          "interview": "на собеседовании"}
-
-
 def render(d):
     """Сухая сводка по цифрам (её же видит ИИ)."""
-    lines = [f"📊 **Цифры семьи** (заявки/выговоры — за {d['days']} дн., активность — за неделю)",
+    lines = [f"📊 **Цифры семьи** (заявки/выговоры — за {d['days']} дн., активность — за последние 7 дн.)",
              f"👥 В семье: {d['members']} — " + ", ".join(f"{k}: {v}" for k, v in sorted(d["ranks"].items()))]
     if "week_voice_h" in d:
         lines.append(f"🎙 Войс за неделю: {d['week_voice_h']} ч · 💬 сообщений: {d['week_messages']} · "
@@ -79,7 +82,7 @@ def render(d):
         lines.append(f"⚖️ Выговоров за период: {d['warns']}")
     if "applications" in d:
         apps = d["applications"]
-        lines.append("📝 Заявки за период: " + (", ".join(f"{APP_RU.get(k, k)} — {v}" for k, v in apps.items())
+        lines.append("📝 Заявки за период: " + (", ".join(f"{APP_STATUS.get(k, k)} — {v}" for k, v in apps.items())
                                                if apps else "не было"))
         if d.get("recruit"):
             lines.append(d["recruit"])

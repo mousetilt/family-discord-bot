@@ -20,6 +20,7 @@ SNAP_EVERY = 1800
 MAX_SESSION = 12 * 3600       # «зашёл» без «вышел» дольше этого — потерянное событие, не считаем
 MSG_DAYS = 180                # сколько истории сообщений поднимать
 MSG_PER_CHANNEL = 30000
+MSG_TRIES = 5  # столько запусков подряд пробуем дочитать каналы, которые не дались сразу
 CH_RX = re.compile(r"<#(\d+)>")
 JOIN_FLAGS = (("микро выкл", voicelog.MUTE), ("звук выкл", voicelog.MUTE | voicelog.DEAF),
               ("камера", voicelog.VIDEO), ("стрим", voicelog.STREAM))
@@ -182,7 +183,7 @@ async def messages_from_history(bot, guild, days=MSG_DAYS, per_channel=MSG_PER_C
     after = dt.datetime.fromtimestamp(max(0, since - days * 86400), dt.timezone.utc)
     me = guild.me
     chans = list(getattr(guild, "text_channels", []) or []) + list(getattr(guild, "voice_channels", []) or [])
-    total = 0
+    total, missed = 0, 0
     for ch in chans:
         key = f"backfill:msg:{ch.id}"
         if db.gget(gid, key):
@@ -190,6 +191,7 @@ async def messages_from_history(bot, guild, days=MSG_DAYS, per_channel=MSG_PER_C
         try:
             p = ch.permissions_for(me)
             if not (p.view_channel and p.read_message_history):
+                missed += 1
                 continue
             acc = {}
             n = 0
@@ -208,8 +210,12 @@ async def messages_from_history(bot, guild, days=MSG_DAYS, per_channel=MSG_PER_C
             db.c.commit()
             total += sum(acc.values())
         except Exception as e:  # noqa: BLE001 — нет доступа / канал удалили: просто пропускаем
+            missed += 1
             log.info("История сообщений %s: %s", getattr(ch, "name", ch), e)
         await asyncio.sleep(0.5)
-    db.gset(gid, "backfill:msgs", str(int(time.time())))
+    tries = int(db.gget(gid, "backfill:tries") or 0) + 1
+    db.gset(gid, "backfill:tries", tries)
+    if not missed or tries >= MSG_TRIES:  # не всё прочитали — ещё попытка при следующем запуске, но не бесконечно
+        db.gset(gid, "backfill:msgs", str(int(time.time())))
     log.info("История сообщений %s: поднято %d", guild.name, total)
     return total
