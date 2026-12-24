@@ -15,7 +15,7 @@ from .db import DB, gid_of as guild_id_of
 from . import family as family_mod
 from .family import brand as family_brand, feature as family_feature, profile as family_profile
 from .kb import KnowledgeBase
-from . import billing, layout, secret
+from . import billing, layout, livepanel, secret
 
 log = logging.getLogger("family-bot")
 
@@ -751,6 +751,7 @@ class FamilyBot(commands.Bot):
     async def give_warn(self, guild, member, moderator, reason):
         self.db.q("INSERT INTO warns(guild_id, user_id, moderator_id, reason, created_at) VALUES(?,?,?,?,?)",
                   guild.id, member.id, moderator.id, reason, now_iso())
+        livepanel.touch(self, guild, "ch_warns")
         n = self.db.one("SELECT COUNT(*) n FROM warns WHERE guild_id=? AND user_id=? AND active=1", guild.id, member.id)["n"]
         lim = self.num(guild, "warn_limit")
         e = self.embed(f"⚖️ Выговор ({n}/{lim})",

@@ -10,7 +10,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from core import config
+from core import config, livepanel
 from core.botcore import now, safe_dm
 
 log = logging.getLogger("family-bot.security")
@@ -63,6 +63,7 @@ class Security(commands.Cog):
                 await guild.edit(verification_level=level, reason=reason)
         except discord.HTTPException:
             pass
+        livepanel.touch(self.bot, guild, "ch_modqueue", delay=3)  # режим рейда виден на панели модерации
 
     async def _raid_timer(self, guild, seconds):
         await asyncio.sleep(seconds)
