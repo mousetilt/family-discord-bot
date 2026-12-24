@@ -32,7 +32,7 @@ from aiohttp import web
 from discord import app_commands
 from discord.ext import commands
 
-from core import layout, secret, uploads
+from core import layout, secret, sitepost, uploads
 from core.botcore import safe_dm
 from core.webpub import PublicPages
 from core.webvoice import VoicePages
@@ -1571,7 +1571,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
                 f'id="pc" oninput="pv()"></div></div><label class="f">Пинг</label><select name="ping">{popts}</select>'
                 f'<label class="f">Когда</label><select name="when_kind" onchange="document.getElementById(\'pw\')'
                 f'.style.display=this.value==\'later\'?\'block\':\'none\'"><option value="now">Сейчас</option>'
-                f'<option value="later">Запланировать (в канал объявлений)</option></select><div id="pw" '
+                f'<option value="later">Запланировать</option></select><div id="pw" '
                 f'style="display:none"><label class="f small">Дата и время (МСК)</label><input type="datetime-local" '
                 f'name="at"></div><div class="btns"><button class="btn" type="submit">📨 Отправить</button></div>'
                 f'</div><div><label class="f">Как будет выглядеть</label><div class="dpv" id="pvbox"><div class="dbar" '
@@ -1597,7 +1597,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         except Exception:  # noqa: BLE001 — модуль автоматизации не загружен
             rows = []
         sch = "".join(f'<tr><td class="kind">{time.strftime("%d.%m %H:%M", time.gmtime(r["run_at"] + 10800))}</td>'
-                      f'<td>{esc(r["title"])}</td><td><form method="post" action="/g/{g.id}/unschedule/{r["id"]}">'
+                      f'<td>{esc(sitepost.head(r, 200))}</td><td><form method="post" action="/g/{g.id}/unschedule/{r["id"]}">'
                       f'<input type="hidden" name="csrf" value="{csrf_of(sess)}"><button class="btn ghost sm" '
                       f'type="submit">Отменить</button></form></td></tr>' for r in rows) or \
             '<tr><td class="muted">Ничего не запланировано</td></tr>'
@@ -1636,62 +1636,56 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
 
     async def send_form(self, g, sess, data, back):
         """Публикует или планирует сообщение из формы → адрес страницы с итогом (ошибка — HTTPFound с err)."""
-        title = str(data.get("title") or "").strip()[:250]
-        text = str(data.get("text") or "").replace("\r\n", "\n").strip()[:4000]
+        def fail(why):
+            raise web.HTTPFound(back + "&err=" + urllib.parse.quote(why))
+        title = str(data.get("title") or "").strip()[:sitepost.TITLE_MAX]
+        text = str(data.get("text") or "").replace("\r\n", "\n").strip()[:sitepost.TEXT_MAX]
         if not title and not text:
-            raise web.HTTPFound(back + "&err=" + urllib.parse.quote("Пустое сообщение"))
-        ping = str(data.get("ping") or "")
+            fail("Пустое сообщение")
+        ping, color = str(data.get("ping") or ""), str(data.get("color") or "#d9b25f")
+        img = str(data.get("image") or "").strip()
+        cid = str(data.get("channel") or "")
+        ch = g.get_channel(int(cid)) if cid.isdigit() else None
+        later, ts = str(data.get("when_kind")) == "later", 0
+        if later:  # всё, что помешает в назначенный час, — сказать сейчас
+            import datetime as dt
+            try:
+                at = dt.datetime.strptime(str(data.get("at") or ""), "%Y-%m-%dT%H:%M")
+                ts = int(at.replace(tzinfo=dt.timezone(dt.timedelta(hours=3))).timestamp())
+            except ValueError:
+                fail("Укажи дату и время")
+            if ts < time.time() + 30 or ts > time.time() + 60 * 86400:
+                fail("Время — в будущем и не дальше 60 дней")
+            if not self.bot.feature(g, "auto:schedule"):
+                fail("Отложенные объявления у семьи выключены — вкладка «Модули» → «Автоматизация»")
+            if ch is None and not cid:
+                ch = self.bot.ch(g, "news")
+        if not ch:
+            fail("Канал не найден")
+        if later and (why := sitepost.cannot_write(g, ch)):
+            fail(why)
         f = data.get("imagefile")
         raw = f.file.read(uploads.MAX_BYTES + 1) if getattr(f, "file", None) else b""
         ext = None
         if raw:
             ext, err = uploads.check(raw)
             if err:
-                raise web.HTTPFound(back + "&err=" + urllib.parse.quote(f"Картинка: {err}"))
-        elif str(data.get("cover")) in ("ai", "plain") and not str(data.get("image") or "").strip():
+                fail(f"Картинка: {err}")
+        elif str(data.get("cover")) in ("ai", "plain") and not img:
             from core import newsart
             png = await newsart.cover(self.bot, g, title or text[:120], text, str(data.get("cover")), kind="ОБЪЯВЛЕНИЕ")
             if png:
                 raw, ext = png, ".png"
-        if str(data.get("when_kind")) == "later":
-            import datetime as dt
-            try:
-                at = dt.datetime.strptime(str(data.get("at") or ""), "%Y-%m-%dT%H:%M")
-                ts = int(at.replace(tzinfo=dt.timezone(dt.timedelta(hours=3))).timestamp())
-            except ValueError:
-                raise web.HTTPFound(back + "&err=" + urllib.parse.quote("Укажи дату и время"))
-            if ts < time.time() + 30 or ts > time.time() + 60 * 86400:
-                raise web.HTTPFound(back + "&err=" + urllib.parse.quote("Время — в будущем и не дальше 60 дней"))
+        if later:
             pic = uploads.save_post(g.id, raw)[0] if raw else None
-            self.bot.db.q("INSERT INTO scheduled(guild_id, author_id, title, text, ping_all, voice, run_at, created, "
-                          "image) VALUES(?,?,?,?,?,?,?,?,?)", g.id, sess["u"], title or "Объявление", text[:3500],
-                          int(ping == "everyone"), 0, ts, int(time.time()), pic)
-            self.bot.spawn(self.announce(g, sess, [f"Запланировано объявление «{title[:60]}»"]), name="web-announce")
-            return back + "&saved=" + urllib.parse.quote("Запланировано")
-        cid = str(data.get("channel") or "")
-        ch = g.get_channel(int(cid)) if cid.isdigit() else None
-        if not ch:
-            raise web.HTTPFound(back + "&err=" + urllib.parse.quote("Канал не найден"))
-        col = str(data.get("color") or "#d9b25f")
-        e = discord.Embed(title=title or None, description=text or None,
-                          colour=discord.Colour(int(col[1:], 16)) if re.fullmatch(r"#[0-9a-fA-F]{6}", col) else None)
-        img = str(data.get("image") or "").strip()
-        file = None
-        if raw:
-            file = discord.File(io.BytesIO(raw), filename=f"image{ext}")
-            e.set_image(url=f"attachment://image{ext}")
-        elif img.startswith("https://") and " " not in img:
-            e.set_image(url=img[:500])
-        content, allowed = None, discord.AllowedMentions.none()
-        if ping in ("here", "everyone"):
-            content, allowed = f"@{ping}", discord.AllowedMentions(everyone=True)
-        elif ping.isdigit() and g.get_role(int(ping)):
-            content, allowed = f"<@&{ping}>", discord.AllowedMentions(roles=True)
+            sitepost.plan(self.bot.db, g, sess["u"], ts, title, text, color, ping, int(cid) if cid else None, pic, img)
+            self.bot.spawn(self.announce(g, sess, [f"Запланировано сообщение в #{ch.name}: «{(title or text)[:60]}»"]),
+                           name="web-announce")
+            return back + "&saved=" + urllib.parse.quote(f"Запланировано в #{ch.name}")
         try:
-            await ch.send(content=content, embed=e, allowed_mentions=allowed, **({"file": file} if file else {}))
+            await sitepost.publish(g, ch, title, text, color, ping, (f"image{ext}", raw) if raw else None, img)
         except discord.HTTPException as ex:
-            raise web.HTTPFound(back + "&err=" + urllib.parse.quote(f"Discord не дал отправить ({ex.status}) — проверь "
-                                                                     "права бота в канале"))
+            fail(f"Discord не дал отправить ({ex.status}) — проверь права бота в канале")
         self.bot.spawn(self.announce(g, sess, [f"Сообщение в #{ch.name}: «{(title or text)[:60]}»"]),
                        name="web-announce")
         return back + "&saved=" + urllib.parse.quote(f"Отправлено в #{ch.name}")

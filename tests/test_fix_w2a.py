@@ -1,11 +1,15 @@
 # -*- coding: utf-8 -*-
 """Исправления аудита, вторая волна (участок w2a). Без сети и Discord."""
 import asyncio
+import datetime as dt
 import inspect
+import io
 import logging
 import os
+import pathlib
 import tempfile
 import unittest
+import urllib.parse
 from unittest.mock import AsyncMock, MagicMock, patch
 
 os.environ.setdefault("DISCORD_TOKEN", "test-token")
@@ -283,7 +287,6 @@ class SitePosts(unittest.TestCase):
         req = MagicMock(match_info={"uid": "2"}, post=AsyncMock(return_value=data))
         with patch("cogs.web.csrf_of", return_value="x"), self.assertRaises(web.HTTPFound) as e:
             asyncio.run(page.h_manage(req))
-        import urllib.parse
         block = page.manage_block(f.g, {"u": 1, "e": 1}, 2)
         return urllib.parse.unquote(e.exception.location), block
 
@@ -508,6 +511,119 @@ class KeysAtRest(unittest.TestCase):
         said = self.status(bot)
         self.assertIn("(свой)", said)
         self.assertNotIn(key, said)
+
+
+OLD_SCHEDULED = """CREATE TABLE scheduled(id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, author_id INTEGER,
+    title TEXT, text TEXT, ping_all INTEGER DEFAULT 0, voice INTEGER DEFAULT 0, run_at INTEGER NOT NULL,
+    status TEXT DEFAULT 'wait', created INTEGER, image TEXT);
+    INSERT INTO scheduled(guild_id, author_id, title, text, ping_all, run_at) VALUES(5, 1, 'Старое', 'текст', 0, 1)"""
+
+
+class SiteSchedule(unittest.TestCase):
+    """В-43: запланированное с сайта выходит точно таким же, как «Сейчас»."""
+
+    def setUp(self):
+        from cogs.automation import Automation
+        from cogs.web import Web
+        self.bot = bot = offline_bot()
+        bot.db.c.executescript(OLD_SCHEDULED)  # таблица прежней версии с ждущим объявлением
+        self.role = MagicMock(id=7, mention="<@&7>")
+        self.news, self.other = (self.channel(i, n) for i, n in ((70, "новости"), (71, "сборы")))
+        self.g = server(roles=[self.role])
+        self.g.get_role.side_effect = {7: self.role}.get
+        self.g.get_channel.side_effect = {70: self.news, 71: self.other}.get
+        self.g.get_member.return_value = None
+        bot.ch = MagicMock(side_effect=lambda g, k: self.news if k == "news" else None)
+        bot.role = MagicMock(side_effect=lambda g, k: self.role if k == "n_news" else None)
+        bot.get_guild, bot.is_family = MagicMock(return_value=self.g), MagicMock(return_value=True)
+        bot.log, bot.get_cog = AsyncMock(), MagicMock(return_value=None)
+        bot.spawn = lambda coro, name=None: coro.close()
+        self.web = Web.__new__(Web)
+        self.web.bot, self.web.announce = bot, AsyncMock()
+        self.au = Automation.__new__(Automation)
+        self.au.bot = bot
+
+    @staticmethod
+    def channel(cid, name):
+        c = MagicMock(id=cid, send=AsyncMock())
+        c.name = name
+        c.permissions_for.return_value = discord.Permissions.all()
+        return c
+
+    def form(self, **kw):
+        from aiohttp import web
+        at = dt.datetime.now(dt.timezone(dt.timedelta(hours=3))) + dt.timedelta(hours=1)
+        data = {"title": "Сбор", "text": "Ж" * 3990 + "КОНЕЦ", "channel": "71", "color": "#ff0000", "ping": "7",
+                "image": "https://x.example/y.png", "when_kind": "later", "at": at.strftime("%Y-%m-%dT%H:%M"), **kw}
+        try:
+            return urllib.parse.unquote(asyncio.run(self.web.send_form(self.g, {"u": 1}, data, "/x?")))
+        except web.HTTPFound as e:
+            return urllib.parse.unquote(e.location)
+
+    def fire(self):
+        self.bot.db.q("UPDATE scheduled SET run_at=1 WHERE status='wait'")
+        from cogs.automation import SCHEMA
+        self.bot.db.c.executescript(SCHEMA)
+        asyncio.run(self.au.sched_loop.coro(self.au))
+
+    @staticmethod
+    def seen(ch):
+        """Что увидит Discord: текст, карточка, упоминания."""
+        kw = ch.send.await_args.kwargs
+        return kw["content"], kw["embed"].to_dict(), kw["allowed_mentions"].to_dict()
+
+    def test_same_as_now(self):
+        self.bot.db.q("DELETE FROM scheduled")
+        for ping in ("7", "here", "everyone", ""):
+            with self.subTest(ping):
+                self.assertIn("Отправлено", self.form(when_kind="now", ping=ping))
+                now = self.seen(self.other)
+                self.other.send.reset_mock()
+                self.assertIn("Запланировано в #сборы", self.form(ping=ping))
+                self.other.send.assert_not_awaited()
+                self.fire()
+                self.assertEqual(self.seen(self.other), now)
+                self.assertTrue(now[1]["description"].endswith("КОНЕЦ"))
+                self.assertEqual((now[1]["color"], now[1]["image"]["url"]), (0xff0000, "https://x.example/y.png"))
+        self.assertEqual((now[0], now[2].get("parse")), (None, []))  # «Без пинга» — никого
+        self.news.send.assert_not_awaited()
+
+    def test_uploaded_picture(self):
+        from core import uploads
+        png = b"\x89PNG\r\n\x1a\n" + b"0" * 100
+        with tempfile.TemporaryDirectory() as d, patch.object(uploads, "DIR", pathlib.Path(d)):
+            self.assertIn("Запланировано", self.form(imagefile=MagicMock(file=io.BytesIO(png))))
+            self.bot.db.q("DELETE FROM scheduled WHERE title='Старое'")
+            self.fire()
+        kw = self.other.send.await_args.kwargs
+        self.assertEqual(kw["file"].fp.read(), png)
+        self.assertEqual(kw["embed"].image.url, "attachment://" + kw["file"].filename)
+
+    def test_old_row_as_before(self):
+        self.form()  # колонки добавились, старая строка на месте
+        self.bot.db.q("DELETE FROM scheduled WHERE title<>'Старое'")
+        self.fire()
+        text, embed, _ = self.seen(self.news)
+        self.assertEqual((text, embed["title"]), ("<@&7>", "📢 Старое"))
+
+    def test_refused_at_once(self):
+        """О том, что помешает в назначенный час, говорим сразу — и в очередь не ставим."""
+        self.other.permissions_for.return_value = discord.Permissions(view_channel=True)
+        self.assertIn("err=Бот не может писать в #сборы", self.form())
+        self.assertIn("err=Канал не найден", self.form(channel="999"))
+        self.bot.ch.side_effect = lambda g, k: None
+        self.assertIn("err=Канал не найден", self.form(channel=""))
+        self.bot.feature = MagicMock(side_effect=lambda g, k: k != "auto:schedule")
+        self.assertIn("err=Отложенные объявления у семьи выключены", self.form(channel="70"))
+        self.assertEqual(self.bot.db.one("SELECT COUNT(*) n FROM scheduled")["n"], 1)
+
+    def test_channel_gone(self):
+        self.form()
+        self.bot.db.q("DELETE FROM scheduled WHERE title='Старое'")
+        self.g.get_channel.side_effect = lambda i: None
+        self.fire()
+        self.assertEqual(self.bot.db.one("SELECT status FROM scheduled")["status"], "fail")
+        self.bot.log.assert_awaited_once()
 
 
 if __name__ == "__main__":
