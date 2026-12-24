@@ -1,22 +1,29 @@
 # -*- coding: utf-8 -*-
 """Упрощение UX (Фаза 1, docs/КАРТА_УПРОЩЕНИЯ_КОМАНД.md).
 /помощь — интерактивная «что я умею»: что сказать Швейцару, какую кнопку нажать, статус ИИ и голоса.
-/панель — панель руководства (разделы с кнопками); копия закреплена в канале бот-команд.
+/панель — панель руководства (разделы с кнопками); копия закреплена в канале «🎛・панель-руководства».
 Панель участника — закреплена в канале «🎛・панель» (видит только семья) (ставится при сборке сервера).
+Панели модулей (заявки, кадры, модерация, автопарк, дипломатия, игра, чёрный список, казна) — CHANNEL_PANELS.
 Команды помнить не нужно: почти всё — речью («Швейцар, …») или кнопками панелей.
+
+Живые картинки: над панелью — рисунок с цифрами (данные — core/boards, рисунок — core/panelart), под ним короткий текст.
+Нет рисунка (выключен тумблер, сбой) — текст полный. Данные сменились — `Hub.refresh_channel(guild, канал)`: само решит,
+перерисовать сейчас или чуть позже одной правкой; те же цифры второй раз не рисуем (core/livepanel.same).
 
 Кнопка панели вызывает СУЩЕСТВУЮЩУЮ слэш-команду (её же проверки прав). Что спросить у человека, раннер понимает из
 сигнатуры команды: участник → выбор участника, варианты → список, текст/число → модалка. Старые команды живут как были."""
 import asyncio
+import functools
 import inspect
 import logging
 import typing
 
+import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import commands
 
-from core import appemoji, config
+from core import appemoji, boards, config, gameapi, livepanel, newsart, panelart
 from core.botcore import RoleError, role_why
 from core.family import MODULES, module_on, action_on
 
@@ -210,6 +217,7 @@ ACTIONS = {
     "bl_list": ("⛔", "ЧС: список", "чс список", {}),
     "bl_check": ("🔎", "ЧС: проверить", "чс проверить", {}),
     "bl_add": ("➕", "ЧС: добавить", "чс добавить", {}),
+    "bl_del": ("➖", "ЧС: убрать", "чс убрать", {"bl_id": None}),
     # дипломатия
     "treaties": ("📜", "Договоры", "договор список", {}),
     "nego": ("🕊", "Позвать на переговоры", "переговоры пригласить", {}),
@@ -310,7 +318,7 @@ LEAD_SECTIONS = {
     "activity": ("📊", "Активность", STAFF, ["report", "top", "inactive", "export", "digest", "gather", "announce", "choice", "draft", "sched",
                                          "sched_list", "relay_set", "chron"]),
     "mod": ("🛡", "Модерация", config.LEAD + ["hr_head", "senior"],
-            ["sec", "raid_on", "raid_off", "bl_list", "bl_check", "bl_add"]),
+            ["sec", "raid_on", "raid_off", "bl_list", "bl_check", "bl_add", "bl_del"]),
     "diplo": ("🤝", "Дипломатия", config.DIPLO, ["treaties", "nego", "rel_set", "treaty_add"]),
     "meeting": ("📋", "Собрание", config.LEAD, ["meet_give", "meet_take", "meet_quiet", "meet_who", "meet_rec", "meet_rep"]),
     "treasury": ("💰", "Казна", config.TREASURY, ["tr_balance", "tr_in", "tr_out", "tr_due", "tr_debtors",
@@ -333,10 +341,14 @@ MEMBER_SECTIONS = {
     "learn": ("🎓", "Обучение", config.FAMILY_PLUS, ["exam_try", "exam_pass", "lawyer", "kb_find"]),
     "cars": ("🚗", "Автопарк", config.FAMILY_PLUS, ["car_list", "car_hist"]),
 }
-# «Игра» — только на панели своего канала: у семей без ключа API раздел в общей панели был бы пустым
+# «Игра» и «Чёрный список» — только на панелях своих каналов: у семей без ключа API раздел «Игра» был бы пустым,
+# а чёрный список у руководства уже есть в «Модерации»
 SECTIONS = {**LEAD_SECTIONS, **MEMBER_SECTIONS, "game": ("🎮", "Данные из игры", config.FAMILY_PLUS,
                                                         ["g_price", "g_market", "g_orgs", "g_rating", "g_zones",
-                                                         "g_hist", "g_arena"])}
+                                                         "g_hist", "g_arena"]),
+            "black": ("⛔", "Чёрный список", config.FAMILY_RANKS, ["bl_add", "bl_del", "bl_check", "bl_list"])}
+# на панели чёрного списка приставка «ЧС:» лишняя
+LABELS = {"black": {"bl_add": "Добавить", "bl_del": "Убрать", "bl_check": "Проверить", "bl_list": "Список"}}
 # Команды, скрытые из списка «/» у рядовых участников (default_permissions) — они заменены кнопками и речью.
 # Право Discord у них только прячет команду; сама команда проверяет доступ внутри, поэтому кнопки панели работают.
 # Админ сервера может вернуть любую из них ролям: Настройки сервера → Интеграции → бот.
@@ -745,10 +757,14 @@ async def start_action(bot, inter: discord.Interaction, key):
     await execute(bot, inter, cmd, dict(plan.fixed))
 
 
+def act_label(sec, key):
+    return LABELS.get(sec, {}).get(key) or ACTIONS[key][1]
+
+
 def section_view(bot, sec):
     v = discord.ui.View(timeout=None)
     for i, key in enumerate(SECTIONS[sec][3][:25]):
-        v.add_item(ActionButton(key, row=i // 4))
+        v.add_item(ActionButton(key, row=i // 4, label=act_label(sec, key)))
     return v
 
 
@@ -788,9 +804,9 @@ class SectionButton(discord.ui.DynamicItem[discord.ui.Button], template=r"hub:s:
 
 
 class ActionButton(discord.ui.DynamicItem[discord.ui.Button], template=r"hub:a:(?P<k>\w+)"):
-    def __init__(self, k, row=None):
-        emoji, label, *_ = ACTIONS.get(k, ("❔", k, None, {}))
-        super().__init__(discord.ui.Button(label=label[:80], emoji=appemoji.get(emoji), style=discord.ButtonStyle.secondary,
+    def __init__(self, k, row=None, label=None):
+        emoji, name, *_ = ACTIONS.get(k, ("❔", k, None, {}))
+        super().__init__(discord.ui.Button(label=(label or name)[:80], emoji=appemoji.get(emoji), style=discord.ButtonStyle.secondary,
                                            custom_id=f"hub:a:{k}", row=row))
         self.k = k
 
@@ -803,7 +819,8 @@ class ActionButton(discord.ui.DynamicItem[discord.ui.Button], template=r"hub:a:(
 
 
 # Панели в каналах модулей: канал → (заголовок, разделы, модуль-рубильник). Кнопки — сразу действия разделов,
-# сверху — живая сводка (status). Права проверяет сама команда, так что кнопки безопасны в любом канале.
+# сверху — живая сводка: рисунок (BOARDS) или текст (status). Права проверяет сама команда, так что кнопки безопасны в
+# любом канале. Новая панель появится сама при следующем запуске бота (ServerSetup.on_ready → Hub.post_panels).
 CHANNEL_PANELS = {
     "treasury_log": ("💰 Казна семьи", ["treasury", "salary", "fines"], "treasury"),
     "review": ("📋 Набор в семью", ["apps"], None),
@@ -812,11 +829,56 @@ CHANNEL_PANELS = {
     "diplo_archive": ("🤝 Дипломатия", ["diplo"], None),
     "garage": ("🚗 Автопарк семьи", ["garage"], "garage"),
     "game": ("🎮 События игры", ["game"], "game"),
+    "blacklist_ch": ("⛔ Чёрный список", ["black"], None),
+}
+VERSIONS = {"hub_member": 8, "hub_lead": 6, "ch_treasury_log": 3}  # остальные — 2; менять, только если нужно переставить панель заново
+NET = (discord.DiscordException, aiohttp.ClientError, OSError)  # Discord не ответил или отказал
+
+
+def treasury_data(bot, guild):
+    return bot.get_cog("Treasury").board_data(guild)
+
+
+# ключ панели → (данные, рисунок)
+BOARDS = {
+    "hub_member": (boards.member, panelart.summary),
+    "hub_lead": (boards.lead, panelart.summary),
+    "ch_treasury_log": (treasury_data, panelart.treasury),
+    "ch_review": (boards.review, panelart.summary),
+    "ch_warns": (boards.staff, panelart.summary),
+    "ch_modqueue": (boards.moderation, panelart.summary),
+    "ch_diplo_archive": (boards.diplomacy, panelart.summary),
+    "ch_garage": (boards.garage, panelart.summary),
+    "ch_game": (boards.game, panelart.summary),
+    "ch_blacklist_ch": (boards.black, panelart.black),
+}
+# текст под рисунком: что делать. Цифры и списки уже нарисованы
+SHORT = {
+    "hub_member": "Нажми раздел, и бот покажет его кнопки. Команды учить не нужно.\n"
+                  "🗣 Или напиши в чат: «**Швейцар, …**» и попроси своими словами.",
+    "hub_lead": "Нажми раздел, потом действие: бот сам спросит, кого и что.\n"
+                "🗣 Или скажи: «Швейцар, выговор Пете за опоздание».",
+    "ch_treasury_log": "Внести, потратить, отметить взнос, штраф или зарплату: кнопки ниже. После операции сюда придёт чек.\n"
+                       "🗣 Или скажи: «Швейцар, внеси в казну 50к от Пети».",
+    "ch_review": "Заявки приходят сюда карточками, решай кнопками под карточкой. Ниже остальное: принять вручную, наставники, "
+                 "вопросы экзамена, рекрутёры.\n🗣 Или скажи: «Швейцар, прими Петю вручную».",
+    "ch_warns": "Ранг, должность, выговор, мут: нажми кнопку, и бот спросит, кого.\n"
+                "🗣 Или скажи: «Швейцар, сними выговоры Пете».",
+    "ch_modqueue": "Подозрительные сообщения приходят сюда карточками, решай кнопками под карточкой. Ниже режим рейда и чёрный "
+                   "список.\n🗣 Или скажи: «Швейцар, включи режим рейда».",
+    "ch_diplo_archive": "Отношения с семьями, договоры и приглашение на переговоры: кнопки ниже.\n"
+                        "🗣 Или скажи: «Швейцар, у нас союз с Петровыми».",
+    "ch_garage": "Список и историю смотрит вся семья, добавляют и передают машины те, кто ведёт автопарк.\n"
+                 "🗣 Или скажи: «Швейцар, запиши Elegy у Пети, номер А123».",
+    "ch_game": "Цены, рейтинг, точки и арена: нажми кнопку, ответ увидишь только ты.\n"
+               "🗣 Или спроси: «Швейцар, почём Sultan?»",
+    "ch_blacklist_ch": "Проверить человека и открыть список может вся семья, вносят и убирают руководство и начальник кадров.\n"
+                       "🗣 Или спроси: «Швейцар, пробей Петю по ЧС».",
 }
 
 
 def channel_status(bot, guild, key):
-    """Живая сводка для панели канала (или None)."""
+    """Живая сводка для панели канала без рисунка (или None)."""
     try:
         if key == "treasury_log":
             tr = bot.get_cog("Treasury")
@@ -824,6 +886,9 @@ def channel_status(bot, guild, key):
         if key == "garage":
             gar = bot.get_cog("Garage")
             return gar.summary(guild, 15) if gar else None
+        if key == "blacklist_ch":
+            bl = bot.get_cog("Blacklist")
+            return bl.summary(guild) if bl else None
         if key == "review":
             db = bot.db
             apps = db.one("SELECT COUNT(*) n FROM applications WHERE guild_id=? AND status IN ('new','taken','interview')",
@@ -835,24 +900,32 @@ def channel_status(bot, guild, key):
     return None
 
 
-def channel_panel(bot, guild, key):
+def channel_embed(bot, guild, key, short=False):
     title, secs, _ = CHANNEL_PANELS[key]
-    lines = []
-    status = channel_status(bot, guild, key)
-    if status:
-        lines += [status, ""]
-    v, n = discord.ui.View(timeout=None), 0
-    for sec in secs:
-        e, t, _, acts = SECTIONS[sec]
-        lines.append(f"{e} **{t}** — " + ", ".join(ACTIONS[a][1] for a in acts))
-        for a in acts:
-            if n < 25:
-                v.add_item(ActionButton(a, row=n // 5))
-                n += 1
-    lines += ["", "🗣 Или скажи: «Швейцар, …» — своими словами."]
-    emb = bot.embed(title, "\n".join(lines), config.GOLD if key == "treasury_log" else config.COLOR, guild)
+    lines = [SHORT[f"ch_{key}"]] if short else []
+    if not short:
+        status = channel_status(bot, guild, key)
+        if status:
+            lines += [status, ""]
+        for sec in secs:
+            e, t, _, acts = SECTIONS[sec]
+            lines.append(f"{e} **{t}** — " + ", ".join(act_label(sec, a) for a in acts))
+        lines += ["", "🗣 Или скажи: «Швейцар, …» — своими словами."]
+    if key == "game":  # назвать источник рядом с данными велят условия API игры
+        lines.append(gameapi.source(bot.db, guild.id))
+    emb = bot.embed(None if short else title, "\n".join(lines), config.GOLD if key == "treasury_log" else config.COLOR, guild)
     emb.set_footer(text="Панель обновляется сама · " + bot.brand(guild, config.FOOTER))
-    return {"embed": emb, "view": v}
+    return emb
+
+
+def channel_view(key):
+    v, n = discord.ui.View(timeout=None), 0
+    for sec in CHANNEL_PANELS[key][1]:
+        for a in SECTIONS[sec][3]:
+            if n < 25:
+                v.add_item(ActionButton(a, row=n // 5, label=act_label(sec, a)))
+                n += 1
+    return v
 
 
 def lead_embed(bot, guild):
@@ -868,6 +941,21 @@ def member_embed(bot, guild):
              "🗣 Или просто напиши в чат: «**Швейцар, …**» и попроси своими словами.", ""]
     lines += [f"{e} **{t}** — " + ", ".join(ACTIONS[a][1] for a in acts) for e, t, _, acts in MEMBER_SECTIONS.values()]
     return bot.embed("👤 Панель участника", "\n".join(lines), config.GOLD, guild)
+
+
+def panel_embed(bot, guild, key, short):
+    """Текст панели: под рисунком — короткий, без рисунка — полный."""
+    if key.startswith("ch_"):
+        return channel_embed(bot, guild, key[3:], short)
+    if short:
+        return bot.embed(None, SHORT[key], config.GOLD if key == "hub_member" else config.COLOR, guild)
+    return (member_embed if key == "hub_member" else lead_embed)(bot, guild)
+
+
+def panel_buttons(key):
+    if key == "hub_member":
+        return panel_view(MEMBER_SECTIONS, extra_help=True)
+    return panel_view(LEAD_SECTIONS) if key == "hub_lead" else channel_view(key[3:])
 
 
 EMBLEM = "family_emblem2"  # сменился герб — новое имя: Discord не даёт заменить картинку эмодзи
@@ -888,6 +976,8 @@ class Hub(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.emblem = None  # эмодзи приложения с гербом — работает на всех серверах семей без загрузки на каждый
+        for key in BOARDS:
+            livepanel.register(key, functools.partial(self.redraw, key=key))
 
     # ---------- каналы панелей: только сама панель, остальное убираем ----------
     CLEAN = {"panel": "hub_member", "lead_panel": "hub_lead"}  # канал → ключ панели в нём
@@ -985,78 +1075,119 @@ class Hub(commands.Cog):
                                           view=panel_view(LEAD_SECTIONS, inter.user, self.bot), ephemeral=True)
 
     async def post_panels(self, guild, repost):
-        """Вызывается из сборки сервера (/настройка): панель участника и закреплённая панель руководства."""
+        """Вызывается из сборки сервера (/настройка) и при каждом запуске бота: чего нет — отправит и закрепит, что есть — не
+        тронет (картинки на стоящих панелях обновляет redraw)."""
         bot = self.bot
-
-        async def member():
-            return {"embed": member_embed(bot, guild), "view": panel_view(MEMBER_SECTIONS, extra_help=True)}
-
-        async def lead():
-            return {"embed": lead_embed(bot, guild), "view": panel_view(LEAD_SECTIONS)}
-
         if int(bot.db.gget(guild, "panelv:hub_member") or 0) < 2 and bot.ch(guild, "panel"):
             # v1 стояла в «о семье», которую видят гости — убираем её оттуда
-            old, c = bot.db.gget(guild, "panel:hub_member"), bot.ch(guild, "welcome")
-            if old and c:
-                try:
-                    await (await c.fetch_message(int(old))).delete()
-                except discord.HTTPException:
-                    pass
-            bot.db.gdel(guild, "panel:hub_member")
-        await bot.panel_once(guild, "hub_member", "panel", repost, member, version=8)  # v8: свои эмодзи, v2: канал только для семьи, v3: сдать экзамен, v7: без уровней/магазина/др
-        lead_ch = "lead_panel" if bot.ch(guild, "lead_panel") else "botcmd"
-        if lead_ch == "lead_panel" and not bot.db.gget(guild, "hub_lead:moved"):
-            # раньше панель руководства стояла в бот-командах — убираем её оттуда
-            old, c = bot.db.gget(guild, "panel:hub_lead"), bot.ch(guild, "botcmd")
-            if old and c:
-                try:
-                    await (await c.fetch_message(int(old))).delete()
-                except discord.HTTPException:
-                    pass
-            bot.db.gdel(guild, "panel:hub_lead")
+            await self.take_away(guild, "hub_member", "welcome")
+        if bot.ch(guild, "lead_panel") and not bot.db.gget(guild, "hub_lead:moved"):
+            await self.take_away(guild, "hub_lead", "botcmd")  # раньше стояла в бот-командах
             bot.db.gset(guild, "hub_lead:moved", 1)
-        await bot.panel_once(guild, "hub_lead", lead_ch, repost, lead, version=6)  # v6: свои эмодзи, v3: ручной приём, срок
-        for key, (_, _, mod) in CHANNEL_PANELS.items():
-            if mod and not bot.feature(guild, mod):
+        for key in ["hub_member", "hub_lead"] + [f"ch_{k}" for k, (_, _, mod) in CHANNEL_PANELS.items() if not mod or bot.feature(guild, mod)]:
+            old = bot.db.gget(guild, f"panel:{key}")
+            try:
+                msg = await self.put(guild, key, repost)
+            except discord.HTTPException as e:  # в один канал писать нельзя — остальные панели всё равно ставим
+                log.warning("Панель %s на «%s» не поставлена: %s", key, guild.name, str(e)[:150])
                 continue
-            old = bot.db.gget(guild, f"panel:ch_{key}")
-            msg = await bot.panel_once(guild, f"ch_{key}", key, repost,
-                                       lambda k=key: self.channel_kwargs(guild, k),
-                                       version=3 if key == "treasury_log" else 2)  # v2: свои эмодзи, казна v3: табло
-            if msg and str(msg.id) != str(old or ""):
+            if key.startswith("ch_") and msg and str(msg.id) != str(old or ""):
                 try:
                     await msg.pin(reason="Панель модуля")
-                except discord.HTTPException:
-                    pass
+                except discord.HTTPException as e:
+                    log.info("Панель %s на «%s» не закреплена: %s", key, guild.name, str(e)[:150])
 
-    async def refresh_channel(self, guild, key):
-        """Обновить сводку на панели канала (после операции в казне, новой заявки и т.п.)."""
-        mid, c = self.bot.db.gget(guild, f"panel:ch_{key}"), self.bot.ch(guild, key)
-        if not mid or not c or key not in CHANNEL_PANELS:
+    async def take_away(self, guild, key, channel):
+        """Убрать панель с прежнего места: она переезжает в другой канал."""
+        old, c = self.bot.db.gget(guild, f"panel:{key}"), self.bot.ch(guild, channel)
+        if old and c:
+            try:
+                await c.get_partial_message(int(old)).delete()
+            except discord.HTTPException as e:
+                log.info("Старая панель %s на «%s» не убрана: %s", key, guild.name, str(e)[:150])
+        self.bot.db.gdel(guild, f"panel:{key}")
+
+    def place(self, guild, key):
+        """Ключ канала, в котором стоит панель."""
+        if key.startswith("ch_"):
+            return key[3:]
+        return "panel" if key == "hub_member" else "lead_panel" if self.bot.ch(guild, "lead_panel") else "botcmd"
+
+    async def put(self, guild, key, repost):
+        """Поставить панель, если её нет или просили заново. → сообщение или None (нет канала)."""
+        async def make():
+            livepanel.forget(guild, key)
+            return await self.content(guild, key, await self.data(guild, key))
+        return await self.bot.panel_once(guild, key, self.place(guild, key), repost, make, version=VERSIONS.get(key, 2))
+
+    # ---------- живые картинки ----------
+    def drawn(self, guild, key):
+        """Рисовать ли панель: у казны главный — её тумблер «Картинки», у остальных — «Живые картинки на панелях»."""
+        return self.bot.feature(guild, "treasury:cards") if key == "ch_treasury_log" else livepanel.on(self.bot, guild)
+
+    async def data(self, guild, key):
+        """Данные для рисунка вместе с аватарками. None — панель будет текстом: выключено, в канал нельзя прикладывать файлы, сбой."""
+        c = self.bot.ch(guild, self.place(guild, key))
+        if not c or not self.drawn(guild, key) or not c.permissions_for(guild.me).attach_files:
+            return None
+        return await self.faces(boards.take(f"панель {key}", BOARDS[key][0], self.bot, guild))
+
+    async def faces(self, data):
+        """Ряд людей: вместо участника — байты его аватарки (не загрузилась — на картинке будет буква)."""
+        row = (data or {}).get("wide") or {}
+        if row.get("kind") == "people" and row["items"]:
+            got = await livepanel.avatars([m for _, m, _ in row["items"]])
+            row["items"] = [(name, got.get(m.id), sub) for name, m, sub in row["items"]]
+        return data
+
+    async def content(self, guild, key, data, edit=False):
+        """Панель целиком → аргументы send/edit. Рисунок вышел — текст короткий, нет — полный, как раньше."""
+        jpg = None
+        if data and key == "ch_treasury_log":
+            jpg = await self.bot.get_cog("Treasury").board_jpg(guild, data)
+        elif data:
+            jpg = await livepanel.picture(self.bot, guild, BOARDS[key][1], data)
+        return livepanel.attach({"embed": panel_embed(self.bot, guild, key, bool(jpg)), "view": panel_buttons(key)}, jpg, edit=edit)
+
+    async def redraw(self, guild, key):
+        """Поправить стоящую панель. Ничего не изменилось — не рисуем и сообщение не трогаем. Панель удалили руками —
+        не навязываем: снова поставит следующий запуск бота или сборка сервера."""
+        mid, c = self.bot.db.gget(guild, f"panel:{key}"), self.bot.ch(guild, self.place(guild, key))
+        mod = CHANNEL_PANELS[key[3:]][2] if key.startswith("ch_") else None
+        if not mid or not c or (mod and not self.bot.feature(guild, mod)):
+            return
+        data = await self.data(guild, key)
+        text = panel_embed(self.bot, guild, key, data is not None).to_dict()
+        if livepanel.same(guild, key, [data, text, newsart.family_look(self.bot, guild)]):
             return
         try:
-            await c.get_partial_message(int(mid)).edit(**await self.channel_kwargs(guild, key, edit=True))
-        except discord.HTTPException:
-            pass
+            await c.get_partial_message(int(mid)).edit(**await self.content(guild, key, data, edit=True))
+        except discord.NotFound:
+            log.info("Панель %s на «%s» удалили — не обновляю", key, guild.name)
+        except NET as e:
+            livepanel.forget(guild, key)  # попробуем в следующий раз
+            log.warning("Панель %s на «%s» не обновилась: %s", key, guild.name, str(e)[:150])
 
-    async def channel_kwargs(self, guild, key, edit=False):
-        """Панель канала; у казны — с картинкой-табло (если включены картинки казны)."""
-        kw = channel_panel(self.bot, guild, key)
-        if key == "treasury_log":
-            tr = self.bot.get_cog("Treasury")
-            png = await tr.board_png(guild) if tr else None
-            if png:
-                import io
-                f = discord.File(io.BytesIO(png), filename="kazna.png")
-                kw["embed"].set_image(url="attachment://kazna.png")
-                kw.update({"attachments": [f]} if edit else {"file": f})
-            elif edit:
-                kw["attachments"] = []
-        return kw
+    async def refresh_channel(self, guild, key):
+        """Данные канала изменились (операция в казне, новая заявка, запись в ЧС…) — обновить его панель и панель руководства.
+        С картинками частые изменения склеиваются в одну правку, без них текст правим сразу."""
+        if key not in CHANNEL_PANELS:
+            return
+        if livepanel.on(self.bot, guild):
+            livepanel.touch(self.bot, guild, f"ch_{key}", *(["hub_lead"] if key in ("review", "treasury_log") else []), delay=5)
+        else:
+            await self.redraw(guild, f"ch_{key}")
 
+    @commands.Cog.listener()
+    async def on_family_event(self, guild, kind, data):
+        if kind in ("relation", "treaty"):
+            await self.refresh_channel(guild, "diplo_archive")
 
-async def _wrap(x):
-    return x
+    @commands.Cog.listener()
+    async def on_member_update(self, before, after):
+        """Роли поменяли (ранг, отпуск, руками в Discord) — состав на панелях другой."""
+        if set(before.roles) != set(after.roles) and self.bot.is_family(after.guild):
+            livepanel.touch(self.bot, after.guild, "ch_warns", "hub_member", delay=30)
 
 
 async def setup(bot):

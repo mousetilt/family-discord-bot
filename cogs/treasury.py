@@ -5,7 +5,8 @@
   Освобождены: в отпуске и новички на испытательном.
 • Вести и видеть казну — config.TREASURY (Глава, зам, совет, казначей, старший состав). Взнос настраивают Глава/зам.
 • Управление: речью («Швейцар, внеси в казну 50к от Пети») и кнопками /панель → Казна. /казна — ярлык, скрыт у рядовых.
-• Каждая операция — в канал казны (ch:treasury_log, иначе кадровый журнал).
+• Каждая операция — в канал казны (ch:treasury_log, иначе кадровый журнал) с чеком-картинкой; над закреплённой панелью
+  канала — табло (рисунки — core/panelart, ставит их Hub). Тумблер картинок казны — treasury:cards.
 Модуль «treasury» в /настройки, по умолчанию включён."""
 import asyncio
 import datetime as dt
@@ -13,11 +14,12 @@ import io
 import json
 import logging
 
+import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from core import config
+from core import config, livepanel, panelart
 from core.botcore import answer_after, guarded, now, safe_dm
 from core.parse import fmt_amount as fmt, parse_amount  # noqa: F401 — их берут и другие коги
 
@@ -28,6 +30,7 @@ FINERS = TREASURY + ["hr_head"]  # штраф выписывают ещё и к�
 RATE_ROLES = list(config.ROSTER_ORDER)  # роли, на которые можно поставить ставку зарплаты
 ROLE_CHOICES = [app_commands.Choice(name=config.ROLE_NAMES[k], value=k) for k in RATE_ROLES][:25]
 PERIODS = {"week": "неделю", "month": "месяц"}
+NET = (discord.DiscordException, aiohttp.ClientError, OSError)  # Discord не ответил или отказал: деньги к этому времени уже записаны
 
 PENDING_SCHEMA = """
 CREATE TABLE IF NOT EXISTS treasury_pending(
@@ -233,31 +236,44 @@ class Treasury(commands.Cog):
     def cards_on(self, guild):
         return self.bot.feature(guild, "treasury:cards")
 
+    async def draw(self, guild, fn, data):
+        """Рисунок казны в оформлении семьи (core/panelart) → JPEG или None. Решает только тумблер treasury:cards."""
+        if not self.cards_on(guild):
+            return None
+        try:
+            return await asyncio.to_thread(fn, await livepanel.look(self.bot, guild), data)
+        except Exception:  # noqa: BLE001 — без картинки запись и панель всё равно уйдут
+            log.exception("Картинка казны %s", fn.__name__)
+            return None
+
+    async def tell(self, member, text):
+        """ЛС о деньгах, которые уже записаны: обрыв связи — не повод показать ошибку и провести операцию второй раз."""
+        try:
+            await safe_dm(member, text)
+        except NET as e:
+            log.info("Казна: ЛС %s не дошло — %s", member.id, str(e)[:120])
+
     async def journal(self, guild, text, color=config.GOLD, card=None):
-        """Запись в журнал казны; card — данные для картинки-чека (core/treasuryart.receipt)."""
+        """Запись в журнал казны; card — данные для чека (core/panelart.receipt), он встаёт над текстом. Сбой Discord здесь не
+        ошибка операции: деньги уже записаны, и человек не должен проводить их второй раз."""
         key = "treasury_log" if self.bot.ch(guild, "treasury_log") else "hrlog"
-        png = None
-        if card and self.cards_on(guild):
-            from core import newsart, treasuryart
-            try:
-                fam, accent = newsart.family_look(self.bot, guild)
-                png = await asyncio.to_thread(treasuryart.receipt, family=fam, accent=accent,
-                                              when=int(now().timestamp()), **card)
-            except Exception:  # noqa: BLE001 — без картинки запись всё равно уйдёт
-                log.exception("Чек казны")
-        c = self.bot.ch(guild, key) if png else None
-        if c:
-            e = discord.Embed(description=text, color=color, timestamp=now())
-            e.set_image(url="attachment://chek.png")
-            try:
-                await c.send(embed=e, file=discord.File(io.BytesIO(png), filename="chek.png"))
-            except discord.HTTPException:
+        try:
+            jpg = await self.draw(guild, panelart.receipt, {**card, "when": int(now().timestamp())}) if card else None
+            c = self.bot.ch(guild, key) if jpg else None
+            if c:
+                kw = livepanel.attach({"embed": discord.Embed(description=text, color=color, timestamp=now())}, jpg, "chek.jpg")
+                try:
+                    await c.send(**kw)
+                except discord.HTTPException as e:
+                    log.warning("Чек казны на «%s» не ушёл: %s", guild.name, str(e)[:150])
+                    c = None
+            if not c:
                 await self.bot.log(guild, text, key, color)
-        else:
-            await self.bot.log(guild, text, key, color)
-        hub = self.bot.get_cog("Hub")
-        if hub:  # баланс и должники на закреплённой панели казны
-            await hub.refresh_channel(guild, "treasury_log")
+            hub = self.bot.get_cog("Hub")
+            if hub:  # баланс и должники на закреплённой панели казны
+                await hub.refresh_channel(guild, "treasury_log")
+        except NET as e:
+            log.warning("Журнал казны на «%s»: Discord не ответил — %s", guild.name, str(e)[:150])
 
     def debtors(self, guild):
         """[(участник, сдал)] — кто не сдал взнос за текущий период полностью. Без взноса — пусто."""
@@ -345,8 +361,7 @@ class Treasury(commands.Cog):
     def report_text(self, guild, period="month"):
         since = period_start(period) if period in PERIODS else 0
         db, gid = self.bot.db, guild.id
-        sums = {r["kind"]: int(r["s"]) for r in db.all(
-            "SELECT kind, SUM(amount) s FROM treasury_tx WHERE guild_id=? AND ts>=? GROUP BY kind", gid, since)}
+        sums = self.sums(gid, since)
         top = db.all("SELECT user_id, SUM(amount) s FROM treasury_tx WHERE guild_id=? AND ts>=? AND kind IN ('in','due') "
                      "AND user_id IS NOT NULL GROUP BY user_id ORDER BY s DESC LIMIT 5", gid, since)
         name = {"week": "эту неделю", "month": "этот месяц"}.get(period, "всё время")
@@ -359,6 +374,29 @@ class Treasury(commands.Cog):
         if self.dues(guild)[0] and self.bot.feature(guild, "treasury:dues"):
             lines.append(f"📋 Должников по взносу сейчас: {len(self.debtors(guild))}")
         return "\n".join(lines)
+
+    def sums(self, gid, since):
+        """Сколько пришло, ушло и сдано взносами с момента since: {kind: сумма}. Остаток после перерасчёта — не доход и не расход."""
+        return {r["kind"]: int(r["s"]) for r in self.bot.db.all(
+            "SELECT kind, SUM(amount) s FROM treasury_tx WHERE guild_id=? AND ts>=? AND COALESCE(reason, '')<>? GROUP BY kind",
+            gid, since, RECOUNT_REASON)}
+
+    def balances(self, gid, days=30):
+        """Баланс по дням: [(«24.12», сумма)] от days дней назад до сейчас — каким его тогда показывал бот. Операции, ушедшие в
+        архив при перерасчёте, считаются до него: иначе график рос бы с нуля."""
+        db, t = self.bot.db, int(now().timestamp())
+        start, msk = t - days * 86400, dt.timezone(dt.timedelta(hours=config.GATHER_UTC_OFFSET))
+        counts = db.all("SELECT id, ts FROM treasury_recounts WHERE guild_id=? AND undone=0", gid)
+        # era — каким перерасчётом операция убрана в архив (не убрана — очень большой номер), d — с какого дня она видна
+        rows = db.all("SELECT MAX(0, (ts - ? + 86399) / 86400) d, era, SUM(v) s FROM (SELECT ts, CASE WHEN kind='out' THEN -amount ELSE "
+                      "amount END v, 9000000000 era FROM treasury_tx WHERE guild_id=? UNION ALL SELECT ts, CASE WHEN kind='out' THEN -amount "
+                      "ELSE amount END v, recount_id era FROM treasury_archive WHERE guild_id=?) GROUP BY 1, 2", start, gid, gid)
+        out = []
+        for i in range(days + 1):
+            edge = start + i * 86400
+            last = max((c["id"] for c in counts if c["ts"] <= edge), default=0)
+            out.append((dt.datetime.fromtimestamp(edge, msk).strftime("%d.%m"), sum(r["s"] for r in rows if r["d"] <= i and r["era"] > last)))
+        return out
 
     # ---------- перерасчёт ----------
     def recount_keep(self, guild):
@@ -434,52 +472,30 @@ class Treasury(commands.Cog):
         return f"↩️ Перерасчёт отменён: все операции вернулись, в казне **{fmt(bal)}**."
 
     def board_data(self, guild):
-        """Данные для табло казны (core/treasuryart.board)."""
-        from core import newsart
+        """Данные для табло казны (core/panelart.treasury)."""
         db, gid, t = self.bot.db, guild.id, int(now().timestamp())
-        week = {r["kind"]: int(r["s"]) for r in db.all(
-            "SELECT kind, SUM(amount) s FROM treasury_tx WHERE guild_id=? AND ts>=? GROUP BY kind", gid, t - 7 * 86400)}
+        week = self.sums(gid, t - 7 * 86400)
         need, period = self.dues(guild)
         dues_on = bool(need) and self.bot.feature(guild, "treasury:dues")
         fines = self.unpaid(guild) if self.bot.feature(guild, "treasury:fines") else []
-        start = t - 30 * 86400
-        bal = int(db.one("SELECT COALESCE(SUM(CASE WHEN kind='out' THEN -amount ELSE amount END), 0) b FROM treasury_tx "
-                         "WHERE guild_id=? AND ts<?", gid, start)["b"] or 0)
-        rows = db.all("SELECT ts, CASE WHEN kind='out' THEN -amount ELSE amount END v FROM treasury_tx "
-                      "WHERE guild_id=? AND ts>=? ORDER BY ts", gid, start)
-        points, i = [], 0
-        msk = dt.timezone(dt.timedelta(hours=3))
-        for d in range(31):
-            edge = start + (d + 1) * 86400
-            while i < len(rows) and rows[i]["ts"] < edge:
-                bal += rows[i]["v"]
-                i += 1
-            points.append((dt.datetime.fromtimestamp(min(edge, t), msk).strftime("%d.%m"), bal))
+        msk = dt.timezone(dt.timedelta(hours=config.GATHER_UTC_OFFSET))
         recent = []
         for r in db.all("SELECT * FROM treasury_tx WHERE guild_id=? ORDER BY id DESC LIMIT 5", gid):
             m = guild.get_member(r["user_id"]) if r["user_id"] else None
             reason = str(r["reason"] or "")
             kind = ("salary" if r["kind"] == "out" and reason.startswith("зарплата") else
                     "recount" if reason == RECOUNT_REASON else r["kind"])
-            recent.append((kind, r["amount"], m.display_name if m else "", r["reason"] or "",
+            recent.append((kind, r["amount"], m.display_name if m else "", reason,
                            dt.datetime.fromtimestamp(r["ts"], msk).strftime("%d.%m")))
-        fam, accent = newsart.family_look(self.bot, guild)
-        return {"family": fam, "accent": accent, "balance": self.balance(gid), "week_in": week.get("in", 0),
-                "week_out": week.get("out", 0), "week_due": week.get("due", 0),
-                "dues": f"взнос {fmt(need)} в {PERIODS[period]}" if dues_on else None,
+        return {"balance": self.balance(gid), "week_in": week.get("in", 0), "week_out": week.get("out", 0), "week_due": week.get("due", 0),
+                "dues": f"Взнос {fmt(need)} в {PERIODS[period]}" if dues_on else None,
                 "debtors": len(self.debtors(guild)) if dues_on else None,
                 "fines_people": len({r["user_id"] for r in fines}), "fines_sum": sum(int(r["amount"]) for r in fines),
-                "points": points, "recent": recent, "updated": t}
+                "points": self.balances(gid), "recent": recent, "updated": t}
 
-    async def board_png(self, guild):
-        if not self.cards_on(guild):
-            return None
-        from core import treasuryart
-        try:
-            return await asyncio.to_thread(treasuryart.board, self.board_data(guild))
-        except Exception:  # noqa: BLE001
-            log.exception("Табло казны")
-            return None
+    async def board_jpg(self, guild, data=None):
+        """Табло казны → JPEG или None (картинки казны выключены или рисование не вышло)."""
+        return await self.draw(guild, panelart.treasury, data or self.board_data(guild)) if self.cards_on(guild) else None
 
     def digest_line(self, guild):
         """Строка для сводки (или None, если казна выключена)."""
@@ -625,6 +641,7 @@ class Treasury(commands.Cog):
         cur = db.q("INSERT INTO treasury_pending(guild_id, actor_id, kind, payload, summary, ts) VALUES(?,?,?,?,?,?)",
                    guild.id, member.id, f"{what}_claim", json.dumps({"uid": member.id, "amount": amount, "fid": fid}),
                    summary[:900], int(now().timestamp()))
+        livepanel.touch(self.bot, guild, "hub_lead")  # «Подтвердить в казне» на панели руководства
         pid = cur.lastrowid
         c = self.bot.ch(guild, "treasury_log") or self.bot.ch(guild, "hrlog")
         if not c:
@@ -675,6 +692,7 @@ class Treasury(commands.Cog):
         cur = self.bot.db.q("INSERT INTO treasury_pending(guild_id, actor_id, kind, payload, summary, ts) "
                             "VALUES(?,?,?,?,?,?)", guild.id, actor.id, kind, json.dumps(payload), summary[:900],
                             int(now().timestamp()))
+        livepanel.touch(self.bot, guild, "hub_lead")
         pid = cur.lastrowid
         key = "treasury_log" if self.bot.ch(guild, "treasury_log") else "hrlog"
         c = self.bot.ch(guild, key)
@@ -713,6 +731,7 @@ class Treasury(commands.Cog):
         if ok and inter.user.id == r["actor_id"]:
             return await inter.response.send_message("⛔ Себе подтвердить нельзя — нужен другой человек из казны. "
                                                      "Отклонить свою операцию можно.", ephemeral=True)
+        livepanel.touch(self.bot, g, "hub_lead")  # решено — на панели руководства больше не ждёт
         if not ok:
             db.q("UPDATE treasury_pending SET status='no' WHERE id=?", pid)
             if event:
@@ -724,7 +743,10 @@ class Treasury(commands.Cog):
             return await inter.response.edit_message(content=f"✖️ Отклонено ({inter.user.mention}). Казна не тронута.",
                                                      view=None)
         db.q("UPDATE treasury_pending SET status='ok' WHERE id=?", pid)
-        await inter.response.edit_message(content=f"✅ Подтвердил {inter.user.mention} — провожу…", view=None)
+        try:
+            await inter.response.edit_message(content=f"✅ Подтвердил {inter.user.mention} — провожу…", view=None)
+        except NET as e:  # Discord не принял ответ (10062, обрыв связи), но решение принято — деньги проводим
+            log.warning("Казна: операция №%s подтверждена, ответ на кнопку не ушёл — %s", pid, str(e)[:150])
         actor = g.get_member(r["actor_id"]) or inter.user
         try:
             if r["kind"] == "payout":
@@ -751,7 +773,10 @@ class Treasury(commands.Cog):
         except Exception as e:
             log.exception("Казна: подтверждённая операция №%s", pid)
             text = f"❌ Не получилось: {str(e)[:150]}"
-        await inter.followup.send(text[:1900])
+        try:
+            await inter.followup.send(text[:1900])
+        except NET:  # ответить на кнопку уже нельзя — итог сообщением в тот же канал
+            await self.bot.log(g, text[:1900], "treasury_log" if self.bot.ch(g, "treasury_log") else "hrlog", config.GOLD)
 
     async def payout(self, guild, actor, pairs, reason, ranks=False, confirmed=False, after=None, event=None):
         """Выплаты из казны: каждому — расход с пометкой «зарплата», уведомление в ЛС, одна запись в журнал.
@@ -775,7 +800,7 @@ class Treasury(commands.Cog):
             self.bot.db.gset(guild, k, v)
         fam = self.bot.family(guild)["name"]
         for m, a in pairs:
-            await safe_dm(m, f"💸 Тебе выплата из казны семьи {fam}: **{fmt(a)}** — {reason}.")
+            await self.tell(m, f"💸 Тебе выплата из казны семьи {fam}: **{fmt(a)}** — {reason}.")
         bal = self.balance(guild.id)
         await self.journal(guild, f"💸 Выплата «{reason}»: {len(pairs)} чел. на **{fmt(total)}**\n"
                                   + ", ".join(f"{m.mention} {fmt(a)}" for m, a in pairs[:30])
@@ -800,8 +825,8 @@ class Treasury(commands.Cog):
                             guild.id, member.id, actor.id, int(amount), reason, int(now().timestamp()))
         fid = cur.lastrowid
         total = sum(int(r["amount"]) for r in self.unpaid(guild, member.id))
-        await safe_dm(member, f"💸 Тебе штраф в семье {self.bot.family(guild)['name']}: **{fmt(amount)}** — {reason} "
-                              f"(№{fid}).\nВсего неоплачено: {fmt(total)}. Сдай казначею или руководству.")
+        await self.tell(member, f"💸 Тебе штраф в семье {self.bot.family(guild)['name']}: **{fmt(amount)}** — {reason} "
+                                f"(№{fid}).\nВсего неоплачено: {fmt(total)}. Сдай казначею или руководству.")
         await self.journal(guild, f"🧾 Штраф №{fid}: {member.mention} — **{fmt(amount)}** · {reason}\n"
                                   f"Выписал: {actor.mention} · всего на нём: {fmt(total)}", 0xE53935,
                            card=dict(kind="fine", amount=amount, who=member.display_name, reason=f"№{fid} · {reason}",
@@ -864,7 +889,11 @@ class Treasury(commands.Cog):
     @tasks.loop(minutes=30)
     @guarded
     async def remind_loop(self):
-        """Раз в день (после 12:00 МСК) — ЛС тем, у кого неоплаченные штрафы."""
+        """Раз в день (после 12:00 МСК) — ЛС тем, у кого неоплаченные штрафы. И табло: начался новый период взносов —
+        число должников другое, хотя операций не было."""
+        hub = self.bot.get_cog("Hub")
+        for g in self.bot.home_guilds if hub else ():
+            await hub.refresh_channel(g, "treasury_log")
         t = msk_now()
         if t.hour < 12:
             return
@@ -1135,25 +1164,12 @@ class Treasury(commands.Cog):
 
     async def balance_chart(self, guild, days=30):
         """График баланса казны по дням за последние N дней (PNG) или None, если операций мало."""
-        start = int(now().timestamp()) - days * 86400
-        db, gid = self.bot.db, guild.id
-        before = db.one("SELECT COALESCE(SUM(CASE WHEN kind='out' THEN -amount ELSE amount END), 0) b FROM treasury_tx "
-                        "WHERE guild_id=? AND ts<?", gid, start)["b"] or 0
-        rows = db.all("SELECT ts, CASE WHEN kind='out' THEN -amount ELSE amount END v FROM treasury_tx "
-                      "WHERE guild_id=? AND ts>=? ORDER BY ts", gid, start)
-        if len(rows) < 2:
+        n = self.bot.db.one("SELECT COUNT(*) n FROM treasury_tx WHERE guild_id=? AND ts>=?", guild.id,
+                            int(now().timestamp()) - days * 86400)["n"]
+        if n < 2:
             return None
-        bal, points, i = before, [], 0
-        for d in range(days + 1):
-            edge = start + (d + 1) * 86400
-            while i < len(rows) and rows[i]["ts"] < edge:
-                bal += rows[i]["v"]
-                i += 1
-            label = dt.datetime.fromtimestamp(edge - 1, dt.timezone.utc).astimezone(
-                dt.timezone(dt.timedelta(hours=config.GATHER_UTC_OFFSET))).strftime("%d.%m")
-            points.append((label, bal))
         from core.charts import line_png
-        return await asyncio.to_thread(line_png, points, f"Баланс казны за {days} дней")
+        return await asyncio.to_thread(line_png, self.balances(guild.id, days), f"Баланс казны за {days} дней")
 
     @group.command(name="настроить-взнос", description="Сумма членского взноса и период (Глава/зам)")
     @app_commands.rename(amount="сумма", period="период")
