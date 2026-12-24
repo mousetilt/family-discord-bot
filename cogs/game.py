@@ -5,6 +5,7 @@
 Цикл (5 мин): точки — раз в 10 мин, рейтинг — раз в час, цены — раз в 12 ч; люди читают только базу.
 Канал «🎮・события-игры» (досоздаётся сам): кто забрал точку, место семьи в рейтинге. Речь: game_price · game_market · game_rating · game_orgs · game_zones ·
 game_changes · game_wars · game_arena; любой другой вопрос по этим данным — аналитик (core/analyst, таблицы game_*)."""
+import asyncio
 import io
 import logging
 import time
@@ -21,6 +22,10 @@ log = logging.getLogger("family-bot.game")
 EVERY = {"captures": 600, "multipurpose": 600, "arena": 900, "family-wars": 1800, "mansions": 1800, "rating:week": 3600, "rating:season": 3600, "rating:period": 3600,
          **{k: 12 * 3600 for k in ga.MARKET}}
 RETRY = 15 * 60          # после ошибки — не раньше
+# пометка «-» в начале: пробуем в обычный срок раздела, а не через RETRY
+REFUSED = "-сюда этот ключ не пускают"
+EMPTY = "-API ответил, но список пуст"
+FIRST = ("captures", "rating:week", "vehicles")  # по одному из каждой части: если отказали все — плох сам ключ
 BAD_MAX, BAD_WAIT = 3, 6 * 3600  # столько отказов ключа подряд → говорим владельцу и пробуем раз в 6 ч
 PLACE_GAP = 6 * 3600     # о месте в рейтинге — не чаще
 PERIOD_CHOICES = [app_commands.Choice(name=v, value=k) for k, v in ga.PERIODS.items()]
@@ -44,7 +49,7 @@ class Game(commands.Cog):
 
     def __init__(self, bot):
         self.bot = bot
-        self.busy, self.fresh = set(), set()
+        self.busy, self.fresh, self.empty = set(), set(), set()
         ga.ensure(bot.db)
         self.loop.start()
 
@@ -84,7 +89,21 @@ class Game(commands.Cog):
             r = have.get(what)
             if r is None or (t - r["try_ts"] >= (RETRY if r["err"] and r["err"][0] != "-" else gap - 60)):
                 out.append(what)
-        return out
+        # закрытые разделы — в конец: сначала те, что скорее ответят
+        return sorted(out, key=lambda w: (have[w]["err"] == REFUSED if w in have else False, w not in FIRST))
+
+    def mark(self, g, what, err):
+        """Записать попытку. Прошлые данные раздела (ok_ts) при ошибке остаются."""
+        t = int(time.time())
+        self.bot.db.q("INSERT INTO game_sync(guild_id, what, ok_ts, try_ts, err) VALUES(?,?,?,?,?) ON CONFLICT(guild_id, what) "
+                      "DO UPDATE SET ok_ts=CASE WHEN excluded.err IS NULL THEN excluded.ok_ts ELSE ok_ts END, "
+                      "try_ts=excluded.try_ts, err=excluded.err", g.id, what, 0 if err else t, t, err)
+
+    def alive(self, g, but):
+        """Раздел, который в прошлый раз с этим ключом отвечал, — на нём проверяем, жив ли ключ."""
+        r = self.bot.db.one("SELECT what FROM game_sync WHERE guild_id=? AND err IS NULL AND ok_ts>0 AND what<>? ORDER BY ok_ts DESC "
+                            "LIMIT 1", g.id, but)
+        return r["what"] if r and r["what"] in EVERY else None
 
     def blocked(self, g):
         """Ключ не принимают уже несколько раз подряд — дёргаем API редко."""
@@ -102,7 +121,9 @@ class Game(commands.Cog):
             raw, key, sid = db.gget(g.id, ga.KEY), ga.key_of(db, g.id), db.gget(g.id, "game:sid")
             if not key or not sid:
                 return await self.refused(g) if raw else None  # сменился ключ шифрования хоста — введут заново
-            for what in self.due(g):
+            todo, answered, probing = self.due(g), False, False
+            while todo:
+                what = todo.pop(0)
                 if db.gget(g.id, ga.KEY) != raw or db.gget(g.id, "game:sid") != sid or not self.on(g):
                     return  # пока ждали очереди, ключ, сервер или модуль поменяли
                 err = None
@@ -110,21 +131,29 @@ class Game(commands.Cog):
                     body = await self.fetch(key, sid, what)
                     if db.gget(g.id, ga.KEY) != raw or db.gget(g.id, "game:sid") != sid:
                         return
-                    await self.apply(g, what, body)
+                    if not answered and int(db.gget(g.id, "game:bad") or 0):  # ключ снова принимают — проверим и закрытые разделы
+                        db.q("UPDATE game_sync SET try_ts=0 WHERE guild_id=? AND err=?", g.id, REFUSED)
+                    answered = True
                     db.gset(g.id, "game:bad", 0)
-                except ga.KeyRefused:
-                    if what not in ga.OPTIONAL:
-                        return await self.refused(g)
-                    err = "-раздел закрыт для этого ключа"
+                    if not await self.apply(g, what, body) and what not in ga.OPTIONAL:
+                        err = EMPTY
+                        self.tell_empty(g, what, body)
+                except ga.KeyRefused:  # разделы независимы: закрыт один — остальные грузим дальше
+                    err = REFUSED
                 except ga.ApiError as e:  # раздела у проекта может не быть — пометка «-»: пробуем в обычный срок, не через 15 мин
                     err = ("-" if isinstance(e, ga.NotFound) else "") + str(e)
                     log.info("Игра «%s», %s: %s", g.name, what, err)
-                t = int(time.time())
-                db.q("INSERT INTO game_sync(guild_id, what, ok_ts, try_ts, err) VALUES(?,?,?,?,?) ON CONFLICT(guild_id, what) "
-                     "DO UPDATE SET ok_ts=CASE WHEN excluded.err IS NULL THEN excluded.ok_ts ELSE ok_ts END, "
-                     "try_ts=excluded.try_ts, err=excluded.err", g.id, what, 0 if err else t, t, err)
+                probe = self.alive(g, what) if err == REFUSED and not answered and not probing else None
+                self.mark(g, what, err)
+                if err == REFUSED and not answered and (probing or what not in ga.OPTIONAL):
+                    if not probe:  # не пускают нигде — дело в ключе, остальное не дёргаем
+                        return await self.refused(g)
+                    probing = True  # этот раздел недавно отвечал: ответит и сейчас — ключ жив
+                    todo = [probe, *(w for w in todo if w != probe)]
                 if not err and what not in ga.MARKET:  # рейтинг и точки — на живой панели канала
                     livepanel.touch(self.bot, g, "ch_game")
+            if answered:
+                await self.tell_shut(g)
         finally:
             self.busy.discard(g.id)
 
@@ -137,21 +166,42 @@ class Game(commands.Cog):
         return await ga.call(key, f"{what}/{sid}")
 
     async def apply(self, g, what, body):
+        """Записать ответ раздела. → сколько записей в нём нашлось (0 — API ответил, но данных нет)."""
         db = self.bot.db
         if what in ga.MARKET:
-            ga.save_market(db, g.id, what, body)
-        elif what.startswith("rating:"):
-            ga.save_rating(db, g.id, what.split(":")[1], body)
+            return ga.save_market(db, g.id, what, body)
+        if what.startswith("rating:"):
+            n = ga.save_rating(db, g.id, what.split(":")[1], body)
             if what == "rating:week":
                 await self.place(g)
-        elif what == "arena":
-            ga.save_arena(db, g.id, body)
-        elif what == "family-wars":
-            ga.save_wars(db, g.id, body)
-        else:
-            changes = ga.save_zones(db, g.id, what, body)
-            if changes:
-                await self.tell_zones(g, what, changes)
+            return n
+        if what == "arena":
+            return ga.save_arena(db, g.id, body)
+        if what == "family-wars":
+            return ga.save_wars(db, g.id, body)
+        changes = ga.save_zones(db, g.id, what, body)
+        if changes:
+            await self.tell_zones(g, what, changes)
+        return len(body.get(ga.ZONES[what][0]) or [])
+
+    def tell_empty(self, g, what, body):
+        """Что именно прислал API, когда данных не нашлось, — в журнал, один раз за запуск."""
+        if (g.id, what) not in self.empty:
+            self.empty.add((g.id, what))
+            log.warning("Игра «%s», %s: данных в ответе нет. Поля ответа: %s", g.name, what,
+                        ", ".join(f"{k}[{len(v)}]" if isinstance(v, (list, dict)) else str(k) for k, v in list(body.items())[:10]) or "—")
+
+    async def tell_shut(self, g):
+        """Ключ работает, но в какие-то разделы не пускает: владельцу — один раз о каждом."""
+        db = self.bot.db
+        shut = {r["what"] for r in db.all("SELECT what FROM game_sync WHERE guild_id=? AND err=?", g.id, REFUSED)} - ga.OPTIONAL
+        told = {x for x in str(db.gget(g.id, "game:shut") or "").split(",") if x}
+        if shut != told:
+            db.gset(g.id, "game:shut", ",".join(sorted(shut)))
+        if shut - told and g.owner:
+            names = ", ".join(sorted(ga.title(w) for w in shut - told))
+            await safe_dm(g.owner, f"🎮 Сервер «{g.name}»: ключ API игры работает, но в эти разделы его не пускают: {names}. Остальное "
+                                   f"обновляется. Доступ к разделам выдаёт администрация проекта ({ga.CABINET}); откроют — подхвачу сам.")
 
     async def refused(self, g):
         db = self.bot.db
@@ -218,19 +268,29 @@ class Game(commands.Cog):
 
     def answer(self, g, t, a):
         """Справка для речи и команд → (текст, [картинки и файлы])."""
+        text, pic = self.facts(g, t, a)
+        return text, self.files(**pic)
+
+    async def answer_later(self, g, t, a):
+        """То же, но таблицу и график рисуем в потоке: бот в это время отвечает остальным."""
+        text, pic = self.facts(g, t, a)
+        return text, await asyncio.to_thread(self.files, **pic) if any(pic.values()) else []
+
+    def facts(self, g, t, a):
+        """→ (текст, данные для картинок: table · chart)."""
         why = self.off(g)
         if why:
-            return why, []
+            return why, {}
         db, part = self.bot.db, {"game_price": "prices", "game_market": "prices", "game_rating": "rating", "game_orgs": "rating",
                                  "game_arena": "arena"}.get(t, "zones")
         if not self.bot.feature(g, f"game:{part}"):
-            return "Этот раздел данных из игры выключен (сайт → «Модули»).", []
+            return "Этот раздел данных из игры выключен (сайт → «Модули»).", {}
         if t == "game_price":
             q = str(a.get("query") or "").strip()[:80]
             if not q:
-                return "Цену чего посмотреть?", []
+                return "Цену чего посмотреть?", {}
             text, chart = ga.price_text(db, g.id, q, a.get("kind"))
-            return text, self.files(chart=chart)
+            return text, {"chart": chart}
         name = str(a.get("name") or "").strip()[:80] or None
         try:
             days = int(a.get("days") or 7)
@@ -238,23 +298,23 @@ class Game(commands.Cog):
             days = 7
         if t == "game_market":
             text, table = ga.market_text(db, g.id, str(a.get("view") or "top"), a.get("kind"), amount(a.get("min")), amount(a.get("max")))
-            return text, self.files(table=table)
+            return text, {"table": table}
         if t == "game_orgs":
             if name:
                 text, chart = ga.org_text(db, g.id, name)
-                return text, self.files(chart=chart)
+                return text, {"chart": chart}
             text, table = ga.orgs_text(db, g.id)
-            return text, self.files(table=table)
+            return text, {"table": table}
         if t == "game_arena":
             text, table = ga.arena_text(db, g.id, days)
-            return text, self.files(table=table)
+            return text, {"table": table}
         if t == "game_wars":
-            return ga.wars_text(db, g.id, days, name), []
+            return ga.wars_text(db, g.id, days, name), {}
         if t == "game_changes":
-            return ga.changes_text(db, g.id, days, a.get("kind"), name), []
+            return ga.changes_text(db, g.id, days, a.get("kind"), name), {}
         if t == "game_rating":
-            return ga.rating_text(db, g.id, str(a.get("period") or "week"), 20), []
-        return ga.zones_text(db, g.id, a.get("kind")), []
+            return ga.rating_text(db, g.id, str(a.get("period") or "week"), 20), {}
+        return ga.zones_text(db, g.id, a.get("kind")), {}
 
     @staticmethod
     def files(table=None, chart=None):
@@ -270,7 +330,7 @@ class Game(commands.Cog):
         if not self.bot.has(inter.user, config.FAMILY_PLUS):
             return await inter.response.send_message("⛔ Только для семьи.", ephemeral=True)
         await inter.response.defer(ephemeral=True)
-        text, pic = self.answer(inter.guild, t, a)
+        text, pic = await self.answer_later(inter.guild, t, a)
         await inter.followup.send(text[:1990], ephemeral=True, **({"files": pic} if pic else {}))
 
     @group.command(name="цена", description="Почём это продают на маркетплейсе: средняя, от и до, динамика")

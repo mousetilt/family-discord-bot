@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Музыка: команды на discord.py, а голос — через disnake (его шифрование DAVE на dave-py работает со звуком)."""
 import asyncio
+import contextlib
 import hashlib
 import logging
 import random
@@ -191,6 +192,8 @@ def tracks_of(info, member):
     return out
 
 
+VOICE_RETRY = (5, 15, 60, 300)  # голосовой модуль упал — паузы перед новыми попытками, секунд
+KICK_WAIT = 10  # бот пропал из войса: столько ждём, не вернётся ли связь сама
 GO_SETTLE, GO_WAIT = 0.6, 12   # переход между войсами: пауза до смены сервера и сколько ждём новую связь
 
 
@@ -207,11 +210,12 @@ class Player:
         self.leave_alone = False
         self.starting = None  # play_next уже подбирает/запускает трек — второй параллельный не нужен
         self.again = False  # пока шёл запуск, play_next звали ещё раз
+        self.kept = False  # связь оборвалась на старте трека — обещали оставить его в очереди
         self.gen = 0  # растёт при «стоп»/уходе/тревоге: долгие поиски, начатые до сброса, свой трек не включают
 
     def reset(self):
         self.queue.clear()
-        self.current = None
+        self.current, self.kept = None, False
         self.gen += 1
 
     def remember(self, track):
@@ -270,13 +274,32 @@ class Music(commands.Cog):
             self._dn_task = asyncio.create_task(self._run_voice())
 
     async def _run_voice(self):
-        try:
-            await self.bot.wait_until_ready()
-            await self.dn.start(config.TOKEN)
-        except Exception:
-            log.exception("Голосовой модуль disnake не запустился")
+        """Голосовое подключение живёт всё время: упало (Discord не ответил, закрыл связь) — новый клиент после паузы.
+        Не повторяем, только если не подошёл сам токен."""
+        await self.bot.wait_until_ready()
+        n = 0
+        while True:
+            t0 = time.monotonic()
+            try:
+                await self.dn.start(config.TOKEN)
+                why = "закрылся"
+            except disnake.LoginFailure:
+                return log.exception("Голосовой модуль disnake: токен не подошёл")
+            except Exception as e:  # noqa: BLE001
+                why = f"{type(e).__name__}: {str(e)[:150]}"
+                if not n:
+                    log.exception("Голосовой модуль disnake упал — подключусь заново")
+            n = 0 if time.monotonic() - t0 > 600 else n + 1  # долго работал — счёт пауз с начала
+            pause = VOICE_RETRY[min(n, len(VOICE_RETRY)) - 1]
+            log.warning("Голосовой модуль: %s. Подключаюсь заново через %d с", why, pause)
+            with contextlib.suppress(Exception):  # закрывать может быть уже нечего
+                await self.dn.close()
+            await asyncio.sleep(pause)
+            self.dn = disnake.Client(intents=disnake.Intents(guilds=True, voice_states=True))
 
     async def cog_unload(self):
+        if self.dn:
+            self._dn_task.cancel()  # сначала цикл: иначе он поднял бы клиента заново
         await self.yt.close()
         if self.dn:
             await self.dn.close()
@@ -515,6 +538,7 @@ class Music(commands.Cog):
                 await self.update_panel(guild)
                 return
             vc.play(src, after=after)
+            p.kept = False
             p.starting = None  # трек пошёл: если он сразу оборвётся, его after должен пройти
         except disnake.ClientException as e:
             log.warning("Плеер: голос недоступен (%s) — трек %s вернул в очередь", e, track.title)
@@ -523,7 +547,7 @@ class Music(commands.Cog):
             except Exception:
                 pass
             p.queue.appendleft(track)
-            p.current = None
+            p.current, p.kept = None, True
             if p.text:
                 try:
                     await p.text.send("⚠️ Связь с голосовым каналом оборвалась — трек оставил в очереди. "
@@ -722,13 +746,14 @@ class Music(commands.Cog):
         await inter.followup.send(f"📻 Включаю **{name}**")
         await self.show_panel(inter)
 
-    async def control(self, inter, action):
-        _, msg = await self.steer(inter.guild, inter.user, action)
+    async def control(self, inter, action, **kw):
+        _, msg = await self.steer(inter.guild, inter.user, action, **kw)
         await inter.response.send_message(msg, ephemeral=True)
         await self.update_panel(inter.guild)
 
-    async def steer(self, guild, member, action, percent=60):
-        """Управление музыкой — одно и то же для кнопок, команд и просьб Швейцару. → (вышло ли, что ответить)."""
+    async def steer(self, guild, member, action, percent=60, mode=None):
+        """Управление музыкой — одно и то же для кнопок, команд и просьб Швейцару. mode — какой именно повтор (иначе — следующий
+        по кругу). → (вышло ли, что ответить)."""
         vc = self.vc(guild)
         p = self.player(guild)
         if not vc:
@@ -765,7 +790,7 @@ class Music(commands.Cog):
                 await vc.disconnect()
             msg = "⏹ Остановлено"
         elif action == "loop":
-            p.loop = {"off": "track", "track": "queue", "queue": "off"}[p.loop]
+            p.loop = mode if mode in LOOP_NAMES else {"off": "track", "track": "queue", "queue": "off"}[p.loop]
             msg = f"🔁 Повтор: {LOOP_NAMES[p.loop]}"
         elif action == "shuffle":
             q = list(p.queue)
@@ -798,19 +823,12 @@ class Music(commands.Cog):
     @app_commands.rename(mode="режим")
     @app_commands.choices(mode=[app_commands.Choice(name=v, value=k) for k, v in LOOP_NAMES.items()])
     async def m_loop(self, inter: discord.Interaction, mode: app_commands.Choice[str]):
-        self.player(inter.guild).loop = mode.value
-        await inter.response.send_message(f"🔁 Повтор: {mode.name}", ephemeral=True)
-        await self.update_panel(inter.guild)
+        await self.control(inter, "loop", mode=mode.value)
 
     @mus.command(name="громкость", description="Громкость 5–150%")
     @app_commands.rename(volume="процент")
     async def m_volume(self, inter: discord.Interaction, volume: app_commands.Range[int, 5, 150]):
-        self.player(inter.guild).volume = volume / 100
-        vc = self.vc(inter.guild)
-        if vc and vc.source is not None and hasattr(vc.source, "volume"):
-            vc.source.volume = volume / 100
-        await inter.response.send_message(f"🔊 Громкость {volume}%", ephemeral=True)
-        await self.update_panel(inter.guild)
+        await self.control(inter, "volume", percent=volume)
 
     @mus.command(name="очередь", description="Показать очередь")
     async def m_queue(self, inter: discord.Interaction):
@@ -818,6 +836,8 @@ class Music(commands.Cog):
 
     @commands.Cog.listener()
     async def on_voice_state_update(self, member, before, after):
+        if member.id == self.bot.user.id and before.channel and not after.channel:
+            self.bot.spawn(self.thrown_out(member.guild))
         vc = self.vc(member.guild)
         if not vc or not vc.channel:
             return
@@ -826,6 +846,19 @@ class Music(commands.Cog):
             # таймер уже идёт — не сбрасываем его каждым событием в войсах, иначе бот не выйдет никогда
             if not (p.leave_task and not p.leave_task.done() and p.leave_alone):
                 self.schedule_leave(member.guild, 60, alone=True)
+
+    async def thrown_out(self, guild):
+        """Бота отключили от войса или канал удалили. Связь сама не вернулась — забываем трек, очередь и повтор: иначе
+        следующий /играть включил бы старое."""
+        p = self.player(guild)
+        gen = p.gen
+        await asyncio.sleep(KICK_WAIT)
+        vc = self.vc(guild)
+        if p.gen != gen or vc and vc.is_connected() or p.kept and p.current is None or not (p.current or p.queue or p.loop != "off"):
+            return
+        p.reset()
+        p.loop = "off"
+        await self.update_panel(guild)
 
     # ═════════════ ГОЛОСОВЫЕ ОБЪЯВЛЕНИЯ, ТРЕВОГА, СОБЕСЕДОВАНИЕ ═════════════
     def voice_chain(self, guild=None):
@@ -969,6 +1002,7 @@ class Music(commands.Cog):
                     log.warning("Озвучка не удалась: %s", e)
             if not files:
                 return False
+            spoke = False
             for cid in channel_ids:
                 ch = self.dn.get_channel(cid)
                 if not ch or self.recording(guild, cid):  # запись могла начаться, пока говорили в прошлом войсе
@@ -978,6 +1012,7 @@ class Music(commands.Cog):
                     await asyncio.sleep(0.8)
                     for f in files:
                         await self._play_file(self.vc(guild), f)
+                    spoke = True
                 except Exception as e:
                     log.warning("Объявление в %s: %s", cid, e)
             vc = self.vc(guild)
@@ -990,7 +1025,7 @@ class Music(commands.Cog):
                     await self.back(guild, self.dn.get_channel(music_ch))  # музыка ждёт — назад к слушателям
             elif vc and not p.current and not p.queue and not p.starting:
                 await vc.disconnect()
-            return True
+            return spoke
 
     async def alarm(self, guild, text, everywhere=True):
         targets = [c.id for c in self.voice_targets(guild, limit=6)]

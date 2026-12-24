@@ -2233,7 +2233,7 @@ class Assistant(commands.Cog):
             game = bot.get_cog("Game")
             if not game:
                 return "Данные из игры не загружены."
-            text, pic = game.answer(g, t, a)
+            text, pic = await game.answer_later(g, t, a)
             if pic and extra is not None:
                 extra.append({"files": pic})
             return text

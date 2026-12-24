@@ -7,6 +7,7 @@
 есть на этом сервере и видит этот канал (как пульт: чужие семьи и скрытые каналы не открываем). ЛС — пачкой раз в
 FLUSH_SEC, чтобы не спамить. Данные —
 core/presence.py; пишется только смена статуса тех, за кем следят. Нужен Presence Intent (как для анонсов стримов)."""
+import asyncio
 import io
 import logging
 import os
@@ -42,6 +43,7 @@ class OnlineWatch(commands.Cog):
         self.ids = pr.watched(bot.db)
         self.queue = {}          # watcher_id → [строки]
         self.ready_once = False
+        self.lost = None         # с какого времени нет связи с Discord (unix)
         bot.add_dynamic_items(DailyButton)
         self.beat.start()
         self.daily.start()
@@ -85,6 +87,13 @@ class OnlineWatch(commands.Cog):
         return pr.state_of(m) if m else ("offline", "", "")
 
     def refresh_ids(self):
+        """Кого отслеживаем. Список бывшего разработчика (или владельца, передавшего сервер) удаляется тут же."""
+        home = self.bot.get_guild(self.bot.home_id) if self.bot.home_id else None
+        if home and home.owner_id and not getattr(home, "unavailable", False):  # сервер не виден — не знаем, кто владелец
+            owners = self.owner_ids()
+            if pr.keep_only(self.bot.db, owners):
+                log.info("Слежка: список того, кто больше не владелец бота, удалён")
+            self.queue = {w: q for w, q in self.queue.items() if w in owners}
         self.ids = pr.watched(self.bot.db)
 
     def track_now(self, uid):
@@ -97,7 +106,9 @@ class OnlineWatch(commands.Cog):
     @guarded
     async def beat(self):
         now = int(time.time())
-        self.bot.db.set(ALIVE, now)
+        self.refresh_ids()
+        if self.lost is None:  # без связи статусов не видим: это время — тоже «неизвестно»
+            self.bot.db.set(ALIVE, now)
         if self.bot.db.get("presence:pruned") != str(now // 86400):  # раз в сутки — и если в полночь бот был выключен
             pr.prune(self.bot.db)
             self.bot.db.set("presence:pruned", now // 86400)
@@ -107,6 +118,19 @@ class OnlineWatch(commands.Cog):
         await self.bot.wait_until_ready()
 
     @commands.Cog.listener()
+    async def on_disconnect(self):
+        self.lost = self.lost or int(time.time())
+
+    @commands.Cog.listener()
+    async def on_resumed(self):
+        self.lost = None  # связь продолжилась с того же места: пропущенное Discord досылает
+
+    @commands.Cog.listener()
+    async def on_guild_update(self, before, after):
+        if after.id == self.bot.home_id and before.owner_id != after.owner_id:
+            self.refresh_ids()
+
+    @commands.Cog.listener()
     async def on_ready(self):
         now = int(time.time())
         try:
@@ -114,12 +138,20 @@ class OnlineWatch(commands.Cog):
         except (TypeError, ValueError):
             alive = 0
         self.refresh_ids()
-        if not self.ready_once and alive and now - alive > DOWN_GAP:
-            pr.mark_down(self.bot.db, alive, self.ids)
-        self.ready_once = True
+        since = self.lost if self.ready_once else alive  # новая сессия после обрыва: что было в это время, не знаем
+        if since and now - since > DOWN_GAP:
+            pr.mark_down(self.bot.db, since, self.ids)
+        self.ready_once, self.lost = True, None
         self.bot.db.set(ALIVE, now)
         for uid in self.ids:
             self.track_now(uid)
+            self.lose(uid)
+
+    def lose(self, uid):
+        """Общих с ботом серверов не осталось — статуса больше не видим, «в сети» до бесконечности не тянем."""
+        prev = pr.last(self.bot.db, uid)
+        if prev and prev["status"] in pr.ON and self.member(uid) is None:
+            pr.log(self.bot.db, uid, pr.UNKNOWN)
 
     @commands.Cog.listener()
     async def on_presence_update(self, before, after):
@@ -150,19 +182,25 @@ class OnlineWatch(commands.Cog):
 
     # ---------- события на сервере ----------
     def push(self, wid, line, ts=None):
+        if wid not in self.owner_ids():
+            return  # уже не владелец бота: ни строчки
         q = self.queue.setdefault(wid, [])
         if len(q) < 60:
             q.append(f"`{tgonline.hm(ts or time.time(), tgonline.zone(self.bot.db, wid), True)}` {line}")
 
-    def sees(self, wid, guild, channel=None):
-        """Следящий сам на этом сервере и видит канал."""
+    def sees(self, wid, guild, channel=None, text=False):
+        """Следящий сам на этом сервере и видит канал (text — и может читать в нём). Приватные ветки — никогда: права у них от
+        канала, а участников там зовут по одному."""
         me = guild.get_member(wid) if guild else None
         if not me:
             return False
         if channel is None:
             return True
+        if isinstance(channel, discord.Thread) and channel.is_private():
+            return False
         try:
-            return channel.permissions_for(me).view_channel
+            p = channel.permissions_for(me)
+            return bool(p.view_channel and (p.read_message_history or not text))
         except Exception:  # noqa: BLE001
             return False
 
@@ -170,7 +208,7 @@ class OnlineWatch(commands.Cog):
         if uid not in self.ids or guild is None:
             return
         for wid in pr.notify_whom(self.bot.db, uid, kind):
-            if wid != uid and self.sees(wid, guild, channel):
+            if wid != uid and self.sees(wid, guild, channel, text=kind in ("message", "edit", "delete")):
                 self.push(wid, line)
 
     @staticmethod
@@ -228,6 +266,7 @@ class OnlineWatch(commands.Cog):
         if member.id in self.ids:
             self.event(member.id, "member", member.guild, None,
                        f"🚪 **{member.display_name}** вышел с сервера {member.guild.name}")
+            self.lose(member.id)
 
     @commands.Cog.listener()
     async def on_member_join(self, member):
@@ -239,8 +278,9 @@ class OnlineWatch(commands.Cog):
     @guarded
     async def flush(self):
         queue, self.queue = self.queue, {}
+        owners = self.owner_ids()
         for wid, lines in queue.items():
-            user = self.bot.get_user(wid)
+            user = self.bot.get_user(wid) if wid in owners else None
             if not user or not lines:
                 continue
             chunk = ""
@@ -261,16 +301,23 @@ class OnlineWatch(commands.Cog):
         v = self.bot.db.get(f"watch:daily:{wid}")
         return bool(os.getenv("SHVEICAR_PC")) if v is None else str(v) == "1"
 
-    def full_texts(self, wid):
-        people = [(self.name(u), u, self.state(u), lambda a, b, u=u: self.activity(u, a, b))
-                  for u in (r["user_id"] for r in pr.targets(self.bot.db, wid))]
-        return watchdm.texts(self.bot.db, wid, people)
+    async def full_texts(self, wid):
+        """→ (сообщения, файл со всеми заходами). Считаем в потоке: история за 90 дней по каждому — это секунды."""
+        people = [(self.name(u), u, self.state(u), self.common(u, wid)) for u in (r["user_id"] for r in pr.targets(self.bot.db, wid))]
+        tgonline.discord_ids(self.bot.db, wid)  # при первом вызове запоминает свой аккаунт, а в потоке база — только для чтения
+
+        def build():
+            with self.bot.db.reader() as db:
+                return (watchdm.texts(db, wid, [(name, u, st, lambda a, b, u=u, gids=gids: self.count(db, gids, u, a, b))
+                                                for name, u, st, gids in people]),
+                        watchdm.full_log(db, wid, [(name, u) for name, u, *_ in people]))
+        return build() if self.bot.db.path == ":memory:" else await asyncio.to_thread(build)
 
     async def send_full(self, wid):
         """Всё, что было на страницах слежки и журнала Telegram, — в ЛС владельцу. → дошло ли."""
         if wid not in self.owner_ids():
             return False
-        texts = self.full_texts(wid)
+        texts, data = await self.full_texts(wid)
         try:
             user = self.bot.get_user(wid) or await self.bot.fetch_user(wid)
         except discord.HTTPException:
@@ -279,8 +326,6 @@ class OnlineWatch(commands.Cog):
             kw = {}
             if i == len(texts) - 1:
                 kw["view"] = daily_view(self.daily_on(wid))
-                data = watchdm.full_log(self.bot.db, wid, [(self.name(r["user_id"]), r["user_id"])
-                                                           for r in pr.targets(self.bot.db, wid)])
                 kw["file"] = discord.File(io.BytesIO(data.encode("utf-8-sig")), "все_заходы.txt")
             if not await safe_dm(user, t, suppress_embeds=True, **kw):
                 return False
@@ -302,14 +347,21 @@ class OnlineWatch(commands.Cog):
         await self.bot.wait_until_ready()
 
     # ---------- отчёт ----------
-    def activity(self, uid, frm, to):
-        """Войс и сообщения по статистике семей, где он есть."""
+    def common(self, uid, watcher=None):
+        """Серверы семей, где есть и человек, и следящий (не назван — все владельцы бота: чужого никому не покажем)."""
+        who = [watcher] if watcher else list(self.owner_ids())
+        return [g.id for g in self.bot.home_guilds if g.get_member(uid) and who and all(g.get_member(w) for w in who)]
+
+    def activity(self, uid, frm, to, watcher=None):
+        """Войс и сообщения по статистике семей, где он есть, — только тех, где состоит и следящий."""
+        return self.count(self.bot.db, self.common(uid, watcher), uid, frm, to)
+
+    @staticmethod
+    def count(db, gids, uid, frm, to):
         voice = msgs = 0
-        for g in self.bot.home_guilds:
-            if not g.get_member(uid):
-                continue
+        for gid in gids:
             try:
-                t = stats.totals(self.bot.db, g.id, frm, to).get(uid)
+                t = stats.totals(db, gid, frm, to, uid=uid).get(uid)
             except Exception:  # noqa: BLE001
                 log.exception("Статистика для слежки")
                 t = None
@@ -323,7 +375,7 @@ class OnlineWatch(commands.Cog):
         frm = now - days * 86400
         rep = pr.report(self.bot.db, uid, frm, now)
         text = pr.render(self.name(uid), self.state(uid), rep, days, now)
-        voice, msgs = self.activity(uid, frm, now)
+        voice, msgs = self.activity(uid, frm, now, watcher)
         if voice or msgs:
             text = text.replace("\nЧаще всего", f"\nВ войсе семьи: {pr.dur(voice)} · сообщений: {msgs}\nЧаще всего", 1)
         if watcher:

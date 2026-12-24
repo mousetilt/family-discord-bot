@@ -10,6 +10,7 @@ import discord
 
 from core import imagine, newsart, uploads
 from tests.discord_stand import GID, fail
+from tests.test_fix_d4 import NS, JarvisCase, Man
 from tests.test_medium_e2 import People
 
 
@@ -654,6 +655,392 @@ class LawAsks(LawBase):
         await btn.callback(me)
         fresh.safe_full.assert_awaited_once()
         self.assertIn("устарел", me.said[-1])
+
+
+class GameSync(Base):
+    def setUp(self):
+        super().setUp()
+        from cogs import game
+        from core import gameapi, secret
+        self.mod, self.ga = game, gameapi
+        with patch.object(game.tasks.Loop, "start"):
+            self.cog = game.Game(self.bot)
+        p = patch.dict("os.environ", DISCORD_TOKEN="т")
+        p.start()
+        self.addCleanup(p.stop)
+        self.bot.db.gset(GID, gameapi.KEY, secret.encrypt("good-key-0123456789"))
+        self.bot.db.gset(GID, "game:sid", "RO1")
+        self.bot.db.gset(GID, "mod:game", "1")
+        for part in ("prices", "rating", "zones", "arena"):
+            self.bot.db.gset(GID, f"mod:game:{part}", "1")
+        self.bot.db.gset(GID, "family:project", "ro")
+        self.g.owner = MagicMock()
+
+    async def sync(self, shut=(), empty=()):
+        """Один круг загрузки. → что спрашивали."""
+        seen = []
+
+        async def call(key, path, **kw):
+            part = path.split("/")[0]
+            seen.append(path)
+            if part in shut or "все" in shut:
+                raise self.ga.KeyRefused("нет")
+            if part in empty:
+                return {"organizations": []}
+            return {"captures": {"zones": [{"zoneId": 1, "familyId": 7, "familyName": "А"}]},
+                    "multipurpose": {"premises": [{"zoneId": 1}]},
+                    "rating-organizations": {"organizations": [{"rank": 1, "familyId": 7, "name": "А"}]}}.get(part) or {
+                self.ga.MARKET[path.split("/")[1]][0]: [{**{k: 1 for k in self.ga.MARKET[path.split("/")[1]][1]}, "averagePrice": 5}]
+            } if part not in self.ga.OPTIONAL else {}
+        with patch.object(self.ga, "call", call), patch.object(self.mod, "safe_dm", AsyncMock()) as self.dm:
+            await self.cog.sync(self.g)
+        return seen
+
+    def err(self, what):
+        return self.bot.db.one("SELECT * FROM game_sync WHERE guild_id=? AND what=?", GID, what)
+
+    async def test_one_shut_section(self):
+        """С-138: рейтинг закрыт — цены грузятся, отказ записан и один раз сказан владельцу семьи, ключ не считается плохим."""
+        for _ in range(2):
+            await self.sync(shut=("rating-organizations",))
+            said = self.dm.await_count
+            self.bot.db.q("UPDATE game_sync SET try_ts=0")
+        self.assertEqual(said, 0)  # второй раз не повторяем
+        self.assertEqual(self.bot.db.one("SELECT COUNT(*) n FROM game_prices")["n"], len(self.ga.MARKET))
+        self.assertIn("не пускают", self.err("rating:week")["err"])
+        self.assertIn("rating:week", self.bot.db.gget(GID, "game:shut"))
+        self.assertEqual(self.bot.db.gget(GID, "game:bad"), "0")
+        self.assertIn("не пускают", self.ga.rating_text(self.bot.db, GID))
+
+    async def test_first_refusal_is_told(self):
+        await self.sync(shut=("rating-organizations",))
+        self.assertIn("рейтинг за неделю", self.dm.await_args.args[1])
+
+    async def test_dead_key(self):
+        """С-138: ключ отозвали — проверяем на разделе, который недавно отвечал, и после трёх кругов говорим владельцу."""
+        await self.sync()
+        for n in range(3):
+            self.bot.db.q("UPDATE game_sync SET try_ts=0 WHERE what IN ('captures', 'multipurpose')")
+            self.assertLessEqual(len(await self.sync(shut=("все",))), 2)
+        self.assertIn("больше не принимают", self.dm.await_args.args[1])
+
+    async def test_empty_answer(self):
+        """С-140: API ответил пустым списком — это не «ещё грузится» и не ✅."""
+        with self.assertLogs("family-bot.game", "WARNING") as logs:
+            await self.sync(empty=("rating-organizations",))
+        r = self.err("rating:week")
+        self.assertEqual((r["ok_ts"], "пуст" in r["err"]), (0, True))
+        self.assertIn("organizations[0]", logs.output[0])
+        text = self.ga.rating_text(self.bot.db, GID)
+        self.assertNotIn("несколько минут", text)
+        self.assertIn("список пуст", text)
+
+    def test_price_search(self):
+        """С-210: нечёткое сравнение — только если точного нет; строки для поиска готовятся один раз на загрузку."""
+        import difflib
+        ga = self.ga
+        rows = [{"component": i, "drawable": 1, "texture": 1, "gender": 0, "isProp": 0, "itemName": f"Куртка чёрная {i}", "averagePrice": 10 + i}
+                for i in range(3000)]
+        ga.save_market(self.bot.db, GID, "clothes", {"clothesStatistics": rows})
+        with patch.object(ga, "latin", wraps=ga.latin) as latin, \
+                patch.object(difflib.SequenceMatcher, "ratio", side_effect=AssertionError("нечёткий поиск не нужен")):
+            self.assertEqual(ga.find(self.bot.db, GID, "куртка чёрная 77")[0]["avg"], 87)
+            n = latin.call_count
+            ga.find(self.bot.db, GID, "куртка")
+            self.assertLess(latin.call_count - n, 5)
+        t = time.monotonic()
+        self.assertTrue(ga.find(self.bot.db, GID, "куртко"))
+        self.assertLess(time.monotonic() - t, 2)
+        ga.save_market(self.bot.db, GID, "clothes", {"clothesStatistics": [{**rows[0], "averagePrice": 999}]}, "2030-01-01")
+        self.assertEqual([r["avg"] for r in ga.find(self.bot.db, GID, "куртка")], [999])
+
+
+class VoiceBase(JarvisCase):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.bot.ai = NS(keys={"groq": "k"})
+        self.bot.feature = lambda g, k: True
+        self.bot.is_family = lambda g: True
+
+    async def go(self, guild, ch):
+        self.vc.left, self.vc.channel = False, ch
+        return self.vc
+
+
+class Meeting(VoiceBase):
+    async def test_two_calls_one_connection(self):
+        """С-143: второй /швейцар во время подключения не рвёт первое."""
+        tries = []
+
+        async def go(guild, ch):
+            tries.append(ch.id)
+            await asyncio.sleep(0.03)
+            return await self.go(guild, ch)
+        self.vc.left = True
+        self.music.go, self.jv.say = go, AsyncMock()
+        res = await asyncio.gather(self.jv.start(self.g, self.boss), self.jv.start(self.g, self.boss))
+        self.assertEqual((tries, len(self.jv.listeners)), ([10], 1))
+        self.assertIn("уже слушаю", res[1])
+
+    async def test_warned_honestly(self):
+        """С-32: ответ — о том, как предупредили на самом деле; пришедшему позже — одно сообщение; никак не вышло — не пишем."""
+        self.music.go = self.go
+        self.jv.say = AsyncMock(return_value=False)
+        res = await self.jv.minutes_start(self.g, self.boss)
+        self.assertIn("в чате войса (голосом не вышло)", res)
+        late = Man(2, self.a)
+        for _ in range(2):  # зашёл, вышел, зашёл
+            for a, b in ((None, self.a), (self.a, None)):
+                late.guild = self.g
+                await self.jv.on_voice_state_update(late, NS(channel=a), NS(channel=b))
+        await asyncio.sleep(0.05)
+        said = [x[0] for x in self.a.sent if isinstance(x, tuple)]
+        self.assertEqual([("<@2>" in x) for x in said], [False, True])
+        await self.jv.stop(self.g)
+        self.a.send = AsyncMock(side_effect=fail(403))
+        self.assertIn("запись не включил", await self.jv.minutes_start(self.g, self.boss))
+        self.assertNotIn(5, self.jv.listeners)
+
+    async def test_recording_comes_back(self):
+        """С-146: связь оборвалась, люди на месте — та же запись продолжается; разошлись — отчёт."""
+        self.music.go, self.jv.say = self.go, AsyncMock(return_value=True)
+        Man(2, self.a)
+        li = self.listen(meeting=True)
+        mid = li.meeting_id
+        await self.jv.stop(self.g, "потерял связь", lost=True)
+        await asyncio.sleep(0.05)
+        self.assertEqual(self.status(mid)["status"], "open")
+        await self.jv.meet_tick(self.g)
+        self.assertEqual(self.jv.listeners[5].meeting_id, mid)
+        self.assertEqual(self.boss.sent, [])
+        await self.jv.stop(self.g, "потерял связь", lost=True)
+        await asyncio.sleep(0.05)
+        self.a.members.clear()
+        await self.jv.meet_tick(self.g)
+        self.assertEqual(self.status(mid)["status"], "done")
+        self.assertTrue(self.boss.sent)
+
+    async def test_starts_when_people_already_sit(self):
+        """С-146: все уже сидят (бот перезапустился, модуль поднимался) — запись включается по таймеру, сбой повторяется."""
+        Man(2, self.a)
+        self.jv.minutes_start = AsyncMock(return_value="❌ Голосовой модуль ещё запускается")
+        self.jv.schedule_check = lambda g, delay=0: self.bot.spawn(self.jv._meeting_check(g))
+        for n in range(2):
+            await self.jv.meet_tick(self.g)
+            await asyncio.sleep(0.02)
+            self.assertEqual(self.jv.minutes_start.await_count, n + 1)
+            self.jv.meet_fail[5] = (time.time() - 61, self.jv.meet_fail[5][1])
+        self.assertEqual(len(self.a.sent), 1)  # жалуемся один раз
+
+    async def test_host_key_counter(self):
+        """С-216: ключ хоста — один счётчик на всех, свой ключ — свой; сбой чужого ключа сторожа не тревожит."""
+        keys = {5: "k", 6: "k", 7: "own"}
+        self.bot.ai_for = lambda g: NS(on=False, keys={"groq": keys[g.id]})
+        self.bot.is_home = lambda g: g.id == 5
+        a, b, c = (self.jv.whisper_counter(NS(id=i)) for i in (5, 6, 7))
+        self.assertEqual((a == b, c == a, c.endswith(":7")), (True, False, True))
+        self.jv.whisper_result("own", "ошибка 401")
+        self.assertIsNone(self.jv.whisper_fail_since)
+        self.assertIn("401", self.jv.diagnose(NS(id=7)))
+        self.assertNotIn("401", self.jv.diagnose(NS(id=5)))
+        self.jv.whisper_result("k", "ошибка 500")
+        self.assertEqual(self.jv.whisper_fail_reason, "ошибка 500")
+        self.jv.whisper_result("k")
+        self.assertIsNone(self.jv.whisper_fail_since)
+
+    async def test_reserve(self):
+        """С-235: болтовня не тратит запас для обращений и собраний; кончилось — сказали один раз."""
+        self.listen()
+        self.jv.say = AsyncMock()
+        self.jv._whisper_call = AsyncMock(return_value="привет")
+
+        async def ask(used, low):
+            self.db.set(self.jv.whisper_counter(self.g), used)
+            self.jv._whisper_by_key.clear()
+            return await self.jv._whisper(self.g, "k", b"", "a", "b", low)
+        chat = self.J.DAILY_LIMIT - self.J.DAILY_KEEP
+        self.assertEqual([await ask(chat, True), await ask(chat, False)], [None, "привет"])
+        for _ in range(3):
+            self.assertIsNone(await ask(self.J.DAILY_LIMIT, False))
+            self.assertIsNone(await ask(chat, True))
+        await asyncio.sleep(0.02)
+        said = [c.args[1] for c in self.jv.say.await_args_list]
+        self.assertEqual(["подходит к концу" in x for x in said], [True, False])
+
+    def test_leave_words(self):
+        """М-85: уйти — только если вся фраза об этом."""
+        for t in ("выйди", "Ты свободен.", "уходи из войса", "всё, можешь идти", "ладно, хватит слушать", "отключись, пожалуйста"):
+            self.assertTrue(self.J.leave_cmd(t), t)
+        for t in ("свободен ли гараж?", "Петя вечером свободен?", "кто свободен", "скажи Пете уходи", "выйди и спроси Петю", ""):
+            self.assertFalse(self.J.leave_cmd(t), t)
+
+    def test_decode(self):
+        """М-64: звук копируем из буфера целиком, а не через список чисел; буфер один."""
+        def dec(state, frame, n, out, size, fec):
+            for i in range(8):
+                self.J._PCM[i] = i - 4
+            return 4
+        import array
+        with patch.object(self.J, "disnake", MagicMock()) as d:
+            d.opus.c_int16_ptr = self.J.ctypes.POINTER(self.J.ctypes.c_int16)
+            d.opus._lib.opus_decode = dec
+            pcm = self.J.safe_decode(MagicMock(), b"abc")
+        self.assertEqual(list(array.array("h", pcm)), list(range(-4, 4)))
+
+
+class MusicFixes(VoiceBase):
+    async def test_thrown_out(self):
+        """С-158: бота выкинули — старый трек, очередь и повтор забыты; связь вернулась сама — всё на месте."""
+        p = self.music.player(self.g)
+        self.music.update_panel = AsyncMock()
+        with patch.object(self.M, "KICK_WAIT", 0):
+            for left, want in ((False, "track"), (True, "off")):
+                p.current, p.loop, self.vc.left = NS(title="старое"), "track", left
+                p.queue.append(1)
+                await self.music.on_voice_state_update(NS(id=999, bot=True, guild=self.g), NS(channel=self.a), NS(channel=None))
+                await asyncio.gather(*self.bg, return_exceptions=True)
+                self.assertEqual((p.loop, bool(p.current), bool(p.queue)), (want, not left, not left))
+
+    async def test_volume_only_from_voice(self):
+        """С-38: громкость и повтор — только тем, кто в войсе с ботом, и руководству."""
+        self.music.update_panel = AsyncMock()
+        p = self.music.player(self.g)
+        for who, vol, loop in ((Man(2, self.b), 0.6, "off"), (self.boss, 1.5, "track")):
+            i = MagicMock(guild=self.g, user=who)
+            i.response.send_message = AsyncMock()
+            self.music.may_steer = lambda g, m: m.voice.channel is self.a
+            await self.music.m_volume.callback(self.music, i, 150)
+            await self.music.m_loop.callback(self.music, i, NS(value="track", name="трек"))
+            self.assertEqual((p.volume, p.loop), (vol, loop))
+
+    async def test_voice_module_restarts(self):
+        """С-199: голосовой модуль упал — новое подключение после паузы; неверный токен — не долбим."""
+        made, naps = [], []
+
+        class Client:
+            def __init__(self, **kw):
+                made.append(self)
+
+            async def start(self, token):
+                raise [RuntimeError("503"), RuntimeError("закрыт"), Fail("токен")][len(made)]
+
+            async def close(self):
+                pass
+        Fail = type("Fail", (Exception,), {})
+        self.bot.wait_until_ready = AsyncMock()
+        self.music.dn = Client.__new__(Client)
+
+        async def nap(s):
+            naps.append(s)
+        with patch.object(self.M, "disnake", NS(Client=Client, LoginFailure=Fail, Intents=lambda **k: None)), \
+                patch.object(self.M.asyncio, "sleep", nap), self.assertLogs("family-bot", "WARNING"):
+            await self.music._run_voice()
+        self.assertEqual((len(made), naps), (2, [5, 15]))
+
+
+class Watch(Base):
+    """Слежка за онлайном: только в сторону меньшего."""
+
+    def setUp(self):
+        super().setUp()
+        from cogs import onlinewatch
+        from core import presence
+        self.mod, self.pr = onlinewatch, presence
+        with patch.object(onlinewatch.tasks.Loop, "start"):
+            self.cog = onlinewatch.OnlineWatch(self.bot)
+        self.g.owner_id = 1  # владелец главного сервера
+        self.bot.db.set("dev:user", 77)
+        self.dev = self.p.add(77, "member")
+        self.g.name = "Дом"
+        self.boy.status = "online"
+        self.boy.activities = ()
+        for w in (1, 77):
+            presence.add(self.bot.db, w, 2)
+            presence.set_events(self.bot.db, w, 2, list(presence.KINDS))
+        p = patch.object(type(self.bot), "guilds", [self.g])
+        p.start()
+        self.addCleanup(p.stop)
+        self.cog.refresh_ids()
+
+    def message(self, ch):
+        return MagicMock(author=self.boy, guild=self.g, channel=ch, content="секрет", attachments=[], jump_url="u")
+
+    async def test_private_threads(self):
+        """С-46: приватная ветка — ни строчки, хотя канал следящий видит; нет права читать историю — тоже."""
+        th = MagicMock(spec=discord.Thread, mention="#т")
+        th.permissions_for.return_value = discord.Permissions.all()
+        th.is_private.return_value = True
+        await self.cog.on_message(self.message(th))
+        blind = text_channel()
+        blind.permissions_for.return_value = discord.Permissions(view_channel=True)
+        await self.cog.on_message(self.message(blind))
+        self.assertEqual(self.cog.queue, {})
+        th.is_private.return_value = False
+        await self.cog.on_message(self.message(th))
+        self.assertEqual(sorted(self.cog.queue), [1, 77])
+
+    async def test_former_developer(self):
+        """С-47: назначили другого разработчика — прежний сразу ничего не получает, его список удалён."""
+        await self.cog.on_message(self.message(text_channel()))
+        self.bot.db.set("dev:user", 78)
+        user = MagicMock(send=AsyncMock())
+        self.bot.get_user = lambda i: user if i == 77 else None
+        await self.cog.flush.coro(self.cog)
+        user.send.assert_not_awaited()
+        self.cog.push(77, "x")
+        self.assertNotIn(77, self.cog.queue)
+        from cogs.errorwatch import ErrorWatch
+        ew = MagicMock(bot=self.bot, allowed=lambda i: True)
+        self.bot.get_cog = lambda n: self.cog if n == "OnlineWatch" else None
+        await ErrorWatch.c_who.callback(ew, press(self.lead), MagicMock(id=79, mention="@x"))
+        self.assertEqual((self.pr.targets(self.bot.db, 77), len(self.pr.targets(self.bot.db, 1))), ([], 1))
+        self.bot.get_guild = lambda i: None  # сервер временно не виден — чужого не удаляем
+        self.cog.refresh_ids()
+        self.assertEqual(len(self.pr.targets(self.bot.db, 1)), 1)
+
+    async def test_gone_and_lost(self):
+        """С-93, С-94: ушёл с последнего общего сервера и долгий обрыв связи — «неизвестно», а не «в сети»."""
+        now = int(time.time())
+        self.pr.log(self.bot.db, 2, "online", now=now - 9000)
+        self.cog.ready_once = True
+        with patch.object(self.mod.time, "time", lambda: now - 7200):
+            await self.cog.on_disconnect()
+        self.bot.db.set(self.mod.ALIVE, 1)
+        await self.cog.beat.coro(self.cog)
+        self.assertEqual(self.bot.db.get(self.mod.ALIVE), "1")  # без связи — не «жив»
+        await self.cog.on_ready()
+        rep = self.pr.report(self.bot.db, 2, now - 9000, now)
+        self.assertEqual((rep["online"], rep["unknown"]), (1800, 7200))
+        del self.p.members[2]
+        await self.cog.on_member_remove(self.boy)
+        self.assertEqual(self.pr.last(self.bot.db, 2)["status"], self.pr.UNKNOWN)
+
+    async def test_foreign_family(self):
+        """М-14: статистика семьи, где следящего нет, в отчёт не попадает."""
+        other = MagicMock(spec=discord.Guild, id=900)
+        other.get_member.side_effect = {2: self.boy}.get
+        from core import stats
+        self.bot.db.c.executescript(stats.SCHEMA)
+        now = int(time.time())
+        for gid in (GID, 900):
+            self.bot.db.q("INSERT INTO msg_day(guild_id, user_id, channel_id, day, n) VALUES(?,2,1,?,5)", gid, self.pr.day_of(now - 60))
+        with patch.object(type(self.bot), "home_guilds", [self.g, other]):
+            self.assertEqual(self.cog.activity(2, now - 86400, now, 1)[1], 5)
+            self.assertEqual(self.cog.activity(2, now - 86400, now)[1], 5)
+
+    def test_report_reads_little(self):
+        """С-213: отчёт за неделю не читает всю историю, периоды считаются из одного чтения и сходятся с отдельными."""
+        db, now = self.bot.db, 1_797_458_000
+        for i in range(2000):
+            self.pr.log(db, 2, "online" if i % 2 else "offline", now=now - 80 * 86400 + i * 3400)
+        for d in (1, 7, 30):
+            big = self.pr.segments(db, 2, now - 90 * 86400, now)
+            self.assertEqual(self.pr.report(db, 2, now - d * 86400, now, segs=big), self.pr.report(db, 2, now - d * 86400, now))
+        got = []
+        real = db.all
+        with patch.object(db, "all", lambda *a: got.append(real(*a)) or got[-1]):
+            self.pr.segments(db, 2, now - 86400, now)
+        self.assertLess(sum(map(len, got)), 40)
 
 
 if __name__ == "__main__":

@@ -414,6 +414,7 @@ def game(bot, g):
         (f"{ga.ZONES[r['kind']][2]} №{r['zone']}: {plain(r['old'], 20) or 'ничья'} » {plain(r['new'], 20) or 'ничья'}",
          f"{dt.datetime.fromtimestamp(r['ts'], TZ):%d.%m}", GREEN if fid and r["new_id"] == fid else RED if fid and r["old_id"] == fid else None)
         for r in db.all("SELECT * FROM game_zone_log WHERE guild_id=? ORDER BY id DESC LIMIT 5", gid)], default=[])
+    shut = take("загрузка рейтинга", db.one, "SELECT err FROM game_sync WHERE guild_id=? AND what='rating:week'", gid)
     return {"title": "События игры", "icon": "stats", "key": "game", "h": tall(lines(table, moves), True),
             "sub": "Рейтинг семей, ПСН и зоны каптов" if fid else "Выберите свою семью на сайте бота, вкладка «Игра»",
             "hint": plain(ga.source(db, gid).replace("-#", ""), 80),
@@ -422,7 +423,8 @@ def game(bot, g):
                       ("Влияние", short(our["influence"]) if our and our["influence"] is not None else NO, None, "за неделю"),
                       *((title, take(title, held, db, gid, kind, fid, default=NO), None, "за нами")
                         for title, kind in (("ПСН", "multipurpose"), ("Зоны каптов", "captures")))],
-            "blocks": [{"title": "Рейтинг за неделю", "items": table, "empty": "Рейтинг ещё не загрузился"},
+            "blocks": [{"title": "Рейтинг за неделю", "items": table,
+                        "empty": "Игра не отдаёт рейтинг" if shut and shut["err"] else "Рейтинг ещё не загрузился"},
                        {"title": "Кто что забрал", "items": moves, "k": 1.2, "empty": "Точки пока не меняли хозяев"}]}
 
 
