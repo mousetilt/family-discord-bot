@@ -27,7 +27,7 @@ GLOBAL_KEYS = ("dev:gh_token",)
 
 def _keys():
     """Ключи шифра из окружения: первый — текущий (им шифруем), второй — запасной, только для чтения."""
-    raw = [(os.getenv(name) or "").strip() for name in ("FORUM_SECRET", "DISCORD_TOKEN")]
+    raw = [(x or "").strip() for x in (os.getenv("FORUM_SECRET"), os.getenv("DISCORD_TOKEN"))]
     return [hashlib.sha256(b"family-bot/secret/v1/" + r.encode("utf-8")).digest() for r in raw if r]
 
 
