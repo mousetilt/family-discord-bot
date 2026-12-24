@@ -25,6 +25,9 @@ class FakeBot:
     def role(self, guild, key):
         return self._newbie if key == "newbie" else None
 
+    def role_ids(self, guild, keys):
+        return set()
+
     def feature(self, guild, key):
         return False  # экзамен выключен — проверяем только выслугу и активность
 

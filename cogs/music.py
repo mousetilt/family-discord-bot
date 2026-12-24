@@ -622,9 +622,13 @@ class Music(commands.Cog):
         p.panel = await inter.channel.send(embed=self.panel_embed(inter.guild), view=MusicControls())
 
     def same_voice(self, inter):
-        vc = self.vc(inter.guild)
-        return (vc and inter.user.voice and inter.user.voice.channel.id == vc.channel.id) or \
-            self.bot.has(inter.user, config.LEAD)
+        return self.may_steer(inter.guild, inter.user)
+
+    def may_steer(self, guild, member):
+        """Музыкой управляют те, кто сидит с ботом в одном войсе, и руководство."""
+        vc = self.vc(guild)
+        here = member.voice.channel if member.voice else None
+        return bool(vc and here and here.id == vc.channel.id) or self.bot.has(member, config.LEAD)
 
     # ---------- команды ----------
     @app_commands.command(name="играть", description="Включить музыку по названию или ссылке")
@@ -719,15 +723,30 @@ class Music(commands.Cog):
         await self.show_panel(inter)
 
     async def control(self, inter, action):
-        vc = self.vc(inter.guild)
-        p = self.player(inter.guild)
+        _, msg = await self.steer(inter.guild, inter.user, action)
+        await inter.response.send_message(msg, ephemeral=True)
+        await self.update_panel(inter.guild)
+
+    async def steer(self, guild, member, action, percent=60):
+        """Управление музыкой — одно и то же для кнопок, команд и просьб Швейцару. → (вышло ли, что ответить)."""
+        vc = self.vc(guild)
+        p = self.player(guild)
         if not vc:
-            return await inter.response.send_message("Я сейчас не в голосовом канале.", ephemeral=True)
-        if not self.same_voice(inter):
-            return await inter.response.send_message("Зайди в мой голосовой канал, чтобы управлять музыкой.",
-                                                     ephemeral=True)
+            return False, "Я сейчас не в голосовом канале."
+        if not self.may_steer(guild, member):
+            return False, "Зайди в мой голосовой канал, чтобы управлять музыкой."
         msg = None
-        if action == "toggle":
+        if action in ("pause", "resume"):
+            if not p.current:
+                return False, "Сейчас ничего не играет."
+            (vc.pause if action == "pause" else vc.resume)()
+            msg = "⏸ Пауза" if action == "pause" else "▶️ Продолжаю"
+        elif action == "volume":
+            p.volume = percent / 100
+            if vc.source is not None and hasattr(vc.source, "volume"):
+                vc.source.volume = percent / 100
+            msg = f"🔊 Громкость {percent}%"
+        elif action == "toggle":
             if vc.is_paused():
                 vc.resume()
                 msg = "▶️ Продолжаю"
@@ -742,7 +761,7 @@ class Music(commands.Cog):
             p.reset()
             p.loop = "off"
             vc.stop()
-            if inter.guild.id not in self.hold:  # голосовой Швейцар слушает — музыку выключаем, но из войса не выходим
+            if guild.id not in self.hold:  # голосовой Швейцар слушает — музыку выключаем, но из войса не выходим
                 await vc.disconnect()
             msg = "⏹ Остановлено"
         elif action == "loop":
@@ -754,11 +773,10 @@ class Music(commands.Cog):
             p.queue = deque(q)
             msg = "🔀 Очередь перемешана"
         elif action == "auto":
-            on = not self.autoplay_on(inter.guild)
-            self.bot.db.gset(inter.guild, "music:autoplay", "1" if on else "0")
+            on = not self.autoplay_on(guild)
+            self.bot.db.gset(guild, "music:autoplay", "1" if on else "0")
             msg = "🎲 Автоплей включён — когда очередь кончится, поставлю похожее." if on else "🎲 Автоплей выключен."
-        await inter.response.send_message(msg or "Ок", ephemeral=True)
-        await self.update_panel(inter.guild)
+        return True, msg or "Ок"
 
     @mus.command(name="пауза", description="Пауза / продолжить")
     async def m_pause(self, inter: discord.Interaction):

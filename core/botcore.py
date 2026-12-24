@@ -649,7 +649,7 @@ class FamilyBot(commands.Bot):
         if c:
             try:
                 await c.send(embed=discord.Embed(description=text, color=color, timestamp=now()))
-            except discord.HTTPException:
+            except livepanel.NET:  # и обрыв связи: дело уже сделано, журнал его не отменяет
                 pass
 
     async def panel_once(self, guild, key, channel_key, repost, make_kwargs, version=1):
