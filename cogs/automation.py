@@ -26,6 +26,7 @@ from core.botcore import guarded, staff_only
 from core.parse import parse_when as _parse_when
 
 log = logging.getLogger("family-bot.auto")
+FAILED_KEEP = 30 * 86400  # столько лежит картинка объявления, которое не вышло
 UA = {"User-Agent": "DiscordFamilyBot/1.0 (self-hosted Discord bot; aiohttp)"}  # честно: мы бот
 MSK = dt.timezone(dt.timedelta(hours=config.GATHER_UTC_OFFSET))
 POSTERS = config.LEAD + ["events"]  # публикуют объявления и черновики
@@ -592,7 +593,7 @@ class Automation(commands.Cog):
             if not g or not self.bot.is_family(g):
                 continue
             author = g.get_member(r["author_id"] or 0)
-            image = uploads.take_post(g.id, r["image"]) if "image" in r.keys() else None
+            image = uploads.take_post(g.id, r["image"], keep=True)
             try:
                 if r["ping"] is not None:  # с сайта — ровно то, что показал предпросмотр
                     c = await sitepost.fire(self.bot, g, r, image)
@@ -602,8 +603,14 @@ class Automation(commands.Cog):
             except Exception:
                 log.exception("Отложенное объявление №%s", r["id"])
                 c = None
-            if not c:
+            if c:
+                uploads.drop_post(g.id, r["image"])  # только теперь: не вышло — картинка ещё пригодится
+            else:
                 db.q("UPDATE scheduled SET status='fail' WHERE id=?", r["id"])
+                for old in db.all("SELECT * FROM scheduled WHERE status='fail' AND image IS NOT NULL AND run_at<?",
+                                  int(time.time()) - FAILED_KEEP):
+                    uploads.drop_post(old["guild_id"], old["image"])
+                    db.q("UPDATE scheduled SET image=NULL WHERE id=?", old["id"])
                 await self.bot.log(g, f"❌ Отложенное объявление №{r['id']} не вышло — нет канала или прав писать в него.")
 
     @sched_loop.before_loop

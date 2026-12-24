@@ -2,10 +2,13 @@
 """Исправления по ревью, четвёртая волна (участок w4b): ключи в базе, задачи GitHub, запланированное с сайта.
 Без сети и Discord."""
 import asyncio
+import io
 import os
+import pathlib
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -15,7 +18,7 @@ os.environ.setdefault("DB_PATH", os.path.join(tempfile.mkdtemp(), "test.db"))  #
 import discord  # noqa: E402
 
 import launcher  # noqa: E402
-from core import config, secret  # noqa: E402
+from core import config, secret, uploads  # noqa: E402
 from core.botcore import FamilyBot  # noqa: E402
 from core.db import DB  # noqa: E402
 from tests import test_fix_w2a as W2  # noqa: E402
@@ -319,6 +322,75 @@ class RestoreKeepsKeys(OldBase):
                 secret.seal_all(db)
             self.assertIsNone(secret.read(db, "ai:groq", GID))
         self.assertEqual(self.restore(bot, change)["ai:groq"], AI_KEY)
+
+
+class PictureOnTime(unittest.TestCase):
+    """П-6: запланированное с картинкой."""
+    setUp, form, channel = W2.SiteSchedule.setUp, W2.SiteSchedule.form, staticmethod(W2.SiteSchedule.channel)
+    PNG = b"\x89PNG\r\n\x1a\n" + b"0" * 100
+
+    def fire(self):
+        """Час настал только что."""
+        from cogs.automation import SCHEMA
+        self.bot.db.q("UPDATE scheduled SET run_at=? WHERE status='wait'", int(time.time()) - 1)
+        self.bot.db.c.executescript(SCHEMA)
+        asyncio.run(self.au.sched_loop.coro(self.au))
+
+    def files(self):
+        return [p for p in self.dir.rglob("*") if p.is_file()]
+
+    def run(self, result=None):
+        with tempfile.TemporaryDirectory() as d, patch.object(uploads, "DIR", pathlib.Path(d)):
+            self.dir = pathlib.Path(d)
+            return super().run(result)
+
+    def upload(self, **kw):
+        return self.form(imagefile=MagicMock(file=io.BytesIO(self.PNG)), **kw)
+
+    def test_no_right_to_attach(self):
+        """О нехватке права «Прикреплять файлы» — сразу, а не в назначенный час."""
+        rights = discord.Permissions.all()
+        rights.attach_files = False
+        self.other.permissions_for.return_value = rights
+        said = self.upload()
+        self.assertIn("err=", said)
+        self.assertIn("«Прикреплять файлы»", said)
+        with patch("core.newsart.cover", AsyncMock(return_value=self.PNG)) as cover:
+            self.assertIn("«Прикреплять файлы»", self.form(image="", cover="plain"))
+        cover.assert_not_awaited()  # обложку зря не рисуем
+        self.assertEqual(self.files(), [])
+        self.assertIn("Запланировано", self.form())  # картинка по ссылке этого права не требует
+        self.assertIn("Запланировано", self.form(image=""))
+
+    def test_kept_until_sent(self):
+        """Discord отказал — картинка цела; вышло — файл убран."""
+        self.bot.db.q("DELETE FROM scheduled")
+        self.assertIn("Запланировано", self.upload())
+        no = discord.Forbidden(MagicMock(status=403, reason="Forbidden"), "Missing Permissions")
+        self.other.send.side_effect = no
+        with self.assertLogs("family-bot.auto", "ERROR"):
+            self.fire()
+        self.assertEqual(self.bot.db.one("SELECT status FROM scheduled")["status"], "fail")
+        self.assertEqual([p.read_bytes() for p in self.files()], [self.PNG])
+        self.other.send.side_effect = None
+        self.bot.db.q("UPDATE scheduled SET status='wait'")
+        self.fire()
+        self.assertEqual(self.other.send.await_args.kwargs["file"].fp.read(), self.PNG)
+        self.assertEqual(self.files(), [])
+
+    def test_old_failures_do_not_pile_up(self):
+        """Картинки не вышедших объявлений лежат месяц, потом место освобождается."""
+        self.bot.db.q("DELETE FROM scheduled")
+        self.upload()
+        self.other.send.side_effect = discord.Forbidden(MagicMock(status=403, reason="Forbidden"), "нет")
+        with self.assertLogs("family-bot.auto", "ERROR"):
+            self.fire()
+            first = self.files()
+            self.bot.db.q("UPDATE scheduled SET run_at=run_at-31*86400")
+            self.upload()
+            self.fire()
+        self.assertEqual((len(first), len(self.files())), (1, 1))
+        self.assertNotEqual(self.files(), first)
 
 
 if __name__ == "__main__":

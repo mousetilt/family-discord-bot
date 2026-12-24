@@ -28,13 +28,15 @@ def head(r, size=60):
     return " ".join(str(r["title"] or r["text"] or "Объявление").split())[:size]
 
 
-def cannot_write(g, ch):
-    """Почему бот не сможет написать в канал (или None)."""
+def cannot_write(g, ch, picture=False):
+    """Почему бот не сможет написать в канал (или None). picture — с картинкой файлом (по ссылке — не файл)."""
     p = ch.permissions_for(g.me)
     if not p.view_channel or not p.send_messages:
         return f"Бот не может писать в #{ch.name} — дай ему право «Отправлять сообщения»"
     if not p.embed_links:
         return f"Боту в #{ch.name} не хватает права «Встраивать ссылки» — без него карточка не выйдет"
+    if picture and not p.attach_files:
+        return f"Боту в #{ch.name} не хватает права «Прикреплять файлы» — без него картинка не выйдет"
     return None
 
 

@@ -1662,16 +1662,17 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
                 ch = self.bot.ch(g, "news")
         if not ch:
             fail("Канал не найден")
-        if later and (why := sitepost.cannot_write(g, ch)):
-            fail(why)
         f = data.get("imagefile")
         raw = f.file.read(uploads.MAX_BYTES + 1) if getattr(f, "file", None) else b""
+        drawn = not raw and str(data.get("cover")) in ("ai", "plain") and not img  # обложку рисует бот
+        if later and (why := sitepost.cannot_write(g, ch, picture=bool(raw) or drawn)):
+            fail(why)
         ext = None
         if raw:
             ext, err = uploads.check(raw)
             if err:
                 fail(f"Картинка: {err}")
-        elif str(data.get("cover")) in ("ai", "plain") and not img:
+        elif drawn:
             from core import newsart
             png = await newsart.cover(self.bot, g, title or text[:120], text, str(data.get("cover")), kind="ОБЪЯВЛЕНИЕ")
             if png:
