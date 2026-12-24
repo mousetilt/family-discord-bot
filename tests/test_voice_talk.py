@@ -321,6 +321,76 @@ class Talk(JarvisCase):
         self.assertNotIn("Отключил.", self.spoken)
 
 
+class Limits(JarvisCase):
+    """Боевой журнал 24.12: «requests per minute: Limit 10, Used 10» — бот считал, что 18, и после десятой фразы глох на минуту."""
+    BODY = '{"error":{"message":"Rate limit reached for model `whisper-large-v3` on requests per minute (RPM): Limit 10, Used 10. Please try again in 5.9s."}}'
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.asked, self.busy = [], set()
+
+        async def call(key, payload, filename, ctype, model, counter, name=""):
+            self.asked.append(model)
+            if model in self.busy:
+                self.jv.whisper_limited(key, model, self.BODY)
+                return False
+            return "привет"
+        self.jv._whisper_call = call
+        p = patch.object(self.J.asyncio, "sleep", AsyncMock(side_effect=self.nap))
+        p.start()
+        self.addCleanup(p.stop)
+        self.naps = []
+
+    async def nap(self, sec):
+        self.naps.append(sec)
+        self.busy.clear()
+        self.jv.whisper_rest.clear()
+        self.jv._whisper_by_key.clear()
+
+    def ask(self, low=False, wait=False):
+        return self.jv._whisper(self.g, "k", b"", "a", "b", low, wait)
+
+    async def test_second_model_takes_over(self):
+        big, small = self.J.WHISPER_MODELS
+        for _ in range(20):
+            self.assertEqual(await self.ask(), "привет")
+        self.assertEqual((self.asked.count(big), self.asked.count(small)), (10, 10))  # у каждой модели свой лимит
+        self.assertEqual(self.naps, [])
+
+    async def test_refusal_teaches(self):
+        big, small = self.J.WHISPER_MODELS
+        self.jv.whisper_rpm[("k", big)] = 99
+        self.busy.add(big)
+        self.assertEqual(await self.ask(), "привет")  # отказ одной модели человек не замечает
+        self.assertEqual(self.asked, [big, small])
+        self.assertEqual(self.jv.whisper_rpm[("k", big)], 10)
+        await self.ask()
+        self.assertEqual(self.asked[2:], [small])  # пока Groq просит подождать, к ней не ходим
+
+    async def test_crowd_leaves_room_for_owner(self):
+        got = [await self.ask(low=True) for _ in range(20)]
+        self.assertEqual(got.count("привет"), 20 - self.J.OWNER_RESERVE)
+        self.assertEqual(await self.ask(), "привет")
+
+    async def test_owner_waits_a_little(self):
+        self.busy.update(self.J.WHISPER_MODELS)
+        self.assertEqual(await self.ask(), "привет")  # «try again in 5.9s» — подождали и распознали, а не потеряли просьбу
+        self.assertLessEqual(self.naps[0], 6)
+        self.busy.update(self.J.WHISPER_MODELS)
+        self.assertIsNone(await self.ask(low=True))
+        self.assertEqual(len(self.naps), 1)
+
+    async def test_no_long_wait(self):
+        self.BODY = self.BODY.replace("5.9s", "2m10s")
+        self.busy.update(self.J.WHISPER_MODELS)
+        self.assertIsNone(await self.ask())
+        self.assertEqual(self.naps, [])
+        self.assertEqual(await self.ask(wait=True), "привет")  # протокол ждёт: в нём важна каждая фраза
+
+    def test_pause(self):
+        self.assertEqual([self.J.limit_pause(x) for x in ("try again in 5.9s", "try again in 1m12s", "try again in 750ms", "")], [5.9, 72, 20, 20])
+
+
 class Cache(unittest.IsolatedAsyncioTestCase):
     async def test_broken_file_is_not_cached(self):
         """Оборвали на середине озвучки — в кэше не остаётся обрывка: следующий раз фраза прозвучит целиком."""

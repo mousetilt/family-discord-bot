@@ -6,14 +6,15 @@
 https://shveicar.apps.bot-hosting.cloud.
 
   python tools/announce.py me
-  python tools/announce.py draft --guild 123 --title "…" --text-file text.txt [--image ai|plain|url|none]
-                                 [--url https://…] [--ping ""|news|here|everyone] [--channel 456] [--kind НОВОСТИ]
+  python tools/announce.py draft --guild 123 --title "…" --text-file text.txt [--image ai|plain|url|file|none]
+                                 [--url https://…] [--file картинка.jpg] [--ping ""|news|here|everyone] [--channel 456] [--kind НОВОСТИ]
   python tools/announce.py show 7          python tools/announce.py image 7 out.png
   python tools/announce.py edit 7 --title "…" [--text-file …] [--ping …] [--channel …]
   python tools/announce.py redraw 7 --image ai|plain|url|none [--url …]
   python tools/announce.py publish 7       python tools/announce.py cancel 7       python tools/announce.py list
 """
 import argparse
+import base64
 import glob
 import json
 import os
@@ -67,6 +68,14 @@ def text_arg(a):
     return a.text
 
 
+def file_arg(a):
+    """--file → картинка в запросе (base64)."""
+    if not getattr(a, "file", None):
+        return {}
+    with open(a.file, "rb") as f:
+        return {"image_data": base64.b64encode(f.read()).decode()}
+
+
 def main():
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
@@ -82,6 +91,7 @@ def main():
             s.add_argument("--guild", required=True)
             s.add_argument("--image", default="none")
             s.add_argument("--url")
+            s.add_argument("--file", help="своя картинка (вместе с --image file)")
         s.add_argument("--title")
         s.add_argument("--text")
         s.add_argument("--text-file")
@@ -101,6 +111,7 @@ def main():
     s.add_argument("id", type=int)
     s.add_argument("--image", default="ai")
     s.add_argument("--url")
+    s.add_argument("--file", help="своя картинка (вместе с --image file)")
     s.add_argument("--style", choices=["fun", "serious"])
     s.add_argument("--art")
     a = p.parse_args()
@@ -113,7 +124,7 @@ def main():
                                   "kind": a.kind, "style": a.style,
                                   "art": a.art}.items() if v is not None}
         if a.cmd == "draft":
-            body.update(guild_id=a.guild, image=a.image, image_url=a.url)
+            body.update(guild_id=a.guild, image=a.image, image_url=a.url, **file_arg(a))
             res = call("/api/v1/drafts", body)
         else:
             if a.redraw:
@@ -127,7 +138,7 @@ def main():
         res = {"ok": True, "saved": a.out}
     elif a.cmd == "redraw":
         res = call(f"/api/v1/drafts/{a.id}/image", {"image": a.image, "image_url": a.url, "style": a.style,
-                                                       "art": a.art})
+                                                       "art": a.art, **file_arg(a)})
     else:
         res = call(f"/api/v1/drafts/{a.id}/{a.cmd}", {})
     print(json.dumps(res, ensure_ascii=False, indent=2))

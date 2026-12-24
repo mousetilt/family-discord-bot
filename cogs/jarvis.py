@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Голосовой Швейцар (/швейцар): бот заходит в войс и слушает голосовые команды.
 Слышит всю семью и друзей, но по очереди: первым — тот, кто позвал, потом руководство, потом остальные
-(у остальных — только последняя фраза и не больше WHISPER_RPM − OWNER_RESERVE распознаваний в минуту).
+(у остальных — только последняя фраза и не больше общего остатка минуты − OWNER_RESERVE распознаваний в минуту).
 Говоришь «Швейцар, перенеси всех в балкон» → речь распознаёт бесплатный Whisper (Groq) → помощник выполняет →
 бот отвечает голосом и пишет в чат войса.
 
@@ -89,6 +89,13 @@ HUSH_START = re.compile(r"\W*(?:(?:ну|а|так|да|ой|эй|блин)\W+)?(
 LONG = re.compile(r"подробн|полност|целиком|прочитай|зачитай|расскажи|анекдот|истори|сказк|стих", re.I)  # просят говорить долго
 
 
+def limit_pause(text):
+    """Сколько секунд Groq просит подождать («try again in 5.9s», «1m12s»); не сказал — 20."""
+    m = re.search(r"try again in\s*(?:(\d+)h)?\s*(?:(\d+)m(?!s))?\s*(?:([\d.]+)s)?", text or "")
+    sec = int(m[1] or 0) * 3600 + int(m[2] or 0) * 60 + float(m[3] or 0) if m else 0
+    return min(3600, sec) or 20
+
+
 def hush_cmd(cmd, kind="all"):
     """Просят замолчать (вся фраза — об этом)? kind: all · hard — только явное «стоп» · cancel — «не надо» на то, что ещё выполняется."""
     return bool(HUSH[kind].fullmatch(" ".join(_WORDS.findall(cmd.lower().replace("ё", "е")))))
@@ -130,7 +137,8 @@ KICK_SEC = 8              # пропали из войса: столько жд�
 MEET_LOW = 300         # осталось меньше — предупреждаем, что протокол может быть неполным
 PAUSE_SEC = 3 * 3600     # перезапустились: просьбу не писать собрание помним столько (дольше собрания не идут)
 RESUME_SEC = 10 * 60   # запись собрания оборвалась — столько пробуем её продолжить (раз в минуту), потом закрываем с отчётом
-WHISPER_RPM = int(getattr(config, "WHISPER_RPM", 0) or 18)  # у Groq лимит 20/мин — держим с запасом, чтобы не ловить 429
+WHISPER_RPM = int(getattr(config, "WHISPER_RPM", 0) or 10)  # столько в минуту Groq даёт КАЖДОЙ модели; другое число узнаём из его отказа
+CMD_WAIT = 6           # лимит минуты вышел: просьбу того, кто позвал, ждём столько секунд, а не теряем
 OWNER_RESERVE = 5      # из минутного лимита столько распознаваний держим для того, кто позвал (остальные их не тратят)
 STALE_SEC = 20         # фраза остальных, пролежавшая в очереди дольше, уже неактуальна
 # полная модель заметно точнее turbo на русском (лимиты Groq у них одинаковые, тоже бесплатно); turbo — запасная
@@ -1009,14 +1017,14 @@ class Jarvis(commands.Cog):
         self.bot = bot
         self.listeners = {}
         self.radios = {}    # guild_id → Radio: войс слушают на сайте, а голосовой Швейцар выключен
-        self._whisper_by_key = {}  # ключ Groq -> метки последних распознаваний (минутный лимит)
+        self._whisper_by_key = {}  # (ключ Groq, модель) -> метки последних распознаваний (минутный лимит)
         self.whisper_dead = set()  # модели, которых у Groq больше нет (до перезапуска)
+        self.whisper_rpm, self.whisper_rest = {}, {}  # (ключ, модель) -> настоящий лимит минуты; до какого момента не спрашивать
         self.whisper_fail_since, self.whisper_fail_reason = None, ""  # для сторожа (cogs/maintenance.py)
         self.asking = set()  # guild_id — сейчас ходим спрашивать человека в войсе (ask_voice)
         self.meet_checking = set()  # guild_id — уже ждём, чтобы проверить «📋 Собрание»
         self.meet_fail = {}         # guild_id -> когда не смогли включить запись (не повторяем 10 минут)
         self.meet_paused = set()    # guild_id — запись на собрании закончили руками: не включаем, пока не разойдутся
-        self._last_status = None
         self.closing, self.key_fail, self.broken, self.limit_told, self.late_said = set(), {}, {}, {}, {}
         self.meet_starting, self.kicks = {}, {}
         self.resumed = False
@@ -1220,40 +1228,57 @@ class Jarvis(commands.Cog):
         if used >= (max(1, DAILY_LIMIT - DAILY_KEEP) if low else DAILY_LIMIT):
             self.bot.spawn(self.limit_say(guild, "full" if used >= DAILY_LIMIT else "low"))
             return None
-        # минутный лимит Groq (20/мин на ключ): если за последние 60 сек уже много — пропускаем (протокол — ждёт)
-        calls = self._whisper_by_key.setdefault(key, [])
-        cap = WHISPER_RPM - OWNER_RESERVE if low else WHISPER_RPM
-        for _ in range(4 if wait else 1):
-            mono = time.monotonic()
-            calls[:] = [c for c in calls if mono - c < 60]
-            if len(calls) < cap:
-                break
-            if not wait:
-                return None
-            await asyncio.sleep(max(0.5, 60.5 - (mono - min(calls))))
-        else:
-            return None
-        calls.append(time.monotonic())
-        models = [m for m in WHISPER_MODELS if (key, m) not in self.whisper_dead] or list(WHISPER_MODELS[-1:])
         own = addressing.own(self.bot, guild).full  # своё имя бота распознаватель должен знать заранее, иначе пишет его криво
         hint = {"name": own} if own else {}
         try:
-            for attempt in range(2 if wait else 1):
-                self._last_status = None
-                for model in models:
+            for _ in range(6 if wait else 2):
+                free = self.whisper_free(key)
+                if low and sum(n for _, n in free) <= OWNER_RESERVE:
+                    return None  # остаток минуты — тому, кто позвал
+                for model, _ in free:
+                    self._whisper_by_key[(key, model)].append(time.monotonic())
                     text = await self._whisper_call(key, payload, filename, ctype, model, counter, **hint)
-                    if text is not False:
-                        break
-                else:
-                    text = None
-                if text is not None or self._last_status != 429 or attempt:
-                    return text
-                await asyncio.sleep(20)  # Groq сказал «слишком часто» — протоколу важна каждая фраза, повторяем
+                    if text is not False:  # False — у этой модели лимит или её больше нет: пробуем вторую
+                        return text
+                pause = self.whisper_pause(key)
+                if low or not wait and pause > CMD_WAIT:
+                    return None
+                await asyncio.sleep(min(61, max(0.5, pause)))  # протоколу важна каждая фраза, позвавшему — его просьба
             return None
         except Exception as e:
             log.warning("Whisper: %s", e)
             self.whisper_result(key, type(e).__name__)
             return None
+
+    def _whisper_models(self, key):
+        return [m for m in WHISPER_MODELS if (key, m) not in self.whisper_dead] or list(WHISPER_MODELS[-1:])
+
+    def whisper_free(self, key):
+        """Модели, у которых на этой минуте есть место: [(модель, сколько)]. Лимит у Groq — у каждой модели свой."""
+        mono, out = time.monotonic(), []
+        for m in self._whisper_models(key):
+            calls = self._whisper_by_key.setdefault((key, m), [])
+            calls[:] = [c for c in calls if mono - c < 60]
+            n = self.whisper_rpm.get((key, m), WHISPER_RPM) - len(calls)
+            if n > 0 and self.whisper_rest.get((key, m), 0) <= mono:
+                out.append((m, n))
+        return out
+
+    def whisper_pause(self, key):
+        """Через сколько секунд у какой-нибудь модели освободится место."""
+        mono, out = time.monotonic(), []
+        for m in self._whisper_models(key):
+            calls, cap = self._whisper_by_key.get((key, m), []), self.whisper_rpm.get((key, m), WHISPER_RPM)
+            full = 60 - (mono - sorted(calls)[-cap]) if len(calls) >= cap else 0
+            out.append(max(full, self.whisper_rest.get((key, m), 0) - mono, 0))
+        return min(out)
+
+    def whisper_limited(self, key, model, text):
+        """Groq сказал «слишком часто»: запоминаем настоящий лимит минуты и сколько ждать; тем временем работает вторая модель."""
+        m = re.search(r"per minute \(RPM\): Limit (\d+)", text)
+        if m and int(m[1]) > 0:
+            self.whisper_rpm[(key, model)] = int(m[1])
+        self.whisper_rest[(key, model)] = time.monotonic() + limit_pause(text)
 
     def calls(self, guild, text):
         """Где во фразе обращение к боту — «Швейцар» или имя, которое ему дала семья: [(начало, конец)]."""
@@ -1293,11 +1318,14 @@ class Jarvis(commands.Cog):
                         log.warning("Whisper: модель %s недоступна (%s) — перехожу на запасную", model, r.status)
                         self.whisper_dead.add((key, model))  # у другого ключа модель может быть
                         return False
-                    self._last_status = r.status
                     if r.status != 200:
-                        log.warning("Whisper %s: %s", r.status, (await r.text())[:200])
-                        if r.status != 429:  # минутный лимит — штатно; остальное — сбой для сторожа
-                            self.whisper_result(key, f"ошибка {r.status}")
+                        body = await r.text()
+                        if r.status == 429:  # минутный лимит — штатно: сразу пробуем вторую модель
+                            log.info("Whisper 429, %s: %s", model, re.sub(r"org_\w+", "org", body)[:260])
+                            self.whisper_limited(key, model, body)
+                            return False
+                        log.warning("Whisper %s: %s", r.status, body[:200])
+                        self.whisper_result(key, f"ошибка {r.status}")
                         return None
                     data = await r.json()
                     self.whisper_result(key)

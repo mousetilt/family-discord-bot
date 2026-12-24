@@ -14,6 +14,7 @@ SHA-256 — `web:api_hash`, чей — `web:api_user`). Ключ действу�
   GET/POST /api/v1/tg                  — журнал онлайна Telegram (core/tgonline.py)
 Черновик также приходит владельцу в ЛС с кнопками «Опубликовать»/«Отменить» (`apid:pub|del:<id>`)."""
 import asyncio
+import base64
 import hashlib
 import hmac
 import io
@@ -39,7 +40,7 @@ CREATE TABLE IF NOT EXISTS api_drafts(
     title TEXT, text TEXT, ping TEXT DEFAULT '', image_mode TEXT DEFAULT 'none', image_url TEXT, image_file TEXT,
     kind TEXT DEFAULT 'ОБЪЯВЛЕНИЕ', status TEXT DEFAULT 'draft', created INTEGER, message_url TEXT, dm_id INTEGER);
 """
-IMAGE_MODES = ("ai", "plain", "url", "none")
+IMAGE_MODES = ("ai", "plain", "url", "file", "none")  # file — своя картинка в image_data (base64)
 PINGS = ("", "news", "here", "everyone")
 FAIL_PAUSE = 1.5
 
@@ -156,11 +157,17 @@ class ApiPages:
                 "status": d["status"], "url": d.get("message_url"),
                 **({"image_check": d["_info"]} if d.get("_info") else {})}
 
-    async def api_make_image(self, g, d, mode, url=None):
+    async def api_make_image(self, g, d, mode, url=None, data=None):
         """Обложка/картинка черновика → имя файла или None. Прежнюю не трогаем: новая рисуется до минуты, а опубликовать
         могут и сейчас."""
         from core import newsart
         png = None
+        if mode == "file":
+            try:
+                raw = base64.b64decode(str(data or "").encode(), validate=True)
+            except ValueError:
+                return None
+            return uploads.save_post(g.id, raw)[0] if raw and not uploads.check(raw)[1] else None
         if mode == "url" and url:
             raw = await newsart.fetch_image(url)
             if raw and not uploads.check(raw)[1]:
@@ -352,7 +359,9 @@ class ApiPages:
             if mode not in IMAGE_MODES:
                 return jerr(f"image: одно из {', '.join(IMAGE_MODES)}")
             url = str(body.get("image_url") or "")[:500] or None
-            pic = await self.api_make_image(g, d, mode, url) if mode != "none" else None
+            pic = await self.api_make_image(g, d, mode, url, body.get("image_data")) if mode != "none" else None
+            if mode == "file" and not pic:
+                return jerr("Картинка не подошла: нужен файл PNG, JPG или WebP до 8 МБ в image_data (base64)")
             err = self.api_set_image(g, d, mode, url, pic)
             if err:
                 return err
@@ -444,7 +453,7 @@ class ApiPages:
                             d["title"], d["text"], d["ping"], mode, d["image_url"], d["kind"], int(time.time()))
         d["id"] = cur.lastrowid
         if mode != "none":
-            err = self.api_set_image(g, d, mode, d["image_url"], await self.api_make_image(g, d, mode, d["image_url"]))
+            err = self.api_set_image(g, d, mode, d["image_url"], await self.api_make_image(g, d, mode, d["image_url"], body.get("image_data")))
             if err:
                 return err
             d = {**self.api_draft(uid, d["id"]), "_info": d.get("_info")}

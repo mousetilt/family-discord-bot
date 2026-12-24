@@ -138,6 +138,19 @@ class Api(unittest.TestCase):
         self.assertEqual((d["channel_id"], d["status"]), (900, "draft"))
         r = await c.get(f"/api/v1/drafts/{d['id']}/image", headers=h)
         self.assertTrue((await r.read()).startswith(b"\x89PNG"))
+        # своя картинка файлом: приходит в запросе, негодная — отказ, прежняя остаётся
+        import base64
+        import io as _io
+        from PIL import Image
+        b = _io.BytesIO()
+        Image.new("RGB", (1200, 800), (90, 10, 10)).save(b, "JPEG")
+        r = await c.post(f"/api/v1/drafts/{d['id']}/image", json={"image": "file", "image_data": base64.b64encode(b.getvalue()).decode()}, headers=h)
+        self.assertEqual((r.status, (await r.json())["draft"]["has_image"]), (200, True))
+        for bad in ("не base64", base64.b64encode(b"<svg>").decode(), ""):
+            r = await c.post(f"/api/v1/drafts/{d['id']}/image", json={"image": "file", "image_data": bad}, headers=h)
+            self.assertEqual(r.status, 400, bad)
+        r = await c.get(f"/api/v1/drafts/{d['id']}/image", headers=h)
+        self.assertEqual(await r.read(), b.getvalue())
         r = await c.post(f"/api/v1/drafts/{d['id']}/edit", json={"ping": "бог"}, headers=h)
         self.assertEqual(r.status, 400)
         r = await c.post(f"/api/v1/drafts/{d['id']}/edit", json={"text": "Всем быть в войсе"}, headers=h)
