@@ -262,7 +262,8 @@ class Late(unittest.TestCase):
             a = {"type": "warn", "names": ["Дима"]}
             ctx = MagicMock(author=s.guild.get_member(10), channel=ch)
             who = WhoView(cog, ctx, "x", AsyncMock(), [a], "", a, [s.guild.get_member(11)], "Дима")
-            for v, uid, n in ((who, 10, 0), (RelayAsk(cog, ctx, "т", {"msg_id": 5}, "Глава"), 11, 0), (RelayAsk(cog, ctx, "т", {"msg_id": 5}, "Г"), 11, 1)):
+            give, mine = (RelayAsk(cog, ctx, "т", {"msg_id": 5}, "Глава") for _ in range(2))
+            for v, uid, n in ((who, 10, 0), (give, 11, 0), (mine, 11, 1)):
                 v.sent = await ch.send("?", view=v)
                 shown = dict(s.shown()[0])
                 for _ in range(2):
