@@ -14,7 +14,7 @@ from functools import lru_cache
 
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont, ImageOps
 
-from core import config, design
+from core import config, design, iconart
 from core.newsart import FONTS
 from core.treasuryart import KINDS, MSK, money, plain, short
 
@@ -39,6 +39,7 @@ class Theme:
         self.ornament, self.strength, self.frame, self.crest = d["ornament"], float(d["strength"]), d["frame"], d["crest"]
         self.radius, self.alpha, self.dark, self.blur = int(d["radius"]), float(d["alpha"]), float(d["dark"]), int(d["blur"])
         self.icons, self.title, self.sub = bool(d["icons"]), d.get("title") or "", d.get("sub") or ""
+        self.icon_key = None if d.get("fill") == "gold" and d.get("tile") == "rounded" and d.get("glyph") == "color" else iconart.look(d)
         self.head = {"ruslan": ruslan, "cormorant": cormorant}.get(d["font"], heavy)
         self.back = design.mix(self.box, design.mix(self.base, self.deep, 0.5), self.alpha)  # что под текстом на плашке
 
@@ -111,8 +112,13 @@ def _round(w, h, r):
     return m.resize((w, h), Image.LANCZOS)
 
 
+def icon(name, size, t=None):
+    """Значок: золотая плитка главного сервера или в стиле темы t."""
+    return iconart.tile(name, t.icon_key, size) if t is not None and t.icon_key else _gold(name, size)
+
+
 @lru_cache(maxsize=48)
-def icon(name, size):
+def _gold(name, size):
     try:
         with Image.open(config.ASSETS / "emoji" / f"{name}.png") as im:
             return im.convert("RGBA").resize((size, size), Image.LANCZOS)
@@ -236,7 +242,7 @@ class Board:
                 dx, dy = 1 if x < W / 2 else -1, 1 if y < h / 2 else -1
                 d.line((x, y + dy * 54, x, y, x + dx * 54, y), fill=t.gold, width=5)
         x, right = PAD, W - PAD - self._crest_at_corner()
-        ic = icon(icon_name, 84) if icon_name and t.icons else None
+        ic = icon(icon_name, 84, t) if icon_name and t.icons else None
         if ic is not None:
             self.im.paste(ic, (x, 42), ic)
             x += 104
@@ -282,7 +288,7 @@ class Board:
         """Плитка: подпись, крупное значение, пояснение."""
         self.box(x0, y0, x1, y1)
         left, w, c = x0 + 24, x1 - x0 - 48, (y0 + y1) / 2
-        ic = icon(icon_name, 60) if icon_name else None
+        ic = icon(icon_name, 60, self.t) if icon_name else None
         if ic is not None:
             self.im.paste(ic, (int(left - 4), int(c - 30)), ic)
             left, w = left + 72, w - 72
@@ -380,7 +386,8 @@ class Board:
             except Exception:  # noqa: BLE001 — битая картинка из сети не должна ронять панель
                 face = None
         if face is None:
-            face = Image.new("RGB", (s * k, s * k), mix(self.t.accent, self.t.box, 0.45))
+            pale = design.light(self.t.back) > 0.35  # на светлой теме смесь с главным цветом выцветает в розовый или голубой
+            face = Image.new("RGB", (s * k, s * k), mix(self.t.text, self.t.box, 0.12) if pale else mix(self.t.accent, self.t.box, 0.45))
             ch = (plain(name, 3).strip() or "?")[0].upper()
             ImageDraw.Draw(face).text((s, s), ch, font=heavy(int(r * 1.1 * k)), fill=self.t.text, anchor="mm")
         m = Image.new("L", face.size, 0)
@@ -546,7 +553,7 @@ def notify(look, d):
     for i, (name, n, ic) in enumerate(items):
         x0, x1 = int(PAD + i * (w + gap)), int(PAD + i * (w + gap) + w)
         b.box(x0, b.top, x1, b.bottom)
-        c, im = (x0 + x1) / 2, icon(ic, 92)
+        c, im = (x0 + x1) / 2, icon(ic, 92, b.t)
         if im is not None:
             b.im.paste(im, (int(c - 46), b.top + 22), im)
         b.d.text((c, b.top + 146), fitted(name, bold, (26, 24, 21), w - 20)[1], font=fitted(name, bold, (26, 24, 21), w - 20)[0], fill=b.t.text, anchor="mm")
@@ -689,7 +696,7 @@ def person(look, d):
             x1 = W - PAD if len(row) == 1 or j else x + w
             must = not v and not empty  # обязательное и пустое — янтарём, «по желанию» — спокойно
             b.box(x, y, x1, y + h, line=mix(AMBER, b.t.box, 0.7) if must else None)
-            ic, room = icon("lock", 30) if lock else None, x1 - x - 44
+            ic, room = icon("lock", 30, b.t) if lock else None, x1 - x - 44
             if ic is not None:
                 b.im.paste(ic, (x1 - 46, y + 14), ic)
             b.d.text((x + 22, y + 30), fit(plain(q, 90), medium(21), room - (40 if lock else 0)), font=medium(21), fill=b.t.muted, anchor="lm")
@@ -841,7 +848,7 @@ def apply(look, d):
     for i, (ic, name, text) in enumerate(steps):
         x0, x1 = int(PAD + i * (w + gap)), int(PAD + i * (w + gap) + w)
         b.box(x0, b.top, x1, y1)
-        c, im = (x0 + x1) / 2, icon(ic, 84)
+        c, im = (x0 + x1) / 2, icon(ic, 84, b.t)
         if im is not None:
             b.im.paste(im, (int(c - 42), b.top + 22), im)
         f, s = fitted(name, bold, (27, 24, 21), w - 20)
@@ -867,9 +874,9 @@ def treasury(look, d):
     b.box(PAD, b.top, mid - 8, b.top + 178)
     b.d.text((PAD + 26, b.top + 34), "СЕЙЧАС В КАЗНЕ", font=bold(21), fill=t.muted, anchor="lm")
     f, s = fitted(("−" if bal < 0 else "") + money(abs(bal)), heavy, (82, 72, 62, 52, 44), mid - PAD - 60)
-    b.d.text((PAD + 26, b.top + 92), s, font=f, fill=RED if bal < 0 else t.gold, anchor="lm")
+    b.d.text((PAD + 26, b.top + 92), s, font=f, fill=b.t.tone(RED) if bal < 0 else t.gold, anchor="lm")
     moved = f"{'+' if delta > 0 else '−'}{money(abs(delta))} за 7 дней" if delta else "за 7 дней без изменений"
-    b.d.text((PAD + 26, b.top + 148), moved, font=bold(24), fill=GREEN if delta > 0 else RED if delta < 0 else t.muted, anchor="lm")
+    b.d.text((PAD + 26, b.top + 148), moved, font=bold(24), fill=b.t.tone(GREEN) if delta > 0 else RED if delta < 0 else t.muted, anchor="lm")
     y = b.top + 194
     b.tiles(y, y + 116, [("Приход", "+" + short(win) if win else "0", GREEN if win else None),
                          ("Расход", "−" + short(wout) if wout else "0", AMBER if wout else None), ("Взносы", short(wdue))], PAD, mid - 8, 12)

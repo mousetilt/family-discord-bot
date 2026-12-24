@@ -21,7 +21,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from core import config, livepanel, net, sitepost, uploads
+from core import config, family, livepanel, net, sitepost, uploads
 from core.botcore import guarded, staff_only
 from core.parse import parse_when as _parse_when
 
@@ -581,8 +581,12 @@ class Automation(commands.Cog):
             return "ИИ выдал что-то не то — попробуй ещё раз.", None
         return str(data.get("title") or "Объявление")[:200], str(data["text"])[:3500]
 
+    def own(self, guild, text):
+        """Чужие слова (заголовок, текст) — внутрь сообщения бота как есть, без подстановки имени своей семьи."""
+        return family.keep(self.bot.db, guild.id, str(text or ""))
+
     def draft_embed(self, guild, title_, text):
-        e = self.bot.embed(f"📝 Черновик · {title_}", text, config.COLOR, guild)
+        e = self.bot.embed(f"📝 Черновик · {self.own(guild, title_)}", self.own(guild, text), config.COLOR, guild)
         e.set_footer(text="Это черновик — его видишь только ты. Опубликовать, переписать или запланировать — кнопками.")
         return e
 
@@ -590,7 +594,7 @@ class Automation(commands.Cog):
         c = self.bot.ch(guild, "news")
         if not c:
             return None
-        e = self.bot.embed(f"📢 {title_}"[:256], text[:4000], config.GOLD, guild)
+        e = self.bot.embed(f"📢 {self.own(guild, title_)}"[:256], self.own(guild, text[:3900])[:4000], config.GOLD, guild)
         if author:
             e.set_author(name=author.display_name, icon_url=author.display_avatar.url)
         news = self.bot.role(guild, "n_news")
@@ -899,7 +903,7 @@ class Automation(commands.Cog):
         v = discord.ui.View(timeout=None)
         v.add_item(RelayButton("pub", mid))
         v.add_item(RelayButton("skip", mid))
-        e = self.bot.embed(f"📰 Черновик новости · {r['title']}"[:256], r["text"], config.COLOR, g)
+        e = self.bot.embed(f"📰 Черновик новости · {self.own(g, r['title'])}"[:256], self.own(g, r["text"]), config.COLOR, g)
         e.set_footer(text=f"Из {r['source'] or 'источника'} · опубликовать в новости?"
                           + (f" · {r['reason']}" if r["reason"] else ""))
         pic = uploads.take_post(g.id, r["cover"], keep=True) if r["cover"] else None
@@ -954,7 +958,7 @@ class Automation(commands.Cog):
         if not r or not r["text"] or not c:
             return None
         from core import uploads
-        e = self.bot.embed(f"📰 {r['title']}"[:256], r["text"], config.GOLD, g)
+        e = self.bot.embed(f"📰 {self.own(g, r['title'])}"[:256], self.own(g, r["text"]), config.GOLD, g)
         e.set_footer(text="Коротко из официальных анонсов · " + self.bot.brand(g, config.FOOTER))
         pic = uploads.take_post(g.id, r["cover"]) if r["cover"] else None
         extra = {}

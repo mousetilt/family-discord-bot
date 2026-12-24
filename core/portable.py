@@ -120,8 +120,8 @@ def _jobs(v):
 
 
 def _names(v):
-    from .addressing import names_of
-    return ", ".join(n.capitalize() for n in names_of(v))
+    from .addressing import full_names
+    return ", ".join(full_names(v))
 
 
 def _bad(v):
@@ -137,7 +137,7 @@ def _match(rx):
     return f
 
 
-CHECKS = {"family:color": _match(r"[0-9a-f]{6}"), "family:footer": lambda v: _line(v, 80), "nick:template": _nick,
+CHECKS = {"family:color": lambda v: _match(r"[0-9a-f]{6}")(v.strip().lstrip("#").lower()), "family:footer": lambda v: _line(v, 80), "nick:template": _nick,
           "tts:voice": _match(r"[a-z]{2}-[A-Z]{2}-\w{3,50}"), "ai:primary": _one_of("groq", "gemini", "claude"),
           "dues:amount": _money, "dues:period": _one_of("week", "month"), "forum:titles": lambda v: _line(v, 300),
           "forum:ignore": lambda v: _line(v, 500), "forum:surname": lambda v: _line(v, 60),

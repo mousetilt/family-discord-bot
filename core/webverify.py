@@ -113,9 +113,9 @@ class VerifyPages:
         for d in guilds:
             s = {"id": str(d.get("id") or ""), "name": str(d.get("name") or "")[:100]}
             if why := sensor.match(s, bad):
-                hits.append([s["name"], why])
-        res = json.dumps(sensor.with_past(old, {"t": int(time.time()), "n": len(guilds), "hits": hits[:20], "bad": len(bad)}),
-                         ensure_ascii=False)
+                hits.append([s["name"], why, s["id"]])
+        res = json.dumps(sensor.with_past(old, {"t": int(time.time()), "n": len(guilds), "hits": hits[:20], "bad": len(bad)},
+                                          {str(d.get("id") or ""): str(d.get("name") or "")[:100] for d in guilds}), ensure_ascii=False)
         if a["id"]:
             self.bot.db.q("UPDATE applications SET sensor=? WHERE id=?", res, a["id"])
         else:

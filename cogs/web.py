@@ -24,6 +24,7 @@ import secrets as pysecrets
 import time
 import re
 import urllib.parse
+import zlib
 
 import aiohttp
 import discord
@@ -33,7 +34,7 @@ from discord import app_commands
 from discord.ext import commands
 from yarl import URL
 
-from core import layout, livepanel, secret, sitepost, uploads, webform
+from core import addressing, layout, livepanel, secret, sitepost, uploads, webform
 from core.botcore import owner_ids, safe_dm
 from core.parse import as_id
 from core.webform import form as read_form
@@ -388,6 +389,7 @@ def page(title, body, user=None, bot_name="Швейцар", invite=None):
         av = f'<img src="{esc(user.get("a"))}" alt="">' if user.get("a") else '<div class="av"></div>'
         me += (f'<div class="me">{av}<span>{esc(user.get("n"))}</span>'
                f'<a class="btn ghost" href="/logout">Выйти</a></div>')
+    who = f' data-u="{zlib.crc32(str(user["u"]).encode()):x}"' if user and user.get("u") else ""  # чей текст помнит вкладка (webstyle)
     og_img = f'<meta property="og:image" content="{esc(OG.get("image"))}">' if OG.get("image") else ""
     return f"""<!doctype html><html lang="ru"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
@@ -400,7 +402,7 @@ def page(title, body, user=None, bot_name="Швейцар", invite=None):
 <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🎩</text></svg>">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&display=swap" rel="stylesheet">
-<style>{CSS}{webstyle.CSS}{webfamily.CSS}</style></head><body>
+<style>{CSS}{webstyle.CSS}{webfamily.CSS}</style></head><body{who}>
 <div class="top"><a class="brand" href="/"><div class="logo">🎩</div>{esc(bot_name)}</a>{NAV}<div class="sp"></div>{me}</div>
 <div class="wrap">{body}<div class="foot"><div class="flinks"><a href="/commands">Команды</a><a href="/faq">Вопросы</a>
 <a href="/changelog">Что нового</a><a href="/status">Статус</a><a href="/support">Поддержка</a>
@@ -661,7 +663,10 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         s, now = self.session(request), time.time()
         if request.path.startswith(("/callback", "/verify/", "/api/")):
             return  # вход и проверка заявки — отдельные дела, кабинет тут ни при чём
+        if resp.content_type != "text/html" or "public" in resp.headers.get("Cache-Control", ""):
+            return  # картинку публичной страницы вправе запомнить любой прокси по дороге — чужой вход вместе с ней уехал бы к другим
         if s and not resp.prepared and s["e"] - now < (SESSION_DAYS - 1) * 86400 and now - started(s) < SESSION_MAX * 86400:
+            resp.headers["Cache-Control"] = "private, no-store"
             self.set_session(resp, {**s, "t": started(s), "c": s.get("c") or str(s["e"]),
                                     "e": int(now) + SESSION_DAYS * 86400})
 
@@ -2082,13 +2087,14 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
                     f'value="{esc(p[k])}">' for k, (label, _) in FIELDS.items())
         me = getattr(g, "me", None)
         nick = getattr(me, "nick", None) or ""
-        names = self.bot.db.gget(g.id, "bot:names") or ""
+        names, called = self.bot.db.gget(g.id, "bot:names") or "", addressing.own(self.bot, g)
         botc = (f'<div class="card"><h2>🎩 Бот на вашем сервере</h2><label class="f">Ник бота на сервере (пусто — '
                 f'обычное имя)</label><input type="text" name="nick" maxlength="32" value="{esc(nick)}" '
-                f'placeholder="{esc(self.bot_name())}"><label class="f">Как ещё его звать в чате (через запятую)</label>'
+                f'placeholder="{esc(self.bot_name())}"><label class="f">Как ещё его звать (через запятую)</label>'
                 f'<input type="text" name="names" maxlength="120" value="{esc(names)}" placeholder="Барон, Кеша">'
-                '<div class="muted small">«Барон, включи музыку» — бот поймёт, как «Швейцар, …». Работает в падежах и с '
-                'одной опечаткой. Обычное имя тоже продолжает работать.</div></div>')
+                f'<div class="muted small">Ник — тоже имя: «Валерий Алексеевич, включи музыку» бот поймёт и в чате, и голосом в войсе, в падежах и с '
+                f'одной опечаткой. Сейчас отзывается на: <b>{esc(", ".join([*(w.capitalize() for w in called[:8]), "Швейцар"]))}</b>. Фамилию семьи '
+                'отдельно именем не считаю: она у вас у всех.</div></div>')
         fc = self.bot.db.gget(g.id, "family:color") or ""
         cval = f"#{fc}" if len(fc) == 6 else "#7a1022"
         foot = self.bot.db.gget(g.id, "family:footer") or ""
@@ -2453,8 +2459,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
                 self.invite_reset(g)
                 out.append("Публичная страница: " + ("включена" if want else "выключена"))
         if "names" in data:
-            from core.addressing import names_of
-            new = ", ".join(n.capitalize() for n in names_of(data.get("names")))
+            new = ", ".join(addressing.full_names(data.get("names")))
             if new != (self.bot.db.gget(g.id, "bot:names") or ""):
                 if new:
                     self.bot.db.gset(g.id, "bot:names", new)

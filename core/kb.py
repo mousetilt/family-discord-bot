@@ -103,6 +103,31 @@ def chunk_text(text, size=1400):
     return [c for c in chunks if c]
 
 
+_THREAD = re.compile(r"/threads/(?:[^/]*\.)?(\d+)")
+
+
+def law_key(title):
+    """Название закона без кавычек, «Федеральный», «РО» — по нему узнаём две редакции одного закона."""
+    t = re.sub(r"[^\w\s-]", " ", str(title or "").lower().replace("ё", "е"))
+    return " ".join(re.sub(r"\b(?:федеральн\w+|конституционн\w+|закон|ро)\b", " ", t).split())
+
+
+def outdated(docs):
+    """Законы, у которых в базе есть более новая редакция: на форуме старую тему не удаляют, а новую заводят рядом с тем же названием.
+    Новее та, у которой больше номер темы. → {id устаревшего документа}."""
+    last, old = {}, set()
+    for d in docs:
+        m = _THREAD.search(d["url"] or "") if d["category"] == "laws" else None
+        if not m:
+            continue
+        key, n = law_key(d["title"]), int(m[1])
+        if key in last and last[key][0] != n:
+            old.add(d["id"] if n < last[key][0] else last[key][1])
+        if key not in last or n > last[key][0]:
+            last[key] = (n, d["id"])
+    return old
+
+
 class KnowledgeBase:
     # Если вся база меньше — отдаём ИИ целиком (точнее). Больше — только подходящие куски: 60 тыс. знаков в каждом
     # вопросе (~20 тыс. токенов) съедали лимит, а резервный Groq (8 тыс. токенов/мин) отвечал ошибкой 413.
@@ -135,10 +160,13 @@ class KnowledgeBase:
         проектов они не нужны: юрист и квиз учили бы их чужим правилам."""
         return (0 if projects.key_of(self.db, gid) == SHARED_PROJECT else gid, gid)
 
-    def docs(self, gid, cats=None):
-        """Документы семьи + общие (guild_id=0, правила проекта) — если проект тот же."""
+    def docs(self, gid, cats=None, actual=False):
+        """Документы семьи + общие (guild_id=0, правила проекта) — если проект тот же. actual — без устаревших редакций законов."""
         rows = [dict(r) for r in self.db.all("SELECT * FROM kb_docs WHERE guild_id IN (?, ?) ORDER BY id", *self.gids(gid))]
         rows.append({**self.family_doc(gid), "guild_id": gid})
+        if actual:
+            old = outdated(rows)
+            rows = [r for r in rows if r["id"] not in old]
         if cats:
             rows = [r for r in rows if r["category"] in cats]
         return rows
@@ -214,7 +242,7 @@ class KnowledgeBase:
     # ---------- поиск ----------
     def _build(self, gid):
         chunks = []
-        for d in self.docs(gid):
+        for d in self.docs(gid, actual=True):
             for i, c in enumerate(chunk_text(d["content"])):
                 toks = tokens(d["title"] + " " + c)
                 ch = {"doc_id": d["id"], "title": d["title"], "url": d["url"], "category": d["category"],
@@ -269,7 +297,7 @@ class KnowledgeBase:
 
     def context(self, gid, query, cats=None, max_chars=18000):
         """Текст для ИИ + список источников."""
-        docs = self.docs(gid, cats)
+        docs = self.docs(gid, cats, actual=True)
         total = sum(len(d["content"] or "") for d in docs)
         parts, sources = [], []
         if total <= self.FULL_LIMIT:
@@ -396,17 +424,35 @@ class KnowledgeBase:
         """База не влезает в запрос целиком — ищем куски (и стоит подумать, чем искать)."""
         return sum(len(d["content"] or "") for d in self.docs(gid)) > self.FULL_LIMIT
 
-    async def context_smart(self, gid, query, ai, cats=None, extra=()):
+    def rules(self, gid, queries, max_chars=4500):
+        """Правила проекта и семьи по этим запросам: юрист сверяется с ними раньше законов. → (текст, источники, ключи кусков)."""
+        rank = {}
+        for q in [x for x in queries if str(x).strip()][:7]:
+            for i, c in enumerate(self.search(gid, q, k=5, cats=("ooc", "family"))):
+                rank.setdefault((c["doc_id"], c["n"]), [c, 0.0])[1] += 1.0 / (5 + i)
+        parts, sources, keys, used = [], [], set(), 0
+        for key, (c, _) in sorted(rank.items(), key=lambda x: -x[1][1]):
+            block = f"=== {c['title']} [{config.KB_CATEGORIES.get(c['category'], c['category'])}] ===\n{c['text']}"
+            if used + len(block) > max_chars:
+                continue
+            parts.append(block)
+            keys.add(key)
+            used += len(block)
+            if (c["title"], c["url"]) not in sources:
+                sources.append((c["title"], c["url"]))
+        return "\n\n".join(parts), sources, keys
+
+    async def context_smart(self, gid, query, ai, cats=None, extra=(), lead=None):
         """Как context(), но большая база — гибридом: смысл (эмбеддинги) + слова, объединённые по рангу (RRF).
         Текста ИИ уходит меньше (SMART_CHARS), а нужный пункт находится, даже если сказано другими словами.
-        extra — ещё запросы для поиска по словам (как это же называется в законах)."""
-        docs = self.docs(gid, cats)
+        extra — ещё запросы для поиска по словам (как это же называется в законах). lead — что поставить первым (rules)."""
+        docs = self.docs(gid, cats, actual=True)
         if sum(len(d["content"] or "") for d in docs) <= self.FULL_LIMIT:
             return self.context(gid, query, cats)
         big = getattr(ai, "is_claude", False)
         sem = await self.semantic(gid, query, ai, k=24 if big else 12, cats=cats)
-        extra = [str(x) for x in extra or [] if str(x).strip()][:5]
-        if not sem and not extra:
+        extra = [str(x) for x in extra or [] if str(x).strip()][:7]
+        if not sem and not extra and not lead:
             return self.context(gid, query, cats)
         words = self.search(gid, query, k=24 if big else 12, cats=cats)
         rank = {}
@@ -415,9 +461,12 @@ class KnowledgeBase:
                 key = (c["doc_id"], c["n"])
                 rank.setdefault(key, [c, 0.0])[1] += 1.0 / (60 + i)
         merged = [c for c, _ in sorted(rank.values(), key=lambda x: x[1], reverse=True)]
-        parts, sources, used = [], [], 0
+        first, sources, taken = lead if lead and lead[0] else ("", [], set())
+        parts, sources, used = [], list(sources), len(first)
         cap = SMART_CHARS_CLAUDE if getattr(ai, "is_claude", False) else SMART_CHARS
         for ch in merged:
+            if (ch["doc_id"], ch["n"]) in taken:
+                continue
             block = f"=== {ch['title']} [{config.KB_CATEGORIES.get(ch['category'], ch['category'])}] ===\n{ch['text']}"
             if used + len(block) > cap:
                 break
@@ -425,6 +474,8 @@ class KnowledgeBase:
             used += len(block)
             if (ch["title"], ch["url"]) not in sources:
                 sources.append((ch["title"], ch["url"]))
+        if first:
+            parts = [f"ПРАВИЛА ПРОЕКТА И СЕМЬИ (они выше законов, сверься с ними первыми):\n{first}", "ЗАКОНЫ И ОСТАЛЬНЫЕ ДОКУМЕНТЫ:", *parts]
         return "\n\n".join(parts), sources, False
 
     def sample(self, gid, cats=None, max_chars=20000):

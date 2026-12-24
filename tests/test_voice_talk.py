@@ -1,0 +1,261 @@
+# -*- coding: utf-8 -*-
+"""Жалоба семьи (24.12): бот отзывается только на «Швейцар», хотя назван иначе; не замолкает, когда перебивают («всё, выйди»); долго отвечает."""
+import asyncio
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from cogs import jarvis as j
+from core import addressing as ad
+from tests.test_fix_d4 import NS, JarvisCase, Man
+
+FAM = ("Легасовы", "Легасовых")
+LONG = "Первое предложение ответа, вполне обычное по длине. " + "Второе идёт следом и рассказывает подробности про казну семьи, штрафы и взносы. " * 3 + "Конец."
+
+
+def loud(sec):
+    return b"\1" * int(j.BYTES_PER_SEC * sec)
+
+
+class Names(unittest.TestCase):
+    def test_full_name(self):
+        """Имя из нескольких слов раньше молча выбрасывалось: ни в чате, ни голосом бот на него не отзывался."""
+        for n in (ad.names_of("Валерий Алексеевич Легасов", FAM), ad.names_of("", FAM, "Валерий Алексеевич Легасов")):
+            for t in ("Валерий Алексеевич Легасов, включи музыку", "Валера, включи музыку", "Алексеич, включи музыку", "валерий алексеевич включи музыку"):
+                self.assertTrue(ad.called(t, n), t)
+                self.assertEqual(ad.strip_call(t, n), "включи музыку", t)
+            for t in ("Легасов, иди сюда", "Легасовы победили", "валить надо", "галерея открыта"):
+                self.assertFalse(ad.called(t, n), t)  # фамилия у всей семьи одна — это не обращение к боту
+            self.assertEqual((n.full, n.title), ("Валерий Алексеевич Легасов", "Валерий"))
+
+    def test_nick_without_name(self):
+        for nick in ("Швейцар", "Бот семьи Легасовых", "Швейцар | Легасовы", "Легасов", "", "🎩"):
+            self.assertEqual(list(ad.names_of("", FAM, nick)), [], nick)
+        self.assertFalse(ad.called("я дома", ad.names_of("", FAM, "Дворецкий дома Легасовых")))
+
+    def test_saved_as_typed(self):
+        self.assertEqual(ad.full_names("барон, Валерий Алексеевич Легасов; Барон"), ["Барон", "Валерий Алексеевич Легасов"])
+        from core import portable
+        self.assertEqual(portable._names("Валерий Алексеевич Легасов"), "Валерий Алексеевич Легасов")
+
+    def test_words(self):
+        for t in ("Стоп", "всё, хватит", "ладно, хватит уже", "замолчи пожалуйста", "Тихо, тихо", "всё, понял, спасибо", "Не надо"):
+            self.assertTrue(j.hush_cmd(t), t)
+        for t in ("хватит ли денег на машину", "стоп слово какое", "тихо в чате сегодня", "включи музыку", "всё сделал"):
+            self.assertFalse(j.hush_cmd(t), t)
+        for t in ("Всё, выйди", "всё выйди давай", "Выйди, да", "свали отсюда", "иди отсюда", "хватит, выйди из войса"):
+            self.assertTrue(j.leave_cmd(t), t)
+        for t in ("выйди на связь с Петей", "свободен ли гараж", "иди сюда"):
+            self.assertFalse(j.leave_cmd(t), t)
+
+    def test_aloud(self):
+        self.assertEqual(j.aloud("**Да**, `сделано` https://a.b/c"), "Да, сделано")
+        text = j.aloud(LONG * 3)
+        self.assertLessEqual(len(text), 320)
+        self.assertTrue(text.endswith("."), text)  # обрываем на конце предложения, а не на полуслове
+
+
+class Talk(JarvisCase):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.bot.family = lambda g: {"name": FAM[0], "gen": FAM[1]}
+        self.men[2], self.men[3] = Man(2, self.a), Man(3, self.a)
+        self.spoken, self.on, self.stopped = [], None, asyncio.Event()
+        self.vc.is_playing = lambda: self.on is not None
+        self.vc.pause, self.vc.resume = MagicMock(), MagicMock()
+        self.vc.stop = lambda: self.on and self.on.set()
+        self.music.player = lambda g: NS(current=None, queue=[], starting=False, reset=lambda: None)
+        self.music.tts = AsyncMock(side_effect=lambda text, g=None: text)
+        self.length = 0.02
+
+        async def play(vc, text):  # фраза звучит length секунд, пока её не оборвали
+            self.spoken.append(text)
+            self.on = asyncio.Event()
+            try:
+                await asyncio.wait_for(self.on.wait(), self.length)
+            except asyncio.TimeoutError:
+                pass
+            finally:
+                self.on = None
+        self.music._play_file = play
+        self.asst.handle = AsyncMock(return_value=LONG)
+        self.li = self.listen()
+        p = patch.object(j, "pcm_to_wav16k", lambda pcm: (b"", len(pcm) / j.BYTES_PER_SEC))  # весь звук — речь
+        p.start()
+        self.addCleanup(p.stop)
+
+    async def say(self, text, uid=1):
+        self.hears(text)
+        n = self.li.stats["phrases"]
+        self.li.enqueue(uid, b"\0" * 1000)
+        await self.until(lambda: self.li.stats["phrases"] > n)
+        await asyncio.sleep(0.05)
+
+    async def talking(self, uid=1):
+        """Бот отвечает долго: первая часть ответа звучит прямо сейчас."""
+        self.length = 5
+        await self.say("Швейцар, расскажи про казну", uid)
+        self.assertTrue(await self.until(lambda: self.on is not None), "не заговорил")
+        self.assertEqual(len(self.spoken), 1)
+
+    async def test_own_name(self):
+        self.g.me = NS(nick="Валерий Алексеевич Легасов")
+        for n, t in enumerate(("Валерий Алексеевич, который час?", "Валера, который час", "Швейцар, который час"), 1):
+            await self.say(t)
+            await self.until(lambda n=n: self.asst.handle.await_count == n)
+            self.assertEqual((self.asst.handle.await_count, self.asst.handle.await_args.args[1]), (n, "который час"), t)
+        await self.say("Легасов, иди сюда")
+        self.assertEqual(self.asst.handle.await_count, 3)
+        self.assertIn("Валерий, да", self.jv.named(self.g, j.AGAIN))
+
+    async def test_recogniser_knows_name(self):
+        self.g.me, self.jv._whisper_call = NS(nick="Валерий Алексеевич Легасов"), AsyncMock(return_value="да")
+        await self.jv._whisper(self.g, "k", b"x", "a.wav", "audio/wav", False)
+        self.assertEqual(self.jv._whisper_call.await_args.kwargs, {"name": "Валерий Алексеевич Легасов"})
+
+    async def test_starts_with_first_sentence(self):
+        await self.talking()
+        self.assertLess(len(self.spoken[0]), 80)  # заговорил с первого предложения, не дожидаясь всего ответа
+        self.assertNotIn(self.spoken[0], LONG[60:])
+
+    async def test_stop_without_name(self):
+        await self.talking()
+        t = time.monotonic()
+        await self.say("Всё, хватит.")
+        self.assertTrue(await self.until(lambda: self.on is None and not self.li.live()), "не замолчал")
+        self.assertLess(time.monotonic() - t, 1)
+        self.assertEqual((len(self.spoken), self.asst.handle.await_count, self.vc.left), (1, 1, False))
+
+    async def test_leave_without_name(self):
+        """«Всё, выйди» — раньше ждало, пока бот договорит, а без «Швейцар» не понималось вовсе."""
+        await self.talking()
+        t = time.monotonic()
+        await self.say("Всё, выйди.")
+        self.assertTrue(await self.until(lambda: self.vc.left), "не вышел")
+        self.assertLess(time.monotonic() - t, 1)
+        self.assertEqual(len(self.spoken), 1)
+
+    async def test_guest_cannot_kick_but_can_silence_own_answer(self):
+        await self.talking(uid=2)
+        await self.say("Всё, выйди", uid=2)
+        self.assertTrue(await self.until(lambda: not self.li.live()))
+        self.assertFalse(self.vc.left)
+
+    async def test_other_people_do_not_interrupt(self):
+        await self.talking(uid=2)
+        for t in ("хватит", "всё, выйди", "да я тебе говорю, поехали"):
+            await self.say(t, uid=3)
+        self.assertTrue(self.li.live())
+        self.assertIsNotNone(self.on)
+
+    async def test_pause_when_interrupted(self):
+        await self.talking()
+        self.li.buf[1] = bytearray(loud(0.9))
+        self.assertTrue(await self.until(lambda: self.vc.pause.called), "не замолчал, пока ему говорят")
+        self.li.buf.clear()
+        await self.say("Олег, ты где вообще?")  # это не боту — договаривает
+        self.assertTrue(await self.until(lambda: self.vc.resume.called))
+        self.assertTrue(self.li.live())
+        self.li.buf[1] = bytearray(loud(0.9))
+        await asyncio.sleep(0.3)
+        self.assertEqual(self.vc.pause.call_count, 1)  # второй раз за один ответ болтовня его не собьёт
+
+    async def test_long_interruption(self):
+        await self.talking()
+        self.li.buf[1] = bytearray(loud(0.9))
+        await self.until(lambda: self.vc.pause.called)
+        self.li.talk.paused -= j.PAUSE_MAX + 1
+        self.assertTrue(await self.until(lambda: not self.li.live()), "говорит поверх человека")
+
+    async def test_new_question_replaces_answer(self):
+        await self.talking()
+        self.length, self.asst.handle.return_value = 0.02, "Плюс пять."
+        await self.say("Швейцар, а погода какая?")
+        self.assertTrue(await self.until(lambda: self.spoken[-1] == "Плюс пять."))
+        self.assertEqual(len(self.spoken), 2)
+        self.assertEqual(self.asst.handle.await_args.args[1], "а погода какая")
+
+    async def test_stop_and_ask_other(self):
+        await self.talking()
+        self.length, self.asst.handle.return_value = 0.02, "Плюс пять."
+        await self.say("Стоп, я не то спросил, какая погода?")
+        self.assertTrue(await self.until(lambda: self.spoken[-1] == "Плюс пять."))
+
+    async def test_name_then_request(self):
+        await self.say("Швейцар")
+        self.assertTrue(await self.until(lambda: self.spoken and self.spoken[0] in j.WHAT))
+        await self.say("включи музыку")
+        self.assertTrue(await self.until(lambda: self.asst.handle.await_count))
+        self.assertEqual(self.asst.handle.await_args.args[1], "включи музыку")
+
+    async def test_changed_mind_while_thinking(self):
+        gate = asyncio.Event()
+
+        async def think(*a):
+            await gate.wait()
+            return "Ответ."
+        self.asst.handle = AsyncMock(side_effect=think)
+        await self.say("Швейцар, посчитай казну")
+        await self.until(lambda: self.li.job)
+        await self.say("не надо")
+        gate.set()
+        await self.until(lambda: self.li.job is None)
+        await asyncio.sleep(0.05)
+        self.assertNotIn("Ответ.", self.spoken)
+
+    async def test_answers_in_turn(self):
+        """Двое спросили подряд — ответы звучат по одному и оба до конца."""
+        self.asst.handle = AsyncMock(side_effect=lambda ctx, cmd, send: f"Ответ {cmd}.")
+        self.length = 0.1
+        await self.say("Швейцар, раз", uid=2)
+        await self.say("Швейцар, два", uid=1)
+        self.assertTrue(await self.until(lambda: len(self.spoken) == 2))
+        self.assertEqual(self.spoken, ["Ответ раз.", "Ответ два."])
+
+    async def test_announcement_is_not_cut(self):
+        """Чужое объявление (сбор, напоминание) вопрос постороннего не обрывает."""
+        self.length = 0.4
+        task = asyncio.create_task(self.music.announce(self.g, [10], text="Сбор в восемь."))
+        await self.until(lambda: self.on is not None)
+        self.asst.handle.return_value = "Час."
+        await self.say("Швейцар, который час", uid=2)
+        self.assertTrue(await task)
+        self.assertTrue(await self.until(lambda: self.spoken == ["Сбор в восемь.", "Час."]))
+
+    async def test_record_warning_is_said_to_the_end(self):
+        self.length = 0.5
+        task = asyncio.create_task(self.jv.say(self.g, self.jv.REC_HELLO))
+        await self.until(lambda: self.on is not None)
+        await self.say("хватит")
+        self.assertTrue(self.li.live())
+        self.assertTrue(await task)
+
+
+class Cache(unittest.IsolatedAsyncioTestCase):
+    async def test_broken_file_is_not_cached(self):
+        """Оборвали на середине озвучки — в кэше не остаётся обрывка: следующий раз фраза прозвучит целиком."""
+        from cogs import music as m
+        cog = m.Music.__new__(m.Music)
+        cog.bot, cog.voice_down, cog.voice_fails = MagicMock(), {}, {}
+        cog.voice_chain = lambda g: [m.DEFAULT_VOICE]
+
+        class Slow:
+            def __init__(self, *a, **k):
+                pass
+
+            async def save(self, path):
+                Path(path).write_bytes(b"half")
+                await asyncio.sleep(5)
+        with tempfile.TemporaryDirectory() as d, patch.object(m.tempfile, "gettempdir", return_value=d), \
+                patch.dict("sys.modules", edge_tts=NS(Communicate=Slow)):
+            t = asyncio.create_task(cog.tts("Привет, семья"))
+            await asyncio.sleep(0.1)
+            t.cancel()
+            await asyncio.gather(t, return_exceptions=True)
+            self.assertEqual(list(Path(d).iterdir()), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

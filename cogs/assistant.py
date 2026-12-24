@@ -19,7 +19,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from core import addressing, agent, alive, analyst, character, config, imagine, listed, plots, pricechat, quest, vision, warnlist
+from core import addressing, agent, alive, analyst, character, config, family, imagine, listed, plots, pricechat, quest, vision, warnlist
 from core.forum import forum_intent
 
 # «дай ссылку на сайт», «скинь мой кабинет» — без ИИ: личная ссылка в ЛС (форум — не сюда). «Дай / скинь … сайт» — наш с любым
@@ -967,11 +967,8 @@ class Assistant(commands.Cog):
 
     # ---------- приём сообщений ----------
     def names(self, guild):
-        """Свои имена бота у семьи (сайт → «Профиль семьи»): зовут «Барон, …» — тоже обращение."""
-        try:
-            return addressing.names_of(self.bot.db.gget(guild.id, "bot:names")) if guild else []
-        except Exception:  # noqa: BLE001
-            return []
+        """Свои имена бота у семьи (сайт → «Профиль семьи») и его ник: зовут «Барон, …» — тоже обращение."""
+        return addressing.own(self.bot, guild)
 
     def claims(self, message, in_lawyer_channel=None):
         """Берёт ли помощник это сообщение. «Швейцар, …» — всегда; упоминание бота — везде, кроме канала юриста
@@ -1288,6 +1285,13 @@ class Assistant(commands.Cog):
         итог для озвучки."""
         return await self.guard(self.answer(ctx, request, send), send)
 
+    def spoken_note(self, ctx):
+        """Как бота зовут у этой семьи и что ответ прозвучит вслух (вслух длинное не дослушивают)."""
+        full = self.names(ctx.author.guild).full
+        return ((f"[На этом сервере тебя зовут {full}: так и представляйся, «Швейцар» — твоё прежнее имя.]\n" if full else "") +
+                ("[Тебя спросили ГОЛОСОМ, ответ прозвучит вслух: reply — одна-две короткие фразы, до 30 слов, без списков, ссылок и смайлов. "
+                 "Длиннее — только если просят рассказать, прочитать или подробно.]\n" if getattr(ctx, "voice", False) else ""))
+
     async def answer(self, ctx, request, send):
         if site_intent(request):  # ссылка на сайт нужна и тем, у кого ИИ ещё нет: ключ вводят там
             return await self.site_link(ctx, send)
@@ -1341,7 +1345,7 @@ class Assistant(commands.Cog):
                              if blind else "")
                           + ("[Автор приложил картинку или отвечает на сообщение с картинкой. Просит её изменить — это "
                              "image_edit.]\n" if pic else "") +
-                          f"Сообщение от {ctx.author.display_name}: {request}")
+                          self.spoken_note(ctx) + f"Сообщение от {ctx.author.display_name}: {request}")
                 # сильная модель (у Claude — Sonnet) — руководству; рядовым и болтовне — быстрая (Haiku): дешевле.
                 # У бесплатных ИИ smart ни на что не влияет
                 data = await ai.ask_json(system, prompt, max_tokens=600 if tight else 900, cache=True,
@@ -1571,7 +1575,7 @@ class Assistant(commands.Cog):
         if getattr(ctx, "voice", False):
             ctx.pending = plan
             await send(embed=e)
-            return "Дело серьёзное. Точно делаем? Скажи: Швейцар, да. Или нет."
+            return f"Дело серьёзное. Точно делаем? Скажи: {addressing.call_name(self.bot, ctx.guild)}, да. Или нет."
         view = Confirm(self, ctx.author.id, plan, ctx)
         view.sent = await send(embed=e, view=view)
         return "Подтверди кнопкой в чате"
@@ -2566,8 +2570,8 @@ class Assistant(commands.Cog):
                                                                   voice=bool(a.get("voice"))))
                 elif t == "announce":
                     c = bot.ch(g, "news") or message.channel
-                    e = bot.embed(f"📢 {str(a.get('title', 'Объявление'))[:200]}", str(a.get("text", ""))[:3500],
-                                  config.GOLD, g)
+                    e = bot.embed(f"📢 {family.keep(bot.db, g.id, str(a.get('title', 'Объявление'))[:200])}",
+                                  family.keep(bot.db, g.id, str(a.get("text", ""))[:3500]), config.GOLD, g)
                     e.set_author(name=me.display_name, icon_url=me.display_avatar.url)
                     news = bot.role(g, "n_news")
                     await c.send(content=news.mention if news else None, embed=e,

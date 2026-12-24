@@ -209,11 +209,25 @@ def _needs(bot, guild, key):
     return not bot.ch(guild, key) and not layout.chan_off(bot.db, guild, key)
 
 
+BUILT = "build:ours"  # роли, которым права в каналах дала последняя сборка
+
+
 def merged(ch, ow, ours):
     """Права канала после повторной сборки: роли, которые ведёт бот (ours), @everyone и сам бот — по шаблону; личные права людей и
     чужие роли — как были."""
     keep = {t: p for t, p in getattr(ch, "overwrites", {}).items() if getattr(t, "id", 0) not in ours}
     return {**keep, **ow}
+
+
+def strangers(guild, ch, ow, ours, left):
+    """Роли, которые ведёт не бот, но с доступом в закрытый канал: снимать самим нельзя (вдруг так задумано), сказать — обязаны.
+    left — {роль: [каналы]}."""
+    hidden = ow.get(guild.default_role)
+    if hidden is None or hidden.view_channel is not False:
+        return
+    for t, p in getattr(ch, "overwrites", {}).items():
+        if not isinstance(t, (discord.Member, discord.Object)) and t.id not in ours and not t.is_bot_managed() and p.view_channel:
+            left.setdefault(t.name, []).append(ch.name)
 
 
 async def fix_rights(ch, ow, ours, fixed, **kw):
@@ -264,7 +278,10 @@ async def build_server(bot, guild, progress):
                        + ". Нужны — выбери их: сайт → «Роли» или /семья роли")
     RR = family_roles(bot, guild, R)  # + свои роли семьи того же уровня — им те же права в каналах
 
-    ours = {guild.default_role.id, guild.me.id, *(r.id for rs in RR.values() for r in rs)}
+    now = {r.id for rs in RR.values() for r in rs}
+    # роли, которым права дала прошлая сборка, — тоже наши: сменили зама с роли А на Б — доступ А надо снять, иначе бывшие замы всё видят
+    ours = {guild.default_role.id, guild.me.id, *now, *(int(x) for x in str(db.gget(guild, BUILT) or "").split(",") if x.isdigit())}
+    left = {}
 
     # Бережно к готовому серверу: порядок ролей, @everyone, AFK и системные уведомления меняем только на домашнем.
     # На подключённом сервере своя иерархия — её не переворачиваем; привязанные роли (/семья роли) не двигаем нигде.
@@ -287,6 +304,7 @@ async def build_server(bot, guild, progress):
         ow = build_overwrites(guild, RR, cat["view"], cat["send"], kind="both")
         category = find_category(bot, guild, cat)
         if category:
+            strangers(guild, category, ow, ours, left)
             await fix_rights(category, ow, ours, fixed)
         elif cat.get("key") or any(_needs(bot, guild, key) for _, key, _, _ in cat["channels"]):
             category = await guild.create_category(cat["name"], overwrites=ow)
@@ -328,6 +346,7 @@ async def build_server(bot, guild, progress):
                                                          slowmode_delay=extra.get("slowmode", 0))
                 elif not mapped:
                     topic = extra.get("topic") or ch.topic
+                    strangers(guild, ch, c_ow, ours, left)
                     await fix_rights(ch, c_ow, ours, fixed, **({"topic": topic} if topic != ch.topic else {}))
             else:
                 if not ch:
@@ -335,6 +354,7 @@ async def build_server(bot, guild, progress):
                                                           user_limit=extra.get("limit", 0),
                                                           bitrate=int(guild.bitrate_limit))
                 elif not mapped:
+                    strangers(guild, ch, c_ow, ours, left)
                     await fix_rights(ch, c_ow, ours, fixed)
             db.gset(guild, f"ch:{key}", ch.id)
         await progress(f"✅ {cat['name']}" + (f" · не нужны: {skipped_ch}" if skipped_ch else ""))
@@ -344,6 +364,10 @@ async def build_server(bot, guild, progress):
                        + ". Личные права людей и ваши роли не трогал")
     else:
         await progress("✅ Права доступа в порядке — ничего не менял")
+    db.gset(guild, BUILT, ",".join(map(str, sorted(now))))
+    if left:
+        await progress("⚠️ В закрытых каналах есть доступ и у ролей, которые веду не я: " + "; ".join(
+            f"«{n}» — {', '.join(dict.fromkeys(c))}" for n, c in list(left.items())[:6])[:900] + ". Если это бывшая должность, убери ей доступ")
     if reset:
         await progress("✅ Права по шаблону вернул ролям бота: " + ", ".join(reset[:8]))
 

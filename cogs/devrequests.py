@@ -32,6 +32,7 @@ CREATE TABLE IF NOT EXISTS dev_requests(
 LABEL = "bot-request"
 WAIT_CODE = 50 * 60     # нет ветки за это время — Claude не справился (или GitHub не настроен)
 WAIT_CHECKS = 30 * 60   # проверка так и не запустилась — показываем как есть
+RETRY_SEC = 3600  # у владельца закрыта личка — «готов» пробуем не чаще раза в час
 STATUS = {"queued": "⏳ Claude пишет код", "coded": "🧪 идут тесты", "ready": "📬 ждёт твоего решения",
           "merged": "✅ принят", "rejected": "❌ отклонён", "failed": "⚠️ не получилось"}
 SETUP_HINT = ("Проверь на GitHub: установлено приложение Claude и есть секрет `CLAUDE_CODE_OAUTH_TOKEN` "
@@ -240,15 +241,22 @@ class DevRequests(commands.Cog):
         ok = checks_verdict(runs)
         if ok is None and time.time() - r["updated"] < WAIT_CHECKS:
             return
-        if await self.notify(r, None, pr=pr, ok=ok, repo=repo):  # «готов» — когда владелец и правда получил кнопки
+        db, key = self.bot.db, f"devreq:told:{r['id']}"
+        told, _, at = str(db.gget(r["guild_id"], key) or "").partition(":")  # какой код уже объявлен и когда пробовали
+        if told == sha and time.time() - float(at or 0) < RETRY_SEC:
+            return
+        db.gset(r["guild_id"], key, f"{sha}:{int(time.time())}")
+        # «готов» — когда владелец и правда получил кнопки. Повтор — только ему: заказчик письмо уже получил
+        if await self.notify(r, None, pr=pr, ok=ok, repo=repo, only_owners=told == sha):
             self.set(r["id"], status="ready", sha=sha, tests=None if ok is None else int(ok))
+            db.gdel(r["guild_id"], key)
         else:
-            log.warning("Заказ #%s готов, но ЛС владельцу не дошло — повторю через 3 минуты", r["issue"])
+            log.warning("Заказ #%s готов, но ЛС владельцу не дошло — повторю через час", r["issue"])
 
-    async def notify(self, r, text, pr=None, ok=None, repo=""):
+    async def notify(self, r, text, pr=None, ok=None, repo="", only_owners=False):
         """В ЛС владельцу главного сервера (и тому, кто заказал). → дошло ли хоть одному владельцу бота."""
         got = False
-        users = self.owner_ids() | {r["user_id"]}
+        users = self.owner_ids() | (set() if only_owners else {r["user_id"]})
         kw = {"content": text}
         if pr is not None:
             msg = (r["message"] or "").strip()

@@ -23,6 +23,7 @@ if not exist ".venv\Scripts\python.exe" (
   %PY% -m venv .venv
 )
 
+:deps
 fc /b requirements.txt .venv\req.txt >nul 2>nul
 if errorlevel 1 (
   echo Устанавливаю или обновляю зависимости...
@@ -44,6 +45,8 @@ set "SHVEICAR_BAT=1"
 ".venv\Scripts\python.exe" bot.py
 rem 75 - bot asked to restart itself
 if %errorlevel%==75 goto run
+rem 76 - update: get new code first, then requirements, then start
+if %errorlevel%==76 goto update
 if errorlevel 2 (
   echo.
   echo Исправь ошибку выше и запусти start.bat снова.
@@ -54,3 +57,8 @@ echo.
 echo Бот остановился. Перезапуск через 10 секунд — закрой окно, чтобы выйти.
 timeout /t 10 >nul
 goto run
+
+:update
+echo Ставлю новую версию...
+".venv\Scripts\python.exe" -c "import shutil, launcher; (launcher.sync_git if shutil.which('git') else launcher.sync_zip)()"
+goto deps

@@ -30,7 +30,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from core import config
+from core import addressing, config
 from core import minutes as mins
 from core.addressing import _dist, is_name
 from core.botcore import guarded, now
@@ -65,11 +65,36 @@ _WORDS = re.compile(r"[a-zа-яё]+", re.I)
 JUNK = re.compile(r"субтитр|продолжение следует|спасибо за просмотр|подписывайтесь|dimatorzok|редактор|"
                   r"корректор|amara\.org", re.I)
 # «выйди», «всё, ты свободен», «уходи из войса» — только фраза целиком: «свободен ли гараж?» — это вопрос, а не команда
-STOP = re.compile(r"(?:(?:ну|все|ладно|хватит|пожалуйста|ты|можешь|давай|спасибо)\s+)*"
-                  r"(?:(?:выйди|выходи|уходи|уйди|отключись|выключись|(?:можешь\s+)?(?:уходить|идти))(?:\s+пожалуйста)?"
-                  r"(?:\s+(?:отсюда|[ис][зс]?\s+(?:войса|канала|чата|собрания|голосового(?:\s+(?:канала|чата))?)))?|(?:будь\s+)?свободен|"
+STOP = re.compile(r"(?:(?:ну|а|все|так|да|стоп|эй|слушай|слышь|короче|блин|ладно|хватит|пожалуйста|ты|можешь|давай|спасибо)\s+)*"
+                  r"(?:(?:выйди|выходи|уходи|уйди|свали|вали|проваливай|отключись|отключайся|выключись|иди\s+отсюда|(?:можешь\s+)?(?:уходить|идти))"
+                  r"(?:\s+пожалуйста)?"
+                  r"(?:\s+(?:отсюда|вон|[ис][зс]?\s+(?:войса|канала|чата|собрания|голосового(?:\s+(?:канала|чата))?)))?|(?:будь\s+)?свободен|"
                   r"оставь(?:те)?\s+нас(?:\s+(?:одних|наедине))?|(?:хватит|перестань)\s+(?:нас\s+|меня\s+)?слушать)"
-                  r"(?:\s+(?:пожалуйста|уже|на\s+сегодня|спасибо))*", re.I)
+                  r"(?:\s+(?:пожалуйста|уже|давай|да|быстро|быстрее|наконец|блин|все|на\s+сегодня|спасибо|я\s+сказал[аи]?))*", re.I)
+# «стоп», «хватит», «всё, понял» — замолчать. Понимаем и без имени, но только пока бот говорит
+_HUSH = (r"стоп|хватит|хорош|замолчи|замолкни|умолкни|помолчи|молчи|тихо|тише|заткнись|достаточно|довольно|перестань|прекрати|остановись|"
+         r"погоди|подожди|не\s+надо|понял[аи]?|понятно|ясно|все|отбой|не\s+то|не\s+об\s+этом")
+HUSH = re.compile(rf"(?:(?:ну|а|так|да|ой|эй|блин|ладно|слушай|слышь|короче|пожалуйста|спасибо|окей|ок)\s+)*(?:{_HUSH})"
+                  rf"(?:\s+(?:{_HUSH}|пожалуйста|говорить|болтать|трепаться|рассказывать|уже|спасибо|тебе|тебя|его|ладно|блин|давай|да))*", re.I)
+# «стоп, я про другое: какая погода» — замолчать и ответить на остальное
+HUSH_START = re.compile(r"\W*(?:(?:ну|а|так|да|ой|эй|блин)\W+)?(?:стоп|хватит|замолчи|помолчи|подожди|погоди|остановись|не\s+то)\b[\s,.!?—-]*", re.I)
+LONG = re.compile(r"подробн|полност|целиком|прочитай|зачитай|расскажи|анекдот|истори|сказк|стих", re.I)  # просят говорить долго
+
+
+def hush_cmd(cmd):
+    """Просят замолчать (вся фраза — об этом)?"""
+    return bool(HUSH.fullmatch(" ".join(_WORDS.findall(cmd.lower().replace("ё", "е")))))
+
+
+def aloud(text, limit=320):
+    """Ответ → то, что прозвучит: без разметки и ссылок, не длиннее limit, обрываем на конце предложения."""
+    text = re.sub(r"https?://\S+|[*_`>#🔀🗣🎵⏭⏹🔊📣📢🚨🔇⚖️🔁🧹⛔❌⚠️✅]", "", str(text or ""))
+    text = " ".join(text.split())
+    if len(text) <= limit:
+        return text
+    cut = text[:limit]
+    end = max(cut.rfind(x) for x in (". ", "! ", "? ", "… "))
+    return cut[:end + 1] if end > limit // 4 else cut.rsplit(" ", 1)[0].rstrip(" ,;:—-") + "…"
 
 
 def leave_cmd(cmd):
@@ -77,7 +102,11 @@ def leave_cmd(cmd):
     return bool(STOP.fullmatch(" ".join(_WORDS.findall(cmd.lower().replace("ё", "е")))))
 
 
-SILENCE = 1.1          # сек тишины = конец фразы (0.8 резало «Швейцар… включи музыку» на две фразы)
+SILENCE = 0.9          # сек тишины = конец фразы. «Швейцар… включи музыку» режется на две — вторую принимаем без имени (NAMED_SEC)
+NAMED_SEC = 10         # позвали одним именем — столько ждём саму просьбу
+AFTER_SEC = 8          # договорили — столько ещё понимаем «всё, выйди» без имени
+BARGE_SEC, BARGE_VOICED = 0.6, 0.4  # собеседник говорит поверх бота столько (и столько из этого — речь) — замолкаем и слушаем
+PAUSE_MAX = 4          # перебил и говорит дольше — уже не договариваем
 MIN_SEC, MAX_SEC = 0.6, 15
 # протокол: фразы длиннее и паузы терпим дольше — меньше запросов к распознаванию (лимит 18 в минуту)
 MEET_SILENCE, MEET_MAX = 1.6, 25
@@ -239,6 +268,16 @@ def udp_reader(sock, cb, stop):
             cb(data)
 
 
+class Talk:
+    """Что бот говорит вслух: кому отвечает, когда договорил, на паузе ли (перебили)."""
+
+    def __init__(self, to=None, firm=False):
+        self.to, self.firm = to, firm  # firm — предупреждение о записи: договариваем в любом случае
+        self.end = self.paused = None
+        self.cut = False    # сказали «стоп», пока ответ ждал очереди: не говорим
+        self.tried = False  # уже замолкали: второй раз за один ответ чужая болтовня нас не собьёт
+
+
 class Listener:
     now = None     # фраза, которую распознаём прямо сейчас и ещё не записали: (приоритет, monotonic, кто, pcm, начало)
     radio = False  # Radio — только отдаёт звук на пульт сайта: не распознаёт, не копит, команд не выполняет
@@ -288,6 +327,11 @@ class Listener:
         # доставался другому соединению, и отменённое чтение роняло asyncio (RuntimeError, issue #5).
         self.inbox = asyncio.Queue(maxsize=1000)
         self.sub = None      # (VoiceConnectionState, callback) — на каком соединении висит наш слушатель
+        self.talk = None         # Talk — что говорим сейчас или говорили последним
+        self.mouth, self.queued = asyncio.Lock(), []  # ответы звучат по одному; queued — и те, что ждут очереди
+        self.job = None          # {"uid", "mute"} — над чьей просьбой думаем; mute — ответ уже не нужен
+        self.named = (0, 0.0)    # (кто, когда) позвал одним именем: следующая его фраза — просьба
+        self.turn = asyncio.Lock()  # просьбы выполняем по одной, но слушаем и пока думаем, и пока говорим
         self.running = True
         self.tasks = [asyncio.create_task(self.reader()), asyncio.create_task(self.flusher()),
                       asyncio.create_task(self.worker())]
@@ -333,7 +377,7 @@ class Listener:
     def stop(self):
         self.running = False
         self.unsubscribe()
-        for t in self.tasks:
+        for t in list(self.tasks):
             if not self.inside(t):  # остановили голосом: команда ещё выполняется здесь же — доработает и выйдет сама
                 t.cancel()
 
@@ -617,8 +661,9 @@ class Listener:
 
     async def flusher(self):
         while self.running:
-            await asyncio.sleep(0.25)
+            await asyncio.sleep(0.1)
             try:
+                self.barge()
                 if self.flush_once():
                     return
             except Exception:
@@ -643,6 +688,73 @@ class Listener:
                 self.bot.spawn(self.cog.stop(self.guild, "30 минут без команд"))
                 return True
             return False
+
+    # ---------- разговор: бота можно перебить ----------
+    def live(self):
+        """Бот сейчас говорит вслух в этом войсе?"""
+        m = self.music
+        return (self.talk is not None and self.talk.end is None) or (m is not None and m.speaking(self.guild) is True)
+
+    def hush(self, uid=None):
+        """Замолчать: оборвать, что говорим, и не начинать то, что ждёт очереди. uid — только ответы этому человеку.
+        Предупреждение о записи собрания договариваем."""
+        for t in self.queued:
+            if uid is None or t.to in (None, uid):
+                t.cut, t.paused = True, None
+        m = self.music
+        if not self.live() or m is None or (self.talk and self.talk.end is None and self.talk.firm):
+            return False
+        if self.talk:
+            self.talk.paused = None
+        return m.hush(self.guild)
+
+    def barge(self):
+        """Собеседник заговорил поверх бота — замолкаем на полуслове и слушаем; окажется, что не нам, — договорим (go_on)."""
+        t, now = self.talk, time.monotonic()
+        if t is None or t.end is not None or t.firm:
+            return
+        if t.paused is not None:
+            if now - t.paused > PAUSE_MAX:
+                self.hush()
+            return
+        buf = self.buf.get(t.to) if t.to and not t.tried else None
+        if not buf or len(buf) < BARGE_SEC * BYTES_PER_SEC or pcm_to_wav16k(bytes(buf[-BYTES_PER_SEC:]))[1] < BARGE_VOICED:
+            return
+        t.tried = True
+        if self.music and self.music.hold_on(self.guild) is True:
+            t.paused = now
+
+    def go_on(self):
+        """Перебивали не нас (или это был шум) — договариваем."""
+        t = self.talk
+        if t is None or t.paused is None or t.end is not None:
+            return
+        if time.monotonic() - t.paused > PAUSE_MAX:
+            self.hush()
+        else:
+            t.paused = None
+            self.music.carry_on(self.guild)
+
+    async def say(self, text, uid=None):
+        """Сказать вслух; uid — кому отвечаем: он может перебить."""
+        talk = Talk(uid)
+        self.queued.append(talk)
+        try:
+            async with self.mouth:
+                if talk.cut:
+                    return False
+                self.talk = talk
+                return await self.cog.say(self.guild, text)
+        finally:
+            talk.end = time.monotonic()
+            self.queued.remove(talk)
+
+    def begin(self, coro):
+        """Отдельная задача слушателя: пока бот думает и говорит, слушаем дальше."""
+        t = asyncio.create_task(coro)
+        self.tasks.append(t)
+        t.add_done_callback(lambda x: x in self.tasks and self.tasks.remove(x))
+        return t
 
     def priority(self, uid):
         """0 — тот, кто позвал (или чей ответ ждём), 1 — у кого права помощника, 2 — остальные."""
@@ -681,8 +793,10 @@ class Listener:
                 if prio and self.minutes is None and time.monotonic() - t > STALE_SEC:
                     continue  # пока разбирали важное, фраза остальных устарела — отвечать на неё поздно
                 self.now = item
-                await self.phrase(uid, pcm, low=prio > 0, began=began)
+                text = await self.hear(uid, pcm, low=prio > 0, began=began)
                 self.now = None
+                if text:
+                    self.begin(self.reply(uid, text))
 
     def resolve(self, text):
         """Отдать пойманный ответ тому, кто ждёт (ask_capture), и перестать ждать."""
@@ -691,6 +805,13 @@ class Listener:
             cap[1].set_result(text)
 
     async def phrase(self, uid, pcm, low=False, began=None):
+        """Одна фраза от начала до конца: распознать и ответить."""
+        text = await self.hear(uid, pcm, low, began)
+        if text:
+            await self.reply(uid, text)
+
+    async def hear(self, uid, pcm, low=False, began=None):
+        """Распознать фразу, записать в протокол. → текст, с которым ещё надо что-то сделать, или None."""
         try:
             self.stats["phrases"] += 1
             meet, mid = self.minutes is not None, self.meeting_id  # запись могут закончить, пока распознаём
@@ -702,7 +823,9 @@ class Listener:
                 else:
                     mins.add_skipped(self.bot.db, mid, 1)
             if not text:
-                return
+                if self.talk and uid == self.talk.to:
+                    self.go_on()
+                return None
             if meet and mid:
                 try:
                     mins.add_line(self.bot.db, mid, self.guild.id, uid, text, began)
@@ -713,87 +836,146 @@ class Listener:
             if self.capture and uid == self.capture[0]:
                 self.last_cmd = time.monotonic()
                 self.resolve(text)  # это ответ на наш вопрос — командой не считаем
-                return
-            if self.temp:
-                return
-            m = WAKE.match(text) or self.cog.fuzzy_wake(text, first=True)
-            asst = self.cog.bot.get_cog("Assistant")
-            cmd = None
-            if not m:
-                found = list(WAKE_ANY.finditer(text)) or self.cog.fuzzy_wake(text)
-                if found:
-                    m = found[-1]
-                    cmd = text[m.end():].strip(" ,.!?-—")
-                    if len(cmd) < 2:  # позвали в конце фразы — просьба стоит перед именем
-                        cmd = (re.split(r"[.!?]+", text[:m.start()].strip(" ,.!?-—")) or [""])[-1].strip(" ,-—")
-            if not m and not (asst and asst.awaiting(self.channel_id, uid)) and not self.chatting(uid):
-                return  # без «Швейцар» слушаем только ответ на свой вопрос или разговор один на один
-            if cmd is None:
-                cmd = (text[m.end():] if m else text).strip(" ,.!?-—")
-            member = self.guild.get_member(uid)
-            ch = self.guild.get_channel(self.channel_id)
-            self.last_cmd = time.monotonic()
-            await self.private(member, content=f"🗣 Услышал: «{text[:300]}»")
-            if self.pending and time.monotonic() - self.pending[2] < 45 and self.pending[1].author.id == uid:
-                plan, pctx, *_ = self.pending
-                asked, reply = len(self.pending) > 3, verdict(cmd)
-                if reply == "yes":
-                    self.pending = None
-                    asst = self.bot.get_cog("Assistant")
-                    res = await asst.run(pctx, plan) if asst else []
-                    await self.private(member, content=("\n".join(r.lstrip("\u200b") for r in res) or "Готово.")[:1900])
-                    return await self.cog.say(self.guild, random.choice(DONE))
-                if reply == "no":
-                    self.pending = None
-                    return await self.cog.say(self.guild, random.choice(NOPE))
-                if not asked and not leave_cmd(cmd):  # не ответ — ничего не выполняем, один раз переспрашиваем
-                    self.pending = (plan, pctx, time.monotonic(), True)
-                    return await self.cog.say(self.guild, AGAIN)
-                self.pending = None  # опять о другом: прошлый план забыт, это новая просьба
-            if not cmd:
-                return await self.cog.say(self.guild, random.choice(WHAT))
-            if NOVISIT.search(cmd) and len(cmd) < 60:
-                persona = self.bot.get_cog("Persona")
-                if persona:
-                    persona.set_novisit(self.guild, uid, True)
-                await self.cog.say(self.guild, "Понял, больше сам не зайду. Передумаешь — команда «помощник визиты».")
-                self.bot.spawn(self.cog.stop(self.guild, "попросили не заходить", by_hand=True))  # отдельно: stop гасит и эту задачу
                 return None
-            if leave_cmd(cmd):
-                if uid != self.owner and not self.bot.has(member, self.cog.users_roles):
-                    return await self.cog.say(self.guild, "Не ты меня звал — не тебе и выгонять.")
-                self.bot.spawn(self.cog.stop(self.guild, "голосовой командой", by_hand=True))
-                return None
-            asst = self.bot.get_cog("Assistant")
-            if not asst:
-                return
-            ctx = types.SimpleNamespace(guild=self.guild, author=member, channel=ch, content=text, mentions=[],
-                                        voice=True, pending=None)
-
-            async def send(**kw):
-                kw.pop("view", None)  # подтверждение — голосом
-                return await self.private(member, **kw)
-            said = []
-
-            async def filler():  # ИИ думает дольше пары секунд — не молчим
-                await asyncio.sleep(2.2)
-                said.append(1)
-                await self.cog.say(self.guild, random.choice(THINK))
-            fill = asyncio.create_task(filler())
-            try:
-                summary = await asst.handle(ctx, cmd, send)
-            finally:
-                if not said:
-                    fill.cancel()
-            if self.chatty_until:
-                self.chatty_until = time.monotonic() + 150  # разговор идёт — продолжаем слушать без «Швейцар»
-            if ctx.pending:
-                self.pending = (ctx.pending, ctx, time.monotonic())
-            await self.cog.say(self.guild, re.sub(r"[*_`>#🔀🗣🎵⏭⏹🔊📣📢🚨🔇⚖️🔁🧹⛔❌⚠️✅]", "", summary or random.choice(DONE))[:400])
+            return None if self.temp else text
         except asyncio.CancelledError:
             raise
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             log.warning("Голосовой Швейцар: фраза — %s", e)
+            return None
+
+    def order(self, text):
+        """Фраза → (обратились ли по имени, сама просьба без имени)."""
+        found = self.cog.calls(self.guild, text)
+        if not found:
+            return False, text.strip(" ,.!?-—")
+        if not _WORDS.search(text[:found[0][0]]):  # «Швейцар, включи музыку»
+            return True, text[found[0][1]:].strip(" ,.!?-—")
+        start, end = found[-1]
+        cmd = text[end:].strip(" ,.!?-—")
+        if len(cmd) < 2:  # позвали в конце фразы — просьба стоит перед именем
+            cmd = (re.split(r"[.!?]+", text[:start].strip(" ,.!?-—")) or [""])[-1].strip(" ,-—")
+        return True, cmd
+
+    async def reply(self, uid, text):
+        """Фраза распознана: нам ли она и что ответить. Перебить бота можно и без имени: «стоп», «всё, выйди»."""
+        try:
+            t0, member, talk = time.monotonic(), self.guild.get_member(uid), self.talk
+            called, cmd = self.order(text)
+            boss = uid == self.owner or bool(member and self.bot.has(member, self.cog.users_roles))
+            live = self.live()
+            near = live or (talk is not None and talk.end is not None and t0 - talk.end < AFTER_SEC)  # говорим или только что договорили
+            ours = near and (boss or (talk is not None and uid == talk.to))
+            job = self.job if self.job and self.job["uid"] == uid else None
+            named = self.named[0] == uid and t0 - self.named[1] < NAMED_SEC
+            asst = self.bot.get_cog("Assistant")
+            asked = bool(self.pending) and t0 - self.pending[2] < 45 and self.pending[1].author.id == uid  # ждём «да» или «нет»
+            if (called or ours or job or named) and leave_cmd(cmd):
+                return await self.leave(uid, boss, called)
+            if asked and ours and verdict(cmd) == "no":
+                called = True  # отказаться можно и без имени: «не надо»
+            elif ((live and (ours or called)) or job) and hush_cmd(cmd) and not asked:
+                if job:
+                    job["mute"] = True  # ответ уже не нужен
+                self.hush(None if boss else uid)
+                return None
+            if live and ours and not called and (m := HUSH_START.match(cmd)) and len(_WORDS.findall(cmd[m.end():])) > 1:
+                called, cmd = True, cmd[m.end():].strip(" ,.!?-—")  # «стоп, я про другое: какая погода»
+            if not (called or named or (asst and asst.awaiting(self.channel_id, uid)) or self.chatting(uid)):
+                if talk is not None and uid == talk.to:
+                    self.go_on()  # это не нам — договариваем
+                return None  # без имени слушаем только ответ на свой вопрос или разговор один на один
+            if talk is not None and talk.end is None and talk.to in (None, uid):
+                self.hush(uid)  # спросил о другом — прежний ответ ему больше не нужен
+            self.last_cmd, self.named = time.monotonic(), (0, 0.0)
+            if not cmd and not asked:
+                self.named = (uid, time.monotonic())  # позвал и замолчал: просьбу примем следующей фразой, уже без имени
+                if self.buf.get(uid) or any(x[2] == uid for x in self.todo):
+                    return None  # уже говорит дальше — не перебиваем
+                return await self.say(random.choice(WHAT), uid)
+            async with self.turn:
+                if uid != self.owner and time.monotonic() - t0 > STALE_SEC:
+                    return None  # пока выполняли чужую просьбу, эта устарела
+                answer = await self.decide(uid, member, text, cmd)
+            if answer:
+                log.info("Голосовой Швейцар: ответ готов за %.1f с", time.monotonic() - t0)
+                await self.say(answer, uid)
+            return None
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            log.warning("Голосовой Швейцар: фраза — %s", e)
+            return None
+
+    async def leave(self, uid, boss, called):
+        """Просят выйти. Сначала замолкаем: с этим не ждут, пока договорим."""
+        self.last_cmd, self.pending = time.monotonic(), None if boss else self.pending
+        self.hush(None if boss else uid)
+        if not boss:
+            return await self.say("Не ты меня звал — не тебе и выгонять.", uid) if called else None
+        self.bot.spawn(self.cog.stop(self.guild, "голосовой командой", by_hand=True))  # отдельно: stop гасит и эту задачу
+        return None
+
+    async def decide(self, uid, member, text, cmd):
+        """Выполнить просьбу. → что сказать вслух (None — ничего)."""
+        ch = self.guild.get_channel(self.channel_id)
+        await self.private(member, content=f"🗣 Услышал: «{text[:300]}»")
+        asst = self.bot.get_cog("Assistant")
+        if self.pending and time.monotonic() - self.pending[2] < 45 and self.pending[1].author.id == uid:
+            plan, pctx, *_ = self.pending
+            asked, reply = len(self.pending) > 3, verdict(cmd)
+            if reply == "yes":
+                self.pending = None
+                res = await asst.run(pctx, plan) if asst else []
+                await self.private(member, content=("\n".join(r.lstrip("\u200b") for r in res) or "Готово.")[:1900])
+                return random.choice(DONE)
+            if reply == "no":
+                self.pending = None
+                return random.choice(NOPE)
+            if not asked and not leave_cmd(cmd):  # не ответ — ничего не выполняем, один раз переспрашиваем
+                self.pending = (plan, pctx, time.monotonic(), True)
+                return self.cog.named(self.guild, AGAIN)
+            self.pending = None  # опять о другом: прошлый план забыт, это новая просьба
+        if not cmd:
+            return random.choice(WHAT)
+        if NOVISIT.search(cmd) and len(cmd) < 60:
+            persona = self.bot.get_cog("Persona")
+            if persona:
+                persona.set_novisit(self.guild, uid, True)
+            await self.say("Понял, больше сам не зайду. Передумаешь — команда «помощник визиты».", uid)
+            self.bot.spawn(self.cog.stop(self.guild, "попросили не заходить", by_hand=True))  # отдельно: stop гасит и эту задачу
+            return None
+        if leave_cmd(cmd):
+            return await self.leave(uid, uid == self.owner or self.bot.has(member, self.cog.users_roles), True)
+        if not asst:
+            return None
+        ctx = types.SimpleNamespace(guild=self.guild, author=member, channel=ch, content=text, mentions=[],
+                                    voice=True, pending=None)
+
+        async def send(**kw):
+            kw.pop("view", None)  # подтверждение — голосом
+            return await self.private(member, **kw)
+        said, job = [], {"uid": uid, "mute": False}
+
+        async def filler():  # ИИ думает дольше пары секунд — не молчим
+            await asyncio.sleep(2.2)
+            if not job["mute"]:
+                said.append(1)
+                await self.say(random.choice(THINK), uid)
+        self.job, fill = job, asyncio.create_task(filler())
+        try:
+            summary = await asst.handle(ctx, cmd, send)
+        finally:
+            self.job = None
+            if not said:
+                fill.cancel()
+        if self.chatty_until:
+            self.chatty_until = time.monotonic() + 150  # разговор идёт — продолжаем слушать без «Швейцар»
+        if ctx.pending:
+            self.pending = (ctx.pending, ctx, time.monotonic())
+        if job["mute"] and not ctx.pending:  # сказали «не надо», пока думали
+            return None
+        return aloud(summary or random.choice(DONE), 700 if LONG.search(cmd) else 320)
 
 
 class Radio(Listener):
@@ -1044,11 +1226,13 @@ class Jarvis(commands.Cog):
             return None
         calls.append(time.monotonic())
         models = [m for m in WHISPER_MODELS if (key, m) not in self.whisper_dead] or list(WHISPER_MODELS[-1:])
+        own = addressing.own(self.bot, guild).full  # своё имя бота распознаватель должен знать заранее, иначе пишет его криво
+        hint = {"name": own} if own else {}
         try:
             for attempt in range(2 if wait else 1):
                 self._last_status = None
                 for model in models:
-                    text = await self._whisper_call(key, payload, filename, ctype, model, counter)
+                    text = await self._whisper_call(key, payload, filename, ctype, model, counter, **hint)
                     if text is not False:
                         break
                 else:
@@ -1062,6 +1246,15 @@ class Jarvis(commands.Cog):
             self.whisper_result(key, type(e).__name__)
             return None
 
+    def calls(self, guild, text):
+        """Где во фразе обращение к боту — «Швейцар» или имя, которое ему дала семья: [(начало, конец)]."""
+        return addressing.spans(text, addressing.own(self.bot, guild), lambda w: bool(WAKE_ANY.match(w)) or _voice_name(w))
+
+    def named(self, guild, text):
+        """Заготовка с именем, которое боту дала семья: «Скажи коротко: „Валерий, да“»."""
+        name = addressing.call_name(self.bot, guild)
+        return text if name == "Швейцар" else text.replace("Швейцар", name)
+
     def fuzzy_wake(self, text, first=False):
         """Имя бота, которое распознаватель записал криво («Швицар», «Шварцар», «Sveitsar»): совпадения слов.
         first — только если имя первое слово фразы (как WAKE.match)."""
@@ -1071,7 +1264,7 @@ class Jarvis(commands.Cog):
             return w if w and hits and hits[0].start() == w.start() else None
         return hits
 
-    async def _whisper_call(self, key, payload, filename, ctype, model, counter):
+    async def _whisper_call(self, key, payload, filename, ctype, model, counter, name=""):
         """Текст / None (не распознано, лимит) / False (модель недоступна — пробуем следующую)."""
         form = aiohttp.FormData()
         form.add_field("file", payload, filename=filename, content_type=ctype)
@@ -1081,7 +1274,7 @@ class Jarvis(commands.Cog):
         form.add_field("temperature", "0")
         # подсказка только для написания имени. Готовых команд в ней быть не должно: на шуме распознаватель
         # возвращает текст подсказки, и бот «слышал» команду, которую никто не говорил
-        form.add_field("prompt", "Разговор в голосовом канале. К боту обращаются по имени: Швейцар.")
+        form.add_field("prompt", f"Разговор в голосовом канале. К боту обращаются по имени: {name + ', ' if name else ''}Швейцар.")
         if True:
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as s:
                 async with s.post("https://api.groq.com/openai/v1/audio/transcriptions", data=form,
@@ -1121,9 +1314,17 @@ class Jarvis(commands.Cog):
         """Сказать там, где слушаем. → прозвучало ли."""
         music = self.bot.get_cog("Music")
         li = self.listeners.get(guild.id)
-        if music and li and text:
+        if not (music and li and text):
+            return False
+        own = li.talk is None or li.talk.end is not None  # сказали мимо Listener.say: встретить вошедшего, предупредить о записи
+        if own:
+            li.talk = Talk(firm=text.startswith(self.REC_HELLO))
+        talk = li.talk
+        try:
             return await music.announce(guild, [li.channel_id], text=text)
-        return False
+        finally:
+            if own:
+                talk.end = time.monotonic()
 
     # ---------- старт / стоп ----------
     async def start(self, guild, member, inter=None, hello=None):
@@ -1180,11 +1381,12 @@ class Jarvis(commands.Cog):
         if inter is not None:
             li.inter, li.inter_at = inter, time.monotonic()
         if hello != "":  # пусто — поздоровается тот, кто позвал (предупреждение о записи)
-            self.bot.spawn(self.say(guild, hello or random.choice(HELLO)))
-        return (f"🎙 Слушаю команды в {ch.mention}. Говори: «Швейцар, …». Первые 15 минут что услышал и что сделал "
-                "покажу здесь (видишь только ты), дальше — только голосом. В чат ничего не пишу.\n"
-                "Серьёзное (мут, выговор…) подтверждай голосом: «Швейцар, да» / «Швейцар, нет». "
-                "Выключить: «Швейцар, выйди» или `/швейцар`.")
+            self.bot.spawn(self.say(guild, hello or self.named(guild, random.choice(HELLO))))
+        return self.named(guild, f"🎙 Слушаю команды в {ch.mention}. Говори: «Швейцар, …». Первые 15 минут что услышал и что сделал "
+                                 "покажу здесь (видишь только ты), дальше — только голосом. В чат ничего не пишу.\n"
+                                 "Меня можно перебить: «стоп» — замолчу, «всё, выйди» — уйду.\n"
+                                 "Серьёзное (мут, выговор…) подтверждай голосом: «Швейцар, да» / «Швейцар, нет». "
+                                 "Выключить: «Швейцар, выйди» или `/швейцар`.")
 
     # ---------- протокол собрания ----------
     REC_HELLO = "Веду протокол собрания. Всё, что здесь говорят, записывается."

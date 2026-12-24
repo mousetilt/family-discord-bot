@@ -17,7 +17,13 @@ class FakeKB:
     async def context_smart(self, gid, q, ai):
         return "=== УК РО ===\nСтатья 12. Превышение полномочий.", [("УК РО", "")], False
 
-    def docs(self, gid, cats=None):
+    def big(self, gid):
+        return False
+
+    def rules(self, gid, queries):
+        return "", [], set()
+
+    def docs(self, gid, cats=None, actual=False):
         return [{"title": "Уголовный кодекс (УК РО)", "content": "Статья 12. Превышение полномочий.", "url": "",
                  "category": "laws"}]
 

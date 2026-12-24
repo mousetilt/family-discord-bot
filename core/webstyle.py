@@ -98,15 +98,16 @@ document.addEventListener('submit',function(e){var n=0;e.target.querySelectorAll
  if(n>8*1048576){e.preventDefault();e.stopImmediatePropagation();alert('Файл больше 8 МБ — прикрепи поменьше.')}},true);
 // набранное не пропадает: перед отправкой текст формы запоминает сама вкладка браузера. Ошибка, кончился вход, файл не
 // прошёл — вернёмся на страницу, и он снова в полях. Сохранилось — забываем. Пароли, ключи и файлы не запоминаем
-var DK='shv_form',Q=new URLSearchParams(location.search),here=location.pathname+'?'+(Q.get('tab')||'');
+var DK='shv_form',ME=document.body&&document.body.getAttribute&&document.body.getAttribute('data-u')||'',Q=new URLSearchParams(location.search),here=location.pathname+'?'+(Q.get('tab')||'');
 function fields(f){return Array.prototype.filter.call(f.elements,function(x){return x.name&&x.name!=='csrf'&&x.name!=='once'&&x.name!=='next'&&
  !/^(hidden|password|file|submit|button)$/.test(x.type)&&x.type!=='fieldset'&&x.autocomplete!=='off'})}
 function keep(f){var typed=false,v=fields(f).map(function(x){var on=x.type==='checkbox'||x.type==='radio';
  if((x.tagName==='TEXTAREA'||x.type==='text')&&x.value!==x.defaultValue)typed=true;
  return[x.name,x.value,on?x.checked:x.multiple?Array.prototype.map.call(x.selectedOptions,function(o){return o.value}):null]});
- if(typed)try{sessionStorage.setItem(DK,JSON.stringify({a:f.getAttribute('action')||'',p:here,t:Date.now(),v:v}))}catch(_){}}
+ if(typed)try{sessionStorage.setItem(DK,JSON.stringify({u:ME,a:f.getAttribute('action')||'',p:here,t:Date.now(),v:v}))}catch(_){}}
 function forget(){try{sessionStorage.removeItem(DK)}catch(_){}}
 (function(){var d;try{d=JSON.parse(sessionStorage.getItem(DK)||'null')}catch(_){}if(!d)return;
+ if(ME&&d.u&&d.u!==ME)return forget(); // общий компьютер: вошёл другой человек
  var nav=(performance.getEntriesByType('navigation')[0]||{}).type,ref=null;try{ref=new URL(document.referrer)}catch(_){}
  // сервер вернул нас на ту же страницу без ошибки — форма принята (у чата и поддержки пометки saved нет)
  var same=nav==='navigate'&&ref&&ref.origin===location.origin&&ref.pathname+'?'+(ref.searchParams.get('tab')||'')===here;
@@ -122,9 +123,11 @@ function forget(){try{sessionStorage.removeItem(DK)}catch(_){}}
  if(!n)return;var b=document.createElement('div');b.className='flash';b.textContent='Вернул то, что ты набрал: оно ещё не сохранено. Файл, если был, прикрепи заново. ';
  var x=document.createElement('button');x.type='button';x.className='btn ghost sm';x.textContent='Убрать';x.onclick=function(){forget();location.reload()};b.appendChild(x);
  f.parentNode.insertBefore(b,f)})();
+document.addEventListener('click',function(e){if(e.target&&e.target.closest&&e.target.closest('a[href="/logout"]'))forget()});
 // отправили форму — кнопки гаснут: второй клик, пока сервер думает, отправил бы её ещё раз
 var held=[];function free(){held.forEach(function(b){b.disabled=false});held=[]}
 document.addEventListener('submit',function(e){if(e.defaultPrevented)return;go();var f=e.target;
+ if((f.getAttribute('action')||'')==='/logout')return forget();
  if((f.method||'').toLowerCase()!=='post')return;keep(f);setTimeout(function(){
  f.querySelectorAll('button:not([type=button])').forEach(function(b){if(!b.disabled){b.disabled=true;held.push(b)}})},0);setTimeout(free,15000)});
 window.addEventListener('pageshow',function(){free();bar.style.width='0';bar.style.opacity=0});

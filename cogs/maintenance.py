@@ -303,7 +303,7 @@ def _restart_in_place(via_launcher=False):
         launcher.forgive_start()  # старт посчитают заново, а этот прервали мы сами — код ни при чём
     if pc or bat:  # на Windows процессом управляет тот, кто запустил (run_pc.py, start.bat): обновит и поднимет сам
         logging.shutdown()         # (execv на Windows создаёт новый процесс, и запустились бы два бота)
-        os._exit(75)
+        os._exit(76 if bat and via_launcher and not pc else 75)  # 76 — start.bat сначала поставит новый код
     script = "launcher.py" if via_launcher and os.path.isfile(os.path.join(ROOT, "launcher.py")) else "bot.py"
     os.execv(sys.executable, [sys.executable, "-u", os.path.join(ROOT, script)])
 

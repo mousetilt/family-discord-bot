@@ -2,8 +2,11 @@
 """Обращаются ли к Швейцару. Без ИИ: имя с опечатками и в падежах («швецар», «швейцр», «швейцару», «швейцарик»,
 «shveitsar»), «бот,» в начале фразы. «Швейцария», «швейцарский» — не обращение.
 followup — продолжение разговора без имени: человек только что говорил с ботом в этом канале, и дешёвая модель
-решает по смыслу, ему ли новое сообщение (light, ≤60 токенов)."""
+решает по смыслу, ему ли новое сообщение (light, ≤60 токенов).
+Свои имена бота у семьи — own(bot, guild): поле «Как ещё его звать» на сайте и ник бота на сервере. Имя из нескольких слов («Валерий
+Алексеевич Легасов») узнаём по имени, отчеству и короткой форме («Валера»); фамилия семьи отдельно — не обращение: она у всех одна."""
 import re
+from functools import lru_cache
 
 NAME = "швейцар"
 FOLLOW_SEC = 90  # сколько после ответа бота следующая фраза того же человека может быть ему без обращения
@@ -46,14 +49,97 @@ def is_name(word):
     return any(_dist(s, NAME) <= (1 if len(s) <= 7 else 2) for s in stems)
 
 
-def names_of(raw):
-    """Свои имена бота у семьи (сайт → «Профиль», ключ bot:names): «Барон, Кеша» → ["барон", "кеша"]."""
+# назвали бота «Валерий» — позовут и «Валера»
+_SHORT = {k: v.split() for k, v in {
+    "александр": "саша саня шура", "алексей": "леша леха", "анатолий": "толя толик", "андрей": "андрюха андрюша", "антон": "антоха", "аркадий": "аркаша",
+    "артем": "тема", "борис": "боря", "вадим": "вадик", "валентин": "валик", "валерий": "валера валерка", "василий": "вася", "виктор": "витя", "виталий": "виталик",
+    "владимир": "вова володя", "владислав": "влад владик", "вячеслав": "слава", "геннадий": "гена", "георгий": "гоша жора", "григорий": "гриша", "даниил": "даня данила",
+    "дмитрий": "дима димон", "евгений": "женя", "иван": "ваня", "игорь": "игорек", "илья": "илюха", "кирилл": "кирюха", "константин": "костя", "леонид": "леня",
+    "максим": "макс", "михаил": "миша", "николай": "коля", "олег": "олежка", "павел": "паша", "петр": "петя", "роман": "рома", "сергей": "серега сережа",
+    "станислав": "стас", "степан": "степа", "федор": "федя", "юрий": "юра", "ярослав": "ярик", "анастасия": "настя", "анна": "аня", "валерия": "лера",
+    "екатерина": "катя", "елена": "лена", "мария": "маша", "наталья": "наташа", "ольга": "оля", "светлана": "света", "татьяна": "таня"}.items()}
+# слова из ника, которые именем не бывают: «Бот семьи Легасовых», «Дворецкий дома»
+_PLAIN = frozenset("бот боты bot семья семьи семье семейный клан клана дом дома сервер сервера помощник помощница главный главная старый старая господин "
+                   "мистер дядя тетя наш наша мой моя official официальный family discord дискорд для при под над или".split())
+_FATHER = re.compile(r"[а-я]{3,}(?:ович|евич|ич|овна|евна|ична)$")  # отчество
+_ENDING = re.compile(r"(?:ых|их|ым|ой|ая|ую|ом|ы|и|а|у|е|я)$")
+
+
+class Names(list):
+    """Слова, на которые бот отзывается. sets — по каждому полному имени все его слова («… Легасов» — часть обращения только рядом с именем);
+    full — первое полное имя, title — как звать его коротко."""
+    sets, full, title = (), "", ""
+
+    def mates(self, word):
+        """Слова того же полного имени, что и word."""
+        return next((x for x in self.sets if is_extra(word, x)), ())
+
+
+def full_names(raw):
+    """Имена, как их ввели: «барон, Валерий Алексеевич Легасов» → ["Барон", "Валерий Алексеевич Легасов"]."""
     out = []
     for x in str(raw or "").replace(";", ",").split(","):
-        w = x.strip().lower().replace("ё", "е")
-        if len(w) >= 3 and _WORD.fullmatch(w) and w not in out:
-            out.append(w)
+        n = " ".join(_WORD.findall(x))[:40].strip()
+        if len(n) >= 3 and n.lower() not in {o.lower() for o in out}:
+            out.append(n[:1].upper() + n[1:])
     return out[:10]
+
+
+def _low(w):
+    return str(w).lower().replace("ё", "е")
+
+
+def _split(full, surnames, nick=False):
+    """Полное имя → (слова-обращения, остальные его слова)."""
+    parts = full.split()
+    kin = {_ENDING.sub("", w) for f in surnames for w in map(_low, _WORD.findall(str(f or ""))) if len(w) >= 4 and w not in _PLAIN}
+    words, tail = [], []
+    for n, p in enumerate(parts):
+        w = _low(p)
+        if len(parts) == 1 and not nick:  # одно слово ввели сами — значит, так и зовут
+            words.append(w)
+        elif len(w) < 3 or w in _PLAIN or is_name(w) or _ENDING.sub("", w) in kin:
+            tail.append(w)
+        elif _FATHER.fullmatch(w) or n == 0 or (p[:1].isupper() and len(w) >= 4):
+            words.append(w)
+        else:
+            tail.append(w)
+    if not words and not nick and tail:
+        words.append(tail.pop(0))
+    for w in list(words):  # «Алексеевич» в речи — «Алексеич», «Иванович» — «Иваныч»
+        words += _SHORT.get(w, []) + [re.sub(r"евич$", "еич", re.sub(r"ович$", "ыч", w))]
+    return list(dict.fromkeys(words)), tail
+
+
+@lru_cache(maxsize=256)
+def names_of(raw, surnames=(), nick=""):
+    """Свои имена бота у семьи (сайт → «Профиль», ключ bot:names; nick — его ник на сервере): «Барон, Кеша» → ["барон", "кеша"]."""
+    out, sets = Names(), []
+    given = [(n, False) for n in full_names(raw)] + [(n, True) for n in full_names(str(nick or "").replace(",", " "))[:1]]
+    for n, is_nick in given:
+        words, tail = _split(n, surnames, is_nick)
+        if words:
+            out += [w for w in words if w not in out]
+            sets.append((*words, *tail))
+            out.full = out.full or n
+            out.title = out.title or next((p for p in n.split() if _low(p) == words[0]), n.split()[0])
+    del out[30:]
+    out.sets = tuple(sets)
+    return out
+
+
+def own(bot, guild):
+    """Имена бота на этом сервере: свои из настроек и его ник."""
+    try:
+        fam, nick = bot.family(guild), getattr(getattr(guild, "me", None), "nick", None)
+        return names_of(bot.db.gget(guild.id, "bot:names") or "", (str(fam["name"]), str(fam["gen"])), nick if isinstance(nick, str) else "")
+    except Exception:  # noqa: BLE001 — нет сервера или базы: остаётся обычное имя
+        return Names()
+
+
+def call_name(bot, guild):
+    """Как звать бота на этом сервере: «Валерий» или «Швейцар»."""
+    return own(bot, guild).title or "Швейцар"
 
 
 def is_extra(word, names):
@@ -86,8 +172,26 @@ def strip_call(text, names=()):
     m = _START.match(text)
     first = _WORD.match(text.strip())
     if m and first and (is_name(first.group(0)) or is_extra(first.group(0), names)):
-        return text[m.end():].strip()
+        text, mates = text[m.end():].strip(), names.mates(first.group(0)) if isinstance(names, Names) else ()
+        while mates and (w := _WORD.match(text)) and is_extra(w.group(0), mates):  # «Валерий Алексеевич, …» — одно обращение
+            text = _START.sub("", text, count=1).strip()
+        return text
     return text.strip()
+
+
+def spans(text, names=(), also=None):
+    """Где во фразе обращение → [(начало, конец)]. Соседние слова одного имени — одно обращение. also(слово) — ещё одна проверка (голос)."""
+    text, out, mates = str(text or "")[:600], [], ()
+    for m in _WORD.finditer(text):
+        w = m.group(0)
+        if mates and not text[out[-1][1]:m.start()].strip() and is_extra(w, mates):
+            out[-1] = (out[-1][0], m.end())
+        elif is_name(w) or is_extra(w, names) or (also and also(w)):
+            out.append((m.start(), m.end()))
+            mates = names.mates(w) if isinstance(names, Names) else ()
+        else:
+            mates = ()
+    return out
 
 
 FOLLOW_SYSTEM = """Ты решаешь, обращается ли человек к боту-помощнику «Швейцар» в общем чате Discord. Ниже — его

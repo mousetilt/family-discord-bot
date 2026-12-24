@@ -17,6 +17,9 @@ CHOICES = {
     "font": {"montserrat": "Современный", "cormorant": "Классический", "ruslan": "Старославянский"},
     "frame": {"stars": "Линия со звёздами", "thin": "Тонкая линия", "corners": "Уголки", "none": "Без рамки"},
     "crest": {"server": "Иконка сервера", "own": "Своя картинка", "none": "Без значка"},
+    "tile": {"rounded": "Скруглённый квадрат", "circle": "Круг", "square": "Квадрат", "hex": "Шестиугольник", "diamond": "Ромб", "none": "Без плитки"},
+    "fill": {"accent": "Главный цвет", "box": "Как плашки", "light": "Светлая", "gold": "Золотая"},
+    "glyph": {"color": "Цветные", "duo": "В два цвета, как гравюра"},
 }
 LIMITS = {"strength": (0.0, 1.0, 0.5), "dark": (0.0, 0.9, 0.5), "blur": (0, 20, 6), "radius": (0, 32, 20), "alpha": (0.3, 1.0, 0.78)}
 FLAGS = {"icons": True}
@@ -92,7 +95,7 @@ PRESETS = {  # ключ → (название, тема); «clean» — без �
 }
 # оформление главного сервера: хохлома и герб (см. tools/brand_family.py)
 HOME = _pal("#400308", "#1e0104", "#a40d1a", "#160205", "#88282a", "#f7eede", "#deb29e", "#e6282c", "#ecc488",
-            ornament="flora", strength=1.0, font="ruslan", frame="stars", crest="own")
+            ornament="flora", strength=1.0, font="ruslan", frame="stars", crest="own", tile="rounded", fill="gold", glyph="color")
 
 
 # ---------- проверка ----------
@@ -147,7 +150,7 @@ def readable(t):
 def default(home, accent=None):
     if home:
         return dict(HOME)
-    return {**from_accent(accent), **PRESETS["clean"][1], "crest": "server"}
+    return {**from_accent(accent), **PRESETS["clean"][1], "crest": "server", "tile": "rounded", "fill": "accent", "glyph": "color"}
 
 
 def full(home, accent, *layers):

@@ -310,6 +310,11 @@ def quote(text):
     return text
 
 
+def keep(db, gid, text):
+    """Текст человека или ИИ — в сообщение бота слово в слово: «война с Ульяновыми» у другой семьи не станет войной с собой."""
+    return text if not text or brand(db, gid, text) == text else quote(text)
+
+
 def brand(db, gid, text):
     """Текст «под Ульяновых» → под семью этого сервера. Для семьи по умолчанию — без изменений."""
     if not text or not isinstance(text, str) or not gid:
