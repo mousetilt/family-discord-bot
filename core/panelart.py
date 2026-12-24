@@ -527,7 +527,7 @@ def who(look, d):
 
 def summary(look, d):
     """Общая панель-сводка. d: title, icon, sub, key, hint, updated, h, tiles [(подпись, значение, цвет, пояснение, значок)],
-    blocks [{kind: rows | bars | chart | people | names, title, items, empty, k (доля ширины), more, color}] — в ряд под плитками,
+    blocks [{kind: rows | bars | chart | people | names, title, items, empty, k (доля ширины), more, color, r}] — в ряд под плитками,
     wide — такой же блок во всю ширину под ними."""
     blocks, wide, tiles = d.get("blocks") or [], d.get("wide"), d.get("tiles") or []
     b = Board(look, d["title"], d.get("icon"), d.get("sub") or "", d.get("key") or d["title"], d.get("h") or 620, d.get("hint") or "", d.get("updated"))
@@ -557,7 +557,7 @@ def _block(b, q, x0, y0, x1, y1):
     elif kind == "chart":
         b.chart(x0, y0, x1, y1, q["title"], items, q.get("color"), **empty)
     elif kind == "people":
-        b.people(x0, y0, x1, y1, q["title"], items, more=q.get("more") or 0, **empty)
+        b.people(x0, y0, x1, y1, q["title"], items, more=q.get("more") or 0, r=q.get("r") or 48, **empty)
     elif kind == "names" and items:
         y = b.box(x0, y0, x1, y1, q["title"])
         _names(b, x0 + 24, y + 14, x1 - 24, y1 - 14, items)

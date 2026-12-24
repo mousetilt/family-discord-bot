@@ -799,6 +799,101 @@ class Relations(Case):
         self.assertEqual(len(self.c.edits), 1)
 
 
+class Roster(Case):
+    """Состав: картинка — сколько нас и руководство в лицах, под ней — все по рангам."""
+    CHANNELS = ("roster",)
+    ROLES = {"deputy": "Капитан", "mentor": "🎓 Наставник", "vacation": "🌙 В отпуске", "extra": "Второй зам"}
+
+    def setUp(self):
+        super().setUp()
+        self.db.gset(GID, "roleoff:extra", 1)
+        self.cog = self.make()
+        self.c = self.chans["roster"]
+        self.boss = self.person("Андрей Легасов [1]", "leader", "senior")
+        self.member = self.person("Мария Легасова [2]", "member", "vacation")
+        self.newbie = self.person("Пётр Легасов [3]", "newbie")
+        self.person("Гость")
+        self.person("Музыка", "member", bot=True)
+
+    def make(self):
+        from cogs.staff import Staff
+        with patch.object(Staff, "vacation_loop", MagicMock()):
+            return Staff(self.bot)
+
+    async def test_picture_and_list(self):
+        seen = self.drawn()
+        self.boss.display_avatar = MagicMock(key="a", replace=lambda **k: MagicMock(read=AsyncMock(return_value=b"webp")))
+        text = words(await self.cog.roster(self.g))
+        d = seen[0]
+        self.assertEqual([t[1] for t in d["tiles"]], ["3", "1", "1"])
+        self.assertEqual(d["blocks"][0]["items"], [("Руководство", 1), ("member", 1, None), ("newbie", 1, panelart.GREEN)])
+        self.assertEqual(d["blocks"][1]["items"], [("Андрей", b"webp", "leader")])
+        self.assertEqual((d["wide"]["title"], d["wide"]["items"]), ("Сейчас в отпуске", [("Мария",)]))
+        self.assertEqual(text, "**leader:** <@1>\n**member:** <@2> 🌙\n**newbie:** <@3>\n\n🌙 — в отпуске")
+        self.boards(False)
+        text = words(await self.cog.roster(self.g))
+        self.assertIn("Состав семьи Легасовы — 3 чел.", text)
+        self.assertIn("member — 1", text)
+
+    async def test_extra_roles_count(self):
+        """К «Заму» и «В отпуске» привязаны две роли — люди со второй тоже в составе."""
+        seen = self.drawn()
+        self.db.gset(GID, "rolex:deputy", self.roles["extra"].id)
+        self.person("Второй Зам", "extra", "member")
+        text = words(await self.cog.roster(self.g))
+        self.assertIn("**Капитан:** <@6>", text)
+        self.assertIn(("Второй Зам", None, "Капитан"), seen[0]["blocks"][1]["items"])  # своё название роли — и на картинке
+
+    async def test_big_family(self):
+        seen = self.drawn()
+        for i in range(12):
+            self.person(f"Наставник {i}", "mentor")
+        for i in range(400):
+            self.person(f"Человек {i}", "member").mention = f"<@{10 ** 17 + i}>"  # как у настоящих ID
+        for on in (True, False):
+            self.boards(on)
+            kw = await self.cog.roster(self.g)
+            self.assertLess(len(kw["embed"]), 6000)
+            self.assertTrue(all(len(f.value) <= 1024 for f in kw["embed"].fields))
+            self.assertIn("… и ещё", words(kw))
+            self.assertIn("<@3>", words(kw))  # новички — последние, но не пропали
+        self.assertEqual(seen[0]["wide"]["kind"], "people")
+        self.assertEqual(len(seen[0]["wide"]["items"]), 13)
+        self.assertTrue(panelart.summary({"home": True}, seen[0]))
+
+    async def test_edited_only_on_change(self):
+        await self.cog.post_panels(self.g, False)
+        self.assertEqual((len(self.c.sent), self.c.edits), (1, []))
+        await self.cog.update_roster(self.g)
+        self.assertEqual(self.c.edits, [])
+        self.newbie.roles = [self.roles["member"]]
+        await self.cog.update_roster(self.g)
+        self.assertEqual(len(self.c.edits), 1)
+
+    async def test_role_change_schedules_once(self):
+        before = MagicMock(roles=[])
+        with patch.object(self.cog, "update_roster", AsyncMock()) as upd, patch("asyncio.sleep", AsyncMock()):
+            await self.cog.on_member_update(before, self.member)
+            await self.cog.on_member_update(before, self.member)
+            await asyncio.gather(*self.bot._bg_tasks)
+            upd.assert_awaited_once_with(self.g)
+
+    async def test_vacation_role_not_removed(self):
+        """С-173: роль отпуска не снялась — запись остаётся, через час пробуем ещё раз."""
+        self.db.q("INSERT INTO vacations(guild_id, user_id, until) VALUES(?,?,'2020-01-01')", GID, self.member.id)
+        self.db.q("INSERT INTO vacations(guild_id, user_id, until) VALUES(77,1,'2020-01-01')")  # сервера у бота уже нет
+        real, self.member.remove_roles.side_effect = self.member.remove_roles.side_effect, http_error()
+        from cogs.staff import Staff
+        run = Staff.vacation_loop.coro
+        await run(self.cog)
+        self.assertEqual([r["guild_id"] for r in self.db.all("SELECT guild_id FROM vacations")], [GID])
+        self.member.remove_roles.side_effect = real
+        await run(self.cog)
+        self.assertEqual(self.db.all("SELECT * FROM vacations"), [])
+        self.assertNotIn(self.roles["vacation"], self.member.roles)
+        self.member.send.assert_awaited_once()
+
+
 class Usual(unittest.TestCase):
     def test_words(self):
         h = 3600
