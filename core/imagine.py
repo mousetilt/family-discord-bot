@@ -160,8 +160,10 @@ def prepare(data):
         raise ImageError("Это не картинка (нужен PNG, JPG, GIF или WEBP).")
     try:
         with Image.open(io.BytesIO(data)) as src:
-            if src.width * src.height > 60_000_000:
-                raise ImageError("Картинка слишком огромная — пришли поменьше.")
+            try:
+                uploads.shrink(src, EDIT_OUT)
+            except ValueError as e:
+                raise ImageError("Картинка слишком огромная — пришли поменьше.") from e
             im = ImageOps.exif_transpose(src).convert("RGBA")
         flat = Image.new("RGB", im.size, (255, 255, 255))
         flat.paste(im, mask=im.getchannel("A"))
@@ -340,8 +342,9 @@ def used(db, gid, uid=None):
     return r["calls"] if r else 0
 
 
-def bump(db, gid, uid, n=1):
-    """Занять место до рисования (n=-1 — вернуть, если не вышло): два запроса разом лимит не обойдут."""
-    for key in (_day(gid), _day(gid, uid)):
+def bump(db, gid, uid=None, n=1):
+    """Занять место до рисования (n=-1 — вернуть, если не вышло): два запроса разом лимит не обойдут.
+    uid пустой — картинка семьи, а не человека (обложка)."""
+    for key in {_day(gid), _day(gid, uid)}:
         db.q("INSERT INTO ai_usage(day, calls) VALUES(?,?) ON CONFLICT(day) DO UPDATE SET calls=MAX(0, calls+?)",
              key, max(0, n), n)
