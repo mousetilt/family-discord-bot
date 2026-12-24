@@ -365,6 +365,9 @@ def plural(n, one, few, many):
 
 
 # ---------- панели ----------
+PERSON_MAX, WHO_MAX = 10, 14  # база данных: сколько ответов и строк помещается на картинку, остальное — текстом под ней
+
+
 def room(look, d):
     """Личная комната. d: name, owner, owner_avatar, people [(имя, аватар, подпись)], limit, locked, hidden, private, bitrate, updated."""
     b = Board(look, d["name"], "live" if d.get("private") else "room", f"Хозяин: {plain(d['owner'], 40)} · управляй кнопками ниже", "room", 540,
@@ -430,24 +433,25 @@ def black(look, d):
 
 
 def quest(look, d):
-    """База данных. d: done, total, vacation, left [имена], fresh [(имя, когда)], fields [вопросы], updated."""
-    b = Board(look, "База данных", "books", "Игровые данные семьи: счёт, телефон, персонажи", "quest", 600,
+    """База данных. d: done, total, vacation, left [имена], fresh [(имя, когда)], updated."""
+    b = Board(look, "База данных", "books", "Игровые данные семьи: счёт, телефон, персонажи", "quest", 640,
               "Чужие данные видишь только ты: ответ бота скрыт от остальных", d.get("updated"))
-    full = d["done"] >= d["total"]
+    done, total, cx, x, mid = d["done"], d["total"], PAD + 170, PAD + 356, b.top + 194
     b.box(PAD, b.top, PAD + 340, b.bottom)
-    b.ring(PAD + 170, b.top + 150, 112, d["done"], d["total"], "заполнили", GREEN if full else None)
-    y = b.bottom - 44
+    b.ring(cx, b.top + 158, 118, done, total, "заполнили", GREEN if total and done >= total else None)
     if d.get("vacation"):
-        b.d.text((PAD + 170, y), f"в отпуске: {d['vacation']}", font=medium(23), fill=b.t.muted, anchor="mm")
-    x = PAD + 356
-    mid = b.top + 190
+        label = f"в отпуске: {d['vacation']}"
+        b.chips(cx - bold(23).getlength(label) / 2 - 29, b.bottom - 72, [(label, BLUE)])
     if d["left"]:
-        yy = b.box(x, b.top, W - PAD, mid, f"Ещё не заполнили: {len(d['left'])}")
-        _names(b, x + 24, yy + 14, W - PAD - 24, mid - 14, d["left"])
+        y = b.box(x, b.top, W - PAD, mid, f"Ещё не заполнили: {len(d['left'])}")
+        _crowd(b, x + 24, y + 14, W - PAD - 24, mid - 14, d["left"])
     else:
-        b.box(x, b.top, W - PAD, mid, line=GREEN)
-        b.d.text(((x + W - PAD) / 2, (b.top + mid) / 2), "Заполнили все до одного!", font=ruslan(44), fill=GREEN, anchor="mm")
-    b.rows(x, mid + 16, W - PAD, b.bottom, "Последние изменения", d.get("fresh") or [], "Пока никто ничего не менял", step=38)
+        color = GREEN if total else b.t.muted
+        b.box(x, b.top, W - PAD, mid, line=color if total else None)
+        b.d.text(((x + W - PAD) / 2, (b.top + mid) / 2), "Заполнили все до одного!" if total else "Пока некому заполнять", font=ruslan(44), fill=color,
+                 anchor="mm")
+    b.rows(x, mid + 16, W - PAD, b.bottom, "Последние изменения", [(plain(n, 40), t) for n, t in (d.get("fresh") or [])[:3]],
+           "Пока никто ничего не менял")
     return b.jpg()
 
 
@@ -477,35 +481,93 @@ def _names(b, x0, y, x1, y1, names, size=25, step=38):
         y += step
 
 
+def _crowd(b, x0, y, x1, y1, names, size=25, step=38):
+    """Как _names, но последнее имя не режет: влезают только целые имена, остальные — «и ещё N»."""
+    f, room, names = medium(size), max(1, int((y1 - y) // step) + 1), [plain(n, 28) for n in names]
+
+    def lay(k):
+        tail, lines = f" и ещё {len(names) - k}" if k < len(names) else "", [""]
+        for i, name in enumerate(names[:k]):
+            word = name + ("," if i < k - 1 else tail)
+            if lines[-1] and f.getlength(f"{lines[-1]} {word}") > x1 - x0:
+                lines.append(word)
+            else:
+                lines[-1] = f"{lines[-1]} {word}".strip()
+        return lines
+    low, high = 1, len(names)
+    while low < high:  # сколько имён помещается вместе с хвостом
+        k = (low + high + 1) // 2
+        low, high = (k, high) if len(lay(k)) <= room else (low, k - 1)
+    for i, line in enumerate(lay(low)):
+        b.d.text((x0, y + i * step), line, font=f, fill=b.t.text, anchor="lm")
+
+
 def person(look, d):
-    """Данные одного человека. d: name, rank, avatar, fields [(вопрос, ответ или None, вид)], note, updated."""
-    fields = d["fields"][:8]
-    lines = math.ceil(len(fields) / 2)
-    b = Board(look, d["name"], "me", d.get("rank") or "", f"person{d['name']}", 156 + max(188, lines * 112 + 8) + 74,
+    """Данные одного человека. d: name, rank, avatar, note, updated, fields [(вопрос, ответ или None, вид, что писать вместо пустого,
+    замок)] — хвост можно не писать. Длинный ответ занимает всю ширину и две строки."""
+    gap, x0, rows, half = 14, PAD + 236, [], False
+    w = (W - PAD - x0 - gap) // 2
+    for f in d["fields"][:PERSON_MAX]:
+        cell = (tuple(f) + (None,) * 4)[:5]
+        long = bool(cell[1]) and bold(25).getlength(plain(cell[1], 200)) > w - 44
+        if half and not long:
+            rows[-1].append(cell)
+        else:
+            rows.append([cell])
+        half = not long and len(rows[-1]) == 1
+    two = [len(r) == 1 and bool(r[0][1]) and bold(25).getlength(plain(r[0][1], 200)) > W - PAD - x0 - 44 for r in rows]  # в две строки
+    tall = [136 if t else 106 for t in two] if len(rows) > 1 else [188]
+    b = Board(look, d["name"], "me", d.get("rank") or "", f"person{d['name']}", 222 + sum(tall) + gap * (len(tall) - 1),
               d.get("note") or "Это видишь только ты", d.get("updated"))
     b.box(PAD, b.top, PAD + 220, b.bottom)
     b.avatar(PAD + 110, (b.top + b.bottom) / 2, 78, d.get("avatar"), d["name"])
-    x0, gap = PAD + 236, 14
-    w, h = (W - PAD - x0 - gap) / 2, (b.bottom - b.top - gap * (lines - 1)) / max(1, lines)
-    for i, (q, v, kind) in enumerate(fields):
-        wide = i == len(fields) - 1 and len(fields) % 2
-        x, y = int(x0 + (i % 2) * (w + gap)), int(b.top + i // 2 * (h + gap))
-        x1 = W - PAD if wide else int(x + w)
-        b.box(x, y, x1, int(y + h), line=None if v else mix(AMBER, b.t.box, 0.7))
-        b.d.text((x + 22, y + 30), fit(plain(q, 60), medium(21), x1 - x - 44), font=medium(21), fill=b.t.muted, anchor="lm")
-        f, s = fitted(plain(v, 120) if v else "не заполнено", heavy if kind == "number" and v else bold, (36, 32, 28, 25, 23) if v else (28,), x1 - x - 44)
-        b.d.text((x + 22, y + h - 34), s, font=f, fill=b.t.text if v else AMBER, anchor="lm")
+    for i, row in enumerate(rows):
+        for j, (q, v, kind, empty, lock) in enumerate(row):
+            x, y, h = x0 + j * (w + gap), b.top + sum(tall[:i]) + gap * i, tall[i]
+            x1 = W - PAD if len(row) == 1 or j else x + w
+            must = not v and not empty  # обязательное и пустое — янтарём, «по желанию» — спокойно
+            b.box(x, y, x1, y + h, line=mix(AMBER, b.t.box, 0.7) if must else None)
+            ic, room = icon("lock", 30) if lock else None, x1 - x - 44
+            if ic is not None:
+                b.im.paste(ic, (x1 - 46, y + 14), ic)
+            b.d.text((x + 22, y + 30), fit(plain(q, 90), medium(21), room - (40 if lock else 0)), font=medium(21), fill=b.t.muted, anchor="lm")
+            text = plain(v, 200) if v else empty or "не заполнено"
+            color = AMBER if must or kind == "task" and v != "засчитано" else GREEN if kind == "task" else b.t.text if v else b.t.muted
+            if two[i]:
+                for k, s in enumerate(_two_lines(text, medium(24), room)):
+                    b.d.text((x + 22, y + h - 62 + 32 * k), s, font=medium(24), fill=color, anchor="lm")
+                continue
+            f, s = fitted(text, heavy if kind == "number" and v else bold, (36, 32, 28, 25) if v else (28,), room)
+            b.d.text((x + 22, y + h - 34), s, font=f, fill=color, anchor="lm")
     return b.jpg()
 
 
+def _two_lines(text, f, width):
+    """Разложить текст на две строки по словам; не влез — «…»."""
+    words, first = text.split(), ""
+    while words and f.getlength(f"{first} {words[0]}".strip()) <= width:
+        first = f"{first} {words.pop(0)}".strip()
+    return ([first] if first else []) + ([fit(" ".join(words), f, width)] if words else [])
+
+
+def whole(text):
+    """Ответ виден на картинке person целиком — повторять его текстом под ней незачем."""
+    said = " ".join(str(text).split())
+    return plain(said, 200) == said and " ".join(_two_lines(said, medium(24), W - 2 * PAD - 280)) == said
+
+
 def who(look, d):
-    """Кто заполнил. d: yes [имена], no [(имя, сколько осталось)], vacation [имена], updated."""
-    n = max(len(d["yes"]), len(d["no"]) + len(d["vacation"]), 3)
-    b = Board(look, "Кто заполнил данные", "stats", f"Готово: {len(d['yes'])} · осталось: {len(d['no'])}", "who", 156 + 66 + 90 + min(12, n) * 38, "", d.get("updated"))
-    c = W // 2
-    b.rows(PAD, b.top, c - 8, b.bottom, f"Заполнили: {len(d['yes'])}", [(x, "готово", GREEN) for x in d["yes"]], "Пока никто", step=38)
-    b.rows(c + 8, b.top, W - PAD, b.bottom, f"Ещё не всё: {len(d['no'])}", [(x, f"осталось {k}", AMBER) for x, k in d["no"]]
-           + [(x, "в отпуске", BLUE) for x in d["vacation"]], "Все молодцы!", step=38)
+    """Кто заполнил. d: yes [имена], no [(имя, сколько осталось)], vacation [имена], updated. Строк не больше WHO_MAX, остальные — «и ещё N»."""
+    left = [(plain(x, 40), f"осталось {k}", AMBER) for x, k in d["no"]] + [(plain(x, 40), "в отпуске", BLUE) for x in d["vacation"]]
+    n, c = max(3, min(WHO_MAX, max(len(d["yes"]), len(left)))), W // 2
+    sub = f"Готово: {len(d['yes'])} · осталось: {len(d['no'])}" + (f" · в отпуске: {len(d['vacation'])}" if d["vacation"] else "")
+    b = Board(look, "Кто заполнил данные", "stats", sub, "who", 156 + 58 + 12 + n * 38 + 66, d.get("hint") or "", d.get("updated"))
+    if len(d["yes"]) > n:  # всех строками не показать — подряд через запятую влезает втрое больше
+        y = b.box(PAD, b.top, c - 8, b.bottom, f"Заполнили: {len(d['yes'])}")
+        _crowd(b, PAD + 24, y + 16, c - 32, b.bottom - 14, d["yes"], 24)
+    else:
+        b.rows(PAD, b.top, c - 8, b.bottom, f"Заполнили: {len(d['yes'])}", [(plain(x, 40), "готово", GREEN) for x in d["yes"]], "Пока никто", step=38)
+    b.rows(c + 8, b.top, W - PAD, b.bottom, f"Ещё не всё: {len(d['no'])}", left, "Все молодцы!", step=38)
     return b.jpg()
 
 
