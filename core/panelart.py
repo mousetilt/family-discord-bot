@@ -393,7 +393,7 @@ def notify(look, d):
             b.im.paste(im, (int(c - 46), b.top + 22), im)
         b.d.text((c, b.top + 146), fitted(name, bold, (26, 24, 21), w - 20)[1], font=fitted(name, bold, (26, 24, 21), w - 20)[0], fill=b.t.text, anchor="mm")
         b.d.text((c, b.top + 212), str(n), font=heavy(66), fill=b.t.gold, anchor="mm")
-        b.d.text((c, b.top + 264), plural(n, "подписан", "подписаны", "подписаны"), font=medium(21), fill=b.t.muted, anchor="mm")
+        b.d.text((c, b.top + 264), plural(n, "подписан", "подписаны", "подписано") if n else "пока никто", font=medium(21), fill=b.t.muted, anchor="mm")
         b.progress(x0 + 24, b.top + 304, x1 - 24, n / total, thick=16)
     return b.jpg()
 

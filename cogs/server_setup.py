@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """/настройка — собирает сервер: роли, каналы, права, оформление, панели. Приветствие новичков."""
 import asyncio
+import functools
 import logging
 from typing import Any
 
@@ -8,7 +9,8 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from core import config, images, layout, uploads
+from core import config, images, layout, livepanel, panelart, uploads
+from core.botcore import answer_after, role_why
 
 log = logging.getLogger("family-bot.setup")
 PO = discord.PermissionOverwrite
@@ -363,6 +365,14 @@ async def apply_branding(bot, guild, progress, force=False):
     bot.db.gset(guild, "branding_done", 1)
 
 
+# роли-подписки: ключ → (значок на картинке, о чём зовём)
+NOTIFY = {"n_gather": ("events", "когда собираемся в игре"),
+          "n_events": ("gift", "ивенты, конкурсы, розыгрыши"),
+          "n_news": ("news", "важные объявления"),
+          "n_market": ("market", "новые объявления на рынке семьи"),
+          "n_streams": ("live", "когда кто-то из семьи выходит в эфир")}
+
+
 class SelfRoleButton(discord.ui.DynamicItem[discord.ui.Button], template=r"selfrole:(?P<key>n_\w+)"):
     def __init__(self, key):
         super().__init__(discord.ui.Button(label=config.ROLE_NAMES.get(key, key), style=discord.ButtonStyle.secondary,
@@ -374,19 +384,28 @@ class SelfRoleButton(discord.ui.DynamicItem[discord.ui.Button], template=r"selfr
         return cls(match["key"])
 
     async def callback(self, inter: discord.Interaction):
+        await answer_after(inter, self.switch(inter))  # роль выдаёт Discord — сначала ответить на нажатие
+        livepanel.touch(inter.client, inter.guild, "selfroles", delay=5)  # числа на картинке; нет роли — уйдёт и кнопка
+
+    async def switch(self, inter):
+        """Подписать или отписать нажавшего. → текст ответа."""
         bot: Any = inter.client
-        role = bot.role(inter.guild, self.key)
+        g, user, role = inter.guild, inter.user, bot.role(inter.guild, self.key)
         if not role:
-            return await inter.response.send_message("Роль не найдена, запусти /настройка.", ephemeral=True)
-        if role in inter.user.roles:
-            await inter.user.remove_roles(role)
-            await inter.response.send_message(f"🔕 {role.name} — выключено", ephemeral=True)
-        elif not bot.auto_role(inter.guild, role):
-            await inter.response.send_message(f"⛔ Роль «{role.name}» даёт власть над сервером или семьёй — по кнопке её "
-                                              "не выдаю. Скажи руководству.", ephemeral=True)
-        else:
-            await inter.user.add_roles(role)
-            await inter.response.send_message(f"🔔 {role.name} — включено", ephemeral=True)
+            return "Такой роли у семьи больше нет — кнопка сейчас пропадёт."
+        name = panelart.plain(role.name)
+        try:
+            if role in user.roles:
+                await user.remove_roles(role, reason="Кнопка «Уведомления»")
+                return f"🔕 {name}: больше не зову."
+            if not bot.auto_role(g, role):
+                return (f"⛔ Роль «{role.name}» даёт власть над сервером или семьёй — по кнопке её не выдаю. "
+                        "Скажи руководству.")
+            await user.add_roles(role, reason="Кнопка «Уведомления»")
+        except discord.HTTPException as e:
+            log.info("Уведомления «%s»: роль %s — %s", g.name, role.name, str(e)[:120])
+            return f"❌ Не вышло: {role_why(e)}."
+        return f"🔔 {name}: буду звать."
 
 
 # ─────────────── мастер /настройка ───────────────
@@ -643,6 +662,7 @@ class ServerSetup(commands.Cog):
         self.bot = bot
         self.building = set()  # ID серверов, которые собираем прямо сейчас (общий замок Discord и сайта)
         self._ensured = False
+        livepanel.register("selfroles", self.refresh_notify)
 
     @commands.Cog.listener()
     async def on_ready(self):
@@ -814,21 +834,35 @@ class ServerSetup(commands.Cog):
         async def welcome():
             return self.text_panel(guild, "welcome")
 
-        async def selfroles():
-            v = discord.ui.View(timeout=None)
-            for k in ("n_gather", "n_events", "n_news", "n_market", "n_streams"):
-                v.add_item(SelfRoleButton(k))
-            e = bot.embed("🔔 Уведомления",
-                          "Нажми кнопку, чтобы включить или выключить пинги:\n\n"
-                          "🔔 **Сборы** — когда собираемся в игре\n🔔 **Мероприятия** — ивенты, конкурсы, розыгрыши\n"
-                          "🔔 **Новости** — важные объявления\n🔔 **Рынок** — новые объявления на рынке семьи\n"
-                          "🔔 **Эфиры** — когда кто-то из семьи выходит в эфир",
-                          config.COLOR, guild)
-            return {"embed": e, "view": v}
-
         await bot.panel_once(guild, "rules", "rules", repost, rules, version=4)  # 4: без чужого герба
         await bot.panel_once(guild, "welcome", "welcome", repost, welcome, version=4)
-        await bot.panel_once(guild, "selfroles", "selfroles", repost, selfroles, version=4)
+        await bot.panel_once(guild, "selfroles", "selfroles", repost, functools.partial(self.notify_panel, guild), version=4)
+        await self.refresh_notify(guild)
+
+    # ---------- панель «Уведомления» ----------
+    async def notify_panel(self, guild, edit=False):
+        """Сколько людей подписано и кнопки — только для ролей, которые есть у семьи."""
+        bot = self.bot
+        have = {k: r for k in NOTIFY if (r := bot.role(guild, k)) is not None}
+        names = {k: panelart.plain(config.ROLE_NAMES[k]) for k in have}
+        subs = [(names[k], sum(not m.bot for m in r.members), NOTIFY[k][0]) for k, r in have.items()]
+        # полоска под числом — доля семьи; подписаться может и гость, поэтому не меньше самого большого числа
+        data = {"items": subs, "total": max([len(bot.family_members(guild))] + [n for _, n, _ in subs])}
+        view = discord.ui.View(timeout=None)
+        for k in have:
+            view.add_item(SelfRoleButton(k))
+
+        def embed(pic):
+            rows = "\n".join(f"🔔 **{names[k]}** — {NOTIFY[k][1]}" for k in have)
+            if not have:
+                rows = "Ролей для уведомлений у семьи пока нет. Создаст их «Собрать сервер» в `/настройка`."
+            elif not pic:
+                rows = f"Нажми кнопку, чтобы включить или выключить пинги:\n\n{rows}"
+            return bot.embed(None if pic else "🔔 Уведомления", rows, config.COLOR, guild)
+        return await livepanel.build(bot, guild, "selfroles", "selfroles", panelart.notify if have else None, data, embed, view, edit)
+
+    async def refresh_notify(self, guild):
+        await livepanel.update(self.bot, guild, "selfroles", "selfroles", functools.partial(self.notify_panel, guild))
 
     @app_commands.command(name="настройка", description="Мастер настройки: семья, роли, каналы, модули, ИИ, сборка сервера")
     @app_commands.rename(repost="перепостить_панели", branding="обновить_оформление")

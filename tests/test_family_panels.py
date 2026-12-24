@@ -252,5 +252,84 @@ class Names(unittest.TestCase):
         self.assertEqual(self.short("🎩🎩", "𝓝𝓲𝓴𝓲𝓽𝓪", ""), ["user0", "Nikita", "user2"])
 
 
+class Notify(Case):
+    """Уведомления: числа подписчиков и кнопки — только для ролей, которые у семьи есть."""
+    CHANNELS = ("selfroles",)
+    ROLES = {"n_gather": "🔔 Сборы", "n_news": "🔔 Новости"}
+
+    def setUp(self):
+        super().setUp()
+        from cogs.server_setup import ServerSetup
+        self.cog = ServerSetup(self.bot)
+        self.c = self.chans["selfroles"]
+        self.a = self.person("Андрей Легасов", "member", "n_gather")
+        self.person("Гость", "n_gather")
+        self.person("Музыка", "n_gather", bot=True)
+        self.b = self.person("Мария", "member")
+
+    async def post(self):
+        await self.bot.panel_once(self.g, "selfroles", "selfroles", False, lambda: self.cog.notify_panel(self.g))
+
+    async def test_only_existing_roles(self):
+        seen = self.drawn()
+        await self.post()
+        self.assertEqual(seen[0]["items"], [("Сборы", 2, "events"), ("Новости", 0, "news")])  # бот не подписчик
+        self.assertEqual(seen[0]["total"], 2)
+        self.assertEqual(buttons(self.c.sent[0]), ["selfrole:n_gather", "selfrole:n_news"])
+        text = words(self.c.sent[0])
+        self.assertIn("важные объявления", text)
+        self.assertNotIn("Рынок", text)
+
+    async def test_no_roles_at_all(self):
+        self.g.roles = []
+        await self.post()
+        self.assertEqual((buttons(self.c.sent[0]), picture(self.c.sent[0])), ([], None))
+        self.assertIn("пока нет", words(self.c.sent[0]))
+
+    async def press(self, m, key):
+        from cogs.server_setup import SelfRoleButton
+        inter = self.click(m)
+        await SelfRoleButton(key).callback(inter)
+        return inter
+
+    async def test_press_changes_numbers(self):
+        seen = self.drawn()
+        await self.post()
+        with patch.object(livepanel.asyncio, "sleep", AsyncMock()):  # задержка перед правкой
+            inter = await self.press(self.b, "n_gather")
+            await asyncio.gather(*self.bot._bg_tasks)
+            self.assertIn("буду звать", self.said(inter))
+            self.assertEqual(seen[-1]["items"][0], ("Сборы", 3, "events"))
+            inter = await self.press(self.b, "n_gather")
+            await asyncio.gather(*self.bot._bg_tasks)
+        self.assertIn("больше не зову", self.said(inter))
+        self.assertEqual(seen[-1]["items"][0], ("Сборы", 2, "events"))
+        self.assertEqual(len(self.c.edits), 2)
+
+    async def test_answer_before_discord_work(self):
+        """С-1: выдача роли бывает дольше 3 секунд — сначала ответ на нажатие."""
+        inter = self.click(self.b)
+        self.b.add_roles.side_effect = lambda *a, **k: self.assertTrue(inter.response.is_done())
+        from cogs.server_setup import SelfRoleButton
+        await SelfRoleButton("n_news").callback(inter)
+        self.b.add_roles.assert_awaited_once()
+
+    async def test_refused(self):
+        self.b.add_roles.side_effect = http_error(discord.Forbidden, 403)
+        self.assertIn("роль бота ниже", self.said(await self.press(self.b, "n_news")))
+        self.roles["n_news"].permissions = discord.Permissions(administrator=True)
+        self.b.add_roles.reset_mock()
+        self.assertIn("власть", self.said(await self.press(self.b, "n_news")))
+        self.b.add_roles.assert_not_awaited()
+        self.assertIn("больше нет", self.said(await self.press(self.b, "n_market")))
+
+    async def test_role_removed_later(self):
+        """Семья удалила роль — на картинке и среди кнопок её больше нет."""
+        await self.post()
+        self.db.gset(GID, "roleoff:n_news", 1)
+        await self.cog.refresh_notify(self.g)
+        self.assertEqual(buttons(self.c.edits[0]), ["selfrole:n_gather"])
+
+
 if __name__ == "__main__":
     unittest.main()
