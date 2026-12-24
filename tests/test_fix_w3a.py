@@ -99,6 +99,33 @@ class NoPowerByBinding(DeputyCase):
         self.assertEqual(self.bound("leader", "hr_head", "senior"), {"leader": "700", "hr_head": "703", "senior": "701"})
 
 
+class TakeWideRole(DeputyCase):
+    """Р-16: роль с правами шире своих заместитель с сайта не выдаёт, но забрать может."""
+
+    async def save(self, **data):
+        self.member.add_roles.reset_mock()
+        self.member.remove_roles.reset_mock()
+        await self.post(f"/g/5/manage/{LEAD}", do="roles", **data)
+        return ([r.name for c in self.member.add_roles.await_args_list for r in c.args],
+                [r.name for c in self.member.remove_roles.await_args_list for r in c.args])
+
+    async def card(self):
+        return await (await self.c.get(f"/g/5?tab=stats&u={LEAD}")).text()
+
+    async def test_take_not_give(self):
+        self.bot.log = AsyncMock()
+        self.assertNotIn("Модер", await self.card())
+        self.assertEqual(await self.save(role="704", shown="703"), ([], []))
+        self.member.roles = [self.dep, self.mod, self.fun]
+        page = await self.card()
+        self.assertIn('value="704" checked', page)
+        self.assertIn("только снять", page)
+        self.assertIn('name="shown" value="704,703"', page)
+        self.assertEqual(await self.save(role="703", shown="704,703"), ([], ["Модер"]))
+        self.assertEqual(await self.save(role="703", shown="703"), ([], []))  # выдали, пока форма была открыта
+        self.assertEqual(await self.save(role="703"), ([], []))  # форма, открытая до обновления бота
+
+
 class SiteUrlNotice(SiteCase):
     """Р-15: сайт на своём адресе — владельцу бота об этом один раз пишут."""
 

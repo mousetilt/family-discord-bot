@@ -38,9 +38,9 @@ class ManagePages:
         """Вошедший на сайт как участник сервера (от его имени действуем) или None."""
         return g.get_member(int(sess.get("u") or 0))
 
-    def editable_roles(self, g, by):
-        """Роли сервера, которые можно выдавать/снимать: ниже роли бота и (кроме владельца) ниже роли вошедшего,
-        с правами не шире, чем у него самого."""
+    def editable_roles(self, g, by, m=None):
+        """Роли сервера, которые можно выдавать/снимать: ниже роли бота и (кроме владельца) ниже роли вошедшего, с правами
+        не шире, чем у него самого. m — чья карточка: роль с правами шире у него можно забрать (но не выдать)."""
         me = g.me
         top = getattr(getattr(me, "top_role", None), "position", 0)
         mine = 10 ** 6 if by is not None and by.id == g.owner_id else getattr(getattr(by, "top_role", None), "position", 0)
@@ -48,7 +48,7 @@ class ManagePages:
         for r in sorted(g.roles, key=lambda x: -x.position):
             if r.is_default() or r.managed or r.position >= top or r.position >= mine:
                 continue
-            if by is None or not role_fits(g, by, r):
+            if by is None or not (role_fits(g, by, r) or (m is not None and r in m.roles)):
                 continue
             out.append(r)
         return out[:ROLE_LIMIT]
@@ -87,12 +87,13 @@ class ManagePages:
         post = form("🎖 Должности (галочка — есть)", '<div class="chks">' + "".join(posts) + "</div>"
                     '<input type="hidden" name="posts_sent" value="1">', "posts", "Сохранить должности") if posts else ""
         # роли сервера
-        roles = self.editable_roles(g, by)
+        roles = self.editable_roles(g, by, m)
         rl = "".join(f'<label class="chk"><input type="checkbox" name="role" value="{r.id}"{" checked" if r in m.roles else ""}>'
-                     f' {esc(r.name)}</label>' for r in roles)
-        role = form("🎭 Роли сервера (только те, что ниже бота и тебя)",
+                     f' {esc(r.name)}{"" if role_fits(g, by, r) else " <span class=muted>— только снять</span>"}</label>'
+                     for r in roles)
+        role = form("🎭 Роли сервера (ниже бота и тебя; с правами шире твоих — только снять)",
                     f'<div class="chks" style="max-height:260px;overflow:auto">{rl}</div>'
-                    '<input type="hidden" name="roles_sent" value="1">', "roles", "Сохранить роли") if rl else ""
+                    f'<input type="hidden" name="shown" value="{",".join(str(r.id) for r in roles)}">', "roles", "Сохранить роли") if rl else ""
         # отпуск
         vac = db.one("SELECT until, reason FROM vacations WHERE guild_id=? AND user_id=?", g.id, m.id)
         if vac:
@@ -212,10 +213,13 @@ class ManagePages:
             elif do == "roles":
                 if not self.can_manage(g, sess["u"]):
                     go("Роли меняют владелец, Глава и заместитель")
-                allowed = {r.id: r for r in self.editable_roles(g, by)}
+                allowed = {r.id: r for r in self.editable_roles(g, by, m)}
+                shown = {int(x) for x in str(data.get("shown") or "").split(",") if x.isdigit()}
                 want = {int(x) for x in data.getall("role", []) if str(x).isdigit()}
-                add = [r for i, r in allowed.items() if i in want and r not in m.roles]
-                rem = [r for i, r in allowed.items() if i not in want and r in m.roles]
+                add = [r for i, r in allowed.items() if i in want and r not in m.roles and role_fits(g, by, r)]
+                # снимаем то, с чего сняли галочку: роль, которой в форме не было (выдали только что), не трогаем
+                rem = [r for i, r in allowed.items() if i not in want and r in m.roles
+                       and (i in shown if shown else role_fits(g, by, r))]
                 if add:
                     await m.add_roles(*add, reason=f"Сайт: {by}")
                 if rem:
