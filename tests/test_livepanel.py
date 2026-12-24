@@ -17,6 +17,8 @@ LONG = "Очень-Очень Длинное Имя Константинопол
 P = [(LONG, b"", "31 ч"), ("Пётр", None, None)] * 9
 DATA = {
     panelart.room: {"name": LONG, "owner": LONG, "people": P, "limit": 5, "locked": True, "hidden": True, "private": True, "bitrate": 96},
+    panelart.music: {"state": "pause", "title": LONG * 4, "artist": LONG * 3, "cover": b"broken", "who": LONG, "where": LONG, "ears": 90, "duration": 36000, "started": None,
+                     "volume": 150, "loop": "очередь", "auto": True, "next": [(LONG * 3, 36000)] * 25, "total": 25},
     panelart.notify: {"items": [("Мероприятия", 18, "gift")] * 5, "total": 0},
     panelart.boosts: {"count": 99, "level": 3, "goal": None, "goals": [(2, "1 уровень"), (3, "тег"), (7, "2 уровень"), (14, "3 уровень")], "people": P},
     panelart.black: {"total": 90, "forever": 80, "temp": 10, "month": 0, "rows": [(LONG, LONG * 3, "навсегда")] * 9},

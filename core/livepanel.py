@@ -29,7 +29,7 @@ AVA_KEEP, AVA_SEC, AVA_MAX, SAME_HOURS = 300, 6, 200 * 1024, 3
 # всё, чем кончается неудачный запрос к Discord: и отказ, и обрыв связи
 NET = (discord.DiscordException, aiohttp.ClientError, OSError, ValueError)
 _reg: dict = {}               # ключ панели → корутина refresh(guild)
-_wait: set = set()           # (сервер, ключ), для которых правка уже назначена
+_wait: dict = {}              # (сервер, ключ) → когда назначена ближайшая правка (time.monotonic)
 _seen: dict = {}              # (сервер, ключ) → (отпечаток данных, когда рисовали)
 _ava: OrderedDict = OrderedDict()    # (id, ключ картинки) → байты
 _paint: dict = {}             # сервер → нужен ли ещё один проход repaint
@@ -114,11 +114,16 @@ def attach(kw, jpg, name="panel.jpg", edit=False):
     return kw
 
 
+def _place(bot, guild, channel):
+    """channel — ключ канала семьи («jobs») или сам канал (музыка стоит и там, где её включили)."""
+    return bot.ch(guild, channel) if channel is None or isinstance(channel, str) else channel
+
+
 async def build(bot, guild, key, channel, draw, data, embed, view=None, edit=False):
     """Панель целиком — аргументы send или edit. embed(pic) → Embed: pic=True — короткий, под картинку, False — полный.
     draw=None — без живой картинки. Нет права прикладывать файлы или рисование не вышло — полный текст.
     При правке None: на панели уже всё это есть (сравниваем цифры, текст, кнопки и оформление семьи)."""
-    c = bot.ch(guild, channel)
+    c = _place(bot, guild, channel)
     pic = draw is not None and on(bot, guild) and bool(c and c.permissions_for(guild.me).attach_files)
     e = embed(pic)
     if same(guild, key, [style(bot, guild, key), data, e.to_dict(), view.to_components() if view is not None else None]) and edit:
@@ -133,7 +138,7 @@ async def build(bot, guild, key, channel, draw, data, embed, view=None, edit=Fal
 
 async def update(bot, guild, key, channel, make):
     """Поправить сообщение панели: make(edit=True) → аргументы edit или None. → False, если панель удалили руками."""
-    c, mid = bot.ch(guild, channel), bot.db.gget(guild, f"panel:{key}")
+    c, mid = _place(bot, guild, channel), bot.db.gget(guild, f"panel:{key}")
     if not c or not mid:
         return True
     kw = await make(edit=True)
@@ -200,19 +205,25 @@ async def _run(guild, key):
 
 
 def touch(bot, guild, *names, delay=15):
-    """Данные изменились: перерисовать через delay секунд. Повторные вызовы за это время ничего не добавляют."""
+    """Данные изменились: перерисовать через delay секунд. Повторные вызовы за это время ничего не добавляют, кроме тех, кому нужно
+    раньше: нажали кнопку, пока ждём пять секунд из-за вошедшего в войс, — панель не должна тормозить."""
     if guild is None:  # картинки выключены — тоже обновляем: панель с текстом не должна врать, а same() не даст лишних правок
         return
+
+    moment = time.monotonic()
+    due = moment + delay
 
     async def later(key):
         try:
             await asyncio.sleep(delay)
         finally:
-            _wait.discard((guild.id, key))
+            if _wait.get((guild.id, key)) == due:
+                _wait.pop((guild.id, key))
         await _run(guild, key)
     for key in names:
-        if key in _reg and (guild.id, key) not in _wait:
-            _wait.add((guild.id, key))
+        planned = _wait.get((guild.id, key))
+        if key in _reg and (planned is None or planned > due or planned < moment - 60):  # давно прошла — задачу оборвали
+            _wait[(guild.id, key)] = due
             bot.spawn(later(key), name=f"panel-{key}")
 
 

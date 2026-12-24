@@ -44,9 +44,9 @@ class Base(unittest.TestCase):
     def setUp(self):
         d = tempfile.TemporaryDirectory()
         self.addCleanup(d.cleanup)
-        p = patch.object(uploads, "DIR", pathlib.Path(d.name))
-        p.start()
-        self.addCleanup(p.stop)
+        for p in (patch.object(uploads, "DIR", pathlib.Path(d.name)), patch.object(webdesign.appemoji, "want_set")):  # значки проверяет test_appemoji
+            p.start()
+            self.addCleanup(p.stop)
         for box in (uploads._pics, webdesign._seen, livepanel._paint, livepanel._seen, livepanel._reg):
             box.clear()
         self.bot, self.g = make_bot()
