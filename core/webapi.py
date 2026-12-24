@@ -11,6 +11,7 @@ SHA-256 — `web:api_hash`, чей — `web:api_user`). Ключ действу�
   POST /api/v1/drafts/<id>/edit        — {title?, text?, ping?, channel_id?}
   POST /api/v1/drafts/<id>/image       — перерисовать {image, image_url?}
   POST /api/v1/drafts/<id>/publish     — опубликовать; /cancel — отменить
+  POST /api/v1/drafts/<id>/fix         — {title?, text?}: исправить уже опубликованное в том же сообщении
   GET/POST /api/v1/tg                  — журнал онлайна Telegram (core/tgonline.py)
 Черновик также приходит владельцу в ЛС с кнопками «Опубликовать»/«Отменить» (`apid:pub|del:<id>`)."""
 import asyncio
@@ -257,6 +258,40 @@ class ApiPages:
             pass
         return m.jump_url, None
 
+    async def api_fix(self, g, uid, d, body):
+        """Исправить уже вышедшее объявление (опечатка, номер, дата): текст меняется в том же сообщении — без нового пинга, картинка и
+        реакции остаются."""
+        if d["status"] != "posted" or not d.get("message_url"):
+            return jerr("Это объявление не публиковали — черновик правится через edit", 409)
+        me, ch = g.get_member(uid), g.get_channel(d["channel_id"]) if d["channel_id"] else None
+        if not me or not ch or not ch.permissions_for(me).send_messages:
+            return jerr("Канал не найден или тебе туда нельзя писать", 403)
+        err = self.api_apply(g, uid, d, {k: body[k] for k in ("title", "text") if k in body})
+        if err:
+            return jerr(err)
+        try:
+            msg = await ch.fetch_message(int(str(d["message_url"]).rsplit("/", 1)[1]))
+        except (discord.HTTPException, ValueError):
+            return jerr("Сообщения нет: его удалили или бот его не видит", 404)
+        e, kw = self.api_embed(g, d, author=me), {}
+        pic = msg.embeds[0].image.url if msg.embeds and msg.embeds[0].image else None
+        if pic:  # файл после публикации не храним — берём картинку из самого сообщения и прикладываем заново
+            from core import newsart
+            raw = await newsart.fetch_image(pic)
+            if raw:
+                f = discord.File(io.BytesIO(raw), filename="cover.png" if raw[:4] == b"\x89PNG" else "cover.jpg")
+                kw["attachments"] = [f]
+                pic = f"attachment://{f.filename}"
+            e.set_image(url=pic)
+        try:
+            await msg.edit(embed=e, **kw)
+        except discord.HTTPException as ex:
+            return jerr(f"Discord не дал исправить ({ex.status})")
+        self.bot.db.q("UPDATE api_drafts SET title=?, text=? WHERE id=?", d["title"], d["text"], d["id"])
+        self.bot.spawn(self.announce(g, {"u": uid, "n": me.display_name}, [f"Исправлено объявление в #{ch.name}: «{(d['title'] or d['text'])[:60]}»"]),
+                       name="web-announce")
+        return jok(url=d["message_url"])
+
     async def api_button(self, inter, a, did):
         d = self.api_draft(inter.user.id, did)
         if not d or inter.user.id not in self.owner_ids():
@@ -334,6 +369,8 @@ class ApiPages:
                                 headers={"Cache-Control": "no-store"})
         if request.method != "POST":
             return jerr("Нужен POST", 405)
+        if act == "fix":
+            return await self.api_fix(g, uid, d, body)
         if d["status"] != "draft":
             return jerr("Черновик уже опубликован или отменён", 409)
         if act == "edit":

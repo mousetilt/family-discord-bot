@@ -11,6 +11,7 @@ https://shveicar.apps.bot-hosting.cloud.
   python tools/announce.py show 7          python tools/announce.py image 7 out.png
   python tools/announce.py edit 7 --title "…" [--text-file …] [--ping …] [--channel …]
   python tools/announce.py redraw 7 --image ai|plain|url|none [--url …]
+  python tools/announce.py fix 7 --text-file text.txt [--title "…"]      — исправить УЖЕ опубликованное, без нового пинга
   python tools/announce.py publish 7       python tools/announce.py cancel 7       python tools/announce.py list
 """
 import argparse
@@ -104,6 +105,11 @@ def main():
             s.add_argument("--redraw", action="store_true", help="перерисовать обложку ИИ под новый заголовок")
     for name in ("show", "publish", "cancel"):
         sub.add_parser(name).add_argument("id", type=int)
+    s = sub.add_parser("fix", help="исправить уже опубликованное объявление в том же сообщении")
+    s.add_argument("id", type=int)
+    s.add_argument("--title")
+    s.add_argument("--text")
+    s.add_argument("--text-file")
     s = sub.add_parser("image")
     s.add_argument("id", type=int)
     s.add_argument("out")
@@ -130,6 +136,8 @@ def main():
             if a.redraw:
                 body["redraw"] = True
             res = call(f"/api/v1/drafts/{a.id}/edit", body)
+    elif a.cmd == "fix":
+        res = call(f"/api/v1/drafts/{a.id}/fix", {k: v for k, v in {"title": a.title, "text": text_arg(a)}.items() if v is not None})
     elif a.cmd == "show":
         res = call(f"/api/v1/drafts/{a.id}")
     elif a.cmd == "image":

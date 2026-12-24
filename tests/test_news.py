@@ -164,6 +164,23 @@ class Api(unittest.TestCase):
         r = await c.post(f"/api/v1/drafts/{d['id']}/publish", json={}, headers=h)
         self.assertEqual(r.status, 409)  # дважды не публикуем
         self.assertEqual(news.send.await_count, 1)
+        # опечатка в опубликованном: правится то же сообщение, без нового пинга, картинка остаётся
+        msg = MagicMock(edit=AsyncMock(), embeds=[MagicMock(image=MagicMock(url="https://cdn.discordapp.com/x/cover.png"))])
+        news.fetch_message = AsyncMock(return_value=msg)
+        with patch("core.newsart.fetch_image", AsyncMock(return_value=b"\x89PNG-picture")):
+            r = await c.post(f"/api/v1/drafts/{d['id']}/fix", json={"text": "Счёт 56339", "ping": "everyone", "channel_id": 6}, headers=h)
+        self.assertEqual((r.status, (await r.json())["url"]), (200, sent.jump_url))
+        news.fetch_message.assert_awaited_once_with(1)
+        kw = msg.edit.await_args.kwargs
+        self.assertEqual((kw["embed"].description, kw["embed"].title, kw["embed"].image.url), ("Счёт 56339", "📢 Сбор в 20:00", "attachment://cover.png"))
+        self.assertEqual((len(kw["attachments"]), "content" in kw, news.send.await_count), (1, False, 1))
+        self.assertEqual(bot.db.one("SELECT text, channel_id FROM api_drafts WHERE id=?", d["id"])["text"], "Счёт 56339")
+        news.fetch_message.side_effect = w.discord.NotFound(MagicMock(status=404, reason="x"), "нет")
+        r = await c.post(f"/api/v1/drafts/{d['id']}/fix", json={"text": "x"}, headers=h)
+        self.assertEqual(r.status, 404)
+        r = await c.post("/api/v1/drafts", json={"guild_id": "5", "title": "Другое", "text": "т"}, headers=h)
+        r = await c.post(f"/api/v1/drafts/{(await r.json())['draft']['id']}/fix", json={"text": "x"}, headers=h)
+        self.assertEqual(r.status, 409)  # черновик правят через edit
         # ключ отключили — не работает
         c.session.cookie_jar.update_cookies({w.COOKIE: w.sign(sess)})
         await c.post("/admin/apikey", data={"csrf": w.csrf_of(sess), "a": "off"}, allow_redirects=False)
