@@ -54,6 +54,7 @@ def staff_only(keys):
             return True
         await inter.response.send_message("⛔ Недостаточно прав.", ephemeral=True)
         return False
+    pred.keys = keys  # type: ignore[attr-defined]  # кому можно: панель не показывает кнопку, которая откажет (cogs/hub.may_use)
     return app_commands.check(pred)
 
 
@@ -193,6 +194,16 @@ def role_why(e):
     if isinstance(e, discord.Forbidden):
         return "Discord не дал: роль бота ниже нужной или нет права «Управлять ролями» — подними роль бота выше"
     return str(e)[:300] if isinstance(e, RoleError) else f"Discord ответил ошибкой: {str(e)[:150]}"
+
+
+def fail_text(e):
+    """Что сказать человеку про сбой команды: причину словами, без внутренностей (пути, SQL, коды Discord) — они уже в журнале ошибок."""
+    if isinstance(e, RoleError):  # не сбой бота, а настройка сервера
+        return f"❌ {e}"
+    if isinstance(e, discord.Forbidden):
+        return "❌ Боту не хватает прав. Перетащи роль бота на самый верх списка ролей."
+    return (f"❌ Что-то пошло не так ({type(e).__name__}). Ошибка уже записана и уйдёт разработчику — "
+            "попробуй ещё раз чуть позже.")
 
 
 class FamilyTree(app_commands.CommandTree):
@@ -504,18 +515,14 @@ class FamilyBot(commands.Bot):
         orig = getattr(error, "original", error)
         if isinstance(orig, RoleError):  # не сбой бота, а настройка сервера — причину говорим как есть
             log.info("Команда /%s: %s", inter.command.name if inter.command else "?", orig)
-            text = f"❌ {orig}"
+            text = fail_text(orig)
             try:
                 await (inter.followup.send if inter.response.is_done() else inter.response.send_message)(text, ephemeral=True)
             except discord.HTTPException as e:
                 log.info("Команда: ответ не дошёл — %s", e)
             return
         log.exception("Ошибка команды /%s", inter.command.name if inter.command else "?", exc_info=orig)
-        if isinstance(orig, discord.Forbidden):
-            text = "❌ Боту не хватает прав. Перетащи роль бота на самый верх списка ролей."
-        else:  # внутренности (пути, SQL) людям не показываем — подробности уже в журнале ошибок разработчику
-            text = (f"❌ Что-то пошло не так ({type(orig).__name__}). Ошибка уже записана и уйдёт разработчику — "
-                    "попробуй ещё раз чуть позже.")
+        text = fail_text(orig)
         try:
             if inter.response.is_done():
                 await inter.followup.send(text, ephemeral=True)

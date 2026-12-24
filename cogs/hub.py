@@ -24,7 +24,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from core import appemoji, boards, config, gameapi, livepanel, newsart, panelart
-from core.botcore import RoleError, role_why
+from core.botcore import RoleError, fail_text, role_why
 from core.family import MODULES, module_on, action_on
 
 log = logging.getLogger("family-bot.hub")
@@ -85,7 +85,7 @@ HELP = {
     "guard": ("🛡", "Модерация и ЧС", True, [
         "Бот сам ловит спам, рекламу, скам и сделки за реал — решения приходят в канал модерации с кнопками",
         "🗣 «пробей Петю по ЧС» · «внеси Петю в ЧС за кидок» · «включи режим рейда»",
-        "🔘 `/панель` → **Модерация**: защита, рейд, ЧС",
+        "🔘 `/панель` → **Модерация**: защита, рейд, ЧС · канал «⛔・чёрный-список»: добавить, убрать, проверить, весь список",
     ]),
     "diplo": ("🤝", "Дипломатия", True, [
         "🔘 `/панель` → **Дипломатия**: договоры, отношения, позвать на переговоры",
@@ -355,6 +355,9 @@ LABELS = {"black": {"bl_add": "Добавить", "bl_del": "Убрать", "bl_
 HIDDEN_FOR_MEMBERS = {"спросить", "отпуск", "вернулся", "выговоры", "профиль", "топ",
                       "эфир", "эфиры", "цена", "продать", "юрист", "экзамен", "буст",
                       "комната", "собрание", "распределение", "казна", "база", "журнал", "кто", "перевести-новичков", "выгрузка", "форум"}
+# тоже скрыты из «/» правом Discord, но доступ проверяют сами: Глава, заместитель, владелец сервера (control.allowed)
+OWN_ACCESS = {"настройки", "ии"}
+WHO = {"appeals": config.LEAD}  # команда проверяет должность внутри себя — остальным кнопку в разделе не показываем
 TEXTY = {"text", "question", "note", "reason", "what"}  # такие поля — многострочные
 
 
@@ -389,7 +392,7 @@ class Plan:
 
     def __init__(self, cmd, fixed):
         self.cmd, self.fixed = cmd, dict(fixed)
-        self.users, self.choices, self.texts, self.missing = [], [], [], []
+        self.users, self.channels, self.choices, self.texts, self.missing = [], [], [], [], []
         T = discord.AppCommandOptionType
         for p in cmd.parameters:
             if p.name in self.fixed:
@@ -398,13 +401,15 @@ class Plan:
                 self.choices.append(p)
             elif p.type == T.user:
                 self.users.append(p)
+            elif p.type == T.channel:
+                self.channels.append(p)
             elif p.type in (T.string, T.integer, T.number):
                 self.texts.append(p)
             elif p.type == T.boolean:
                 if p.required:
                     self.choices.append(p)  # Да/Нет
             elif p.required:
-                self.missing.append(p)  # файл, роль, канал — кнопкой не спросить
+                self.missing.append(p)  # файл, роль — кнопкой не спросить
         # в модалке максимум 5 полей: лишние необязательные отбрасываем
         while len(self.texts) > 5:
             opt = next((p for p in reversed(self.texts) if not p.required), None)
@@ -417,6 +422,9 @@ class Plan:
             if not opt:
                 break
             (self.choices if opt in self.choices else self.users).remove(opt)
+        if self.channels and len(self.users + self.channels + self.choices + self.texts) > 5:  # в одно окно не влезло
+            self.missing += [p for p in self.channels if p.required]
+            self.channels = []
 
     def choice_value(self, p, value):
         if p.type == discord.AppCommandOptionType.boolean and not p.choices:
@@ -496,7 +504,7 @@ async def can_run(bot, inter, cmd):
     # набрать её руками может каждый, доступ проверяет сама команда. Кнопка не должна быть строже.
     root = cmd.root_parent or cmd
     perms = root.default_permissions
-    if perms and not cmd.checks and root.name not in HIDDEN_FOR_MEMBERS \
+    if perms and not cmd.checks and root.name not in HIDDEN_FOR_MEMBERS | OWN_ACCESS \
             and not perms.is_subset(inter.user.guild_permissions):
         await deny(inter)
         return False
@@ -566,7 +574,7 @@ async def execute(bot, inter, cmd, kwargs):
             text = f"❌ {role_why(e)}"
         else:
             log.exception("Панель: /%s упала", cmd.qualified_name)
-            text = f"❌ Не получилось: {str(e)[:200] or type(e).__name__}"
+            text = fail_text(e)
         try:
             if inter.response.is_done():
                 await inter.followup.send(text, ephemeral=True)
@@ -623,7 +631,7 @@ def parse_text(p, raw):
 
 
 class OneModal(discord.ui.Modal):
-    """Всё в одном окне: выбор участника, варианты и текст (Discord разрешает выпадающие списки в модалке).
+    """Всё в одном окне: выбор участника или канала, варианты и текст (Discord разрешает выпадающие списки в модалке).
     До 5 полей; больше — старый путь «выбор → Дальше → модалка» (ArgView)."""
 
     def __init__(self, bot, plan, title):
@@ -632,6 +640,11 @@ class OneModal(discord.ui.Modal):
         for p in plan.users:
             sel = discord.ui.UserSelect(min_values=1 if p.required else 0, max_values=1, required=p.required)
             self.fields[p.name] = ("user", p, sel)
+            self.add_item(discord.ui.Label(text=plabel(p)[:45], component=sel))
+        for p in plan.channels:
+            sel = discord.ui.ChannelSelect(channel_types=list(p.channel_types or []), min_values=1 if p.required else 0, max_values=1,
+                                           required=p.required)
+            self.fields[p.name] = ("channel", p, sel)
             self.add_item(discord.ui.Label(text=plabel(p)[:45], component=sel))
         for p in plan.choices:
             opts = ([discord.SelectOption(label=str(c.name)[:100], value=str(c.value)) for c in p.choices[:25]]
@@ -660,6 +673,8 @@ class OneModal(discord.ui.Modal):
                     return await inter.response.send_message(f"❌ «{plabel(p)}» — нужно число.", ephemeral=True)
             elif kind == "user":
                 val = c.values[0] if c.values else None
+            elif kind == "channel":  # команда ждёт сам канал, а не его описание из окна
+                val = c.values[0].resolve() if c.values else None
             else:
                 val = self.plan.choice_value(p, c.values[0]) if c.values else None
             if val is None and p.required:
@@ -743,13 +758,15 @@ async def start_action(bot, inter: discord.Interaction, key):
     title = f"{emoji} {label}"
     if key == "mk_sell":  # категория, тип и само объявление — сразу одним окном
         return await cmd.binding.sell_window(inter)
-    if (plan.users or plan.choices) and len(plan.users) + len(plan.choices) + len(plan.texts) <= 5:
+    if (plan.users or plan.channels or plan.choices) and len(plan.users + plan.channels + plan.choices + plan.texts) <= 5:
         try:  # одно окно вместо «выбор → Дальше → модалка»
             return await inter.response.send_modal(OneModal(bot, plan, title))
         except (discord.HTTPException, TypeError, ValueError) as e:
             log.info("Панель: одно окно не вышло (%s) — пошагово", e)
             if inter.response.is_done():
                 return
+            if plan.channels:
+                return await deny(inter, f"Окно не открылось. Набери команду: `/{qname}`.")
     if plan.users or plan.choices:
         return await inter.response.send_message(f"**{title}**", view=ArgView(bot, plan, title), ephemeral=True)
     if plan.texts:
@@ -761,9 +778,18 @@ def act_label(sec, key):
     return LABELS.get(sec, {}).get(key) or ACTIONS[key][1]
 
 
-def section_view(bot, sec):
+def may_use(bot, member, key):
+    """Пустит ли человека проверка команды (staff_only, treasury_only знают, кому можно). Без такой проверки — скажет сама команда."""
+    if key in WHO and not bot.has(member, WHO[key]):
+        return False
+    cmd = find_command(bot, ACTIONS[key][2]) if ACTIONS[key][2] else None
+    return cmd is None or all(bot.has(member, f.keys) for f in cmd.checks if getattr(f, "keys", None))
+
+
+def section_view(bot, sec, member=None):
+    """Кнопки раздела; member — только те, что ему по должности."""
     v = discord.ui.View(timeout=None)
-    for i, key in enumerate(SECTIONS[sec][3][:25]):
+    for i, key in enumerate(k for k in SECTIONS[sec][3][:25] if member is None or may_use(bot, member, k)):
         v.add_item(ActionButton(key, row=i // 4, label=act_label(sec, key)))
     return v
 
@@ -799,8 +825,10 @@ class SectionButton(discord.ui.DynamicItem[discord.ui.Button], template=r"hub:s:
         if not can_see(bot, inter.user, need):
             return await deny(inter, "⛔ Этот раздел — для руководства." if self.k in LEAD_SECTIONS
                               else "Этот раздел — для семьи.")
-        await inter.response.send_message(f"**{appemoji.text(emoji)} {title}** — выбери действие:", view=section_view(bot, self.k),
-                                          ephemeral=True)
+        view = section_view(bot, self.k, inter.user)
+        if not view.children:
+            return await deny(inter, "Здесь для твоей должности пока ничего нет.")
+        await inter.response.send_message(f"**{appemoji.text(emoji)} {title}** — выбери действие:", view=view, ephemeral=True)
 
 
 class ActionButton(discord.ui.DynamicItem[discord.ui.Button], template=r"hub:a:(?P<k>\w+)"):
@@ -911,7 +939,7 @@ def channel_embed(bot, guild, key, short=False):
             e, t, _, acts = SECTIONS[sec]
             lines.append(f"{e} **{t}** — " + ", ".join(act_label(sec, a) for a in acts))
         lines += ["", "🗣 Или скажи: «Швейцар, …» — своими словами."]
-    if key == "game":  # назвать источник рядом с данными велят условия API игры
+    if key == "game" and short:  # назвать источник рядом с данными велят условия API игры
         lines.append(gameapi.source(bot.db, guild.id))
     emb = bot.embed(None if short else title, "\n".join(lines), config.GOLD if key == "treasury_log" else config.COLOR, guild)
     emb.set_footer(text="Панель обновляется сама · " + bot.brand(guild, config.FOOTER))

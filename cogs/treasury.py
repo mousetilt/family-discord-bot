@@ -165,6 +165,7 @@ def treasury_only(keys=None):
     async def pred(inter: discord.Interaction):
         cog = inter.client.get_cog("Treasury")
         return bool(cog) and await cog.gate(inter, None, keys or TREASURY)
+    pred.keys = keys or TREASURY  # type: ignore[attr-defined]  # как у staff_only: лишнюю кнопку панель не покажет
     return app_commands.check(pred)
 
 
@@ -339,12 +340,13 @@ class Treasury(commands.Cog):
         rows = self.debtors(guild)
         if not rows:
             return f"✅ Взнос за {PERIODS[period]} ({fmt(need)}) сдали все. Красавцы."
-        lines = [f"📋 Не сдали взнос за {PERIODS[period]} ({fmt(need)}) — {len(rows)} чел.:"]
-        for m, got in rows[:40]:
-            lines.append(f"• {m.mention}" + (f" — сдал {fmt(got)} из {fmt(need)}" if got else ""))
-        if len(rows) > 40:
-            lines.append(f"…и ещё {len(rows) - 40}")
-        return "\n".join(lines)
+        text, shown = f"📋 Не сдали взнос за {PERIODS[period]} ({fmt(need)}) — {len(rows)} чел.:", 0
+        for m, got in rows:
+            line = f"\n• {m.mention}" + (f" — сдал {fmt(got)} из {fmt(need)}" if got else "")
+            if len(text) + len(line) > 1900:  # сообщение Discord — до 2000 знаков
+                break
+            text, shown = text + line, shown + 1
+        return text + (f"\n…и ещё {len(rows) - shown}" if shown < len(rows) else "")
 
     def history_text(self, guild, limit=15):
         rows = self.bot.db.all("SELECT * FROM treasury_tx WHERE guild_id=? ORDER BY id DESC LIMIT ?", guild.id, limit)

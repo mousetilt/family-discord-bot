@@ -9,6 +9,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from core import config, images, layout, uploads
+from core.botcore import staff_only
 
 log = logging.getLogger("family-bot.setup")
 PO = discord.PermissionOverwrite
@@ -893,6 +894,7 @@ class ServerSetup(commands.Cog):
 
     @app_commands.command(name="права", description="Проверить доступ: какие роли что видят, где пишут и говорят")
     @app_commands.default_permissions(administrator=True)
+    @staff_only(["leader", "deputy"])
     async def perms_cmd(self, inter: discord.Interaction):
         g, bot = inter.guild, self.bot
         check = [("guest", "👤"), ("friend", "🤝"), ("newbie", "🆕"), ("member", "👥"), ("senior", "🛡"),

@@ -26,7 +26,7 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from core import config, secret
-from core.botcore import guarded, now, now_iso, parse_dt, safe_dm
+from core.botcore import guarded, now, now_iso, parse_dt, safe_dm, staff_only
 
 LZMA = importlib.util.find_spec("_lzma") is not None  # Python изредка собирают без него
 if LZMA:
@@ -646,9 +646,8 @@ class Daily(commands.Cog):
 
     @app_commands.command(name="сводка", description="Сводка по семье: заявки, обращения, сроки, неактив, выговоры")
     @app_commands.default_permissions(manage_messages=True)
+    @staff_only(config.LEAD)
     async def digest_cmd(self, inter: discord.Interaction):
-        if not self.bot.has(inter.user, config.LEAD):
-            return await inter.response.send_message("⛔ Только для руководства.", ephemeral=True)
         v = self.digest_view(inter.guild)
         await inter.response.send_message(embed=self.build_digest(inter.guild), ephemeral=True,
                                           **({"view": v} if v else {}))

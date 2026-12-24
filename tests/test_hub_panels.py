@@ -3,6 +3,7 @@
 появляется сама."""
 import asyncio
 import datetime as dt
+import logging
 import os
 import tempfile
 import time
@@ -119,7 +120,8 @@ class Panels(Base):
                 self.assertTrue(full["embed"].title)
                 self.assertGreater(len(full["embed"].description), len(kw["embed"].description) / 2)
                 self.assertEqual([b.custom_id for b in kw["view"].children], [b.custom_id for b in full["view"].children])
-        self.assertIn("Данные получены с", (await self.hub.content(self.w.g, "ch_game", {**await self.hub.data(self.w.g, "ch_game")}))["embed"].description)
+        game = await self.hub.content(self.w.g, "ch_game", await self.hub.data(self.w.g, "ch_game"))
+        self.assertIn("Данные получены с", game["embed"].description)  # условие API игры
 
     async def test_text_when_no_picture(self):
         w = self.w
@@ -196,6 +198,15 @@ class Panels(Base):
         self.petya.display_avatar.replace.return_value.read = AsyncMock(return_value=b"webp")
         data = await self.hub.data(w.g, "hub_member")
         self.assertEqual(data["wide"]["items"], [("Петя", b"webp", "2 ч")])
+
+    async def test_toggle_works_at_once(self):
+        """Переключили картинки в /настройки или на сайте — панели меняются сразу, а не через полчаса."""
+        from cogs import control
+        with patch.object(livepanel, "refresh_all", AsyncMock()) as run:
+            for mod in ("garage", "service", "treasury"):
+                control.module_changed(self.bot, self.w.g, mod)
+            await asyncio.sleep(0)
+        self.assertEqual(run.await_count, 2)
 
     async def test_events(self):
         with patch.object(livepanel, "touch") as touch:
@@ -407,6 +418,18 @@ class Money(Base):
         await self.tr.recount_undo(self.w.g, self.boss)
         self.assertEqual(self.tr.board_data(self.w.g)["points"][30][1], 10_000_000)
 
+    def test_debtors_fit_one_message(self):
+        """М-57: сколько бы ни было должников, ответ влезает в сообщение Discord (2000 знаков)."""
+        self.w.db.gset(GID, "dues:amount", 50_000)
+        for i in range(60):
+            m = self.w.person(111222333444000000 + i, f"Боец {i}", "member")
+            m.mention = f"<@{m.id}>"
+            self.w.people.append(m)
+            self.w.add("treasury_tx", user_id=m.id, amount=1234 + i, kind="due", ts=self.t)
+        text = self.tr.debtors_text(self.w.g)
+        self.assertLessEqual(len(text), 1950)
+        self.assertEqual(text.count("• ") + int(text.rsplit(" ", 1)[1]), len(self.w.people))  # остальные — числом
+
     async def test_debtors_follow_the_calendar(self):
         """М-92: начался новый период взносов — табло обновляется и без операций, в любой час."""
         self.stand("ch_treasury_log")
@@ -443,6 +466,96 @@ class Money(Base):
         self.assertIn("Выплачено 1 чел.", self.bot.log.await_args.args[1])  # итог — в канал казны
         await self.tr.decide_pending(it, 1, True)  # второе нажатие
         self.assertEqual(self.tr.balance(GID), 12_000_000 - 700)
+
+
+class Buttons(unittest.IsolatedAsyncioTestCase):
+    """С-233: кнопка, которую человек видит в разделе, ему не отказывает — у каждой должности."""
+
+    async def asyncSetUp(self):
+        logging.disable(logging.CRITICAL)
+        self.addCleanup(logging.disable, logging.NOTSET)
+        self.bot = FamilyBot(presences=False)
+        self.addAsyncCleanup(self.bot.close)
+        self.bot.wait_until_ready = AsyncMock(side_effect=asyncio.Event().wait)  # фоновые циклы не стартуют
+        for ext in config.EXTENSIONS:
+            await self.bot.load_extension(ext)
+        for name in ("is_family", "feature"):
+            patch.object(self.bot, name, return_value=True).start()
+        self.addCleanup(patch.stopall)
+
+    def inter(self, role):
+        rights = next(perms for key, _, _, perms, _ in config.ROLES if key == role)
+        perms = discord.Permissions.all() if rights.get("administrator") else discord.Permissions(send_messages=True, **rights)
+        m = MagicMock(spec=discord.Member, id=7, guild_permissions=perms)
+        m.guild = MagicMock(id=GID, owner_id=1)
+        patch.object(self.bot, "has", side_effect=lambda who, keys: role in keys).start()
+        it = MagicMock(client=self.bot, user=m, guild=m.guild, response=AsyncMock(), command=None)
+        it.response.is_done = MagicMock(return_value=False)
+        return it
+
+    async def test_visible_buttons_work(self):
+        seen = {}
+        for role in config.FAMILY_RANKS:
+            it = self.inter(role)
+            for sec, (_, _, need, acts) in hub.SECTIONS.items():
+                if not hub.can_see(self.bot, it.user, need):
+                    continue
+                seen[role, sec] = [b.k for b in hub.section_view(self.bot, sec, it.user).children]
+                for key in seen[role, sec]:
+                    cmd = hub.find_command(self.bot, hub.ACTIONS[key][2] or "")
+                    if cmd:
+                        with self.subTest(role=role, button=key):
+                            self.assertTrue(await hub.can_run(self.bot, it, cmd))
+                self.assertLessEqual(set(seen[role, sec]), set(acts))
+        for role in ("deputy", "council"):  # рейд включает руководство — речью и кнопкой одинаково
+            self.assertLessEqual({"sec", "raid_on", "raid_off"}, set(seen[role, "mod"]))
+        self.assertEqual(set(seen["deputy", "setup"]), {"wizard", "modules", "ai", "perms"})
+        self.assertNotIn("raid_on", seen["hr_head", "mod"])  # кадрам рейд не по должности — кнопки и нет
+        self.assertIn("bl_del", seen["hr_head", "mod"])
+        self.assertEqual(seen["member", "black"], ["bl_check", "bl_list"])
+        self.assertIn("appeals", seen["council", "apps"])
+        self.assertNotIn("appeals", seen["recruiter", "apps"])  # обращения читает только руководство
+
+    async def test_admin_group_still_closed(self):
+        cmd = hub.find_command(self.bot, "бот статус")
+        self.assertFalse(cmd.checks)
+        self.assertFalse(await hub.can_run(self.bot, self.inter("council"), cmd))
+
+    async def test_channel_choice_in_window(self):
+        """М-84: у команды есть параметр «канал» — выбираем его прямо в окне, а не «набери команду»."""
+        plan = hub.Plan(hub.find_command(self.bot, "ретранслятор настроить"), {})
+        self.assertEqual((plan.missing, [p.name for p in plan.channels]), ([], ["src", "dst"]))
+        it = self.inter("leader")
+        await hub.start_action(self.bot, it, "relay_set")
+        modal = it.response.send_modal.await_args.args[0]
+        self.assertIsInstance(modal, hub.OneModal)
+        news, chosen = MagicMock(id=77), MagicMock()
+        chosen.resolve.return_value = news
+        for name, (kind, _p, c) in modal.fields.items():
+            if kind == "channel":
+                self.assertIn(discord.ChannelType.text, c.channel_types)
+                c._values = [chosen] if name == "src" else []
+            elif kind == "text":
+                c._value = ""
+        with patch.object(hub, "execute", AsyncMock()) as run:
+            await modal.on_submit(self.inter("leader"))
+        self.assertEqual(run.await_args.args[3], {"src": news})
+
+
+class Failure(unittest.TestCase):
+    """М-10: команда из панели упала — человеку без внутренностей (пути, SQL, коды Discord)."""
+
+    def test_text(self):
+        cmd = MagicMock(qualified_name="ранг", binding=None)
+        for err, words in ((ValueError("no such column: secret_col"), "Ошибка уже записана"),
+                           (discord.Forbidden(MagicMock(status=403, reason="Forbidden"), "Missing Permissions"), "роль бота")):
+            it = press(MagicMock(), MagicMock())
+            cmd.callback = AsyncMock(side_effect=err)
+            with patch.object(hub, "can_run", AsyncMock(return_value=True)), self.assertLogs("family-bot.hub", "ERROR"):
+                asyncio.run(hub.execute(MagicMock(), it, cmd, {}))
+            text = it.response.send_message.await_args.args[0]
+            self.assertIn(words, text)
+            self.assertNotRegex(text, "secret_col|Missing Permissions|403")
 
 
 if __name__ == "__main__":
