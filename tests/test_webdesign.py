@@ -31,6 +31,15 @@ def pic(color=(20, 90, 160), size=(300, 200), kind="PNG", mode="RGB"):
     return b.getvalue()
 
 
+async def until(what):
+    """Дождаться фоновой задачи: сколько она рисует, зависит от машины."""
+    for _ in range(200):
+        if got := what():
+            return got
+        await asyncio.sleep(0.05)
+    raise AssertionError("не дождались")
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         d = tempfile.TemporaryDirectory()
@@ -317,13 +326,13 @@ class Tab(Base):
         async def fn(c, post):
             self.assertIn("кончились", (await (await post("/g/5/design", True, do="gen:image", wish="ночь")).json())["err"])
             job = (await (await post("/g/5/design", True, do="gen:image", wish="ночь")).json())["job"]
-            await asyncio.sleep(0.3)
+            await until(lambda: self.cog.dz_jobs[5].get("name"))
             j = await (await c.get(f"/g/5/design/job?j={job}")).json()
             self.assertTrue(uploads.read_design(5, j["name"]))
             pics.free.assert_called_with(self.g, pics.take.call_args.args[1], back=False)
             mod.draw.side_effect = mod.ImageError("Сервис не отвечает")
             job = (await (await post("/g/5/design", True, do="gen:emblem", wish="лев")).json())["job"]
-            await asyncio.sleep(0.1)
+            await until(lambda: self.cog.dz_jobs[5].get("err") and pics.free.call_args.kwargs["back"])
             self.assertEqual((await (await c.get(f"/g/5/design/job?j={job}")).json())["err"], "Сервис не отвечает")
             self.assertTrue(pics.free.call_args.kwargs["back"])  # не вышло — место в лимите вернули
         with patch.object(mod, "compose", AsyncMock(return_value={"prompt": "night", "shape": "wide", "title": "Ночь"})), \
@@ -356,13 +365,13 @@ class Orders(Base):
             self.assertIn("saved=", r.headers["Location"])
             req = dict(self.db.one("SELECT * FROM design_req"))
             self.assertEqual((req["guild_id"], req["user_id"], req["status"]), (5, LEAD, "new"))
-            await asyncio.sleep(0.05)
+            await until(lambda: boss.send.await_args)
             self.assertIn(f"/admin/design?r={req['id']}", boss.send.await_args.args[0])
             self.assertIn("&lt;волка&gt;", await (await c.get("/g/5?tab=design")).text())
             # ответ с заготовкой: чужое в теме отброшено, семье — ЛС с картинкой
             _, err = await self.cog.dz_reply(req, OWNER, "Готово", {"bg": "#203040", "ornament": "flora", "x": 1}, ["ch_review", "jobs"], [(pic(), "image")])
             self.assertIsNone(err)
-            await asyncio.sleep(0.6)
+            await until(lambda: man.send.await_args)
             self.assertIn("tab=design#r", man.send.await_args.args[0])
             self.assertTrue(man.send.await_args.kwargs["file"])
             m = self.db.one("SELECT * FROM design_msg WHERE who='studio'")
