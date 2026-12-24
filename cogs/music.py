@@ -602,6 +602,11 @@ class Music(commands.Cog):
         vc, p = self.vc(guild), self.player(guild)
         return bool(vc and p.current and not p.starting and (vc.is_playing() or self.on_pause(guild)))
 
+    def busy(self, guild):
+        """Музыка играет, стоит на паузе или вот-вот заиграет: в это время бот не болтает, а молча выполняет."""
+        p = self.player(guild)
+        return bool(p.current or p.starting)
+
     async def tell(self, guild, text, track=None):
         """Сказать о музыке тому, кому это нужно: просившему — скрытно или голосом, иначе — строкой в канале, которая сама исчезнет."""
         say = getattr(track, "tell", None)

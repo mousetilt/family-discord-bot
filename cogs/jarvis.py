@@ -896,7 +896,7 @@ class Listener:
         if not called and not self.expects(uid):
             # имени «Легасов» модель не знает: «[unk] пауза» в начале фразы — может быть, и к нам. Проверит Whisper
             rest = re.sub(rf"^(?:{re.escape(localears.UNK)}\s*)+", "", text)
-            if rest and rest != text and set(names) & set(ears.missing) and musicwords.parse(rest, self.playing()):
+            if rest and rest != text and set(names) & set(ears.missing) and musicwords.parse(rest, bool(self.music and self.music.sounding(self.guild))):
                 return None
             return ""
         if long or localears.UNK.strip("[]") in cmd:
@@ -1070,8 +1070,8 @@ class Listener:
         return aloud(summary or random.choice(DONE), 700 if LONG.search(cmd) else 320)
 
     def playing(self):
-        """Играет музыка: бот не болтает, а молча выполняет."""
-        return self.music is not None and self.music.sounding(self.guild) is True
+        """Играет музыка (или вот-вот заиграет): бот не болтает, а молча выполняет."""
+        return self.music is not None and self.music.busy(self.guild) is True
 
 
 class Radio(Listener):
@@ -1169,8 +1169,8 @@ class Jarvis(commands.Cog):
         """Надпись под названием войса «слушаю команды»: её видят все, и говорить об этом поверх музыки незачем. → стоит ли."""
         ch = guild.get_channel(li.channel_id)
         try:
-            await ch.edit(status=self.named(guild, MUSIC_SIGN))
-        except (discord.HTTPException, TypeError, AttributeError):  # нет права, сцена
+            await asyncio.wait_for(ch.edit(status=self.named(guild, MUSIC_SIGN)), 5)
+        except (discord.HTTPException, TypeError, AttributeError, asyncio.TimeoutError):  # нет права, сцена, Discord просит подождать
             return False
         li.signed = ch.id
         self.bot.db.gset(guild.id, "ears:sign", ch.id)
@@ -1586,7 +1586,7 @@ class Jarvis(commands.Cog):
         li = self.listeners.get(guild.id)
         if not (music and li and text):
             return False
-        if not reply and not text.startswith((self.REC_HELLO, self.REC_AGAIN, self.MUSIC_HELLO)) and music.sounding(guild) is True:
+        if not reply and not text.startswith((self.REC_HELLO, self.REC_AGAIN, self.MUSIC_HELLO)) and music.busy(guild) is True:
             return False
         own = li.talk is None or li.talk.end is not None  # сказали мимо Listener.say: встретить вошедшего, предупредить о записи
         if own:
@@ -1649,11 +1649,13 @@ class Jarvis(commands.Cog):
             old = self.listeners.pop(guild.id, None)
             if old:
                 old.stop()
-                self.unsign(guild, old)
+                if old.signed != ch.id:
+                    self.unsign(guild, old)
                 if old.minutes is not None and old.meeting_id:  # на всякий случай: протокол не теряем
                     self.close_minutes(guild, old, "слушатель сменился")
             music.hold[guild.id] = ch.id
             li = self.listeners[guild.id] = Listener(self, guild, ch.id, member.id)
+            li.signed = old.signed if old and old.signed == ch.id else None  # тот же войс — надпись остаётся
         if inter is not None:
             li.inter, li.inter_at = inter, time.monotonic()
         self.show_mic(guild)

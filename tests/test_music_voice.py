@@ -150,7 +150,12 @@ class Voice(Base):
             self.jv.say.reset_mock()
             await self.say(li, "Швейцар, сделай что-то по делу")
             self.assertEqual([c.args[1] for c in self.jv.say.await_args_list], [want] if want else [], said)
-        self.state = ""  # тишина
+        self.p.current, self.p.starting = None, object()  # песня ещё грузится — «включаю…» тоже не говорим
+        handle("Включаю Кино, шеф!", True)
+        self.jv.say.reset_mock()
+        await self.say(li, "Швейцар, сделай что-то по делу")
+        self.jv.say.assert_not_awaited()
+        self.p.starting = None  # тишина
         handle("Перенёс всех, шеф!", True)
         await self.say(li, "Швейцар, сделай что-то по делу")
         self.assertEqual(self.jv.say.await_args.args[1], "Перенёс всех, шеф!")
@@ -483,6 +488,15 @@ class Local(Base):
             self.jv.without_music(self.g)
         self.jv.say.assert_awaited_once()
         self.assertEqual(self.jv.say.await_args.args[1], "Слушаю команды.")
+
+    async def test_called_for_real_keeps_the_sign(self):
+        """Слушал вместе с музыкой, позвали через /швейцар в том же войсе — надпись не мигает и не пропадает."""
+        self.music.go, self.bot.has = AsyncMock(return_value=self.vc), lambda m, roles: True
+        self.jv.with_music(self.g, self.boss)
+        self.assertTrue(await self.until(lambda: 5 in self.jv.listeners and self.jv.listeners[5].auto))
+        await self.jv.start(self.g, self.boss)
+        await asyncio.sleep(0.02)
+        self.assertEqual((self.jv.listeners[5].signed, self.a.edit.await_count), (self.a.id, 1))
 
     async def test_sign_left_after_restart(self):
         self.db.gset(5, "ears:sign", self.a.id)
