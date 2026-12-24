@@ -273,5 +273,53 @@ class CipherKeyChanged(OldBase):
         self.assertEqual(self.tell(self.start()), [[], []])
 
 
+class RestoreKeepsKeys(OldBase):
+    """П-4: восстановление из копии на хосте не портит рабочие ключи."""
+
+    def restore(self, bot, change):
+        """Копия на хосте → change(база) → восстановление из этой копии."""
+        from cogs import daily
+        copy = daily.host_backup(self.path, os.path.join(os.path.dirname(self.path), "backups"))
+        with patch.dict(os.environ, DISCORD_TOKEN="токен-2", FORUM_SECRET=""):
+            change(bot.db)
+            daily.restore_into(bot.db.c, copy)
+            return {k: secret.read(bot.db, k, GID) for k in ("ai:groq", "forum:pass", "forum:cookies", "forum:login")}
+
+    def old(self):
+        with patch.dict(os.environ, DISCORD_TOKEN="токен-1", FORUM_SECRET=""):
+            bot = self.start()
+            secret.seal_all(bot.db)
+            for key, value in (("forum:pass", "старый"), ("forum:cookies", "куки старого")):
+                bot.db.gset(GID, key, secret.encrypt(value))
+            bot.db.gset(GID, "forum:login", "Старый")
+        return bot
+
+    def test_entered_again_after_token_change(self):
+        bot = self.old()
+
+        def change(db):
+            secret.write(db, "ai:groq", AI_KEY + "2", GID)
+            secret.write(db, "dev:gh_token", GH_KEY + "2")
+            db.gset(GID, "forum:pass", secret.encrypt("новый"))
+            db.gset(GID, "forum:login", "Новый")
+            db.gdel(GID, "forum:cookies")
+        got = self.restore(bot, change)
+        # вход на форум — целиком нынешний: чужие логин и сессия к новому паролю не подойдут
+        self.assertEqual(got, {"ai:groq": AI_KEY + "2", "forum:pass": "новый", "forum:cookies": None,
+                               "forum:login": "Новый"})
+        with patch.dict(os.environ, DISCORD_TOKEN="токен-2", FORUM_SECRET=""):
+            self.assertEqual(secret.read(bot.db, "dev:gh_token"), GH_KEY + "2")
+
+    def test_readable_copy_beats_unreadable(self):
+        """Токен сменили, ключ заново не вводили, а в копии он ещё открытый — берём из копии."""
+        bot = self.start()
+
+        def change(db):
+            with patch.dict(os.environ, DISCORD_TOKEN="токен-1"):
+                secret.seal_all(db)
+            self.assertIsNone(secret.read(db, "ai:groq", GID))
+        self.assertEqual(self.restore(bot, change)["ai:groq"], AI_KEY)
+
+
 if __name__ == "__main__":
     unittest.main()

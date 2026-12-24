@@ -25,7 +25,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from core import config
+from core import config, secret
 from core.botcore import guarded, now, now_iso, parse_dt, safe_dm
 
 LZMA = importlib.util.find_spec("_lzma") is not None  # Python изредка собирают без него
@@ -149,25 +149,34 @@ def check_copy(path):
 
 
 def restore_into(conn, path):
-    """Заменить содержимое живой базы копией. Секреты (ключи ИИ, форум, токен GitHub) берём из ТЕКУЩЕЙ базы:
-    в копиях из ЛС их нет, а вводить заново никто не хочет."""
+    """Заменить содержимое живой базы копией. Секреты (ключи ИИ, форум, токен GitHub) берём из ТЕКУЩЕЙ базы: в копиях из
+    ЛС их нет, а в копиях с хоста они могут быть старыми и уже нечитаемыми. Из копии — только то, чего в текущей нет или
+    что в ней не читается."""
     check_copy(path)
-    qg = ",".join("?" * len(SECRET_GUILD_KEYS))
-    keep_g = conn.execute(f"SELECT guild_id, key, value FROM guild_settings WHERE key IN ({qg})",
-                          SECRET_GUILD_KEYS).fetchall()
-    keep = conn.execute(f"SELECT key, value FROM settings WHERE key IN ({','.join('?' * len(SECRET_KEYS))})",
-                        SECRET_KEYS).fetchall()
+    keys = SECRET_GUILD_KEYS + tuple(k for ks in SECRET_WITH.values() for k in ks)
+    now_g = {(r[0], r[1]): r[2] for r in conn.execute("SELECT guild_id, key, value FROM guild_settings WHERE key IN "
+                                                      f"({','.join('?' * len(keys))})", keys)}
+    now_all = {r[0]: r[1] for r in conn.execute("SELECT key, value FROM settings WHERE key IN "
+                                                f"({','.join('?' * len(SECRET_KEYS))})", SECRET_KEYS)}
     conn.commit()
     src = sqlite3.connect(path)
     try:
         src.backup(conn)
     finally:
         src.close()
-    for row in keep_g:
-        if not conn.execute("SELECT 1 FROM guild_settings WHERE guild_id=? AND key=?", tuple(row[:2])).fetchone():
-            conn.execute("INSERT INTO guild_settings(guild_id, key, value) VALUES(?,?,?)", tuple(row))
-    for row in keep:
-        conn.execute("INSERT OR IGNORE INTO settings(key, value) VALUES(?,?)", tuple(row))
+    for (gid, key), value in now_g.items():
+        if key not in SECRET_GUILD_KEYS or not secret.decrypt(value) and conn.execute(
+                "SELECT 1 FROM guild_settings WHERE guild_id=? AND key=?", (gid, key)).fetchone():
+            continue
+        for k in (key, *SECRET_WITH.get(key, ())):
+            conn.execute("DELETE FROM guild_settings WHERE guild_id=? AND key=?", (gid, k))
+            if (gid, k) in now_g:
+                conn.execute("INSERT INTO guild_settings(guild_id, key, value) VALUES(?,?,?)", (gid, k, now_g[gid, k]))
+    for key, value in now_all.items():
+        if not secret.decrypt(value) and conn.execute("SELECT 1 FROM settings WHERE key=?", (key,)).fetchone():
+            continue
+        conn.execute("DELETE FROM settings WHERE key=?", (key,))
+        conn.execute("INSERT INTO settings(key, value) VALUES(?,?)", (key, value))
     conn.commit()
 
 
@@ -210,6 +219,8 @@ class RestoreConfirm(discord.ui.View):
 
 
 SECRET_GUILD_KEYS = ("forum:pass", "forum:cookies", "ai:groq", "ai:gemini", "ai:claude", "ai:cloudflare", "dev:gh_token", "game:key")
+# что относится к самому секрету: пароль форума без своего логина и сессии бесполезен, отметка «не пускает» — о нём же
+SECRET_WITH = {"forum:pass": ("forum:login", "forum:cookies", "forum:auth_fail"), "game:key": ("game:bad", "game:bad_ts")}
 SECRET_KEYS = ("dev:gh_token", "forum:pass", "forum:cookies", "web:secret", "bill:cryptopay", "bill:polar")
 
 
