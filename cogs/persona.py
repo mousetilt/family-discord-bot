@@ -356,7 +356,7 @@ class Persona(commands.Cog):
         text = f"{member.display_name}, пока тебя не было: {text}"
         if li and here:
             await jv.say(g, text)
-        elif music:
+        elif music and not music.sounding(g):  # играет музыка — не перебиваем
             await music.announce(g, [ch.id], text=text)
 
     def novisit(self, guild, uid):

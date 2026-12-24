@@ -33,3 +33,7 @@ backups/
 uploads/
 emoji_list.tmp.json
 emoji_preview.png
+
+# слух на месте: библиотека и модель (core/localears скачивает сам)
+data/ears/
+data/ears.tmp/
