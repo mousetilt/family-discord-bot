@@ -161,7 +161,7 @@ class Case(unittest.IsolatedAsyncioTestCase):
         """Подмена рисования: → список данных, которые ушли в картинку."""
         seen = []
 
-        async def fake(bot, guild, draw, data):
+        async def fake(bot, guild, draw, data, panel=None):
             seen.append(data)
             return b"\xff\xd8jpg"
         p = patch.object(livepanel, "picture", fake)
