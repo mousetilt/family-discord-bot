@@ -211,6 +211,29 @@ class Pictures(Base):
         self.assertEqual(set(uploads.list_design(5, "bg")), {names[0], names[3]})
 
 
+    def test_disk_is_not_flooded(self):
+        """Глава чужой семьи грузил картинки без счёта: 60 штук — 120 МБ, а диск хостинга один на всех."""
+        raw, d = pic(), uploads.folder(5) / "design"
+        got = [uploads.save_design(5, k, raw) for k in ("bg", "em", "msg") * 11]
+        self.assertEqual(sum(bool(n) for n, _ in got), uploads.DESIGN_HOUR)
+        self.assertIn("за час", got[-1][1])
+        self.assertIsNotNone(uploads.save_design(6, "bg", raw)[0])  # другой семье это не мешает
+        for p in d.glob("*.jpg"):
+            os.utime(p, (time.time() - 4000,) * 2)
+        self.assertIsNotNone(uploads.save_design(5, "bg", raw)[0])
+        with patch.object(uploads, "DESIGN_ALL", uploads.DESIGN_HOUR + 1):
+            self.assertIn("закрой старые", uploads.save_design(5, "bg", raw)[1])
+
+    def test_closed_talk_lets_pictures_go(self):
+        webdesign.ensure(self.db)
+        names = [uploads.save_design(5, "msg", pic())[0] for _ in range(3)]
+        old = int(time.time()) - webdesign.TALK_DAYS * 86400 - 60
+        for n, status, upd in ((names[0], "done", old), (names[1], "done", old + 3600), (names[2], "draft", old)):
+            rid = self.db.q("INSERT INTO design_req(guild_id, user_id, status, ts, upd) VALUES(5,1,?,1,?)", status, upd).lastrowid
+            self.db.q("INSERT INTO design_msg(req_id, guild_id, who, text, files, ts) VALUES(?,5,'family','',?,1)", rid, json.dumps([n]))
+        self.assertEqual(webdesign.used(self.db, 5), {names[1], names[2]})
+
+
 class Tab(Base):
     def test_page_apply_undo_reset(self):
         async def fn(c, post):

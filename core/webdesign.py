@@ -33,6 +33,7 @@ CREATE TABLE IF NOT EXISTS design_msg(id INTEGER PRIMARY KEY AUTOINCREMENT, req_
 CREATE INDEX IF NOT EXISTS design_msg_req ON design_msg(req_id);
 """
 OPEN_MAX, DAY_MAX, FILES_MAX, TEXT_MAX = 3, 10, 5, 2000  # открытых запросов · сообщений в день · картинок в сообщении · знаков
+TALK_DAYS = 60       # столько после закрытия запроса храним картинки из переписки
 GAP = 0.4            # просмотр: не чаще двух раз в секунду на человека
 JOB_KEEP = 600       # столько помним, чем кончилось рисование
 STATUS = {"new": ("🆕 Ждёт дизайнера", "warn"), "draft": ("🎨 Готова заготовка", "ok"), "fix": ("✏️ Правим", "warn"),
@@ -90,9 +91,10 @@ def changed(theme, base):
 
 
 def used(db, gid):
-    """Все картинки, которые ещё нужны: стоят в теме, лежат в истории или в переписке."""
+    """Все картинки, которые ещё нужны: стоят в теме, лежат в истории или в переписке, которая не закрыта давным-давно."""
     texts = [r["value"] for r in db.all("SELECT value FROM guild_settings WHERE guild_id=? AND key LIKE 'design:%'", gid)]
-    for r in db.all("SELECT files, theme FROM design_msg WHERE guild_id=?", gid):
+    for r in db.all("SELECT m.files, m.theme FROM design_msg m JOIN design_req r ON r.id=m.req_id WHERE m.guild_id=? AND (r.status<>'done' OR r.upd>?)",
+                    gid, int(time.time()) - TALK_DAYS * 86400):
         texts += [r["files"] or "", r["theme"] or ""]
     return {m[0] for t in texts for m in uploads.DESIGN_RX.finditer(t)}
 
@@ -497,7 +499,7 @@ class DesignPages:
         out, names = [], design_demo.names()
         for m in self.bot.db.all("SELECT * FROM design_msg WHERE req_id=? ORDER BY id", req["id"]):
             files = "".join(f'<a href="{base}/file/{n}" target="_blank"><img src="{base}/file/{n}" alt="Пример" loading="lazy"></a>'
-                            for n in json.loads(m["files"] or "[]"))
+                            for n in json.loads(m["files"] or "[]") if uploads.has_design(req["guild_id"], n))
             d, draft = self.dz_theme(m), ""
             if d:
                 shots = "".join(f'<a href="{base}/draft/{m["id"]}?p={p}" target="_blank"><img src="{base}/draft/{m["id"]}?p={p}" alt="{esc(names[p])}" '

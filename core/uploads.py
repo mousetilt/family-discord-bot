@@ -232,6 +232,7 @@ def drop_post(gid, name):
 DESIGN_KINDS = {"bg": 1600, "em": 512, "msg": 1600}  # что это → предел точек по стороне: больше панели не нужно
 DESIGN_RX = re.compile(r"(bg|em|msg)-[0-9a-f]{16}\.jpg")
 DESIGN_KEEP, DESIGN_SHOW = 40, 24  # столько лишних (нигде не стоящих) картинок храним · столько держим в памяти
+DESIGN_HOUR, DESIGN_ALL = 30, 200  # столько картинок семья загрузит за час · столько у неё всего: диск общий, на полном бот не запустится
 _pics: OrderedDict = OrderedDict()  # (сервер, имя) → байты; имя у каждой картинки новое, поэтому устареть они не могут
 
 
@@ -257,6 +258,11 @@ def save_design(gid, kind, data: bytes):
         return None, str(e) if isinstance(e, ValueError) and "точек" in str(e) else "не получилось открыть картинку — файл повреждён?"
     d = folder(gid) / "design"
     d.mkdir(parents=True, exist_ok=True)
+    have = [p.stat().st_mtime for p in d.glob("*.jpg")]
+    if sum(t > time.time() - 3600 for t in have) >= DESIGN_HOUR:
+        return None, f"за час загружено уже {DESIGN_HOUR} картинок — подожди немного"
+    if len(have) >= DESIGN_ALL:
+        return None, f"у семьи уже {DESIGN_ALL} картинок оформления — закрой старые запросы на дизайн, и место освободится"
     name = f"{kind}-{secrets.token_hex(8)}.jpg"
     (d / name).write_bytes(buf.getvalue())
     return name, None
@@ -276,6 +282,10 @@ def read_design(gid, name):
         while len(_pics) > DESIGN_SHOW:
             _pics.popitem(last=False)
     return data
+
+
+def has_design(gid, name):
+    return bool(DESIGN_RX.fullmatch(str(name or ""))) and (folder(gid) / "design" / name).is_file()
 
 
 def list_design(gid, kind):
