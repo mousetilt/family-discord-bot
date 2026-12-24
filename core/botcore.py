@@ -223,7 +223,6 @@ class FamilyBot(commands.Bot):
                                                                   replied_user=False))
         self.presences_on = presences
         self.db = DB(config.DB_PATH, config.GUILD_ID)
-        secret.seal_all(self.db)
         self.ai = AI(self.db)
         self.kb = KnowledgeBase(self.db)
         self.voice_sessions = {}
@@ -441,6 +440,8 @@ class FamilyBot(commands.Bot):
             await asyncio.wait({self.spawn(appemoji.sync(self), name="app-emoji")}, timeout=60)
         except Exception:  # noqa: BLE001
             log.exception("Эмодзи приложения")
+        from . import keycare
+        self.spawn(keycare.seal_later(self), name="seal-keys")
         for ext in config.EXTENSIONS:
             try:
                 await self.load_extension(ext)
