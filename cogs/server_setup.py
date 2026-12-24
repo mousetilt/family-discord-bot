@@ -747,6 +747,7 @@ class ServerSetup(commands.Cog):
                 db.gset(g.id, f"roleoff:{key}", 1)
                 hit.append(key)
         db.gdel(g.id, f"rolelvl:{role.id}")
+        livepanel.touch(self.bot, g, "selfroles", "roster")  # кнопка этой роли и ранг в составе больше не нужны
         if hit:
             log.info("«%s»: роль %s удалена вручную → не создаём (%s)", g.name, role.name, ", ".join(hit))
             await self.bot.log(g, f"🗑 Роль «{role.name}» удалена — я её больше не создаю. Вернуть: сайт → «Роли».")

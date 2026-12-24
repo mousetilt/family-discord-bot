@@ -32,7 +32,7 @@ from aiohttp import web
 from discord import app_commands
 from discord.ext import commands
 
-from core import layout, secret, sitepost, uploads
+from core import layout, livepanel, secret, sitepost, uploads
 from core.botcore import safe_dm
 from core.webpub import PublicPages
 from core.webvoice import VoicePages
@@ -1869,7 +1869,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
             self.images_block(g, sess)
 
     def images_block(self, g, sess):
-        from core import livepanel, uploads
+        from core import uploads
         cards = []
         home = uploads.has_default(self.bot.db, g.id)
         for key, (title, default, _) in uploads.KINDS.items():
@@ -2114,6 +2114,8 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
             if what in ("numbers", "texts"):
                 from cogs.control import refresh_after_settings
                 self.bot.spawn(refresh_after_settings(self.bot, g), name="web-refresh")
+            elif what in ("roles", "rolemap"):  # другая роль стала рангом или подпиской — состав и кнопки уже не те
+                livepanel.touch(self.bot, g, "roster", "selfroles")
         msg = f"Сохранено: {len(changes)} изм." if changes else "Ничего не поменялось"
         tail = ("" if refused and not changes else "&saved=" + urllib.parse.quote(msg)) + (
             "&err=" + urllib.parse.quote("Не изменено: " + "; ".join(refused)) if refused else "")

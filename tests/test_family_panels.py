@@ -331,8 +331,12 @@ class Notify(Case):
     async def test_role_removed_later(self):
         """Семья удалила роль — на картинке и среди кнопок её больше нет."""
         await self.post()
-        self.db.gset(GID, "roleoff:n_news", 1)
-        await self.cog.refresh_notify(self.g)
+        gone = self.roles["n_news"]
+        gone.guild = self.g
+        self.g.roles.remove(gone)
+        with patch.object(livepanel.asyncio, "sleep", AsyncMock()):
+            await self.cog.on_guild_role_delete(gone)
+            await asyncio.gather(*self.bot._bg_tasks)
         self.assertEqual(buttons(self.c.edits[0]), ["selfrole:n_gather"])
 
 
