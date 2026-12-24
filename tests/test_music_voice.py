@@ -432,6 +432,22 @@ class Local(Base):
         self.assertEqual(self.did(), [("louder", "")])
         self.assertIn("валера", self.v.words)
 
+    async def test_ears_broke_while_listening_by_itself(self):
+        """Включился сам вместе с музыкой, а свой слух отказал: разговоры в Groq не уходят, слушать перестаём. Позвали нарочно — слушает Whisper."""
+        self.bot.loop = asyncio.get_running_loop()
+        li = self.listen()
+        li.auto, self.v.text = True, None
+        self.hears("просто разговор")
+        await li.phrase(2, b"\0" * 1000)  # помощник споткнулся на одной фразе
+        self.assertEqual((self.whisper, self.jv.listeners.get(5)), ([], li))
+        self.v.ready = False
+        await li.phrase(2, b"\0" * 1000)
+        self.assertTrue(await self.until(lambda: 5 not in self.jv.listeners))
+        self.assertEqual(self.whisper, [])
+        li = self.listen()
+        await li.phrase(1, b"\0" * 1000)
+        self.assertEqual(self.whisper, ["просто разговор"])
+
     async def test_meeting_and_question_need_every_word(self):
         """Собрание и ответ на вопрос распознаём целиком — через Whisper."""
         li = self.listen(meeting=True)

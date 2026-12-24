@@ -884,14 +884,19 @@ class Listener:
         """Распознать на месте, не тратя Whisper: → текст простой команды · "" — фраза не нам, дальше не отправляем · None — пусть слушает
         Whisper (не установлено, собрание, ждём ответа, или позвали с чем-то сложнее «паузы»)."""
         ears = self.cog.ears
-        if not ears.ready or self.temp or self.minutes is not None or self.capture or self.pending or not self.cog.music_words(self.guild):
+        words = self.cog.music_words(self.guild)
+        if self.auto and not (ears.ready and words) and self.minutes is None and not self.capture:
+            # включились сами, рассчитывая на свой слух, а он отказал (или команды выключили): слать в Groq все разговоры никто не просил
+            self.bot.loop.call_soon(self.cog.without_music, self.guild)
+            return ""
+        if not ears.ready or self.temp or self.minutes is not None or self.capture or self.pending or not words:
             return None
         names = [n for n in addressing.own(self.bot, self.guild) if re.fullmatch(r"[а-яё]+", n)]
         long = len(pcm) > LONG_SEC * BYTES_PER_SEC
         head = pcm[: int(HEAD_SEC * BYTES_PER_SEC) // 12 * 12] if long else pcm
         text = await asyncio.to_thread(ears.hear, head, (*musicwords.VOCAB, *musicwords.DECOYS, "швейцар", *names))
-        if text is None:
-            return None
+        if text is None:  # помощник споткнулся: позвали нарочно — дослушает Whisper, включились сами — пропускаем
+            return "" if self.auto else None
         called, cmd = self.order(text)
         if not called and not self.expects(uid):
             # имени «Легасов» модель не знает: «[unk] пауза» в начале фразы — может быть, и к нам. Проверит Whisper
@@ -2363,7 +2368,8 @@ class Jarvis(commands.Cog):
             if msg.startswith("🎙"):
                 msg += ("\nПока слушаю, фразы всех, кто говорит в этом войсе, распознаёт сервис Groq. Ни звук, ни текст я не "
                         "сохраняю. Предупреди остальных." if not self.ears.ready else
-                        "\nРазговоры вокруг никуда не уходят: имя и простые команды узнаю сам, а сервис Groq слышит только фразы, где меня позвали.\n"
+                        "\nРазговоры вокруг никуда не уходят: имя и простые команды узнаю сам, а сервис Groq слышит только фразы, где меня позвали "
+                        "(откажет мой слух — фразы всех, как раньше).\n"
                         "Пока играет музыка, эту кнопку можно не нажимать: команды слушаю и так.")
         await inter.followup.send(msg, ephemeral=True)
 
