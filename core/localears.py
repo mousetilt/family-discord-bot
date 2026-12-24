@@ -3,7 +3,8 @@
 
 Работает отдельным процессом (core/earsworker): упадёт библиотека или кончится память — пострадает только он, а бот слушает как раньше,
 через Whisper. Vosk получает не свободную речь, а короткий словарь (имя, команды, слова-обманки); остальное — [unk]. Поэтому «включи
-<песню>» и любую другую просьбу с именем дослушивает Whisper, а разговоры без имени никуда не уходят.
+<песню>» и любую другую просьбу с именем дослушивает Whisper, а разговоры без имени никуда не уходят. Кончился бесплатный Whisper или нет
+ключа — ту же фразу дослушиваем сами, без словаря (hear без words): названия слышит чуть хуже, зато без лимита.
 
 Библиотеку и модель бот скачивает сам, один раз, с официальных страниц и со сверкой контрольных сумм (install) — в data/ears.
 Мало памяти, другая система, медленный процессор, три сбоя подряд — ready=False, причина в off."""
@@ -189,9 +190,10 @@ class Ears:
             raise OSError(f"помощник закрылся (код {p.poll()})")
         return fresh, json.loads(line)
 
-    def hear(self, pcm, words):
-        """Фраза (48 кГц, стерео) → текст из слов words, незнакомое — [unk]. Долгое: звать из потока. Сбой — None."""
-        words = json.dumps(sorted(set(words)), ensure_ascii=False).encode()
+    def hear(self, pcm, words=None):
+        """Фраза (48 кГц, стерео) → текст из слов words, незнакомое — [unk]; words=None — свободная речь, как есть.
+        Долгое: звать из потока. Сбой — None."""
+        words = json.dumps(sorted(set(words)) if words is not None else None, ensure_ascii=False).encode()
         with self.lock:
             if not self.ready:
                 return None
@@ -211,7 +213,8 @@ class Ears:
                 else:
                     log.warning("Слух на месте: %s", e)
                 return None
-            self.fails, self.count, self.missing = 0, self.count + 1, tuple(r.get("miss") or ())
+            self.fails, self.count = 0, self.count + 1
+            self.missing = self.missing if r.get("miss") is None else tuple(r["miss"])
             sec = len(sound) / 32000
             if not fresh and sec >= 0.8:
                 pace = (time.monotonic() - t) / sec

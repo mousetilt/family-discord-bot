@@ -219,9 +219,11 @@ class FakeEars:
     installed = True
 
     def __init__(self):
-        self.text, self.words, self.heard, self.size, self.ready, self.missing = "", (), 0, 0, True, ()
+        self.text, self.words, self.heard, self.size, self.ready, self.missing, self.free = "", (), 0, 0, True, (), None
 
-    def hear(self, pcm, words):
+    def hear(self, pcm, words=None):
+        if words is None:  # свободная речь
+            return self.free
         self.heard, self.size, self.words = self.heard + 1, len(pcm), words
         return self.text
 
@@ -239,6 +241,9 @@ while True:
         break
     n, m = struct.unpack("<II", head)
     words, pcm = json.loads(src.read(n)), src.read(m)
+    if words is None:
+        print(json.dumps({"text": "швейцер включи макса коржа", "miss": None}), flush=True)
+        continue
     if "умри" in words:
         os._exit(3)
     if "спи" in words:
@@ -283,6 +288,7 @@ class Ears(unittest.TestCase):
         e.hear(b"\1\0" * 600, ["легасов"])
         self.assertEqual((len({a[1]["pid"] for a in self.answers}), e.missing, e.state()["phrases"]), (1, ("легасов",), 3))
         self.assertEqual({a[1]["token"] for a in self.answers}, {None})  # ключей бота помощник не видит
+        self.assertEqual((e.hear(b"\1\0" * 60000), e.missing), ("швейцер включи макса коржа", ("легасов",)))  # свободная речь тем же помощником
 
     def test_crash_is_not_ours(self):
         """Помощник упал — бот жив: следующая фраза запускает нового. Три раза подряд — больше не пробуем."""
@@ -447,6 +453,26 @@ class Local(Base):
         li = self.listen()
         await li.phrase(1, b"\0" * 1000)
         self.assertEqual(self.whisper, ["просто разговор"])
+
+    async def test_groq_ran_out(self):
+        """Лимит Groq на сегодня кончился (25.12 бот писал об этом в чат и глох): просьбу дослушиваем сами, в чат ни слова."""
+        self.a.send = AsyncMock()
+        self.jv._whisper, self.jv.whisper_key = AsyncMock(return_value=None), lambda g: "k"
+        li, loud = self.listen(), array.array("h", (6000 if i // 80 % 2 else -6000 for i in range(96000))).tobytes()
+        self.v.text, self.v.free = "швейцар включи [unk]", "швейцер включи макса коржа"
+        with patch.object(self.J, "MIN_VOICED", 0):
+            await li.phrase(1, loud)
+            self.assertEqual(self.did(), [("play", "макса коржа")])
+            self.jv.whisper_key = lambda g: None  # ключа нет вовсе — тоже слышим
+            await li.phrase(1, loud)
+        self.assertEqual((len(self.did()), self.jv._whisper.await_count), (2, 1))
+        await self.jv.limit_say(self.g, "full")
+        self.a.send.assert_not_awaited()
+        self.assertEqual(self.jv.enough_for(self.g), "")
+        self.v.ready = False  # своего слуха нет — предупреждаем, как раньше
+        self.jv.whisper_key = lambda g: "k"
+        await self.jv.limit_say(self.g, "full")
+        self.a.send.assert_awaited_once()
 
     async def test_meeting_and_question_need_every_word(self):
         """Собрание и ответ на вопрос распознаём целиком — через Whisper."""

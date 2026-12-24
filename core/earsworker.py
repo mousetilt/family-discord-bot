@@ -2,7 +2,7 @@
 """Помощник слуха: отдельный процесс с библиотекой Vosk (хозяин — core/localears). Упал или съел память — бот работает дальше.
 
 Запуск: python earsworker.py <libvosk> <папка модели>
-Вход: кадр — длина слов и длина звука (u32, u32), слова (JSON), звук 16 кГц моно 16 бит.
+Вход: кадр — длина слов и длина звука (u32, u32), слова (JSON; null — свободная речь, без словаря), звук 16 кГц моно 16 бит.
 Выход: строка JSON {"text", "rest" — сколько секунд речи не объяснено словами словаря, "miss" — слова, которых модель не знает, "cpu", "sec"}.
 Вход закрыли или IDLE секунд нет работы — выходим, память освобождается. Из библиотек — только стандартные."""
 import array
@@ -56,6 +56,7 @@ class Vosk:
         for name, res, args in (("vosk_set_log_level", None, [ctypes.c_int]), ("vosk_model_new", ctypes.c_void_p, [ctypes.c_char_p]),
                                 ("vosk_model_find_word", ctypes.c_int, [ctypes.c_void_p, ctypes.c_char_p]),
                                 ("vosk_recognizer_new_grm", ctypes.c_void_p, [ctypes.c_void_p, ctypes.c_float, ctypes.c_char_p]),
+                                ("vosk_recognizer_new", ctypes.c_void_p, [ctypes.c_void_p, ctypes.c_float]),
                                 ("vosk_recognizer_set_words", None, [ctypes.c_void_p, ctypes.c_int]),
                                 ("vosk_recognizer_accept_waveform", ctypes.c_int, [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]),
                                 ("vosk_recognizer_final_result", ctypes.c_char_p, [ctypes.c_void_p]),
@@ -66,7 +67,7 @@ class Vosk:
         self.model = x.vosk_model_new(os.path.abspath(model).encode())
         if not self.model:
             raise OSError("модель не открылась")
-        self.words, self.rec, self.miss, self.fed = None, None, [], 0.0
+        self.words, self.rec, self.miss, self.fed, self.any = None, None, [], 0.0, None  # any — распознаватель свободной речи
 
     def use(self, words):
         if words == self.words:
@@ -79,14 +80,22 @@ class Vosk:
         self.x.vosk_recognizer_set_words(self.rec, 1)
         self.words, self.fed = words, 0.0
 
-    def hear(self, pcm):
+    def feed(self, rec, pcm):
         for i in range(0, len(pcm), CHUNK):
             t = time.perf_counter()
             part = pcm[i:i + CHUNK]
-            self.x.vosk_recognizer_accept_waveform(self.rec, part, len(part))
+            self.x.vosk_recognizer_accept_waveform(rec, part, len(part))
             if i + CHUNK < len(pcm):
                 time.sleep((time.perf_counter() - t) * REST)
-        r = json.loads(self.x.vosk_recognizer_final_result(self.rec).decode("utf-8", "replace"))
+        return json.loads(self.x.vosk_recognizer_final_result(rec).decode("utf-8", "replace"))
+
+    def free(self, pcm):
+        """Всё, что сказано, обычным текстом."""
+        self.any = self.any or self.x.vosk_recognizer_new(self.model, float(RATE))
+        return self.feed(self.any, pcm).get("text") or ""
+
+    def hear(self, pcm):
+        r = self.feed(self.rec, pcm)
         base, self.fed = self.fed, self.fed + len(pcm) / RATE / 2
         return r.get("text") or "", unexplained(pcm, r.get("result") or [], base)
 
@@ -111,10 +120,13 @@ def main():
         if len(pcm) < m:
             return
         last[0], cpu = time.monotonic(), time.process_time()
-        vosk.use(words)
-        text, rest = vosk.hear(pcm)
+        if words is None:
+            text, rest = vosk.free(pcm), 0
+        else:
+            vosk.use(words)
+            text, rest = vosk.hear(pcm)
         last[0] = time.monotonic()
-        out.write(json.dumps({"text": text, "rest": rest, "miss": vosk.miss, "cpu": round(time.process_time() - cpu, 3), "sec": round(m / RATE / 2, 2)},
+        out.write(json.dumps({"text": text, "rest": rest, "miss": vosk.miss if words is not None else None, "cpu": round(time.process_time() - cpu, 3), "sec": round(m / RATE / 2, 2)},
                              ensure_ascii=False).encode() + b"\n")
         out.flush()
 
