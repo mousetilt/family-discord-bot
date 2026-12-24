@@ -113,7 +113,7 @@ class KnowledgeBase:
         self._chunks = {}  # guild_id -> (chunks, df, avg)
         self._seen = {}    # guild_id -> чьи документы вошли в куски (gids)
         self._vec = {}     # (guild_id куска, hash) -> вектор (array): кэш смыслового поиска
-        self._rest = float("-inf")  # до какого времени (monotonic) не индексируем: Gemini ответил отказом
+        self._rest = {}    # ключ Gemini -> до какого времени (monotonic) не индексируем: на этом ключе был отказ
         self._pruned = set()  # guild_id, у которых после пересборки уже почищены векторы удалённых кусков
         try:
             db.c.executescript(VEC_SCHEMA)
@@ -328,7 +328,7 @@ class KnowledgeBase:
         before = self.missing(gid)
         done = 0
         try:
-            while done < limit and time.monotonic() >= self._rest:
+            while done < limit and not self.resting(ai):
                 n = await self._index(chunks, ai, batch=min(INDEX_BATCH, limit - done))
                 if not n:
                     break
@@ -339,9 +339,13 @@ class KnowledgeBase:
             log.info("База знаний %s: проиндексировано %d из %d кусков", gid, done, before)
         return done
 
+    def resting(self, ai):
+        """Отдыхает ли ключ этой семьи после отказа Gemini (чужие отказы её не касаются)."""
+        return time.monotonic() < self._rest.get(ai.keys.get("gemini"), float("-inf"))
+
     async def _index(self, chunks, ai, batch=INDEX_BATCH):
         """Досчитать векторы одной порции кусков, у которых их ещё нет, и сразу записать. → сколько посчитано.
-        Отказ Gemini — исключение и пауза INDEX_REST."""
+        Отказ Gemini — исключение и пауза INDEX_REST для этого ключа."""
         self._load_vecs(chunks)
         todo = [c for c in chunks if (c["gid"], c["hash"]) not in self._vec][:batch]
         if not todo:
@@ -349,7 +353,7 @@ class KnowledgeBase:
         try:
             vecs = await ai.embed([f"{c['title']}\n{c['text']}" for c in todo])
         except Exception:
-            self._rest = time.monotonic() + INDEX_REST
+            self._rest[ai.keys.get("gemini")] = time.monotonic() + INDEX_REST
             raise
         for c, v in zip(todo, vecs):
             if not v:
@@ -371,7 +375,7 @@ class KnowledgeBase:
         self._load_vecs(chunks)
         left = sum((c["gid"], c["hash"]) not in self._vec for c in chunks)
         try:
-            if left <= INDEX_BATCH and time.monotonic() >= self._rest:  # мелочь досчитаем тут же, базу целиком — в фоне (warm)
+            if left <= INDEX_BATCH and not self.resting(ai):  # мелочь досчитаем тут же, базу целиком — в фоне (warm)
                 await self._index(chunks, ai)
         except Exception as e:  # noqa: BLE001 — ищем по тому, что уже посчитано
             log.info("Индексация на вопросе не вышла: %s", str(e)[:150])

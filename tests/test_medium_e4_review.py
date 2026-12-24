@@ -262,5 +262,46 @@ class Starting(Voices):
         self.jv.say.assert_awaited_once()
 
 
+class Law(e4.LawBase):
+    def test_short_titles(self):
+        """Документ с коротким названием — тот самый кодекс, соседний — нет."""
+        from core.legal import title_fits, verify
+        text = "Статья 105. Убийство\nСтатья 12.1. Проезд"
+        docs = [{"title": t, "content": text, "category": "laws"} for t in ("УК РО", "КоАП_РО", "ПДД", "УПК-2026", "ТК")]
+        for said in ("ст. 105 УК РО", "ст. 12.1 КоАП", "ст. 12.1 КАП", "ст. 105 ПДД", "ст. 105 УПК", "ст. 105 Трудового кодекса"):
+            self.assertEqual(verify(f"По {said} наказание", docs), (f"По {said} наказание", []), said)
+        for code, title in (("ук", "УПК РО"), ("тк", "Участки"), ("гк", "УК РО"), ("ук", "Наука")):
+            self.assertFalse(title_fits(code, title), title)
+        only = [{"title": "УК РО", "content": "Статья 5. Кража.", "category": "laws"}]
+        self.assertEqual(verify("По ст. 105 УК", only)[1], ["ст. 105 УК"])
+
+    def test_no_document_only_if_true(self):
+        """«Этого документа в базе нет» — только когда его правда нет."""
+        from core.legal import NO_CODE, NO_SURE, verify
+        law = lambda title, text: [{"title": title, "content": text, "category": "laws"}]  # noqa: E731
+        one = law("Законы сервера", "УГОЛОВНЫЙ КОДЕКС РО\nСтатья 105. Убийство\nКоАП РО\nСтатья 12.1. Проезд")
+        self.assertEqual(verify("ст. 105 УК, ст. 12.1 КоАП", one)[1], [])
+        self.assertIn(NO_CODE, verify("ст. 7 ТК", one)[1][0])
+        note = verify("ст. 105 УК", law("Сборник наказаний", "Статья 105. Убийство"))[1][0]
+        self.assertIn(NO_SURE, note)
+        self.assertNotIn(NO_CODE, note)
+        self.assertIn(NO_CODE, verify("ст. 105 УК", law("Закон о суде", "Суд применяет наказания, указанные в УК РО."))[1][0])
+        other = law("КоАП РО", "Статья 105. Парковка")
+        self.assertIn(NO_CODE, verify("ст. 105 УК", other)[1][0])
+
+    async def test_rest_by_key(self):
+        """Отказ Gemini на ключе одной семьи не останавливает индексацию другой."""
+        self.doc("Закон", "https://x.example/1", "Статья 1. Норма")
+        self.bot.db.q("INSERT INTO kb_docs(guild_id,title,url,category,content,added_by,added_at,updated_at) "
+                      "VALUES(777,'t','u','laws','Статья 1. Другая норма',1,'2026','2026')")
+        bad = MagicMock(keys={"gemini": "a"}, embed=AsyncMock(side_effect=RuntimeError("429")))
+        good = MagicMock(keys={"gemini": "b"}, embed=AsyncMock(side_effect=lambda t, query=False: [[1.0, 0.5]] * len(t)))
+        self.assertEqual(await self.kb.warm(GID, bad), 0)
+        self.assertGreater(await self.kb.warm(777, good), 0)
+        self.assertEqual(await self.kb.warm(GID, bad), 0)
+        self.assertEqual(bad.embed.await_count, 1)  # свой ключ отдыхает
+        self.assertTrue(await self.kb.semantic(GID, "норма", good))
+
+
 if __name__ == "__main__":
     unittest.main()

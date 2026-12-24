@@ -25,6 +25,7 @@ FULL_CODES = (  # полное название в любом падеже → �
     (r"гражданск" + _KODEX, "гк"), (r"правил\w{0,3}\s+дорожн\w+(?:\s+движени\w+)?", "пдд"), (r"конституци\w*", "конституци"))
 CODE_RX = "(?P<code>УК|УПК|КоАП|КАП|ТК|ПДД|ГК|" + "|".join(rx for rx, _ in FULL_CODES) + ")"
 NO_CODE = "этого документа в базе нет, проверить не могу"
+NO_SURE = "по названиям не понял, есть ли этот документ в базе, — проверь сам"
 NOT_LAW = ("practice", "forms")  # в жалобах и бланках чужие ссылки — они ничего не доказывают
 CITE = re.compile(
     r"(?:(?:ч\.|часть|части|частью)\s*\d+\s*)?"
@@ -78,18 +79,43 @@ def citations(text):
     return out
 
 
+def _short(code, text):
+    """Аббревиатура отдельным словом: «УК РО», «ук_ро», «УК-2026»; «УПК» и «Наука» — не «УК». КАП и КоАП — одно и то же."""
+    names = "коап|кап" if code in ("коап", "кап") else re.escape(code)
+    return code != "конституци" and bool(re.search(rf"(?<![а-яa-z])(?:{names})(?![а-яa-z])", text))
+
+
+def _names(code, text):
+    """Названо ли в тексте (norm, строчными) то, что скрывается за кодом: аббревиатура или полное название."""
+    full = "коап" if code == "кап" else code
+    return _short(code, text) or any(c == full and re.search(rx, text, re.I) for rx, c in FULL_CODES)
+
+
 def title_fits(code, title):
     """Подходит ли документ под код из ссылки («УК» — уголовный кодекс, но не уголовно-процессуальный)."""
     if code not in CODES:
         return True
     want, bad = CODES[code]
     t = norm(title).lower()
+    if _short(code, t):
+        return True
     return any(w in t for w in want) and not any(b in t for b in bad)
 
 
 def _docs_for(code, docs):
     """Где искать ссылку: документ этого кода, без кода — вся база (без жалоб и бланков)."""
     return [d for d in docs if d.get("category") not in NOT_LAW and title_fits(code, d.get("title") or "")]
+
+
+def _unnamed(docs):
+    """Документы, по названию которых не понять, какой это кодекс."""
+    return [d for d in docs if d.get("category") not in NOT_LAW and not any(title_fits(c, d.get("title") or "") for c in CODES)]
+
+
+def _headings(d):
+    """Строки, похожие на заголовок документа (через перевод строки): короткие, без «статья …» и без точки в конце."""
+    lines = (x.strip().lower() for x in norm(d.get("content") or d.get("text") or "").splitlines() if len(x) <= 80)
+    return "\n".join(x for x in lines if x and not re.match(r"ст(?:\.|ать)|\d|п\.", x) and not x.endswith((".", ";", ",")))
 
 
 def exists(c, docs):
@@ -103,15 +129,28 @@ def exists(c, docs):
 
 
 def verify(text, docs):
-    """Самопроверка ответа юриста: ссылки, которых нет в базе (или нет самого кодекса), помечаются ⚠️. → (текст, [непроверенные raw])."""
-    missing = [c for c in citations(text) if not exists(c, docs)]
-    if not missing:
-        return text, []
+    """Самопроверка ответа юриста: ссылки, которых нет в базе (или нет самого кодекса), помечаются ⚠️. → (текст, [непроверенные raw]).
+    Кодекс не нашёлся по названию — ищем документ с непонятным названием, внутри которого есть его заголовок («Законы сервера»
+    одним файлом). «Этого документа в базе нет» — только если такой статьи нет и в прочих документах с непонятным названием."""
+    missing, unnamed = [], None
+    for c in citations(text):
+        if exists(c, docs):
+            continue
+        note = ""
+        if not _docs_for(c["code"], docs):
+            if unnamed is None:
+                unnamed = [(d, _headings(d)) for d in _unnamed(docs)]
+            mine = [d for d, h in unnamed if _names(c["code"], h)]
+            here = exists({**c, "code": ""}, mine or [d for d, _ in unnamed])
+            if mine and here:
+                continue
+            note = "" if mine else f" ({NO_SURE if here else NO_CODE})"
+        missing.append((c["raw"], note))
     out = text
-    for c in missing:  # raw найден в тексте с «е» вместо «ё» — ищем в исходном с любой из двух
-        pat = re.escape(c["raw"]).replace("е", "[её]").replace("Е", "[ЕЁ]")
+    for raw, _ in missing:  # raw найден в тексте с «е» вместо «ё» — ищем в исходном с любой из двух
+        pat = re.escape(raw).replace("е", "[её]").replace("Е", "[ЕЁ]")
         out = re.sub(rf"(?<![\w.]){pat}(?![\d])", lambda m: m.group(0) + " ⚠️", out)
-    return out, [c["raw"] + ("" if _docs_for(c["code"], docs) else f" ({NO_CODE})") for c in missing]
+    return out, [raw + note for raw, note in missing]
 
 
 def asked_refs(q):
