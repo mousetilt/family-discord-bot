@@ -654,7 +654,7 @@ class Helper(unittest.TestCase):
         from cogs.music import Music
         music = Music.__new__(Music)
         vc = MagicMock(channel=MagicMock(id=50), source=None)
-        p = MagicMock(loop="track")
+        p = MagicMock(loop="track", starting=None)
         music.bot, music.hold, music.vc, music.player = self.bot, {}, lambda g: vc, lambda g: p
         music.update_panel = AsyncMock()
         self.cogs["Music"] = music

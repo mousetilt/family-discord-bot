@@ -544,6 +544,99 @@ def room(look, d):
     return b.jpg()
 
 
+def clock(sec):
+    """Секунды → «3:05», «1:02:10»."""
+    sec = max(0, int(sec or 0))
+    return f"{sec // 3600}:{sec % 3600 // 60:02d}:{sec % 60:02d}" if sec >= 3600 else f"{sec // 60}:{sec % 60:02d}"
+
+
+def _disc(t, s):
+    """Обложки нет — виниловая пластинка в цветах темы."""
+    k, n = 2, s * 2
+    im = Image.composite(Image.new("RGB", (n, n), mix(t.accent, t.box, 0.75)), Image.new("RGB", (n, n), mix(t.accent, t.box, 0.25)),
+                         Image.linear_gradient("L").resize((n, n)))
+    d, c, dark = ImageDraw.Draw(im), n / 2, mix(t.box, (0, 0, 0), 0.35)
+    for share, fill in ((0.84, dark), (0.72, mix(dark, t.text, 0.93)), (0.70, dark), (0.58, mix(dark, t.text, 0.93)), (0.56, dark), (0.36, t.accent), (0.09, dark)):
+        r = c * share
+        d.ellipse((c - r, c - r, c + r, c + r), fill=fill)
+    for a in (-60, 120):  # блик
+        d.arc((c * 0.24, c * 0.24, n - c * 0.24, n - c * 0.24), a, a + 34, fill=mix(t.text, dark, 0.35), width=5 * k)
+    return im.resize((s, s), Image.LANCZOS)
+
+
+def _cover(b, x, y, s, data, paused=False):
+    """Обложка трека квадратом со скруглением; на паузе — приглушена, поверх две полоски."""
+    face = None
+    if data:
+        try:
+            with Image.open(io.BytesIO(data)) as im:
+                face = ImageOps.fit(im.convert("RGB"), (s, s), Image.LANCZOS)
+        except Exception:  # noqa: BLE001 — битая картинка из сети не должна ронять панель
+            face = None
+    face = face or _disc(b.t, s)
+    if paused:
+        face = Image.blend(face, Image.new("RGB", (s, s), (0, 0, 0)), 0.5)
+        d, c, w, h = ImageDraw.Draw(face), s / 2, s * 0.09, s * 0.19
+        for left in (c - w * 1.7, c + w * 0.7):
+            d.rounded_rectangle((left, c - h, left + w, c + h), w * 0.3, fill=(255, 255, 255))
+    r = min(b.t.radius, 26)
+    b.im.paste(face, (x, y), _round(s, s, r))
+    b.d.rounded_rectangle((x, y, x + s - 1, y + s - 1), r, outline=b.t.line, width=2)
+
+
+def music(look, d):
+    """Музыка. d: state play · pause · idle, title, artist, cover (байты), who, where, ears (сколько слушают), radio, duration, started (когда по
+    часам начался трек) или pos (на паузе — сколько прозвучало), volume, loop, auto, mic, next [(название, длительность)], total, updated."""
+    idle, paused, ears = d.get("state") not in ("play", "pause"), d.get("state") == "pause", int(d.get("ears") or 0)
+    sub = f"{plain(d['where'], 50)} · {plural(ears, 'слушает', 'слушают', 'слушают')} {ears}" if d.get("where") else "Песни, радио и очередь для всей семьи"
+    b = Board(look, "Музыка", "music", sub, "music", 440 if idle else 760,
+              "В войсе можно сказать: «Швейцар, включи…»" if d.get("mic") else "Кнопки под картинкой", d.get("updated"))
+    t, top = b.t, b.top
+    if idle:
+        b.box(PAD, top, W - PAD, b.bottom)
+        s = b.bottom - top - 44
+        _cover(b, PAD + 22, top + 22, s, None)
+        x, y = PAD + 22 + s + 34, (top + b.bottom) / 2
+        b.d.text((x, y - 46), "Тишина", font=heavy(56), fill=t.text, anchor="lm")
+        b.d.text((x, y + 12), "Нажми «Включить песню» или выбери радио", font=medium(28), fill=t.text, anchor="lm")
+        b.d.text((x, y + 54), f"Громкость {int(d.get('volume') or 0)}% · автоплей {'включён' if d.get('auto') else 'выключен'}", font=medium(24), fill=t.muted, anchor="lm")
+        return b.jpg()
+    b.box(PAD, top, W - PAD, top + 290)
+    _cover(b, PAD + 22, top + 22, 246, d.get("cover"), paused)
+    x0, x1 = PAD + 300, W - PAD - 28
+    who = fit(f"включил {plain(d['who'], 40)}" if d.get("who") else "подобрал автоплей", medium(22), 380)
+    b.d.text((x1, top + 38), who, font=medium(22), fill=t.muted, anchor="rm")
+    b.d.text((x0, top + 38), "НА ПАУЗЕ" if paused else "РАДИО" if d.get("radio") else "СЕЙЧАС ИГРАЕТ", font=bold(22), fill=t.tone(AMBER) if paused else t.gold, anchor="lm")
+    f, lines = _two_lines(plain(d.get("title"), 160) or "Без названия", (44, 38, 33, 29), x1 - x0)
+    f = font("Montserrat-Bold.ttf", f.size)
+    y = top + (92 if len(lines) > 1 else 104)
+    for line in lines:
+        b.d.text((x0, y), fit(line, f, x1 - x0), font=f, fill=t.text, anchor="lm")
+        y += f.size + 6
+    if d.get("artist"):
+        b.d.text((x0, y + 4), fit(plain(d["artist"], 80), medium(27), x1 - x0), font=medium(27), fill=t.muted, anchor="lm")
+    total = int(d.get("duration") or 0)
+    if d.get("radio") or not total:
+        b.d.text((x0, top + 246), "Прямой эфир" if d.get("radio") else "Длительность неизвестна", font=medium(24), fill=t.muted, anchor="lm")
+    else:
+        pos = d.get("pos")
+        if pos is None:
+            pos = (d.get("updated") or 0) - (d.get("started") or d.get("updated") or 0)
+        pos = max(0, min(total, int(pos)))
+        b.progress(x0, top + 218, x1, pos / total, t.tone(AMBER) if paused else None, thick=20)
+        b.d.text((x0, top + 254), clock(pos), font=bold(24), fill=t.text, anchor="lm")
+        b.d.text((x1, top + 254), clock(total), font=bold(24), fill=t.muted, anchor="rm")
+    y, mid, n = top + 306, 740, int(d.get("total") or 0)
+    b.rows(PAD, y, mid, b.bottom, f"Дальше · {n}" if n else "Дальше", [(f"{i}. {plain(name, 90)}", clock(sec) if sec else None)
+                                                                      for i, (name, sec) in enumerate((d.get("next") or [])[:4], 1)],
+           "Очередь пуста — подберу похожее" if d.get("auto") and not d.get("radio") else "Очередь пуста", step=40)
+    b.rows(mid + 16, y, W - PAD, b.bottom, "Сейчас", [
+        ("Громкость", f"{int(d.get('volume') or 0)}%", t.text), ("Повтор", d.get("loop") or "выкл", GREEN if d.get("loop") not in (None, "выкл") else None),
+        ("Автоплей", "вкл" if d.get("auto") else "выкл", GREEN if d.get("auto") else None),
+        ("Команды голосом", "слушаю" if d.get("mic") else "выкл", GREEN if d.get("mic") else None)], step=40)
+    return b.jpg()
+
+
 def notify(look, d):
     """Уведомления. d: items [(название, сколько подписано, значок)], total, updated."""
     b = Board(look, "Уведомления", "bell", "Выбери, о чём тебя звать: кнопки под картинкой", "selfroles", 560,
