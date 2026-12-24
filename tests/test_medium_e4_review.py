@@ -262,6 +262,50 @@ class Starting(Voices):
         self.jv.say.assert_awaited_once()
 
 
+class Queue(e4.VoiceBase):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.music.update_panel = AsyncMock()
+        self.link = MagicMock()          # соединение disnake: есть, пока библиотека не сдалась
+        self.link.is_connected.return_value = False
+        self.music.vc = lambda g: self.link
+        self.p = self.music.player(self.g)
+        self.p.current, self.p.loop, self.p.text = NS(title="t"), "queue", MagicMock(send=AsyncMock())
+        self.p.queue.extend([1, 2, 3])
+
+    async def out(self):
+        await self.music.on_voice_state_update(NS(id=999, bot=True, guild=self.g), NS(channel=self.a), NS(channel=None))
+
+    async def test_link_comes_back(self):
+        """Связь поднялась с четвёртой попытки: пока библиотека пробует, очередь цела; каждая попытка отсрочку продлевает."""
+        with patch.object(self.M, "KICK_WAIT", 0.3), patch.object(self.M, "KICK_STEP", 0.02):
+            for _ in range(4):
+                await self.out()
+                await asyncio.sleep(0.15)
+            self.link.is_connected.return_value = True
+            await asyncio.wait_for(asyncio.gather(*self.bg), 2)
+        self.assertEqual((bool(self.p.current), len(self.p.queue)), (True, 3))
+        self.p.text.send.assert_not_awaited()
+
+    async def test_gave_up(self):
+        """Библиотека сдалась (выкинули) или так и не подключилась — очередь стёрта, в канал музыки одна строка."""
+        for link, wait in ((None, 60), (self.link, 0.1)):
+            with self.subTest(link=link), patch.object(self.M, "KICK_WAIT", wait), patch.object(self.M, "KICK_STEP", 0.02):
+                self.link = link
+                self.p.current = NS(title="t")
+                self.p.text.send.reset_mock()
+                await self.out()
+                await self.out()
+                await asyncio.wait_for(asyncio.gather(*self.bg), 2)
+                self.assertEqual((self.p.current, len(self.p.queue), self.p.loop), (None, 0, "off"))
+                self.p.text.send.assert_awaited_once()
+                self.assertNotIn("\n", self.p.text.send.await_args.args[0])
+
+    def test_waits_as_long_as_library(self):
+        """Паузы disnake между пятью попытками — 1+3+5+7+9 с, ожидание голосового сервера — до 60 с."""
+        self.assertGreater(self.M.KICK_WAIT, 60 + 25)
+
+
 class Law(e4.LawBase):
     def test_short_titles(self):
         """Документ с коротким названием — тот самый кодекс, соседний — нет."""
@@ -301,6 +345,37 @@ class Law(e4.LawBase):
         self.assertEqual(await self.kb.warm(GID, bad), 0)
         self.assertEqual(bad.embed.await_count, 1)  # свой ключ отдыхает
         self.assertTrue(await self.kb.semantic(GID, "норма", good))
+
+
+class Draft(e4.Base):
+    async def test_double_publish(self):
+        """Два нажатия «Опубликовать» — одно объявление; не вышло — кнопки вернулись, и попробовать можно снова."""
+        from cogs import automation
+        with patch.object(discord.ext.tasks.Loop, "start"):
+            au = automation.Automation(self.bot)
+
+        async def slow(*a, **k):
+            await asyncio.sleep(0.03)
+            return self.news
+        au.post_announce = AsyncMock(side_effect=slow)
+        v = automation.DraftView(au, 1, "новость", "t", "T", "X")
+        pub = next(c for c in v.children if getattr(c, "label", "") == "Опубликовать")
+        a, b = (press(self.lead, client=self.bot, guild=self.g) for _ in range(2))
+        for error in (e4.fail(500), KeyError("сбой")):
+            au.post_announce.side_effect = [error]
+            if isinstance(error, KeyError):
+                with self.assertRaises(KeyError):
+                    await pub.callback(a)
+            else:
+                await pub.callback(a)
+                self.assertIn("Не вышло", a.followup.send.await_args.args[0])
+            self.assertIs(a.edit_original_response.await_args.kwargs["view"], v)
+            a.edit_original_response.reset_mock()
+        au.post_announce = AsyncMock(side_effect=slow)
+        await asyncio.gather(pub.callback(a), pub.callback(b))
+        self.assertEqual(au.post_announce.await_count, 1)
+        self.assertIn("Уже публикую", b.said[-1])
+        self.assertIsNone(a.response.edit_message.await_args.kwargs["view"])
 
 
 if __name__ == "__main__":

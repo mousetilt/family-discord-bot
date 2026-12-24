@@ -139,6 +139,7 @@ class DraftView(discord.ui.View):
         self.own = own        # (имя, байты) — картинка, приложенная к команде
         self.image = own      # что уйдёт с объявлением
         self.mode = "own" if own else "none"
+        self.busy = False     # уже публикуем: второе нажатие не должно выложить объявление ещё раз
         self.pic = discord.ui.Select(placeholder="🖼 Картинка к объявлению…", row=1, options=[
             discord.SelectOption(label=label, value=k, emoji=em, description=desc, default=k == self.mode)
             for k, em, label, desc in COVER_OPTS if k != "own" or own])
@@ -190,12 +191,22 @@ class DraftView(discord.ui.View):
     async def pub(self, inter: discord.Interaction, _):
         if not inter.client.has(inter.user, POSTERS):
             return await inter.response.send_message("⛔ Публикуют Глава, зам, совет и организаторы.", ephemeral=True)
-        await inter.response.defer()  # картинка уходит в Discord дольше трёх секунд
+        if self.busy:
+            return await inter.response.send_message("⏳ Уже публикую.", ephemeral=True)
+        self.busy = True
         try:
+            await inter.response.edit_message(content="⏳ Публикую…", view=None)  # картинка уходит в Discord дольше трёх секунд
             c = await self.cog.post_announce(inter.guild, inter.user, self.title_, self.text, image=self.image)
-        except livepanel.NET as e:
+        except Exception as e:
+            self.busy = False
             log.warning("Черновик не опубликован: %s", str(e)[:150])
-            return await inter.followup.send(f"❌ Не вышло: {self.cog.why_not(inter.guild, None, self.image, e)}.", ephemeral=True)
+            if inter.response.is_done():
+                await inter.edit_original_response(content=None, view=self)  # кнопки — назад, можно попробовать ещё раз
+            if not isinstance(e, livepanel.NET):
+                raise
+            if inter.response.is_done():
+                await inter.followup.send(f"❌ Не вышло: {self.cog.why_not(inter.guild, None, self.image, e)}.", ephemeral=True)
+            return
         self.stop()
         await inter.edit_original_response(content=f"📢 Опубликовано в {c.mention}." if c else "❌ Нет канала объявлений.", view=None)
 

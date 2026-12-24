@@ -193,7 +193,10 @@ def tracks_of(info, member):
 
 
 VOICE_RETRY = (5, 15, 60, 300)  # голосовой модуль упал — паузы перед новыми попытками, секунд
-KICK_WAIT = 10  # бот пропал из войса: столько ждём, не вернётся ли связь сама
+# Бот пропал из войса. Обрыв связи disnake чинит сам: до 5 попыток с паузами 1+3+5+7+9 с, каждая — с выходом и новым входом,
+# а голосовой сервер ждёт до 60 с. Пока он пробует, соединение (vc) существует; сдался — его нет. Дольше KICK_WAIT с последнего
+# выхода не ждём; смотрим раз в KICK_STEP.
+KICK_WAIT, KICK_STEP = 90, 2
 GO_SETTLE, GO_WAIT = 0.6, 12   # переход между войсами: пауза до смены сервера и сколько ждём новую связь
 
 
@@ -266,6 +269,7 @@ class Music(commands.Cog):
         self.hold = {}  # guild_id -> channel_id: голосовой Швейцар слушает — из войса не выходим
         self.voice_fails, self.voice_down = {}, {}
         self.greeted = {}
+        self.thrown = {}  # (guild_id, Player.gen) -> когда бот последний раз пропал из войса: ждём, не вернётся ли связь
         self.yt = Pool()  # поиск — в отдельных процессах, см. core/ytworker.py
         self.turns, self.searches, self.waiting = {}, {}, {}
         self.dn = None
@@ -851,14 +855,44 @@ class Music(commands.Cog):
         """Бота отключили от войса или канал удалили. Связь сама не вернулась — забываем трек, очередь и повтор: иначе
         следующий /играть включил бы старое."""
         p = self.player(guild)
-        gen = p.gen
-        await asyncio.sleep(KICK_WAIT)
-        vc = self.vc(guild)
-        if p.gen != gen or vc and vc.is_connected() or p.kept and p.current is None or not (p.current or p.queue or p.loop != "off"):
+        key = (guild.id, p.gen)
+        waiting, self.thrown[key] = key in self.thrown, time.monotonic()
+        if waiting:
+            return  # ещё одна попытка переподключиться — та же проверка подождёт дольше
+        try:
+            gone = await self.link_gone(guild, p, key)
+        finally:
+            self.thrown.pop(key, None)
+        if not gone or p.kept and p.current is None or not (p.current or p.queue or p.loop != "off"):
             return
+        had = p.current or p.queue
         p.reset()
         p.loop = "off"
         await self.update_panel(guild)
+        if had and p.text:
+            try:
+                await p.text.send("🔇 Меня отключили от войса — музыку и очередь убрал. Включить снова: `/играть`.")
+            except discord.HTTPException:
+                pass
+
+    async def link_gone(self, guild, p, key):
+        """Дождаться, чем кончился обрыв: True — связи больше нет, False — вернулась (или музыку уже сбросили)."""
+        last = None
+        while p.gen == key[1]:
+            await asyncio.sleep(min(KICK_STEP, KICK_WAIT))
+            vc = self.vc(guild)
+            if vc and vc.is_connected():
+                state = "есть"
+            elif vc or not (self.dn and self.dn.is_ready()):  # библиотека ещё пробует (или сама переподключается к Discord)
+                state = "ждём"
+                if time.monotonic() - self.thrown[key] >= KICK_WAIT:
+                    return True
+            else:
+                state = "нет"
+            if state != "ждём" and state == last:  # дважды подряд: при смене соединения одно мгновение бывает по-всякому
+                return state == "нет"
+            last = state
+        return False
 
     # ═════════════ ГОЛОСОВЫЕ ОБЪЯВЛЕНИЯ, ТРЕВОГА, СОБЕСЕДОВАНИЕ ═════════════
     def voice_chain(self, guild=None):
