@@ -174,6 +174,27 @@ class Pictures(commands.Cog):
             return "🎨 Картинки семьи на сегодня кончились. Завтра снова можно."
         return None
 
+    def take(self, guild, member):
+        """Проверить и сразу занять место — одним шагом, без await: быстрые нажатия лимит не обойдут. → отказ или None.
+        Занятое возвращает `free` (рисование — само)."""
+        err = self.deny(guild, member)
+        if not err:
+            self.busy.add((guild.id, member.id))
+            imagine.bump(self.bot.db, guild.id, member.id)
+        return err
+
+    def free(self, guild, member, back=True):
+        self.busy.discard((guild.id, member.id))
+        if back:
+            imagine.bump(self.bot.db, guild.id, member.id, -1)
+
+    def take_cover(self, guild):
+        """Место под картинку для обложки новости — из того же дневного лимита семьи. → можно ли рисовать."""
+        if imagine.used(self.bot.db, guild.id) >= self.limit(guild):
+            return False
+        imagine.bump(self.bot.db, guild.id)
+        return True
+
     def refuse(self, inter, row):
         g = self.bot.get_guild(row["guild_id"])
         m = g.get_member(inter.user.id) if g else None
@@ -184,31 +205,29 @@ class Pictures(commands.Cog):
     # ---------- рисование ----------
     def start(self, channel, member, text):
         """Из речи: запустить рисование в фоне → строка для ответа."""
-        err = self.deny(member.guild, member)
+        err = self.take(member.guild, member)
         if err:
             return "❌ " + err
-        self.spawn(channel, member, text=text)
+        self.bot.spawn(self.paint(channel, member, text=text))
         return "🎨 Картинка будет здесь через минуту"
 
     async def start_edit(self, ctx, member, text):
         """Из речи: «поменяй ему кроссовки на розовые» ответом на фото → строка для ответа."""
-        err = self.deny(member.guild, member)
+        err, src = self.take(member.guild, member), None
         if err:
             return "❌ " + err
-        src = await find_picture(ctx)
+        try:
+            src = await find_picture(ctx)
+        finally:
+            if src is None or not self.creds(member.guild)[0]:
+                self.free(member.guild, member)
         if src is None:
             return ("❌ Не вижу, какую картинку править. Ответь на сообщение с фото: «Швейцар, сделай кроссовки розовыми» — "
                     "или приложи фото к просьбе.")
         if not self.creds(member.guild)[0]:
             return "❌ " + imagine.NO_KEY
-        self.spawn(ctx.channel, member, text=text, src=src)
+        self.bot.spawn(self.paint(ctx.channel, member, text=text, src=src))
         return "🎨 Исправленная картинка будет здесь через минуту"
-
-    def spawn(self, channel, member, **kw):
-        g = member.guild
-        self.busy.add((g.id, member.id))
-        imagine.bump(self.bot.db, g.id, member.id)  # место занимаем сразу, не вышло — вернём
-        self.bot.spawn(self.paint(channel, member, **kw))
 
     async def redo(self, member, text, src, prompt=None):
         """Правка фото → (описание, байты, сервис). prompt — повторить готовое задание («Ещё вариант»)."""
@@ -273,9 +292,7 @@ class Pictures(commands.Cog):
             log.exception("Картинка не нарисована")
             await self.tell(channel, msg, "🎨 Что-то сломалось, картинки не будет. Попробуй ещё раз.")
         finally:
-            self.busy.discard((g.id, member.id))
-            if not done:
-                imagine.bump(bot.db, g.id, member.id, -1)
+            self.free(g, member, back=not done)
 
     @staticmethod
     async def tell(channel, msg, text):
@@ -285,16 +302,23 @@ class Pictures(commands.Cog):
             pass
 
     async def again(self, inter, row, text=None):
-        err = self.refuse(inter, row)  # пока окно было открыто, лимит мог кончиться
+        g = self.bot.get_guild(row["guild_id"])
+        member = g.get_member(inter.user.id) if g else None
+        err = self.refuse(inter, row) or self.take(g, member)  # пока окно было открыто, лимит мог кончиться
         if err:
             return await inter.response.send_message(err, ephemeral=True)
-        await inter.response.send_message("🎨 Принял, рисую.", ephemeral=True)
-        member = self.bot.get_guild(row["guild_id"]).get_member(inter.user.id)
-        # «Изменить» — правим саму картинку (есть ключ); без ключа рисуем заново по исправленному описанию
-        src = picture_in(inter.message) if text and self.creds(member.guild)[0] else None
-        if text and src is None and row["src_msg"]:
-            src = await self.source_of_safe(member.guild, row)
-        self.spawn(inter.channel, member, text=text, base=row, src=src)
+        started = False
+        try:
+            await inter.response.send_message("🎨 Принял, рисую.", ephemeral=True)
+            # «Изменить» — правим саму картинку (есть ключ); без ключа рисуем заново по исправленному описанию
+            src = picture_in(inter.message) if text and self.creds(g)[0] else None
+            if text and src is None and row["src_msg"]:
+                src = await self.source_of_safe(g, row)
+            self.bot.spawn(self.paint(inter.channel, member, text=text, base=row, src=src))
+            started = True
+        finally:
+            if not started:
+                self.free(g, member)
 
     async def source_of_safe(self, guild, row):
         try:

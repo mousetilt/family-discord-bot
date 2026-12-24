@@ -116,7 +116,7 @@ class Presence(unittest.TestCase):
 
         class Perm:
             def __init__(self, ok):
-                self.view_channel = ok
+                self.view_channel = self.read_message_history = ok
 
         class Chan:
             def __init__(self, ok):
@@ -130,7 +130,8 @@ class Presence(unittest.TestCase):
         guild = types.SimpleNamespace(name="Сервер", get_member=lambda uid: object() if uid == 1 else None)
         other = types.SimpleNamespace(name="Чужой", get_member=lambda uid: None)
         cog = OnlineWatch.__new__(OnlineWatch)
-        cog.bot, cog.queue, cog.ids = types.SimpleNamespace(db=self.db), {}, {5}
+        cog.bot, cog.queue, cog.ids = types.SimpleNamespace(
+            db=self.db, home_id=1, get_guild=lambda g: types.SimpleNamespace(owner_id=1)), {}, {5}
         pr.add(self.db, 1, 5)
         pr.set_events(self.db, 1, 5, ["message"])
         author = types.SimpleNamespace(id=5, bot=False, display_name="Петя")

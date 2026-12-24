@@ -2014,8 +2014,8 @@ class Assistant(commands.Cog):
 
     async def forum_check(self, message, g, me, a):
         """«Проверь меня/Петю по форуму», «на кого-то из семьи есть не рассмотренные жалобы?».
-        scope: self — себя (любой из семьи), member — другого (руководство и старший состав), family — сводка по всем
-        (любой из семьи: те же дела и так видны в канале «суды и жалобы»). status: open | reviewed | all.
+        scope: self — себя (любой из семьи), member — другого (руководство и старший состав), family — сводка по всем.
+        Чужие дела — только тем, кому виден канал дел (sees_cases); остальным — их собственные. status: open | reviewed | all.
         Себя бот узнаёт сам (анкета, ник, прозвища, ручной список форума) и не переспрашивает без нужды."""
         fw = self.bot.get_cog("ForumWatch")
         if not fw:
@@ -2029,7 +2029,10 @@ class Assistant(commands.Cog):
         self_words = {"", "я", "меня", "мне", "себя", "мой", "моё", "мое"}
         named = str(a.get("target_name") or "").strip()
         scope = str(a.get("scope") or "").lower()
+        sees = fw.sees_cases(g, me)
         if scope == "family" and not (a.get("users") or a.get("user")):
+            if not sees:
+                return "Дела семьи видны тем, кому открыт канал дел. Про тебя:\n" + fw.person_report(g, me, status=status)
             report = fw.family_report(g, status)
             if a.get("fresh"):
                 report += "\n" + fw.fresh_later(g, message.channel, None, report=lambda: fw.family_report(g, status))
@@ -2045,6 +2048,8 @@ class Assistant(commands.Cog):
         elevated = me.id == g.owner_id or self.bot.has(me, config.LEAD + ["senior"])
         if (target is None or target.id != me.id) and not elevated:
             return "Пробивать других по форуму могут руководство и старший состав. Себя — пожалуйста: «проверь меня»."
+        if (target is None or target.id != me.id) and not sees:
+            return "Канал дел тебе закрыт, поэтому отвечаю только про тебя: «проверь меня»."
         report = fw.person_report(g, target, game_name=game, static=a.get("static"),
                                   self_check=target is not None and target.id == me.id, status=status)
         if a.get("fresh") and not report.endswith("?"):
@@ -2079,7 +2084,7 @@ class Assistant(commands.Cog):
                 return "Сквозной разбор выключен в /настройки → Швейцар."
             from core import brief
             q = str(a.get("question") or message.content or "")[:800]
-            return await brief.answer(bot, g, q, a.get("focus"))
+            return await brief.answer(bot, g, q, a.get("focus"), me)
         if t == "law_doc":
             law = bot.get_cog("Lawyer")
             if not law:
@@ -2228,7 +2233,7 @@ class Assistant(commands.Cog):
             game = bot.get_cog("Game")
             if not game:
                 return "Данные из игры не загружены."
-            text, pic = game.answer(g, t, a)
+            text, pic = await game.answer_later(g, t, a)
             if pic and extra is not None:
                 extra.append({"files": pic})
             return text
@@ -2764,8 +2769,9 @@ class Assistant(commands.Cog):
                 elif t == "leave":
                     jv = bot.get_cog("Jarvis")
                     was = bool(g.me.voice and g.me.voice.channel)
-                    if jv and g.id in jv.listeners:
-                        await jv.stop(g, "по просьбе")
+                    rec = jv.resumable(g) if jv else []  # выкинуло с собрания, вернуться не успел — больше не возвращаемся
+                    if jv and (g.id in jv.listeners or rec or g.id in jv.meet_starting):
+                        await jv.stop(g, "по просьбе", by_hand=True)
                     if music:
                         music.hold.pop(g.id, None)
                         vc = music.vc(g)
@@ -2780,7 +2786,7 @@ class Assistant(commands.Cog):
                             await g.me.move_to(None)
                         except discord.HTTPException:
                             pass
-                    out.append("🚪 Вышел из войса." if was else "Я и так не в войсе.")
+                    out.append("🚪 Вышел из войса." if was else "🔇 Запись собрания закончил, сам не вернусь." if rec else "Я и так не в войсе.")
                 elif t in ("listen", "listen_stop"):
                     jv = bot.get_cog("Jarvis")
                     if not jv:
@@ -2788,7 +2794,7 @@ class Assistant(commands.Cog):
                     elif t == "listen":
                         out.append(await jv.start(g, me))
                     else:
-                        out.append(await jv.stop(g, "по просьбе"))
+                        out.append(await jv.stop(g, "по просьбе", by_hand=True))
                 elif t == "purge":
                     n = max(1, min(100, int(a.get("count") or 10)))
                     left = [n]

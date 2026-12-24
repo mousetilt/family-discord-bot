@@ -462,10 +462,13 @@ class Space:
                 for r in self.rows("SELECT * FROM market WHERE guild_id=? ORDER BY id DESC", self.g.id)]
 
     def l_forum_cases(self):
+        rows = self.rows("SELECT * FROM forum_cases WHERE guild_id=? ORDER BY id DESC", self.g.id)
+        fw = self.bot.get_cog("ForumWatch")
+        rows = fw.visible(self.g, self.me, rows) if fw else rows if self.boss else []  # канал дел закрыт — только свои
         return [{"person": self.name(r["member_id"]) or r["defendant"], "kind": r["kind"], "role": r["role"],
                  "title": r["title"], "applicant": r["applicant"], "status": r["status"], "outcome": r["outcome"],
                  "verdict": r["verdict"], "case_no": r["case_no"], "created": msk(r["created_ts"]), "url": r["url"]}
-                for r in self.rows("SELECT * FROM forum_cases WHERE guild_id=? ORDER BY id DESC", self.g.id)]
+                for r in rows]
 
     def l_relations(self):
         return [{"family": r["family"], "status": r["status"], "note": r["note"], "updated": msk(r["updated_at"])}

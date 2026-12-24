@@ -48,7 +48,8 @@ def make(claude=True):
     ai = AI(claude)
     bot = types.SimpleNamespace(db=db, kb=FakeKB(), get_guild=lambda gid: guild, ai_for=lambda g: ai,
                                 family=lambda g: {"name": "Ульяновы", "server": "Арбатский"},
-                                brand=lambda g, t: t, in_family=lambda m: True, feature=lambda g, k: False)
+                                brand=lambda g, t: t, in_family=lambda m: True, feature=lambda g, k: False,
+                                ch=lambda g, k: types.SimpleNamespace(permissions_for=lambda m: types.SimpleNamespace(view_channel=True)))
     fw = ForumWatch.__new__(ForumWatch)
     fw.bot = bot
     bot.get_cog = lambda name: fw if name == "ForumWatch" else None

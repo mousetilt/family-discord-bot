@@ -13,7 +13,7 @@ MSK = dt.timezone(dt.timedelta(hours=3))
 ON = ("online", "idle", "dnd")
 UNKNOWN = "unknown"
 STATUS = {"online": "🟢 в сети", "idle": "🌙 отошёл", "dnd": "⛔ не беспокоить", "offline": "⚫ не в сети",
-          UNKNOWN: "❔ неизвестно (бот был выключен)"}
+          UNKNOWN: "❔ неизвестно (бот был без связи или вас ничто не объединяет)"}
 DEVICE = {"desktop": "ПК", "mobile": "телефон", "web": "браузер"}
 
 SCHEMA = """
@@ -68,6 +68,19 @@ def remove(db, watcher, uid):
     db.q("DELETE FROM watch_targets WHERE watcher_id=? AND user_id=?", watcher, uid)
     if uid not in watched(db):  # больше никто не следит — историю не держим
         db.q("DELETE FROM presence_log WHERE user_id=?", uid)
+
+
+def keep_only(db, owners):
+    """Следить может только владелец бота. Перестал им быть — его список и настройки удаляются. → сколько строк убрали."""
+    gone = {r["watcher_id"] for r in db.all("SELECT DISTINCT watcher_id FROM watch_targets")} - set(owners)
+    n = 0
+    for wid in gone:
+        for t in targets(db, wid):
+            remove(db, wid, t["user_id"])
+            n += 1
+        for key in (f"watch:daily:{wid}", f"watch:sent:{wid}"):
+            db.q("DELETE FROM settings WHERE key=?", key)
+    return n
 
 
 def events_of(row):
@@ -148,7 +161,10 @@ def prune(db, days=KEEP_DAYS, now=None):
 # ---------- разбор ----------
 def segments(db, uid, frm, to):
     """Отрезки [(начало, конец, статус, устройство, игра)] внутри [frm, to)."""
-    rows = [dict(r) for r in db.all("SELECT * FROM presence_log WHERE user_id=? AND ts<? ORDER BY ts, id", uid, to)]
+    # статус на начало отрезка — последняя запись до него; остальную историю не читаем
+    rows = [dict(r) for r in reversed(db.all("SELECT * FROM presence_log WHERE user_id=? AND ts<? ORDER BY ts DESC, id DESC LIMIT 1",
+                                             uid, min(frm, to)))]
+    rows += [dict(r) for r in db.all("SELECT * FROM presence_log WHERE user_id=? AND ts>=? AND ts<? ORDER BY ts, id", uid, frm, to)]
     out = []
     for i, r in enumerate(rows):
         a = r["ts"]
@@ -189,8 +205,10 @@ def _split_hours(a, b, z=MSK):
         a = min(b, nxt)
 
 
-def report(db, uid, frm, to, z=MSK):
-    segs = segments(db, uid, frm, to)
+def report(db, uid, frm, to, z=MSK, segs=None):
+    """segs — готовые отрезки за больший срок (один запрос на несколько отчётов)."""
+    segs = segments(db, uid, frm, to) if segs is None else [
+        (max(a, frm), min(b, to), *rest) for a, b, *rest in segs if min(b, to) > max(a, frm)]
     out = {"online": 0, "unknown": 0, "sessions": 0, "days": {}, "hours": [0] * 24, "games": {}, "devices": {},
            "status": {}, "last_on": None, "since": None, "longest": 0}
     d = dt.datetime.fromtimestamp(frm, z).date()
@@ -300,7 +318,7 @@ def render(name, now_state, rep, days, now=None):
         lines.append("Игры: " + ", ".join(f"{k} {dur(v)}" for k, v in
                                           sorted(rep["games"].items(), key=lambda x: -x[1])[:4]))
     if rep["unknown"]:
-        lines.append(f"❔ {dur(rep['unknown'])} бот был выключен — это время не считано.")
+        lines.append(f"❔ {dur(rep['unknown'])} бот не видел его статус — это время не считано.")
     days_list = list(rep["days"].items())[-14:]
     top = max([v for _, v in days_list] or [0])
     if days_list:

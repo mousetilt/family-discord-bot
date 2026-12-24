@@ -730,7 +730,7 @@ class Helper(unittest.TestCase):
     def test_game_picture_in_chain(self):
         """С-109: игровая справка с картинкой в цепочке Claude не падает, картинку человек получает."""
         self.cogs["Game"] = MagicMock()
-        self.cogs["Game"].answer.return_value = ("Sultan — 500к", ["файл"])
+        self.cogs["Game"].answer_later = AsyncMock(return_value=("Sultan — 500к", ["файл"]))
         ai, send = MagicMock(ask_json=AsyncMock(return_value={"continue": False, "reply": "ок"})), AsyncMock()
         with patch.object(self.a.pricechat, "is_price", return_value=False):
             asyncio.run(self.cog.agent(self.ctx, ai, "s", "p", {"continue": True, "actions": [{"type": "game_price", "query": "Sultan"}]}, send))

@@ -4,16 +4,14 @@
 анти-флуде) плюс своя пауза между любыми двумя запросами. Разбор и поиск фамилии — чистые функции (есть тесты)."""
 import asyncio
 import functools
-import random
 import re
-import time
+from urllib.parse import urlsplit
 
 from bs4 import BeautifulSoup
 
-from .kb import LoginRequired, _clean_block, _get, _headers, new_session, parse_thread, stem
+from .kb import FORUM_HOST, LoginRequired, _clean_block, _get, _headers, forum_turn, new_session, parse_thread, stem
 
 BASE = "https://forum.russia.online"
-PAUSE = 2.0  # секунд между запросами к форуму — анти-флуд XenForo режет частые обращения кодом 403
 
 # раздел форума (сервер «Арбатский») → (название, тип дела, статус тем в разделе)
 SECTIONS = {
@@ -47,8 +45,19 @@ class LoginError(Exception):
     """Не удалось войти на форум (неверные данные, двухфакторка, капча) — без смены данных не повторяем."""
 
 
+class Stopped(LoginError):
+    """Аккаунт отключили или сменили, пока шла проверка: этим клиентом больше не ходим."""
+
+
 # ---------- разбор страниц ----------
 def thread_id(href):
+    """Номер темы нашего форума: относительная ссылка или forum.russia.online. Чужой сайт — None (там тема 12345 — другая)."""
+    try:
+        host = urlsplit(str(href or "")).hostname
+    except ValueError:
+        return None
+    if host and host not in (FORUM_HOST, "www." + FORUM_HOST):
+        return None
     m = re.search(r"/threads/(?:[^/?#]*\.)?(\d+)(?:/|$|\?|#)", href or "")
     return int(m.group(1)) if m else None
 
@@ -152,29 +161,94 @@ def lat_key(word):
 
 
 TRANSLIT = {"а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ж": "zh", "з": "z", "и": "i", "й": "(?:y|i|j)",
-            "к": "k", "л": "l", "м": "m", "н": "n", "о": "o", "п": "p", "р": "r", "с": "s", "т": "t", "у": "u",
+            "к": "[kc]", "л": "l", "м": "m", "н": "n", "о": "o", "п": "p", "р": "r", "с": "s", "т": "t", "у": "u",
             "ф": "f", "х": "(?:h|kh)", "ц": "(?:c|ts)", "ч": "ch", "ш": "sh", "щ": "(?:sch|shch)", "ъ": "", "ы": "y",
             "ь": "", "э": "e", "ю": "(?:yu|iu|ju)", "я": "(?:ya|ia|ja)"}
 
 
 def surname_stem(family_name):
-    """«Ульяновы» → «Ульянов» (семья во мн. числе → фамилия)."""
+    """Семья во множественном числе → фамилия: «Ульяновы» → «Ульянов», «Ковальские» → «Ковальский», «Чёрные» → «Черный».
+    «Шелби», «Корлеоне» — как есть; где не понять («Новики», «Монтекки») — оба варианта через запятую."""
     w = norm(family_name).split()
     w = w[-1] if w else ""
-    return re.sub(r"(ы|и)$", "", w) if len(w) > 4 else w
+    if len(w) <= 4:
+        return w
+    if re.search(r"[сц]кие$|[гкхжшщ]ие$|[бвдзлмнпрстф]ые$", w):
+        return w[:-1] + "й"
+    if w.endswith("ы"):
+        return w[:-1]
+    if re.search(r"[гкхжшчщ]и$", w):
+        return f"{w[:-1]}, {w}"
+    return f"{w[:-1]}ь, {w}" if w.endswith("ли") else w
 
 
-def surname_rx(stem_):
-    """Фамилия во всех формах: Ульянов, Ульянова, Ульянову, Ульяновым, Ульяновых, Ульяновы, Ульяновой, Ульянове,
-    плюс латиницей (Ulyanov / Ulianov) — на форуме ники бывают и так."""
-    s = norm(stem_).lower()
-    if len(s) < 4:
-        return None
-    s = s.replace("\n", " ")
-    lat = "".join(TRANSLIT.get(ch, re.escape(ch)) for ch in s)
-    lat = lat.replace("l(?:ya|ia|ja)", "l(?:ya|ia|ja|a)")  # Ulyanov / Ulianov / Ulanov
-    return re.compile(rf"(?<!\w)(?:{re.escape(s)}(?:а|у|ым|ых|ы|ой|ом|е)?|{lat}(?:a|u|ym|ykh|ih|y|oy|om|e)?)(?!\w)",
-                      re.I)
+_ADJ = "ий ый ой ая ого ому им ым ом ую ей ие ые их ых ими ыми".split()
+_ADJ_LAT = "(?:y|iy|ii|yi|i|aya|aia|aja|oy|oi|ogo|omu|im|ym|om|uyu|uiu|ie|ye|yie|ih|ikh|yh|ykh)"
+_ENDS = {  # последняя буква → окончания (кириллица, латиница); первой — сама фамилия
+    "а": ("а ы у е и ой ою ей".split(), "(?:a|y|i|u|e|oy|oi)"),
+    "я": ("я и ю е ей ею".split(), "(?:ya|ia|ja|i|yu|iu|e|ey|ei)"),
+    "й": ("й я ю ем е и ев".split(), "(?:y|i|j|ya|ia|yu|iu|em|e)"),
+    "ь": ("ь я ю ем е и ей".split(), "(?:ya|ia|yu|iu|em|e|i|ey)?"),
+}
+
+
+def _surname_parts(word):
+    """Фамилия (строчными, ё→е) → (неизменяемая часть, окончания, окончания латиницей, искать только с заглавной)."""
+    m = re.fullmatch(r"(.+(?:ск|цк))(?:ий|ой|ая|ие|ого|их)?", word)
+    if m and len(word) > 4:
+        return m.group(1), _ADJ, _ADJ_LAT, False
+    m = re.fullmatch(r"(.{2,}(?:[ое]в|[иы]н))(?:а|у|ым|ых|ы|ой|ом|е)?", word)
+    if m:
+        return m.group(1), ["", *"а у ым ых ы ой ом е".split()], "(?:a|u|ym|ykh|ih|y|oy|om|e)?", len(m.group(1)) < 4
+    m = re.fullmatch(r"(.{3,})(?:ый|ий|ой|ая|ые|ие|ых|их)", word)
+    if m:  # «Черный», «Толстой» — обычные слова, поэтому только с заглавной
+        return m.group(1), _ADJ, _ADJ_LAT, True
+    short = len(word) < 4
+    if word[-1] in "оеиуюэы":  # Шевченко, Корлеоне, Шелби, Ли — не склоняются
+        return (word[:-1], [word[-1]], "(?:i|y|ie|ey)", short) if word[-1] == "и" else (word, [""], "", short)
+    if word[-1] in _ENDS and len(word) > 2:
+        return (word[:-1], *_ENDS[word[-1]], short)
+    return word, ["", *"а у ом ем ым е ы и ой ых".split()], "(?:a|u|ym|ykh|ih|y|oy|om|e|i)?", short
+
+
+def _surnames(spec):
+    """«Ковальский, Corleone» → [слово строчными]; латинице добавляем вариант кириллицей."""
+    out = []
+    for w in norm(spec).replace("\n", ",").lower().split(","):
+        w = " ".join(w.split())
+        if len(w) < 2:
+            continue
+        out.append(w)
+        if _is_lat(w):
+            out.append(re.sub(r"ий$", "и", _to_cyr(w)) if w.endswith("y") else _to_cyr(w))
+    return out
+
+
+@functools.lru_cache(maxsize=2048)
+def surname_rx(spec):
+    """Фамилия во всех формах: Ульянов, Ульянова, Ульянову… Ковальский, Ковальского, Ковальской… плюс латиницей (Ulyanov /
+    Ulianov) — на форуме ники бывают и так. Несколько вариантов — через запятую. Короткие («Ли», «Цой») и похожие на
+    обычное слово («Черный») — только с заглавной буквы. Нечего искать — None."""
+    parts = []
+    for w in _surnames(spec):
+        base, ends, lat_ends, strict = _surname_parts(w)
+        lat = "".join(TRANSLIT.get(ch, re.escape(ch)) for ch in base)
+        lat = lat.replace("l(?:ya|ia|ja)", "l(?:ya|ia|ja|a)")  # Ulyanov / Ulianov / Ulanov
+        one = rf"{re.escape(base)}(?:{'|'.join(ends)})|{lat}{lat_ends}"
+        parts.append(rf"(?=(?-i:[A-ZА-Я]))(?:{one})" if strict else one)
+    return re.compile(rf"(?<!\w)(?:{'|'.join(parts)})(?!\w)", re.I) if parts else None
+
+
+def surname_examples(spec, n=4):
+    """Что именно ищем — чтобы человек проверил: «Ковальский, Ковальская, Ковальского, Kovalskiy»."""
+    out = []
+    for w in _surnames(spec):
+        base, ends, _, _ = _surname_parts(w)
+        soft = base[-1:] in "гкхжшщч"
+        forms = [w] if _is_lat(w) else [base + e for e in ends if not (soft and e[:1] == "ы") and (soft or e != "ий")]
+        first = next((f for f in forms if f == w), None)
+        out += [x.title() for x in ([first] if first else []) + [f for f in forms if f != first][:n - 1]]
+    return list(dict.fromkeys(out))
 
 
 HEAD_TITLES = "Лидер Правительства, Премьер-министр"
@@ -342,8 +416,9 @@ def match_name(people, words, rx=None):
     """Чьё имя среди слов. → (человек или None, подходило ли сразу несколько — тогда не гадаем)."""
     best, top = 1, []
     for p in people:
-        first = norm(p.get("name")).lower().split()
-        if rx and len(first) > 1 and rx.search(first[0]):
+        raw = norm(p.get("name")).split()
+        first = [w.lower() for w in raw]
+        if rx and len(first) > 1 and rx.search(raw[0]):
             first = first[1:]  # в списке «Фамилия Имя»
         level = max((same_name(first[0], w) for w in words), default=0) if first else 0
         if level > best:
@@ -584,20 +659,25 @@ class ForumClient:
         self.on_cookies = on_cookies
         self.session = None
         self.logged_in = False
-        self.last = 0.0
+        self.closed = False  # аккаунт отключили или сменили — начатая проверка дальше не идёт
 
     async def close(self):
+        self.closed = True
         if self.session and not self.session.closed:
             await self.session.close()
         self.session, self.logged_in = None, False
 
     async def _pause(self):
-        wait = PAUSE - (time.monotonic() - self.last)
-        if wait > 0:
-            await asyncio.sleep(wait + random.uniform(0, 0.6))
-        self.last = time.monotonic()
+        self._alive()
+        await forum_turn()  # очередь к форуму общая на весь бот
+        self._alive()
+
+    def _alive(self):
+        if self.closed:
+            raise Stopped("аккаунт форума отключили или сменили")
 
     def _open(self):
+        self._alive()
         if self.session is None or self.session.closed:
             self.session, self.logged_in = new_session(), False
             if self.cookies:
@@ -627,6 +707,7 @@ class ForumClient:
                                      headers={**_headers(f"{BASE}/login/"), "Origin": BASE}) as r:
             body = await r.text(errors="replace")
             where = str(r.url)
+        self._alive()
         if 'data-logged-in="true"' in body[:3000]:
             self.logged_in = True
             self.cookies = self.export_cookies()
