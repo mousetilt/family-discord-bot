@@ -135,7 +135,7 @@ def host_of(url):
 
 def magic_link(base, member, to=None):
     """Одноразовая ссылка входа (из /семья сайт, /помощник кабинет): Discord уже знает, кто нажал.
-    Помнит адрес, для которого выпущена («h»): на другом известном адресе сайта не сработает."""
+    Помнит адрес, для которого выпущена («h»): перестал быть адресом сайта — ссылка не сработает."""
     av = getattr(getattr(member, "display_avatar", None), "url", None)
     tok = sign({"k": "m", "u": member.id, "n": str(getattr(member, "display_name", ""))[:40],
                 "a": str(av) if av else None, "j": pysecrets.token_hex(8), "e": int(time.time()) + MAGIC_MIN * 60,
@@ -593,14 +593,13 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         return (self.bot.db.get("web:url") or os.getenv("WEB_URL") or DEFAULT_URL).rstrip("/")
 
     def known_hosts(self):
-        """Адреса, на которых сайт точно бывает: стандартный, из окружения хоста и заданный командой."""
+        """Адреса, которые у сайта сейчас действуют: стандартный, из окружения хоста и заданный командой."""
         return {host_of(u) for u in (DEFAULT_URL, os.getenv("WEB_URL"), self.bot.db.get("web:url")) if u}
 
-    def wrong_host(self, request, d):
-        """Ссылка выпущена для другого адреса сайта (её могли увести на чужой домен). За прокси Host бывает
-        внутренним, нам незнакомым — тогда судить не по чему и вход не ломаем."""
-        here = host_of(request.host)
-        return bool(d.get("h")) and here in self.known_hosts() and d["h"] != here
+    def wrong_host(self, d):
+        """Ссылка выпущена для адреса, который сайту больше не принадлежит (её могли увести на чужой домен). С заголовком
+        Host не сверяем: его пишет сам открывающий, а прокси своего адреса подменяет на стандартный."""
+        return bool(d.get("h")) and d["h"] not in self.known_hosts()
 
     def redirect_uri(self):
         return self.base_url() + "/callback"
@@ -635,9 +634,8 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
     async def h_magic(self, request):
         """Вход по ссылке из /семья сайт: одноразовая, 10 минут. Токен из адреса сразу меняем на куку."""
         d = unsign(request.query.get("t", ""))
-        if d and d.get("k") == "m" and self.wrong_host(request, d):
-            log.warning("Сайт: ссылка входа %s выпущена для %s, а открыта на %s — не пускаю", d.get("u"), d["h"],
-                        request.host)
+        if d and d.get("k") == "m" and self.wrong_host(d):
+            log.warning("Сайт: ссылка входа %s выпущена для %s — такого адреса у сайта нет, не пускаю", d.get("u"), d["h"])
             d = None
         if not d or d.get("k") != "m" or d.get("j") in self.used:
             return self.html(page("Вход", '<div class="card"><h2>Ссылка не подошла</h2><p class="muted">Она '
@@ -2522,11 +2520,28 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         if now == was:
             return
         log.warning("Сайт: адрес изменён %s → %s (%s)", was, now, by)
+        self.bot.db.set("web:url_told", now)
         for uid in self.owner_ids():
             u = self.bot.get_user(uid)
             if u:
                 await safe_dm(u, f"🌐 Адрес сайта бота изменён: {was} → **{now}**\nКто: {by} (`/бот сайт`). Если это "
                                  "не ты — верни прежний: `/бот сайт адрес:сброс`.")
+
+    @commands.Cog.listener()
+    async def on_ready(self):
+        """Один раз на адрес: сайт раздаёт ссылки входа не на стандартный адрес — владелец бота должен это знать (раньше
+        адрес мог сменить не только он)."""
+        url = str(self.bot.db.get("web:url") or "").rstrip("/")
+        if not url or host_of(url) == host_of(DEFAULT_URL) or self.bot.db.get("web:url_told") == url:
+            return
+        told = False
+        for uid in self.owner_ids():
+            u = self.bot.get_user(uid)
+            told |= bool(u) and await safe_dm(u, f"🌐 Сайт бота работает на своём адресе: **{url}** — на него ведут личные "
+                                              "ссылки входа. Адрес твой — ничего делать не нужно. Не твой — верни "
+                                              "стандартный: `/бот сайт адрес:сброс`.")
+        if told:
+            self.bot.db.set("web:url_told", url)
 
     # ---------- /бот сайт ----------
     @app_commands.command(name="сайт", description="Сайт-панель бота: адрес, вход через Discord, настройка (владелец)")

@@ -12,7 +12,8 @@ os.environ.setdefault("DISCORD_TOKEN", "test-token-for-web")
 import discord  # noqa: E402
 
 from core import layout  # noqa: E402
-from tests.test_fix_d1 import LEAD, OWNER, DeputyCase, discord_inter, make_role, said  # noqa: E402
+from cogs import web as w  # noqa: E402
+from tests.test_fix_d1 import LEAD, OWNER, DeputyCase, SiteCase, discord_inter, make_role, said  # noqa: E402
 
 AUTO = ("vacation", "guest", "newbie", "live")  # эти роли бот выдаёт сам
 
@@ -96,6 +97,30 @@ class NoPowerByBinding(DeputyCase):
         self.assertTrue(loc.startswith(nxt), loc)  # из мастера не выбрасывает
         self.assertIn("Глава", loc.split("err=")[1])
         self.assertEqual(self.bound("leader", "hr_head", "senior"), {"leader": "700", "hr_head": "703", "senior": "701"})
+
+
+class SiteUrlNotice(SiteCase):
+    """Р-15: сайт на своём адресе — владельцу бота об этом один раз пишут."""
+
+    async def test_told_once(self):
+        users = {OWNER: MagicMock(send=AsyncMock())}
+        self.bot.get_user.side_effect = users.get
+        await self.cog.on_ready()
+        self.db.set("web:url", w.DEFAULT_URL)
+        await self.cog.on_ready()
+        users[OWNER].send.assert_not_awaited()  # адрес стандартный — молчим
+        self.db.set("web:url", "https://old.example")
+        users[OWNER].send.side_effect = discord.Forbidden(MagicMock(status=403, reason="x"), "личка закрыта")
+        await self.cog.on_ready()
+        users[OWNER].send.side_effect = None
+        for _ in range(2):
+            await self.cog.on_ready()
+        self.assertEqual(users[OWNER].send.await_count, 2)  # не дошло — повторили, дошло — больше не пишем
+        self.assertIn("https://old.example", users[OWNER].send.await_args.args[0])
+        await w.Web.site_cmd.callback(self.cog, discord_inter(OWNER, self.g), "https://mine.example")
+        users[OWNER].send.reset_mock()
+        await self.cog.on_ready()
+        users[OWNER].send.assert_not_awaited()  # сменил сам — уже знает
 
 
 class NoPowerFromBot(unittest.TestCase):

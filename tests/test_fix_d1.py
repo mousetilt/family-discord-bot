@@ -90,6 +90,8 @@ class SiteUrl(SiteCase):
         self.assertEqual(await go(w.DEFAULT_URL, real), 302)
         self.assertEqual(await go("https://new.example", "new.example"), 302)
         self.assertEqual(await go("https://new.example", "10.0.0.5:26076"), 302)  # прокси скрыл адрес — не мешаем
+        self.assertEqual(await go("https://new.example", real), 302)  # прокси подставил стандартный (Р-15)
+        self.assertEqual(await go("https://evil.example", "10.0.0.5:26076"), 400)  # незнакомый Host не обходит проверку
 
 
 def make_role(rid, name, position=2, **perms):
