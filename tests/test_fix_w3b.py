@@ -1,7 +1,21 @@
 # -*- coding: utf-8 -*-
 """Исправления после ревью, участок w3b: имя рядом с фамилией, копия базы, наборы SoundCloud, новости дела, соседи тестов."""
+import asyncio
+import datetime as dt
+import io
+import os
+import sqlite3
+import tempfile
 import time
+import unittest
+import zipfile
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 
+import discord
+
+from cogs import daily
+from core.db import DB
 from core.forum import analyze, find_person, surname_rx
 from tests.test_fix_d3 import Cycle, folk
 
@@ -68,3 +82,124 @@ class NameBeside(Cycle):
         self.person.display_name = "Пётр Кротов"
         self.db.q("DELETE FROM forum_people")
         self.assertIn("Чисто", self.ask("Иск", "Ответчик: Ульянов"))  # человек с другой фамилией тут ни при чём
+
+
+class BackupSpace(unittest.TestCase):
+    """Р-5: копия для ЛС собирается рядом с базой, не съедает диск и не пропадает молча."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(self.dir.cleanup)
+        self.path = os.path.join(self.dir.name, "live.db")
+        self.db = DB(self.path)
+        self.addCleanup(self.db.c.close)
+        self.folder = os.path.join(self.dir.name, "backups")
+
+    def test_works_next_to_the_base_and_takes_little_space(self):
+        self.db.c.execute("CREATE TABLE junk(guild_id INTEGER, t TEXT)")
+        self.db.c.executemany("INSERT INTO junk VALUES(5, ?)", [(os.urandom(500).hex(),) for _ in range(12000)])
+        self.db.c.execute("CREATE TABLE msg_cache(message_id INTEGER PRIMARY KEY, guild_id INTEGER, text TEXT, ts INTEGER)")
+        self.db.c.executemany("INSERT INTO msg_cache(message_id, guild_id, text, ts) VALUES(?, 5, ?, 1)",
+                              [(i, "х" * 400) for i in range(4000)])
+        self.db.c.commit()
+        self.db.c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        live, peak = os.path.getsize(self.path), 0
+
+        def measure(*_):
+            nonlocal peak
+            peak = max(peak, sum(os.path.getsize(os.path.join(d, f)) for d, _, fs in os.walk(self.folder) for f in fs))
+
+        real, statements = sqlite3.connect, []
+
+        def connect(*a, **k):
+            c = real(*a, **k)
+            c.set_trace_callback(lambda q: (statements.append(q), measure()))
+            c.set_progress_handler(measure, 2000)
+            return c
+        with patch.object(daily.sqlite3, "connect", connect), \
+                patch.object(tempfile, "gettempdir", side_effect=AssertionError("системная временная папка")):
+            buf = daily.make_backup(self.path)
+        self.assertGreater(peak, live * 0.5)  # работали действительно здесь
+        self.assertLess(peak, live * 2.1)
+        self.assertTrue(any(q.startswith("VACUUM INTO") for q in statements))
+        self.assertFalse([q for q in statements if q.strip().upper() == "VACUUM"])
+        self.assertEqual(os.listdir(self.folder), [])  # за собой прибрали
+        with zipfile.ZipFile(buf) as z:
+            self.assertIsNone(z.testzip())
+            self.assertEqual(z.namelist(), ["family.db"])
+
+    @unittest.skipUnless(daily.LZMA, "Python без LZMA")
+    def test_lzma_is_light(self):
+        """Архив распаковывает обычный zipfile, а словарь (память и процессор хостинга) — маленький."""
+        buf = daily.make_backup(self.path)
+        with zipfile.ZipFile(buf) as z:
+            i = z.infolist()[0]
+            self.assertEqual(i.compress_type, zipfile.ZIP_LZMA)
+            raw = buf.getvalue()[i.header_offset + 30 + len(i.filename):]
+            self.assertLessEqual(int.from_bytes(raw[5:9], "little"), 4 << 20)
+            self.assertEqual(z.read(i)[:15], b"SQLite format 3")
+
+    def test_foreign_family_copy(self):
+        self.db.gset(5, "set:warn_days", "30")
+        self.db.gset(6, "set:warn_days", "77")
+        self.db.set("home_guild", "6")
+        path = daily.unpack_upload(daily.make_backup(self.path, 5).getvalue(), self.dir.name)
+        c = sqlite3.connect(path)
+        self.addCleanup(c.close)
+        self.assertEqual(c.execute("SELECT guild_id FROM guild_settings").fetchall(), [(5,)])
+        self.assertEqual(c.execute("SELECT * FROM settings").fetchall(), [])
+
+    def cog(self):
+        c = daily.Daily.__new__(daily.Daily)
+        c.bot = MagicMock(db=self.db, log=AsyncMock())
+        c.bot.is_home.return_value = False
+        c.owner = AsyncMock(return_value=SimpleNamespace(id=1))
+        return c, discord.Object(5)
+
+    def test_failure_is_retried_and_told_once(self):
+        c, g = self.cog()
+        day = [dt.datetime(2026, 12, 25, 3, tzinfo=dt.timezone.utc)]
+        for err in (sqlite3.OperationalError("database or disk is full"), OSError(28, "No space left")):
+            self.db.q("DELETE FROM guild_settings")
+            with patch.object(daily, "make_backup", side_effect=err) as mk, patch.object(daily, "now", lambda: day[0]), \
+                    patch.object(daily, "safe_dm", AsyncMock(return_value=True)) as dm, self.assertLogs("family-bot.daily", "ERROR"):
+                for _ in range(6):
+                    asyncio.run(c.backup(g))
+                self.assertEqual(mk.call_count, 3)
+                self.assertEqual(dm.await_count, 1)
+                self.assertIn("не сделана", dm.await_args.args[1])
+                day[0] += dt.timedelta(days=1)  # назавтра — заново
+                asyncio.run(c.backup(g))
+                self.assertEqual(mk.call_count, 4)
+
+    def test_second_try_succeeds(self):
+        c, g = self.cog()
+        with patch.object(daily, "make_backup", side_effect=[OSError("нет места"), io.BytesIO(b"zip")]) as mk, \
+                patch.object(daily, "now", lambda: dt.datetime(2026, 12, 25, 3, tzinfo=dt.timezone.utc)), \
+                patch.object(daily, "safe_dm", AsyncMock(return_value=True)) as dm, self.assertLogs("family-bot.daily", "ERROR"):
+            for _ in range(4):
+                asyncio.run(c.backup(g))
+        self.assertEqual(mk.call_count, 2)
+        self.assertEqual(["file" in x.kwargs for x in dm.await_args_list], [False, True])
+
+    def test_manual_copy_tells_about_failure(self):
+        c, _ = self.cog()
+        inter = MagicMock(response=AsyncMock(), followup=AsyncMock())
+        inter.user.id = inter.guild.owner_id = 1
+        with patch.object(daily, "make_backup", side_effect=OSError("нет места")), self.assertLogs("family-bot.daily", "ERROR"):
+            asyncio.run(daily.Daily.backup_cmd.callback(c, inter))
+        self.assertIn("не сделана", inter.followup.send.await_args.args[0])
+
+    def test_leftovers_are_swept(self):
+        os.makedirs(os.path.join(self.folder, daily.TMP_PREFIX + "abc"))
+        for f in (daily.TMP_PREFIX + "abc/family.db", "family-2026-12-01.db.tmp", "family-2026-12-01.db", "family-pc-2026.zip"):
+            with open(os.path.join(self.folder, f), "w") as h:
+                h.write("x")
+        daily.sweep(self.folder)
+        self.assertEqual(sorted(os.listdir(self.folder)), ["family-2026-12-01.db", "family-pc-2026.zip"])
+        daily.sweep(os.path.join(self.folder, "нет такой"))
+        c, _ = self.cog()
+        c.bot.wait_until_ready = AsyncMock()
+        with patch.object(daily, "sweep") as sw:
+            asyncio.run(c._before())
+        sw.assert_called_once()

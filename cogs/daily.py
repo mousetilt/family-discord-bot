@@ -8,12 +8,15 @@
 • Выговоры снимаются сами через N дней без новых выговоров (warn_days)."""
 import asyncio
 import datetime as dt
+import errno
 import importlib.util
 import io
 import json
 import logging
 import os
+import shutil
 import sqlite3
+import struct
 import tempfile
 import time
 import zipfile
@@ -25,6 +28,10 @@ from discord.ext import commands, tasks
 from core import config
 from core.botcore import guarded, now, now_iso, parse_dt, safe_dm
 
+LZMA = importlib.util.find_spec("_lzma") is not None  # Python изредка собирают без него
+if LZMA:
+    import lzma
+
 log = logging.getLogger("family-bot.daily")
 BACKUP_HOUR = 2    # UTC: 05:00 по Москве
 DIGEST_HOUR = 7    # UTC: 10:00 по Москве
@@ -33,8 +40,59 @@ INACTIVE_DAYS = 5
 
 BACKUP_DIR = os.path.join(os.path.dirname(os.path.abspath(config.DB_PATH)), "backups")
 KEEP_HOST = 7
-# LZMA жмёт базу заметно лучше Deflate (вложение в ЛС — до 10 МБ); Python без него собирают редко, но бывает
-ZIP_METHOD = zipfile.ZIP_LZMA if importlib.util.find_spec("_lzma") else zipfile.ZIP_DEFLATED
+BACKUP_TRIES = 3  # попыток копии для ЛС за сутки, раз в час
+TMP_PREFIX = "tmp-copy-"  # рабочие папки make_backup внутри backups/
+# LZMA жмёт базу заметно лучше Deflate (вложение в ЛС — до 10 МБ)
+ZIP_METHOD = zipfile.ZIP_LZMA if LZMA else zipfile.ZIP_DEFLATED
+
+
+class LightLzma:
+    """Сжатие LZMA для zip с маленьким словарём: у zipfile настройка одна — самая тяжёлая (≈95 МБ памяти, минута
+    процессора хостинга). Здесь около 20 МБ и впятеро быстрее, а открывает такой архив любой распаковщик."""
+    DICT = 2 << 20
+
+    def __init__(self):
+        flt = {"id": lzma.FILTER_LZMA1, "preset": 2, "dict_size": self.DICT, "lc": 3, "lp": 0, "pb": 2}
+        self.head = struct.pack("<BBHBI", 9, 4, 5, (2 * 5 + 0) * 9 + 3, self.DICT)  # версия, длина и свойства — по формату zip
+        self.c = lzma.LZMACompressor(lzma.FORMAT_RAW, filters=[flt])
+
+    def compress(self, data):
+        head, self.head = self.head, b""
+        return head + self.c.compress(data)
+
+    def flush(self):
+        return self.compress(b"") + self.c.flush()
+
+
+def zip_base(path):
+    """Файл базы → zip в памяти."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", ZIP_METHOD) as z:
+        info = zipfile.ZipInfo.from_file(path, "family.db")
+        info.compress_type = ZIP_METHOD
+        with open(path, "rb") as src, z.open(info, "w") as dst:
+            if LZMA:
+                dst._compressor = LightLzma()
+            shutil.copyfileobj(src, dst, 1 << 20)
+    buf.seek(0)
+    return buf
+
+
+def sweep(folder=BACKUP_DIR):
+    """Недоделанные копии: бот упал или хостинг его остановил посреди работы — место они занимают зря."""
+    try:
+        junk = [f for f in os.listdir(folder) if f.startswith(TMP_PREFIX) or f.endswith(".db.tmp")]
+    except OSError:
+        return
+    for f in junk:
+        path = os.path.join(folder, f)
+        try:
+            if os.path.isdir(path):
+                shutil.rmtree(path)
+            else:
+                os.remove(path)
+        except OSError as e:
+            log.warning("Не убрал остаток прошлой копии %s: %s", f, e)
 
 
 def host_backup(path, folder=BACKUP_DIR, name=None, keep=KEEP_HOST):
@@ -174,48 +232,45 @@ def slim(conn):
 
 def make_backup(path, only_gid=None, home_gid=None):
     """Целостная копия базы (даже если бот в этот момент пишет) → zip в памяти.
-    only_gid — оставить только данные этой семьи (владельцу чужого сервера — не вся база бота)."""
+    only_gid — оставить только данные этой семьи (владельцу чужого сервера — не вся база бота).
+    Работаем в backups/ рядом с базой: системная временная папка на хостинге бывает диском в памяти, да ещё маленьким."""
+    home = os.path.join(os.path.dirname(os.path.abspath(path)), "backups")
+    os.makedirs(home, exist_ok=True)
     # своя папка на каждую копию: плановая и ручная могут делаться одновременно
-    with tempfile.TemporaryDirectory(prefix="family_backup_", ignore_cleanup_errors=True) as folder:
-        tmp = os.path.join(folder, "family.db")
+    with tempfile.TemporaryDirectory(prefix=TMP_PREFIX, dir=home, ignore_cleanup_errors=True) as folder:
+        full, tmp = os.path.join(folder, "full.db"), os.path.join(folder, "family.db")
         src = sqlite3.connect(path)
         try:
-            dst = sqlite3.connect(tmp)
+            dst = sqlite3.connect(full)
             try:
                 src.backup(dst)
+                dst.execute("PRAGMA journal_mode=OFF")  # файл одноразовый: журнал отката только занимал бы место
+                have = {r[0] for r in dst.execute("SELECT name FROM sqlite_master WHERE type='table'")}
                 # анонимные обращения: в копии автора нет (её получает владелец сервера — обычно Глава,
                 # а панель обещает, что руководство не узнает, кто написал). В живой базе он остаётся — для ответа в ЛС.
-                try:
+                if "appeals" in have:
                     dst.execute("UPDATE appeals SET user_id=NULL WHERE anon=1")
-                    dst.commit()
-                except sqlite3.Error:
-                    pass
                 slim(dst)
                 # секреты не уходят ни в одну копию (копия — вложение в ЛС Discord): пароль и сессия форума,
                 # ключи ИИ всех семей, токен GitHub разработчика. После восстановления их вводят заново
                 for table, keys in (("guild_settings", SECRET_GUILD_KEYS), ("settings", SECRET_KEYS)):
-                    try:
+                    if table in have:
                         dst.execute(f"DELETE FROM {table} WHERE key IN ({','.join('?' * len(keys))})", keys)
-                        dst.commit()
-                    except sqlite3.Error:
-                        pass
                 if only_gid:
                     strip_foreign(dst, only_gid)
-                else:
-                    dst.execute("VACUUM")  # DELETE и UPDATE оставляют старые данные в файле — их можно было прочесть
+                dst.commit()
+                # DELETE и UPDATE оставляют старые данные в файле — их можно было прочесть; в новый файл они не попадают
+                dst.execute("VACUUM INTO ?", (tmp,))
             finally:
                 dst.close()
         finally:
             src.close()
-        buf = io.BytesIO()
-        with zipfile.ZipFile(buf, "w", ZIP_METHOD) as z:
-            z.write(tmp, "family.db")
-    buf.seek(0)
-    return buf
+        os.remove(full)
+        return zip_base(tmp)
 
 
 def strip_foreign(conn, gid):
-    """Удаляет из копии всё, что не относится к семье gid: чужие семьи и служебное."""
+    """Удаляет из копии всё, что не относится к семье gid: чужие семьи и служебное. Следы удалённого убирает make_backup."""
     tables = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table' "
                                          "AND name NOT LIKE 'sqlite_%'")]
     for t in tables:
@@ -226,7 +281,6 @@ def strip_foreign(conn, gid):
         elif "guild_id" in cols:
             conn.execute(f"DELETE FROM {t} WHERE guild_id<>?", (gid,))
     conn.commit()
-    conn.execute("VACUUM")
 
 
 class Daily(commands.Cog):
@@ -250,6 +304,7 @@ class Daily(commands.Cog):
     @hourly.before_loop
     async def _before(self):
         await self.bot.wait_until_ready()
+        await asyncio.to_thread(sweep)
 
     # ---------- резервная копия ----------
     async def owner(self, guild):
@@ -292,9 +347,33 @@ class Daily(commands.Cog):
         if t.hour < BACKUP_HOUR or self.bot.db.gget(guild, key) or not self.bot.feature(guild, "service:backup"):
             return
         self.bot.db.gset(guild, key, 1)
-        if not await self.send_backup(guild):
+        try:
+            sent = await self.send_backup(guild)
+        except Exception as e:  # noqa: BLE001 — нет места, база занята, сбой сети: копия за день пропасть не должна
+            return await self.backup_failed(guild, key, e)
+        self.bot.db.gdel(guild, "backup:fails")
+        if not sent:
             await self.bot.log(guild, "💾 Не смог отправить владельцу сервера резервную копию базы — открой ЛС от "
                                       "участников сервера. Вручную: `/бот копия`.", color=0xFB8C00)
+
+    async def backup_failed(self, guild, key, e):
+        """Копия не сделана: через час попробуем снова (не больше BACKUP_TRIES раз за сутки), владельцу — одно ЛС."""
+        log.error("Копия базы для ЛС не сделана (%s): %s", guild.id, e, exc_info=e)
+        db = self.bot.db
+        day, _, n = str(db.gget(guild, "backup:fails") or "").partition("=")
+        n = int(n) + 1 if day == key and n.isdigit() else 1
+        db.gset(guild, "backup:fails", f"{key}={n}")
+        if n < BACKUP_TRIES:
+            db.gdel(guild, key)
+        if n > 1:
+            return
+        full = isinstance(e, OSError) and e.errno == errno.ENOSPC or "disk is full" in str(e)
+        text = (f"⚠️ Резервная копия базы семьи {config.FAMILY} за сегодня пока не сделана: "
+                f"{'на диске хостинга не хватило места' if full else 'на хостинге что-то помешало'}. Сама база цела, бот работает. "
+                f"В ближайшие часы попробую ещё {BACKUP_TRIES - 1} раза и пришлю файл сюда. Не придёт — сделай вручную: `/бот копия`.")
+        owner = await self.owner(guild)
+        if not (owner and await safe_dm(owner, text)):
+            await self.bot.log(guild, text, color=0xFB8C00)
 
     @app_commands.command(name="копия", description="Копия базы в ЛС; или восстановить базу из копии (владелец)")
     @app_commands.rename(src="восстановить_из", upload="файл")
@@ -307,7 +386,12 @@ class Daily(commands.Cog):
         if src or upload:
             return await self.ask_restore(inter, src, upload)
         await inter.response.defer(ephemeral=True)
-        ok = await self.send_backup(inter.guild)
+        try:
+            ok = await self.send_backup(inter.guild)
+        except (OSError, sqlite3.Error) as e:
+            log.error("Копия базы вручную не сделана: %s", e, exc_info=e)
+            return await inter.followup.send("❌ Копия не сделана: на хостинге не хватило места или база была занята. "
+                                             "Сама база цела — попробуй через несколько минут.", ephemeral=True)
         await inter.followup.send("💾 Отправил в ЛС." if ok else "❌ Не смог написать в ЛС — открой личные сообщения "
                                   "от участников сервера.", ephemeral=True)
 
