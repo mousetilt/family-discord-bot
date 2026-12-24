@@ -16,8 +16,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import discord
 
-from cogs import daily
-from core import ytworker
+from cogs import daily, maintenance
+from core import family, ytworker
 from core.db import DB
 from core.forum import analyze, find_person, surname_rx
 from tests.test_fix_d3 import Cycle, folk
@@ -342,3 +342,32 @@ class Neighbours(unittest.TestCase):
         self.assertEqual(self.state(), was)
         r = self.python("-c", "import tests; from core import config; print(config.DB_PATH)")
         self.assertNotEqual(os.path.dirname(r.stdout.strip()), self.ROOT, r.stderr)
+
+
+class Hosting(unittest.TestCase):
+    """Р-20: тариф хостинга помесячный — без настройки считаем 30 дней, заданное владельцем не трогаем."""
+
+    def setUp(self):
+        self.db = DB(":memory:")
+        self.cog = maintenance.Maintenance.__new__(maintenance.Maintenance)
+        self.cog.bot = MagicMock(db=self.db)
+        self.cog.home, self.cog.host_dm = MagicMock(), AsyncMock()
+
+    def test_words_and_default(self):
+        self.assertNotIn("бесплатн", family.MODULES["service"][1]["hosting"].lower())
+        self.assertEqual(self.cog.host_days(), 30)
+        self.assertEqual(maintenance.HostDays.days.placeholder, "30")
+        self.db.set("host:days", 4)
+        self.assertEqual(self.cog.host_days(), 4)
+
+    def test_reminder_comes_after_old_countdown(self):
+        """Прежний четырёхдневный отсчёт уже «отнапоминал» — месячный срок всё равно не пройдёт молча."""
+        now = int(time.time())
+        self.db.set("host:renewed", now - 5 * 86400)
+        self.db.set("host:warned", 3)
+        asyncio.run(self.cog.host_check())
+        self.cog.host_dm.assert_not_awaited()
+        self.db.set("host:renewed", now - 30 * 86400 + 20 * 3600)
+        for _ in range(3):
+            asyncio.run(self.cog.host_check())
+        self.assertEqual(self.cog.host_dm.await_count, 1)
