@@ -1,0 +1,256 @@
+"""Живые панели семьи: уведомления, работа, обращения, заявка, отношения, состав. Без сети и Discord."""
+import asyncio
+import io
+import os
+import types
+import unittest
+from unittest.mock import AsyncMock, MagicMock, patch
+
+os.environ.setdefault("DISCORD_TOKEN", "test-token")
+
+import discord  # noqa: E402
+from PIL import Image  # noqa: E402
+
+from core import family, livepanel, panelart  # noqa: E402
+from core.names import short_names  # noqa: E402
+from tests.test_fix_d2 import GID, offline_bot  # noqa: E402
+
+HOME = 99
+
+
+def http_error(cls=discord.HTTPException, status=500):
+    return cls(MagicMock(status=status, reason="x"), "сбой")
+
+
+class Role:
+    def __init__(self, g, rid, name, position=5):
+        self.g, self.id, self.name, self.position, self.managed, self.mention = g, rid, name, position, False, f"<@&{rid}>"
+        self.permissions = discord.Permissions.none()
+
+    @property
+    def members(self):
+        return [m for m in self.g.members if self in m.roles]
+
+    def __ge__(self, other):
+        return self.position >= other.position
+
+    def is_default(self):
+        return False
+
+
+class Channel:
+    """Канал панели: помнит, что отправили и как поправили. gone — сообщение удалили руками."""
+
+    def __init__(self, cid):
+        self.id, self.sent, self.edits, self.files, self.gone, self.error = cid, [], [], True, False, None
+        self.mention, self.name = f"<#{cid}>", f"канал-{cid}"
+
+    def permissions_for(self, _):
+        return discord.Permissions(attach_files=self.files)
+
+    async def send(self, content=None, **kw):
+        self.sent.append(kw)
+        self.gone = False
+        return MagicMock(id=self.id * 100 + len(self.sent))
+
+    async def fetch_message(self, mid):
+        if self.gone or not self.sent:
+            raise http_error(discord.NotFound, 404)
+        return MagicMock(id=mid, delete=AsyncMock())
+
+    def get_partial_message(self, mid):
+        async def edit(**kw):
+            if self.gone:
+                raise http_error(discord.NotFound, 404)
+            if self.error:
+                raise self.error
+            self.edits.append(kw)
+        return MagicMock(edit=edit)
+
+
+def words(kw):
+    """Весь текст эмбеда одной строкой."""
+    e = kw["embed"]
+    return "\n".join(filter(None, [e.title, e.description] + [f"{f.name}\n{f.value}" for f in e.fields]))
+
+
+def picture(kw):
+    """Картинка панели или None: при отправке — file, при правке — attachments."""
+    f = kw.get("file") or next(iter(kw.get("attachments") or []), None)
+    if f is None:
+        return None
+    f.fp.seek(0)
+    return Image.open(io.BytesIO(f.fp.read()))
+
+
+def buttons(kw):
+    return [c["custom_id"] for row in kw["view"].to_components() for c in row["components"]]
+
+
+class Case(unittest.IsolatedAsyncioTestCase):
+    """Подключённая (не главная) семья на настоящем FamilyBot: база в памяти, роли, люди и каналы."""
+    ROLES: dict = {}
+    CHANNELS: tuple = ()
+
+    def setUp(self):
+        for box in (livepanel._reg, livepanel._wait, livepanel._seen, livepanel._ava):
+            box.clear()
+        self.bot = offline_bot()
+        self.bot.families.add(GID)
+        self.db = self.bot.db
+        self.db.set("home_guild", HOME)
+        for k, v in (("name", "Легасовы"), ("gen", "Легасовых")):
+            self.db.gset(GID, f"family:{k}", v)
+        self.bot.log, self.bot.emit = AsyncMock(), MagicMock()
+        self.g = MagicMock(spec=discord.Guild, id=GID, icon=None, owner_id=0, members=[], me=MagicMock())
+        self.g.name = "Легасовы RP"
+        self.roles, self.chans = {}, {}
+        for i, key in enumerate(("leader", "senior", "member", "newbie", *self.ROLES), 700):
+            r = self.roles[key] = Role(self.g, i, self.ROLES.get(key, key))
+            self.db.gset(GID, f"role:{key}", r.id)
+        self.g.me.top_role = Role(self.g, 1, "bot", 50)
+        for i, key in enumerate(self.CHANNELS, 50):
+            c = self.chans[key] = Channel(i)
+            self.db.gset(GID, f"ch:{key}", c.id)
+        self.g.roles = list(self.roles.values())
+        self.g.get_role.side_effect = lambda i: next((r for r in self.g.roles if r.id == i), None)
+        self.g.get_channel.side_effect = lambda i: next((c for c in self.chans.values() if c.id == i), None)
+        self.g.get_member.side_effect = lambda i: next((m for m in self.g.members if m.id == i), None)
+        self.bot.get_guild = MagicMock(side_effect={GID: self.g}.get)
+
+    def person(self, name, *keys, bot=False):
+        uid = len(self.g.members) + 1
+        m = MagicMock(spec=discord.Member, id=uid, guild=self.g, bot=bot, mention=f"<@{uid}>", display_name=name,
+                      roles=[self.roles[k] for k in keys], display_avatar=None)
+        m.name, m.guild_permissions = f"user{uid}", discord.Permissions.none()
+
+        async def add(role, reason=None):
+            m.roles = m.roles + [role]
+
+        async def remove(role, reason=None):
+            m.roles = [r for r in m.roles if r is not role]
+        m.add_roles, m.remove_roles, m.send = AsyncMock(side_effect=add), AsyncMock(side_effect=remove), AsyncMock()
+        self.g.members.append(m)
+        return m
+
+    def click(self, m, custom_id=None):
+        """Нажатие кнопки: порядок «ответил Discord → работал» виден в order."""
+        done = []
+        r = MagicMock(is_done=lambda: bool(done))
+        for name in ("defer", "send_message", "send_modal", "edit_message"):
+            setattr(r, name, AsyncMock(side_effect=lambda *a, **k: done.append(1)))
+        return MagicMock(client=self.bot, guild=self.g, user=m, response=r, followup=MagicMock(send=AsyncMock()),
+                         message=MagicMock(edit=AsyncMock()), channel=MagicMock())
+
+    def said(self, inter):
+        """Всё, что ответили нажавшему."""
+        calls = inter.response.send_message.await_args_list + inter.followup.send.await_args_list
+        for c in calls:
+            self.assertTrue(c.kwargs.get("ephemeral"), "личный ответ виден всем")
+        return "\n".join(str(c.args[0]) if c.args else words(c.kwargs) for c in calls)
+
+    def boards(self, on):
+        family.set_action(self.db, GID, "service", "boards", on)
+
+    def drawn(self):
+        """Подмена рисования: → список данных, которые ушли в картинку."""
+        seen = []
+
+        async def fake(bot, guild, draw, data):
+            seen.append(data)
+            return b"\xff\xd8jpg"
+        p = patch.object(livepanel, "picture", fake)
+        p.start()
+        self.addCleanup(p.stop)
+        return seen
+
+    async def settle(self, sec=0.05):
+        """Дождаться отложенных правок (touch) — задержку в тестах укорачиваем."""
+        await asyncio.sleep(sec)
+
+
+class Engine(Case):
+    CHANNELS = ("appeals",)
+
+    def setUp(self):
+        super().setUp()
+        self.c, self.data = self.chans["appeals"], {"title": "Панель"}
+        self.db.gset(GID, "panel:p", 1)
+
+    async def make(self, edit=False):
+        return await livepanel.build(self.bot, self.g, "p", "appeals", panelart.summary, self.data,
+                                     lambda pic: self.bot.embed("Коротко" if pic else "Полный текст", self.text, guild=self.g), None, edit)
+    text = "что делать"
+
+    async def update(self):
+        return await livepanel.update(self.bot, self.g, "p", "appeals", self.make)
+
+    async def test_picture_or_full_text(self):
+        kw = await self.make()
+        self.assertEqual((words(kw), picture(kw).width), ("Коротко\nчто делать", panelart.W))
+        self.assertIsNone(kw["embed"].timestamp)  # время уже на картинке
+        self.boards(False)
+        kw = await self.make()
+        self.assertEqual((words(kw), picture(kw)), ("Полный текст\nчто делать", None))
+        self.assertIsNotNone(kw["embed"].timestamp)
+
+    async def test_no_right_to_attach(self):
+        """Канал семьи без права прикладывать файлы: панель текстом, а не ошибка 403."""
+        self.c.files = False
+        self.assertTrue(await self.update())
+        self.assertIn("Полный текст", words(self.c.edits[0]))
+        self.assertEqual(self.c.edits[0]["attachments"], [])
+
+    async def test_drawing_failed(self):
+        self.data = {}  # нет заголовка — рисование упадёт
+        with self.assertLogs("family-bot.livepanel", "ERROR"):
+            await self.update()
+        self.assertIn("Полный текст", words(self.c.edits[0]))
+
+    async def test_edit_only_when_something_changed(self):
+        await self.update()
+        await self.update()
+        self.assertEqual(len(self.c.edits), 1)
+        self.text = "другой текст"  # картинка та же, а текст сменился
+        await self.update()
+        self.data = {"title": "Другая"}
+        await self.update()
+        self.boards(False)  # картинки выключили — панель сама становится текстом
+        await self.update()
+        self.assertEqual([bool(e["attachments"]) for e in self.c.edits], [True, True, True, False])
+
+    async def test_failed_edit_is_repeated(self):
+        self.c.error = http_error()
+        with self.assertLogs("family-bot.livepanel", "WARNING"):
+            self.assertTrue(await self.update())
+        self.c.error = None
+        await self.update()
+        self.assertEqual(len(self.c.edits), 1)
+
+    async def test_deleted_or_absent(self):
+        self.c.gone = True
+        self.assertFalse(await self.update())
+        self.db.gdel(GID, "panel:p")
+        self.assertTrue(await self.update())  # панели и не было — нечего править
+
+
+class Names(unittest.TestCase):
+    def short(self, *names, fam="Легасовы"):
+        people = [types.SimpleNamespace(id=i, display_name=n, name=f"user{i}") for i, n in enumerate(names)]
+        return list(short_names(people, fam).values())
+
+    def test_short(self):
+        self.assertEqual(self.short("Андрей Легасов [137700]", "Мария Легасова", "Ivan_Petrov | 1234", "[LGS] Пётр (врач)", "Oleg #4521"),
+                         ["Андрей", "Мария", "Ivan Petrov", "Пётр", "Oleg"])
+        self.assertEqual(self.short("Легасов", "Левон Петров", fam="Лев"), ["Легасов", "Левон Петров"])
+
+    def test_same_names_stay_full(self):
+        self.assertEqual(self.short("Андрей Легасов [1377]", "Андрей Легасов [5552]"), ["Андрей Легасов [1377]", "Андрей Легасов [5552]"])
+
+    def test_nothing_to_draw(self):
+        """Ник из значков, которых нет в шрифте: имя аккаунта, а не пустое место."""
+        self.assertEqual(self.short("🎩🎩", "𝓝𝓲𝓴𝓲𝓽𝓪", ""), ["user0", "Nikita", "user2"])
+
+
+if __name__ == "__main__":
+    unittest.main()

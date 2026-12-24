@@ -8,6 +8,7 @@
   3) данные изменились: `livepanel.touch(bot, guild, "ключ")` — частые изменения склеиваются в одну правку;
   4) перед правкой: `if livepanel.same(guild, "ключ", data): return` — те же цифры второй раз не рисуем;
   5) раз в полчаса все панели проходит cogs/livepanels.py.
+Шаги 2 и 4 вместе — `build` (картинка + короткий или полный текст), правка сообщения — `update`.
 Тумблер семьи — `service:boards`. Выключен или рисование не вышло — панель остаётся с текстом и кнопками."""
 import asyncio
 import hashlib
@@ -16,6 +17,7 @@ import logging
 import time
 from collections import OrderedDict
 
+import aiohttp
 import discord
 
 from core import newsart
@@ -94,6 +96,41 @@ def attach(kw, jpg, name="panel.jpg", edit=False):
     elif edit:
         kw["attachments"] = []
     return kw
+
+
+async def build(bot, guild, key, channel, draw, data, embed, view=None, edit=False):
+    """Панель целиком — аргументы send или edit. embed(pic) → Embed: pic=True — короткий, под картинку, False — полный.
+    draw=None — без живой картинки. Нет права прикладывать файлы или рисование не вышло — полный текст.
+    При правке None: на панели уже всё это есть (сравниваем и цифры, и текст, и кнопки)."""
+    c = bot.ch(guild, channel)
+    pic = draw is not None and on(bot, guild) and bool(c and c.permissions_for(guild.me).attach_files)
+    e = embed(pic)
+    if same(guild, key, [data, e.to_dict(), view.to_components() if view is not None else None]) and edit:
+        return None
+    jpg = await picture(bot, guild, draw, data) if pic else None
+    if pic and not jpg:
+        e = embed(False)
+    if not jpg:
+        e.timestamp = discord.utils.utcnow()  # на картинке время обновления уже написано
+    return attach({"embed": e, **({"view": view} if view is not None else {})}, jpg, f"{key}.jpg", edit)
+
+
+async def update(bot, guild, key, channel, make):
+    """Поправить сообщение панели: make(edit=True) → аргументы edit или None. → False, если панель удалили руками."""
+    c, mid = bot.ch(guild, channel), bot.db.gget(guild, f"panel:{key}")
+    if not c or not mid:
+        return True
+    kw = await make(edit=True)
+    if kw is None:
+        return True
+    try:
+        await c.get_partial_message(int(mid)).edit(**kw)
+    except discord.NotFound:
+        return False
+    except (discord.DiscordException, aiohttp.ClientError, OSError, ValueError) as e:
+        forget(guild, key)  # не дошло — в следующий раз попробуем снова, а не решим, что уже нарисовано
+        log.warning("Панель %s на «%s» не обновилась: %s", key, guild.name, str(e)[:150])
+    return True
 
 
 def _print(v):
