@@ -23,7 +23,7 @@ from core.parse import MSK
 log = logging.getLogger("family-bot.quests")
 VERSION = 4
 OLD_NAME, NAME = "📝・анкета-новичка", "🗄・база-данных"  # как назывался канал до 2026.12.14
-STAFF = config.HR + ["mentor", "senior"]  # засчитывают задания, видят скрытые ответы и заполняют за других
+STAFF = quest.STAFF  # засчитывают задания, видят скрытые ответы и заполняют за других
 TELL_MAX, TELL_GAP = 3, 3 * 86400         # напоминаний человеку и пауза между ними
 NOTE_GAP, AGAIN = 1800, 86400             # «за тебя заполнили» — раз в полчаса · «Выполнил» без ответа кадров — напомнить через сутки
 FORM = "questf:"                          # questf:<gid>:<шаг>[:<за кого>]
@@ -317,7 +317,7 @@ class Quests(commands.Cog):
     def seen(self, g, m, me):
         """Что про m можно видеть me: ([(задание, ответ или None)], сколько ответов скрыто). И картинка, и текст берут данные только
         отсюда — пункты «🔒 видит руководство» дальше не уходят. Скрытое видят кадры, наставники, старшие и сам человек."""
-        full = me.id == m.id or bool(self.bot.has(me, STAFF))
+        full = me.id == m.id or quest.sees_all(self.bot, me)
         items = quest.tasks(self.bot.db, g.id)
         have = quest.answers(self.bot.db, g.id, m.id, items)
         return [(t, have.get(t["id"])) for t in items if t["open"] or full], sum(t["id"] in have for t in items if not (t["open"] or full))

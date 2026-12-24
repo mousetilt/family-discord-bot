@@ -6,13 +6,14 @@ import json
 import os
 import sys
 import tempfile
+import time
 import types
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.environ.setdefault("DB_PATH", os.path.join(tempfile.mkdtemp(), "test.db"))
 
-from core import insights  # noqa: E402
+from core import insights, stats  # noqa: E402
 from core.db import DB  # noqa: E402
 
 ITEMS = ["Изучить правила", "Сходить на сбор", "Сдать экзамен"]
@@ -94,8 +95,11 @@ class Insights(unittest.TestCase):
     def make_bot(self):
         db = DB(":memory:")
         members = [types.SimpleNamespace(id=i, display_name=f"Игрок{i}") for i in (1, 2, 3)]
-        db.q("INSERT INTO activity(guild_id, user_id, week_voice, week_messages) VALUES(7, 1, 7200, 10)")
-        db.q("INSERT INTO activity(guild_id, user_id, week_voice, week_messages) VALUES(8, 2, 99999, 99)")  # чужая
+        stats.ensure(db)
+        end = int(time.time()) - 86400  # активность — по сессиям и сообщениям за 7 дней, а не по недельному счётчику
+        stats.add_voice(db, 7, 1, 1, end - 7200, end)
+        stats.add_msg(db, 7, 1, 1, end)
+        stats.add_voice(db, 8, 2, 1, end - 99999, end)  # чужая
         db.q("INSERT INTO applications(guild_id, user_id, status, created_at) VALUES(7, 5, 'accepted', ?)",
              dt.datetime.now(dt.timezone.utc).isoformat())
         guild = types.SimpleNamespace(id=7, get_member=lambda uid: next((m for m in members if m.id == uid), None))
@@ -112,7 +116,7 @@ class Insights(unittest.TestCase):
         self.assertEqual(d["applications"], {"accepted": 1})
         text = insights.render(d)
         self.assertIn("Игрок1 — 2.0 ч", text)
-        self.assertIn("приняты — 1", text)
+        self.assertIn("принят — 1", text)
 
     def test_narrate_smart_and_fallback(self):
         bot, guild = self.make_bot()

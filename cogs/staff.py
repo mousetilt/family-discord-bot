@@ -421,13 +421,9 @@ class Staff(commands.Cog):
             return "⛔ Оформить отпуск другому может только руководство или кадры."
         if not self.bot.in_family(member):
             return "Только для членов семьи."
-        try:
-            n = int(days) if days not in (None, "") else None
-        except (TypeError, ValueError):
-            n = None
-        end = parse_period(until) if until else None
-        if end is None:
-            end = parse_period(n if n else 7)
+        # срок назван, но не понят — переспросить, а не ставить неделю молча
+        asked = next((x for x in (until, days) if x not in (None, "", 0)), 7)
+        end = parse_period(asked)
         if end is None:
             return "❌ Не понял срок. Пример: «14», «3 месяца», «до 15.03.2027», «бессрочно»."
         until = end

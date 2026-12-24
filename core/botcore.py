@@ -189,6 +189,12 @@ class RoleError(Exception):
     """Роль не выдать и не снять — причина словами для человека. Поднимается ДО любых изменений."""
 
 
+def fresh(member):
+    """Этот же человек с нынешними ролями: кнопка или меню помнят его таким, каким он был при открытии."""
+    now_ = member.guild.get_member(member.id) if isinstance(member, discord.Member) else None
+    return now_ if now_ is not None and now_.id == member.id else member
+
+
 def role_why(e):
     """Почему не вышло с ролью — словами: своя причина или отказ Discord."""
     if isinstance(e, discord.Forbidden):
@@ -679,6 +685,7 @@ class FamilyBot(commands.Bot):
 
     async def set_post(self, member, key, added, reason=None):
         """Выдать должность или снять её целиком — вместе с дополнительными ролями. → роли, которые изменились."""
+        member = fresh(member)
         g = member.guild
         if added:
             role = self.role(g, key)
@@ -713,6 +720,7 @@ class FamilyBot(commands.Bot):
     async def set_rank(self, member, key, by, reason=None, silent=False):
         """Сменить ранг: сначала выдаём новую роль, потом снимаем старые — при сбое человек остаётся в семье.
         Не вышло — RoleError (ничего не тронуто) или ошибка Discord; журнала, ЛС и события тогда нет."""
+        member = fresh(member)
         g, name = member.guild, config.BASE_RANKS.get(key, key)
         role = self.role(g, key)
         if role is None:
@@ -736,6 +744,7 @@ class FamilyBot(commands.Bot):
         self.emit(g, "rank", member=member, rank=key, by=by)
 
     async def expel(self, member, by, reason):
+        member = fresh(member)
         g = member.guild
         roles = self.key_roles(member, config.FAMILY_RANKS + ["vacation"])
         self.role_check(g, roles)
@@ -755,9 +764,13 @@ class FamilyBot(commands.Bot):
         await safe_dm(member, f"🚪 Ты исключён из семьи {config.FAMILY}. Причина: {reason}")
         self.emit(g, "expelled", member=member, by=by, reason=reason)
 
-    async def give_warn(self, guild, member, moderator, reason):
-        self.db.q("INSERT INTO warns(guild_id, user_id, moderator_id, reason, created_at) VALUES(?,?,?,?,?)",
-                  guild.id, member.id, moderator.id, reason, now_iso())
+    async def give_warn(self, guild, member, moderator, reason, trace=None):
+        """Выговор: запись в базе — главное, карточка и сообщения — потом и по отдельности (не ушли — выговор всё равно выдан).
+        trace — словарь: сюда кладём id записи и что не вышло сообщить (notes). → сколько активных выговоров."""
+        trace = {} if trace is None else trace
+        notes = trace.setdefault("notes", [])
+        trace["id"] = self.db.q("INSERT INTO warns(guild_id, user_id, moderator_id, reason, created_at) VALUES(?,?,?,?,?)",
+                  guild.id, member.id, moderator.id, reason, now_iso()).lastrowid
         livepanel.touch(self, guild, "ch_warns")
         n = self.db.one("SELECT COUNT(*) n FROM warns WHERE guild_id=? AND user_id=? AND active=1", guild.id, member.id)["n"]
         lim = self.num(guild, "warn_limit")
@@ -766,7 +779,11 @@ class FamilyBot(commands.Bot):
                        config.RED, guild)
         c = self.ch(guild, "warns")
         if c:
-            await c.send(embed=e)
+            try:
+                await c.send(embed=e)
+            except livepanel.NET as x:
+                log.warning("Карточка выговора №%s не отправлена: %s", trace["id"], x)
+                notes.append(f"карточку в {c.mention} отправить не смог")
         await safe_dm(member, f"⚖️ Ты получил выговор в семье {config.FAMILY} ({n}/{lim}).\nПричина: {reason}")
         if n >= lim:
             council = self.ch(guild, "council_chat")
@@ -776,8 +793,11 @@ class FamilyBot(commands.Bot):
                     view = limit_view(member.id)
                 except Exception:  # noqa: BLE001 — без кнопок сообщение всё равно нужно
                     view = discord.utils.MISSING
-                await council.send(f"🚨 У {member.mention} **{n} активных выговора** (лимит {lim}). Решите:",
-                                   view=view)
+                try:
+                    await council.send(f"🚨 У {member.mention} **{n} активных выговора** (лимит {lim}). Решите:", view=view)
+                except livepanel.NET as x:
+                    log.warning("Совету о лимите выговоров не написал: %s", x)
+                    notes.append(f"в {council.mention} о лимите выговоров написать не смог")
         return n
 
     def blacklist_find(self, guild, discord_id=None, static=None, nick=None):
