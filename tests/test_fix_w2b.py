@@ -418,5 +418,38 @@ class BotMarks(LauncherCase):
             self.assertRegex(f.read(), rf"(?m)^jobs:\n  {launcher.CHECK_NAME}:\n    runs-on")
 
 
+def read(*path):
+    with open(os.path.join(ROOT, *path), encoding="utf-8") as f:
+        return f.read()
+
+
+class Requirements(LauncherCase):
+    """В-2: библиотеки закреплены, сбой их установки не мешает боту запуститься."""
+
+    def test_all_pinned(self):
+        lines = [x.strip() for x in read("requirements.txt").splitlines() if x.strip() and not x.startswith("#")]
+        self.assertGreaterEqual(len(lines), 14)
+        for ln in lines:
+            self.assertRegex(ln, r"^[\w.\-]+(\[\w+\])?==\d+(\.\w+)+$")
+        self.assertIn("Как обновить библиотеки", read("README.md"))
+
+    def start(self, **pip):
+        def new_code():
+            with open(os.path.join(self.root, "requirements.txt"), "w", encoding="utf-8") as f:
+                f.write("a==1.0")
+        with patch.object(launcher, "sync_git", new_code), patch.object(launcher, "sync_zip", new_code), \
+                patch.object(launcher.subprocess, "run", **pip) as run, patch.object(launcher.os, "chdir"), \
+                patch.object(launcher.os, "execv") as ex:
+            launcher.main()
+        self.assertIn("requirements.txt", run.call_args.args[0])
+        ex.assert_called_once()
+
+    def test_pip_failure_does_not_stop(self):
+        self.start(side_effect=subprocess.TimeoutExpired("pip", 900))
+        os.remove(os.path.join(self.root, "requirements.txt"))
+        self.start(return_value=MagicMock(returncode=1))
+        self.assertTrue(any("pip закончил с ошибкой" in x for x in self.said))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,14 +1,18 @@
-discord.py[voice]>=2.6
-python-dotenv>=1.0
-aiohttp>=3.9
-beautifulsoup4>=4.12
-Pillow>=10.0
-pypdf>=4.0
-yt-dlp>=2025.1.1
-imageio-ffmpeg>=0.5
-disnake[voice]>=2.12
-edge-tts>=7.2
-gTTS>=2.5
-rapidfuzz>=3.0
-pymorphy3>=2.0
-webrtcvad-wheels>=2.0
+# Версии закреплены намеренно: ровно эти стоят на хостинге, и на них проходят тесты. Без «==» хостинг при перезапуске
+# сам поставил бы свежую библиотеку, которую никто не проверял, и бот мог бы не подняться у всех семей.
+# Как обновить: поменять ОДНУ версию → push → дождаться зелёной «Проверки бота» на GitHub → /бот обновить.
+# Подробно — README.md, «Как обновить библиотеки». yt-dlp стоит обновлять первым, если перестала играть музыка.
+discord.py[voice]==2.7.1
+disnake[voice]==2.12.2
+aiohttp==3.14.5
+beautifulsoup4==4.15.0
+Pillow==13.0.0
+pypdf==7.4.2
+python-dotenv==1.2.4
+yt-dlp==2026.12.12
+imageio-ffmpeg==0.8.2
+edge-tts==7.4.2
+gTTS==2.5.4
+rapidfuzz==4.0.1
+pymorphy3==2.0.6
+webrtcvad-wheels==2.0.14.post1
