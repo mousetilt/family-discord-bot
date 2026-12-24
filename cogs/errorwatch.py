@@ -230,6 +230,8 @@ class ErrorWatch(commands.Cog):
         for col, kind in COLUMNS:
             if col not in have:
                 bot.db.c.execute(f"ALTER TABLE bot_errors ADD COLUMN {col} {kind}")  # база прежней версии
+        if "dm" not in have:  # о чём ещё не сообщали — то и не дошло
+            bot.db.c.execute("UPDATE bot_errors SET dm=0 WHERE reported=0")
         if "checked" not in have:  # о старом уже сообщали: сверяем только то, что повторится с этого момента
             bot.db.c.execute("UPDATE bot_errors SET checked=last_ts, rep_ver=version WHERE reported=1")
         bot.db.c.commit()

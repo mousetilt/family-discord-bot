@@ -792,7 +792,7 @@ class Maintenance(commands.Cog):
 
     async def do_update(self, inter: discord.Interaction):
         """/бот обновить и кнопка «Обновить бота» из уведомления (в т.ч. в ЛС владельцу бота)."""
-        if inter.user.id not in owner_ids(self.bot) and not self._allowed(inter):
+        if not self._allowed(inter) and inter.user.id not in owner_ids(self.bot):
             return await self._deny(inter)
         await inter.response.defer(ephemeral=True)
         ok, text = await self.fetch_update()
