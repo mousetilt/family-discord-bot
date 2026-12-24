@@ -420,11 +420,13 @@ def boosts(look, d):
 
 def black(look, d):
     """Чёрный список. d: total, forever, temp, month, rows [(кто, причина, срок)], updated."""
-    b = Board(look, "Чёрный список", "lock", "Кого мы не принимаем. Бот проверяет каждую заявку", "blacklist", 428 + 42 * min(6, max(2, len(d["rows"]))),
+    high = 428 + 42 * min(6, max(2, len(d["rows"])))  # короткий список — картинка ниже
+    b = Board(look, "Чёрный список", "lock", "Кого мы не принимаем. Бот проверяет каждую заявку", "blacklist", high,
               "Проверить человека может любой из семьи", d.get("updated"))
     b.tiles(b.top, b.top + 124, [("Всего", str(d["total"]), b.t.gold), ("Навсегда", str(d["forever"]), RED if d["forever"] else None),
                                  ("На срок", str(d["temp"]), AMBER if d["temp"] else None), ("За 30 дней", f"+{d['month']}" if d["month"] else "0")])
-    b.rows(PAD, b.top + 140, W - PAD, b.bottom, "Последние записи", [(f"{plain(w, 46)} — {plain(r, 60)}", u, RED if u == "навсегда" else AMBER) for w, r, u in d["rows"]],
+    b.rows(PAD, b.top + 140, W - PAD, b.bottom, "Последние записи",
+           [(f"{plain(w, 46)} — {plain(r, 60)}", u, RED if u == "навсегда" else AMBER) for w, r, u in d["rows"]],
            "Список пуст. Пусть так и останется", more=max(0, d["total"] - len(d["rows"])))
     return b.jpg()
 
@@ -594,7 +596,8 @@ def apply(look, d):
 
 def treasury(look, d):
     """Табло казны — данные Treasury.board_data()."""
-    b = Board(look, "Казна семьи", "treasury", d.get("dues") or "Взнос не настроен", "treasury", 720, "Обновляется после каждой операции", d.get("updated"))
+    b = Board(look, "Казна семьи", "treasury", d.get("dues") or "Взнос не настроен", "treasury", 720, "Обновляется после каждой операции",
+              d.get("updated"))
     t, bal, mid = b.t, int(d.get("balance") or 0), W // 2 + 20
     win, wout, wdue = (int(d.get(k) or 0) for k in ("week_in", "week_out", "week_due"))
     delta = win + wdue - wout
@@ -602,15 +605,16 @@ def treasury(look, d):
     b.d.text((PAD + 26, b.top + 34), "СЕЙЧАС В КАЗНЕ", font=bold(21), fill=t.muted, anchor="lm")
     f, s = fitted(("−" if bal < 0 else "") + money(abs(bal)), heavy, (82, 72, 62, 52, 44), mid - PAD - 60)
     b.d.text((PAD + 26, b.top + 92), s, font=f, fill=RED if bal < 0 else t.gold, anchor="lm")
-    b.d.text((PAD + 26, b.top + 148), f"{'+' if delta > 0 else '−'}{money(abs(delta))} за 7 дней" if delta else "за 7 дней без изменений", font=bold(24),
-             fill=GREEN if delta > 0 else RED if delta < 0 else t.muted, anchor="lm")
+    moved = f"{'+' if delta > 0 else '−'}{money(abs(delta))} за 7 дней" if delta else "за 7 дней без изменений"
+    b.d.text((PAD + 26, b.top + 148), moved, font=bold(24), fill=GREEN if delta > 0 else RED if delta < 0 else t.muted, anchor="lm")
     y = b.top + 194
-    b.tiles(y, y + 116, [("Приход", "+" + short(win) if win else "0", GREEN if win else None), ("Расход", "−" + short(wout) if wout else "0", AMBER if wout else None),
-                         ("Взносы", short(wdue))], PAD, mid - 8, 12)
+    b.tiles(y, y + 116, [("Приход", "+" + short(win) if win else "0", GREEN if win else None),
+                         ("Расход", "−" + short(wout) if wout else "0", AMBER if wout else None), ("Взносы", short(wdue))], PAD, mid - 8, 12)
     deb, fp, fs = d.get("debtors"), int(d.get("fines_people") or 0), int(d.get("fines_sum") or 0)
     b.tiles(y + 132, b.bottom, [("Должники", "—" if deb is None else str(deb) if deb else "нет", None if deb is None else RED if deb else GREEN,
                                  "взноса нет" if deb is None else "по взносу" if deb else "сдали все"),
-                                ("Штрафы", short(fs) if fs else "нет", RED if fs else GREEN, f"не оплатили: {fp}" if fp else "все чисто")], PAD, mid - 8, 12)
+                                ("Штрафы", short(fs) if fs else "нет", RED if fs else GREEN, f"не оплатили: {fp}" if fp else "все чисто")],
+            PAD, mid - 8, 12)
     pts = d.get("points") or []
     b.chart(mid + 8, b.top, W - PAD, b.top + 204, "Баланс за 30 дней", [(p, max(0, v)) for p, v in pts], t.gold,
             "Весь месяц в минусе" if pts and min(v for _, v in pts) < 0 else "Мало операций для графика")

@@ -194,7 +194,8 @@ class Blacklist(commands.Cog):
                 await self.bot.expel(member, by, f"Чёрный список: {reason}")
             except (RoleError, *NET) as e:  # запись уже есть — карточка и журнал всё равно нужны
                 notes.append(f"⚠️ Но из семьи не исключён: {role_why(e)}")
-        if not await self.publish(guild, "⛔ Обновлена запись чёрного списка" if old else "⛔ Внесён в чёрный список", r, f"Внёс: {by.mention}", 0x212121):
+        title = "⛔ Обновлена запись чёрного списка" if old else "⛔ Внесён в чёрный список"
+        if not await self.publish(guild, title, r, f"Внёс: {by.mention}", 0x212121):
             notes.append("⚠️ Карточка в канал чёрного списка не ушла: проверь там права бота.")
         await self.bot.log(guild, f"⛔ ЧС №{bid}: {bl_text(r)} — {by.mention}", "hrlog", 0x212121)
         self.changed(guild)

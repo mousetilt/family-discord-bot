@@ -130,6 +130,8 @@ class Member(unittest.TestCase):
         w = self.w
         self.assertEqual([boards.person(w.g, i) for i in (1000, 1002, 1003, 5)], ["Мария Драгунова", "Пётр", "Nika", "ушёл с сервера"])
         self.assertEqual(boards.person(w.g, 5, "Ivan_Petrov"), "Ivan_Petrov")
+        self.assertEqual([boards.readable(n) for n in ("[Кадры] Андрей Легасов [137700]", "Иван | 55", "(босс)", "Ник_Фамилия")],
+                         ["Андрей Легасов", "Иван", "(босс)", "Ник_Фамилия"])
         w.people[0].display_name = "🎩🎩"  # от ника ничего не осталось — логин
         self.assertEqual(boards.person(w.g, 1000), "user1000")
         self.assertEqual(boards.brief("Семён Семёнович Горбунков"), "Семён Семёнович")
@@ -149,7 +151,8 @@ class Lead(unittest.TestCase):
         w.add("treasury_pending", actor_id=1, kind="payout", ts=t - treasury.PENDING_TTL - 60)
         for due, st in ((1, "active"), (-24, "active"), (1, "done")):
             w.add("mentorships", newbie_id=1, due_at=iso(due), status=st)
-        quest.save_tasks(w.db, GID, [{"id": "meet", "kind": "task", "q": "Побывать на сборе", "need": True}, {"id": "bank", "kind": "number", "q": "Счёт"}])
+        quest.save_tasks(w.db, GID, [{"id": "meet", "kind": "task", "q": "Побывать на сборе", "need": True},
+                                     {"id": "bank", "kind": "number", "q": "Счёт"}])
         quest.put(w.db, GID, 3, "meet", "выполнил", ok=0)
         quest.put(w.db, GID, 4, "meet", "выполнил", ok=1)
         quest.put(w.db, GID, 4, "bank", "5", ok=1)
@@ -217,8 +220,8 @@ class Channels(unittest.TestCase):
         w.add("mentorships", newbie_id=1, status="active", due_at=iso(-9))
         d = boards.review(w.bot, w.g)
         self.assertEqual(tiles(d), {"Новые": "2", "Взяли": "1", "Собеседование": "1", "Заполняют": "2"})
-        self.assertEqual([r[:2] for r in rows(d, "Ждут решения")], [("Старая", "новая · 1 день"), ("Новая", "новая · меньше часа"), ("Взят", "взяли · 5 ч"),
-                                                                    ("Зовут", "собеседование · 2 дня")])
+        self.assertEqual([r[:2] for r in rows(d, "Ждут решения")], [("Старая", "новая · 1 день"), ("Новая", "новая · меньше часа"),
+                                                                    ("Взят", "взяли · 5 ч"), ("Зовут", "собеседование · 2 дня")])
         self.assertEqual(rows(d, "Ждут решения")[0][2], panelart.RED)
         self.assertEqual([r[:2] for r in rows(d, "За 30 дней")], [("Приняли", 1), ("Отказали", 1), ("Не сдали тест", 1), ("Не закончили", 0)])
         self.assertIn(": 1", d["sub"])
@@ -239,7 +242,8 @@ class Channels(unittest.TestCase):
 
     def test_moderation(self):
         w = self.w
-        for h, st, gid in ((1, "open", GID), (30, "ok", GID), (30, "open", GID), (24 * 9, "del", GID), (24 * 20, "ok", GID), (1, "conflict", GID), (1, "open", OTHER)):
+        for h, st, gid in ((1, "open", GID), (30, "ok", GID), (30, "open", GID), (24 * 9, "del", GID), (24 * 20, "ok", GID),
+                           (1, "conflict", GID), (1, "open", OTHER)):
             w.add("flags", guild_id=gid, user_id=1001, category="Скам / фишинг", status=st, created_at=iso(h))
         d = boards.moderation(w.bot, w.g)
         self.assertEqual(tiles(d), {"За сутки": "1", "За неделю": "3", "Ждут разбора": "2", "Режим рейда": "выключен"})
@@ -252,8 +256,9 @@ class Channels(unittest.TestCase):
 
     def test_garage(self):
         w = self.w
-        for model, plate, uid, st, gid in (("Elegy", "А123ВС", 1001, "ok", GID), ("Sultan", None, None, "ok", GID), ("Bison", "К1", 1000, "repair", GID),
-                                           ("Старьё", None, None, "gone", GID), ("Чужая", None, None, "ok", OTHER)):
+        for model, plate, uid, st, gid in (("Elegy", "А123ВС", 1001, "ok", GID), ("Sultan", None, None, "ok", GID),
+                                           ("Bison", "К1", 1000, "repair", GID), ("Старьё", None, None, "gone", GID),
+                                           ("Чужая", None, None, "ok", OTHER)):
             w.add("vehicles", guild_id=gid, model=model, plate=plate, user_id=uid, status=st)
         w.add("vehicle_log", vehicle_id=1, details="№1 Elegy [А123ВС]: <@1000> → 🏠 общая", ts=int(time.time()))
         d = boards.garage(w.bot, w.g)
@@ -291,9 +296,11 @@ class Channels(unittest.TestCase):
 
     def test_black(self):
         w = self.w
-        for nick, static, uid, until, active, gid in (("Vasya", "55", None, None, 1, GID), (None, "77", None, iso(-240), 1, GID), (None, None, 1001, None, 1, GID),
-                                                      ("Вышел срок", None, None, iso(1), 1, GID), ("Убран", None, None, None, 0, GID), ("Чужой", None, None, None, 1, OTHER)):
-            w.add("blacklist", guild_id=gid, nick=nick, static_id=static, discord_id=uid, reason="слив 🎩", until=until, active=active, created_at=iso(24 * 40 if static else 1))
+        for nick, static, uid, until, active, gid in (
+                ("Vasya", "55", None, None, 1, GID), (None, "77", None, iso(-240), 1, GID), (None, None, 1001, None, 1, GID),
+                ("Вышел срок", None, None, iso(1), 1, GID), ("Убран", None, None, None, 0, GID), ("Чужой", None, None, None, 1, OTHER)):
+            w.add("blacklist", guild_id=gid, nick=nick, static_id=static, discord_id=uid, reason="слив 🎩", until=until, active=active,
+                  created_at=iso(24 * 40 if static else 1))
         d = boards.black(w.bot, w.g)
         self.assertEqual({k: d[k] for k in ("total", "forever", "temp", "month")}, {"total": 3, "forever": 2, "temp": 1, "month": 1})
         self.assertEqual([(a, b) for a, b, _ in d["rows"]], [("Старший", "слив"), ("ID 77", "слив"), ("Vasya · ID 55", "слив")])

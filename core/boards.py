@@ -96,8 +96,9 @@ def brief(name, size=18):
 
 
 def readable(name):
-    """Имя для картинки: фигурные буквы — обычными, без эмодзи и без Static ID в скобках («Андрей Легасов [137700]»)."""
-    return re.sub(r"\s*[\[(|]\s*\d+\s*[\])]?$", "", plain(unicodedata.normalize("NFKC", str(name or "")), 40))
+    """Имя для картинки: фигурные буквы — обычными, без эмодзи и пометок в скобках («[Кадры] Андрей Легасов [137700]»)."""
+    s = plain(unicodedata.normalize("NFKC", str(name or "")), 60)
+    return plain(re.sub(r"[\[({][^\])}]*[\])}]|[|/]\s*\d+\s*$", " ", s), 40) or plain(s, 40)
 
 
 def person(g, uid, spare=None):
@@ -381,6 +382,8 @@ def diplomacy(bot, g):
         "SELECT channel_id FROM negotiations WHERE guild_id=? AND status='open'", gid)))
     soon = (now() + dt.timedelta(days=3)).isoformat()
     friends, wars = (None if rel is None else sum(s in kinds for _, s in rel) for kinds in (("ally", "pact"), ("war",)))
+    signed = [(f"{brief(plain(t['family'], 40))}: {plain(t['title'], 50)}", f"до {day(t['until'])}" if t["until"] else "бессрочно",
+               AMBER if t["until"] and t["until"] < soon else None) for t in deals or []]
     return {"title": "Дипломатия", "icon": "diplo", "sub": "Кто нам друг, кто враг и что подписано", "key": "diplo",
             "h": tall(lines(rel or [], deals or [], most=8)),
             "hint": "Протоколы переговоров приходят сюда сами",
@@ -388,9 +391,7 @@ def diplomacy(bot, g):
                       ("Договоров", num(None if deals is None else len(deals))), ("Переговоров", num(talks), AMBER if talks else None)],
             "blocks": [{"title": "Отношения", "items": [(plain(f, 40), config.RELATIONS[s][1], RELATION[s]) for f, s in rel or []],
                         "empty": "Официальных отношений пока нет"},
-                       {"title": "Договоры", "items": [(f"{brief(plain(t['family'], 40))}: {plain(t['title'], 50)}", f"до {day(t['until'])}" if t["until"] else
-                                                        "бессрочно", AMBER if t["until"] and t["until"] < soon else None) for t in deals or []],
-                        "empty": "Действующих договоров нет"}]}
+                       {"title": "Договоры", "items": signed, "empty": "Действующих договоров нет"}]}
 
 
 def held(db, gid, kind, fid):
@@ -407,12 +408,13 @@ def game(bot, g):
     our = next((r for r in top if fid and r["family_id"] == fid), None)
     was = our["prev"] if our and our["prev"] != our["place"] else None
     best = [r for r in top[:5] if r is not our][:4 if our else 5]
-    best = sorted([*best, our] if our else best, key=lambda r: r["place"])
+    table = [(f"{r['place']}. {plain(r['name'], 30)}", NO if r["influence"] is None else short(r["influence"]), GOLD if r is our else None)
+             for r in sorted([*best, our] if our else best, key=lambda r: r["place"])]
     moves = take("перемены на точках", lambda: [
         (f"{ga.ZONES[r['kind']][2]} №{r['zone']}: {plain(r['old'], 20) or 'ничья'} » {plain(r['new'], 20) or 'ничья'}",
          f"{dt.datetime.fromtimestamp(r['ts'], TZ):%d.%m}", GREEN if fid and r["new_id"] == fid else RED if fid and r["old_id"] == fid else None)
         for r in db.all("SELECT * FROM game_zone_log WHERE guild_id=? ORDER BY id DESC LIMIT 5", gid)], default=[])
-    return {"title": "События игры", "icon": "stats", "key": "game", "h": tall(lines(best, moves), True),
+    return {"title": "События игры", "icon": "stats", "key": "game", "h": tall(lines(table, moves), True),
             "sub": "Рейтинг семей, ПСН и зоны каптов" if fid else "Выберите свою семью на сайте бота, вкладка «Игра»",
             "hint": plain(ga.source(db, gid).replace("-#", ""), 80),
             "tiles": [("Мы в рейтинге", f"№{our['place']}" if our else "нет" if top and fid else NO, GREEN if was and was > our["place"] else
@@ -420,8 +422,7 @@ def game(bot, g):
                       ("Влияние", short(our["influence"]) if our and our["influence"] is not None else NO, None, "за неделю"),
                       *((title, take(title, held, db, gid, kind, fid, default=NO), None, "за нами")
                         for title, kind in (("ПСН", "multipurpose"), ("Зоны каптов", "captures")))],
-            "blocks": [{"title": "Рейтинг за неделю", "items": [(f"{r['place']}. {plain(r['name'], 30)}", short(r["influence"]) if r["influence"] is not None
-                                                                 else NO, GOLD if r is our else None) for r in best], "empty": "Рейтинг ещё не загрузился"},
+            "blocks": [{"title": "Рейтинг за неделю", "items": table, "empty": "Рейтинг ещё не загрузился"},
                        {"title": "Кто что забрал", "items": moves, "k": 1.2, "empty": "Точки пока не меняли хозяев"}]}
 
 
@@ -442,4 +443,5 @@ def black(bot, g):
     rows, since = listed(bot.db, g.id), ago(30)
     return {"total": len(rows), "forever": sum(not r["until"] for r in rows), "temp": sum(bool(r["until"]) for r in rows),
             "month": sum((r["created_at"] or "") > since for r in rows),
-            "rows": [(black_who(g, r), plain(r["reason"], 80) or "без причины", f"до {day(r['until'])}" if r["until"] else "навсегда") for r in rows[:10]]}
+            "rows": [(black_who(g, r), plain(r["reason"], 80) or "без причины", f"до {day(r['until'])}" if r["until"] else "навсегда")
+                     for r in rows[:10]]}
