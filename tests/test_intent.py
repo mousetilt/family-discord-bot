@@ -6,6 +6,7 @@ import os
 import sys
 import time
 import unittest
+from unittest.mock import patch
 from types import SimpleNamespace as NS
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -64,17 +65,11 @@ class Secret(unittest.TestCase):
         self.assertIsNone(decrypt(bad))  # порча/подмена
 
     def test_other_key(self):
+        """Сменилось и FORUM_SECRET, и токен: прочесть нечем (прежний токен сам по себе ещё подошёл бы — П-3)."""
         from core.secret import decrypt, encrypt
         e = encrypt("x")
-        old = os.environ.get("FORUM_SECRET")
-        os.environ["FORUM_SECRET"] = "другой ключ"
-        try:
+        with patch.dict(os.environ, FORUM_SECRET="другой ключ", DISCORD_TOKEN="другой токен"):
             self.assertIsNone(decrypt(e))
-        finally:
-            if old is None:
-                os.environ.pop("FORUM_SECRET")
-            else:
-                os.environ["FORUM_SECRET"] = old
 
     def test_client_cookies(self):
         async def run():

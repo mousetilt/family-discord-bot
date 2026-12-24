@@ -3,7 +3,8 @@
 Ключ НЕ в базе и НЕ в репозитории: переменная окружения хоста FORUM_SECRET, а если её нет — выводится из
 DISCORD_TOKEN (он и так лежит только во вкладке «Окружение»). Утекла база без окружения — пароля в ней не прочесть.
 Схема: HMAC-SHA256 в режиме счётчика (поток) + случайный nonce + HMAC-подпись (подмена/порча — обнаруживается).
-Сменили токен/FORUM_SECRET — старые секреты не расшифруются: бот попросит ввести вход заново.
+Читаем обоими ключами: заполнили FORUM_SECRET при прежнем токене — старое откроется токеном, и rekey_all на старте
+перешифрует его. Сменили сам ключ — старые секреты не расшифруются: бот попросит ввести их заново (core/keycare.py).
 
 Ключи ИИ и токен GitHub версии до 2026.12.24 хранили открыто и шифра не понимают. Поэтому seal_all зовут не на старте, а
 через полчаса после отметки «жив» (core/keycare.py), до того и новые ключи пишутся открыто. Возвращаешь такую старую
@@ -24,11 +25,17 @@ GUILD_KEYS = ("ai:groq", "ai:gemini", "ai:claude")
 GLOBAL_KEYS = ("dev:gh_token",)
 
 
+def _keys():
+    """Ключи шифра из окружения: первый — текущий (им шифруем), второй — запасной, только для чтения."""
+    raw = [(os.getenv(name) or "").strip() for name in ("FORUM_SECRET", "DISCORD_TOKEN")]
+    return [hashlib.sha256(b"family-bot/secret/v1/" + r.encode("utf-8")).digest() for r in raw if r]
+
+
 def _key():
-    raw = os.getenv("FORUM_SECRET") or os.getenv("DISCORD_TOKEN") or ""
-    if not raw.strip():
+    keys = _keys()
+    if not keys:
         raise RuntimeError("нет ключа шифрования (FORUM_SECRET / DISCORD_TOKEN в окружении)")
-    return hashlib.sha256(b"family-bot/secret/v1/" + raw.strip().encode("utf-8")).digest()
+    return keys[0]
 
 
 def _stream(key, nonce, n):
@@ -48,8 +55,9 @@ def encrypt(text):
     return PREFIX + base64.urlsafe_b64encode(nonce + tag + body).decode("ascii")
 
 
-def decrypt(value):
-    """Расшифровать; старое значение без шифра (до этой версии) возвращается как есть. Порча/чужой ключ → None."""
+def decrypt(value, keys=None):
+    """Расшифровать; старое значение без шифра (до этой версии) возвращается как есть. Порча/чужой ключ → None.
+    keys — какими ключами пробовать (по умолчанию всеми из окружения)."""
     if value is None:
         return None
     if not str(value).startswith(PREFIX):
@@ -57,10 +65,10 @@ def decrypt(value):
     try:
         raw = base64.urlsafe_b64decode(str(value)[len(PREFIX):].encode("ascii"))
         nonce, tag, body = raw[:16], raw[16:32], raw[32:]
-        key = _key()
-        if not hmac.compare_digest(tag, hmac.new(key, b"tag" + nonce + body, hashlib.sha256).digest()[:16]):
-            return None
-        return bytes(a ^ b for a, b in zip(body, _stream(key, nonce, len(body)))).decode("utf-8")
+        for key in _keys() if keys is None else keys:
+            if hmac.compare_digest(tag, hmac.new(key, b"tag" + nonce + body, hashlib.sha256).digest()[:16]):
+                return bytes(a ^ b for a, b in zip(body, _stream(key, nonce, len(body)))).decode("utf-8")
+        return None
     except Exception:  # noqa: BLE001 — битое значение
         return None
 
@@ -128,6 +136,33 @@ def seal_all(db):
     db.c.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()  # и в журнале WAL открытого ключа не остаётся
     log.info("Ключи в базе зашифрованы: %d", n)
     return n
+
+
+def _sealed_rows(db):
+    """Всё зашифрованное в настройках — любые секреты, не только ключи ИИ: [(таблица, guild_id, ключ, значение)]."""
+    like = PREFIX + "%"
+    return [("guild_settings", r["guild_id"], r["key"], r["value"]) for r in
+            db.all("SELECT guild_id, key, value FROM guild_settings WHERE value LIKE ?", like)] + \
+           [("settings", None, r["key"], r["value"]) for r in
+            db.all("SELECT key, value FROM settings WHERE value LIKE ?", like)]
+
+
+def rekey_all(db):
+    """Старт бота: что открылось только запасным ключом — перешифровать под текущий. → сколько."""
+    keys, n = _keys(), 0
+    if len(keys) < 2:
+        return 0
+    for table, gid, key, value in _sealed_rows(db):
+        if decrypt(value, keys[:1]) is None and (text := decrypt(value, keys[1:])) is not None:
+            n += _replace(db, table, gid, key, value, encrypt(text))
+    if n:
+        log.info("Секреты в базе перешифрованы под новый ключ: %d", n)
+    return n
+
+
+def unreadable(db):
+    """Секреты, которые не открыл ни один ключ: [(guild_id или None — общие, ключ настройки)]."""
+    return [(gid, key) for _, gid, key, value in _sealed_rows(db) if decrypt(value) is None]
 
 
 def unseal_all(db):

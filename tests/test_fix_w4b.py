@@ -12,6 +12,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 os.environ.setdefault("DISCORD_TOKEN", "test-token")
 os.environ.setdefault("DB_PATH", os.path.join(tempfile.mkdtemp(), "test.db"))  # не трогать боевую базу
 
+import discord  # noqa: E402
+
 import launcher  # noqa: E402
 from core import config, secret  # noqa: E402
 from core.botcore import FamilyBot  # noqa: E402
@@ -194,6 +196,81 @@ class Issues(unittest.IsolatedAsyncioTestCase):
         self.ver = "3"  # поставили исправление, а ошибка всё равно есть
         await self.boom()
         self.assertEqual(self.issues[5]["state"], "open")
+
+
+class CipherKeyChanged(OldBase):
+    """П-3: сменилось окружение, которым зашифрованы ключи."""
+
+    def sealed(self):
+        """База, где всё зашифровано при прежнем окружении (только токен)."""
+        with patch.dict(os.environ, DISCORD_TOKEN="токен-1", FORUM_SECRET=""):
+            bot = self.start()
+            secret.seal_all(bot.db)
+            bot.db.gset(GID, "forum:pass", secret.encrypt("пароль"))
+            bot.db.c.close()
+
+    def test_forum_secret_added(self):
+        """Заполнили FORUM_SECRET, токен прежний: всё читается, а потом и без него."""
+        self.sealed()
+        with patch.dict(os.environ, DISCORD_TOKEN="токен-1", FORUM_SECRET="строка"):
+            bot = self.start()
+            self.assertEqual(bot.ai_for(GID).keys["groq"], AI_KEY)
+            self.assertFalse(secret.lost(bot.db, "ai:groq", GID))
+        with patch.dict(os.environ, DISCORD_TOKEN="токен-2", FORUM_SECRET="строка"):  # уже перешифровано под FORUM_SECRET
+            self.assertEqual(secret.read(bot.db, "ai:groq", GID), AI_KEY)
+            self.assertEqual(secret.read(bot.db, "dev:gh_token"), GH_KEY)
+            self.assertEqual(secret.read(bot.db, "forum:pass", GID), "пароль")
+
+    def tell(self, bot, **env):
+        """Старт бота: кому и что он сказал → (владельцу бота, семье)."""
+        from core import keycare
+        dm, chan = AsyncMock(), AsyncMock()
+        family = W2.server(icon=None)
+        home = MagicMock(id=1, guild=None, guild_id=1, icon=None, owner=MagicMock(send=dm))
+        bot.wait_until_ready = AsyncMock()
+        bot.ch = lambda g, k: MagicMock(send=chan) if g is family and k == "botcmd" else None
+        with patch.object(FamilyBot, "guilds", [home, family]), patch.object(FamilyBot, "home_guilds", [home, family]):
+            asyncio.run(keycare.tell_lost(bot))
+        return [[c.kwargs["embed"].description for c in m.await_args_list] for m in (dm, chan)]
+
+    def test_token_changed(self):
+        """Токен перевыпустили: ключи потеряны — журнал, одно ЛС владельцу бота, одно сообщение семье."""
+        self.sealed()
+        with patch.dict(os.environ, DISCORD_TOKEN="токен-2", FORUM_SECRET=""):
+            bot = self.start()
+            with self.assertLogs("family-bot.secret", "WARNING") as journal:
+                dm, chan = self.tell(bot)
+            self.assertEqual((len(dm), len(chan)), (1, 1))
+            self.assertIn("GitHub", dm[0])
+            self.assertIn("/ии ключ", chan[0])
+            self.assertIn("/форум вход", chan[0])
+            self.assertNotIn("GitHub", chan[0])  # чужой семье это знать незачем
+            for text in (*dm, *chan, *journal.output):
+                self.assertNotIn(secret.PREFIX, text)
+            self.assertEqual(self.tell(bot), [[], []])  # следующий старт — молча
+            # ввели заново, а потом токен сменили ещё раз — это новая потеря
+            secret.write(bot.db, "ai:groq", AI_KEY, GID)
+            self.assertEqual(self.tell(bot), [[], []])
+        with patch.dict(os.environ, DISCORD_TOKEN="токен-3", FORUM_SECRET=""):
+            dm, chan = self.tell(bot)
+            self.assertEqual((len(dm), len(chan)), (1, 1))
+
+    def test_not_delivered_is_repeated(self):
+        """ЛС закрыты — скажем при следующем старте."""
+        self.sealed()
+        with patch.dict(os.environ, DISCORD_TOKEN="токен-2", FORUM_SECRET=""):
+            bot = self.start()
+            from core import keycare
+            no = discord.Forbidden(MagicMock(status=403, reason="Forbidden"), "closed")
+            home = MagicMock(id=1, guild=None, guild_id=1, icon=None, owner=MagicMock(send=AsyncMock(side_effect=no)))
+            bot.wait_until_ready, bot.ch = AsyncMock(), lambda g, k: None
+            with patch.object(FamilyBot, "guilds", [home]), patch.object(FamilyBot, "home_guilds", [home]):
+                asyncio.run(keycare.tell_lost(bot))
+            dm, chan = self.tell(bot)
+            self.assertEqual((len(dm), len(chan)), (1, 1))
+
+    def test_nothing_lost(self):
+        self.assertEqual(self.tell(self.start()), [[], []])
 
 
 if __name__ == "__main__":

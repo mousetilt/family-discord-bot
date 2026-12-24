@@ -223,6 +223,7 @@ class FamilyBot(commands.Bot):
                                                                   replied_user=False))
         self.presences_on = presences
         self.db = DB(config.DB_PATH, config.GUILD_ID)
+        secret.rekey_all(self.db)
         self.ai = AI(self.db)
         self.kb = KnowledgeBase(self.db)
         self.voice_sessions = {}
@@ -442,6 +443,7 @@ class FamilyBot(commands.Bot):
             log.exception("Эмодзи приложения")
         from . import keycare
         self.spawn(keycare.seal_later(self), name="seal-keys")
+        self.spawn(keycare.tell_lost(self), name="lost-keys")
         for ext in config.EXTENSIONS:
             try:
                 await self.load_extension(ext)
