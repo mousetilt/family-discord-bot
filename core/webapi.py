@@ -343,8 +343,11 @@ class ApiPages:
                              "news_channel_id": news.id if news else None,
                              "channels": [{"id": c.id, "name": c.name} for c in g.text_channels
                                           if me and c.permissions_for(me).send_messages][:80]})
-            from core import newsart
-            return jok(user=uid, families=fams, image_modes=list(IMAGE_MODES), pings=list(PINGS),
+            from cogs.maintenance import mem_usage
+            from core import localears, newsart
+            used, limit = mem_usage()
+            health = {"mem_mb": round((used or 0) / 1e6), "limit_mb": round(limit / 1e6) if limit else None, "ears": localears.ears.state()}
+            return jok(health=health, user=uid, families=fams, image_modes=list(IMAGE_MODES), pings=list(PINGS),
                        arts={k: v[0] for k, v in newsart.ART.items()})
         if what == "tg":  # журнал онлайна Telegram с ПК владельца (core/tgonline.py)
             return await self.api_tg(request, uid, body)

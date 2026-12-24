@@ -188,8 +188,8 @@ class Persona(commands.Cog):
             return
         if random.random() > GREET_CHANCE:
             return
-        jv = self.bot.get_cog("Jarvis")
-        if not jv or guild.id not in jv.listeners:
+        jv, music = self.bot.get_cog("Jarvis"), self.bot.get_cog("Music")
+        if not jv or guild.id not in jv.listeners or (music and music.busy(guild) is True):  # играет музыка — не болтаем
             return
         self.last_greet[guild.id], self.greeted[(guild.id, member.id)] = t, t
         text = await self.line(f"В твой голосовой канал только что зашёл {member.display_name}. Встреть его вслух одной "
@@ -356,7 +356,7 @@ class Persona(commands.Cog):
         text = f"{member.display_name}, пока тебя не было: {text}"
         if li and here:
             await jv.say(g, text)
-        elif music:
+        elif music and not music.sounding(g):  # играет музыка — не перебиваем
             await music.announce(g, [ch.id], text=text)
 
     def novisit(self, guild, uid):

@@ -602,6 +602,11 @@ class Music(commands.Cog):
         vc, p = self.vc(guild), self.player(guild)
         return bool(vc and p.current and not p.starting and (vc.is_playing() or self.on_pause(guild)))
 
+    def busy(self, guild):
+        """Музыка играет, стоит на паузе или вот-вот заиграет: в это время бот не болтает, а молча выполняет."""
+        p = self.player(guild)
+        return bool(p.current or p.starting)
+
     async def tell(self, guild, text, track=None):
         """Сказать о музыке тому, кому это нужно: просившему — скрытно или голосом, иначе — строкой в канале, которая сама исчезнет."""
         say = getattr(track, "tell", None)
@@ -703,9 +708,8 @@ class Music(commands.Cog):
                     await self.add_related(guild, p.current)
                     if p.gen != gen:
                         return
-                if not p.queue:
+                if not p.queue:  # команды слушаем и дальше, пока не вышли из войса: «Швейцар, включи …»
                     p.current = None
-                    self.ears_off(guild)
                     await self.update_panel(guild)
                     self.schedule_leave(guild, 300)
                     return
@@ -729,7 +733,6 @@ class Music(commands.Cog):
                 if failed >= 3:  # дело не в одном треке: остальные только мешали бы следующей просьбе
                     left = len(p.queue)
                     p.queue.clear()
-                    self.ears_off(guild)
                     await self.update_panel(guild)
                     self.schedule_leave(guild, 300)
                     if left:
@@ -826,13 +829,15 @@ class Music(commands.Cog):
             await asyncio.sleep(delay)
             vc = self.vc(guild)
             nobody = vc and vc.channel and not self.humans(guild, vc.channel.id)
-            if guild.id in self.hold and not (alone and nobody):
-                return  # бот слушает команды — остаёмся
+            jv = self.bot.get_cog("Jarvis")
+            li = jv.listeners.get(guild.id) if jv else None
+            # позвали слушать — остаёмся; а слушатель, включённый музыкой, без неё в войсе не держит
+            if guild.id in self.hold and not (li is not None and li.auto is True and li.minutes is None) and not (alone and nobody):
+                return
             if vc and (nobody if alone else not (vc.is_playing() or self.on_pause(guild) or p.starting)):
                 p.reset()  # до disconnect: его after и идущий подбор трека не должны ничего включать
                 self.ears_off(guild)
                 await vc.disconnect()
-                jv = self.bot.get_cog("Jarvis")
                 if not jv or guild.id not in jv.listeners:
                     self.hold.pop(guild.id, None)  # «сидеть в войсе» с пульта сайта кончилось: все вышли
                 await self.update_panel(guild)
@@ -1137,7 +1142,8 @@ class Music(commands.Cog):
         if action in ("play", "queue"):
             res = await self.request(guild, member, arg, now=action == "play", tell=tell, cancelled=cancelled)
         else:
-            res = await self.steer(guild, member, "other" if action == "skip" else action, percent=int(arg) if arg.isdecimal() else 20, mode=arg or None)
+            mode = "stay" if action == "stop" and tell is not None else arg or None
+            res = await self.steer(guild, member, "other" if action == "skip" else action, percent=int(arg) if arg.isdecimal() else 20, mode=mode)
         await self.update_panel(guild)
         return res
 
@@ -1256,7 +1262,10 @@ class Music(commands.Cog):
             music = self.sounding(guild)
             p.reset()
             p.loop = "off"
-            self.ears_off(guild)
+            if mode == "stay":  # попросили голосом: замолкаем, но слушаем дальше — вдруг включат другое
+                self.schedule_leave(guild, 300)
+            else:
+                self.ears_off(guild)
             if music or not self.speaking(guild):
                 self.cut(guild, vc)
             if guild.id not in self.hold:  # голосовой Швейцар слушает — музыку выключаем, но из войса не выходим

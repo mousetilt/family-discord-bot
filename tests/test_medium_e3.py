@@ -556,7 +556,7 @@ class Support(unittest.TestCase):
     def test_privacy_is_honest(self):
         """С-30, С-196: страница говорит про голос, протоколы, модерацию и сеть; стирание по просьбе работает."""
         text = " ".join(privacy.PRIVACY.split())
-        for word in ("распознавание в сервис Groq", "Протокол собрания", "90 дней", "Модерация", "Когда ты в сети", "Как удалить"):
+        for word in ("в сервис Groq, уходят только фразы, где его позвали", "«Слушаю команды»", "Протокол собрания", "90 дней", "Модерация", "Когда ты в сети", "Как удалить"):
             self.assertIn(word, text)
         from core import minutes
         self.assertEqual((minutes.KEEP_DAYS, voicelog.KEEP_DAYS, stats.STATS_DAYS, privacy.FLAG_DAYS), (90, 30, 400, 90))

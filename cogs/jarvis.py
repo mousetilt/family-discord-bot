@@ -150,11 +150,14 @@ BYTES_PER_SEC = 48000 * 2 * 2  # 48 кГц, стерео, 16 бит
 # фразы без ИИ — разные, чтобы не звучал как автоответчик
 HELLO = ["Швейцар на месте. Чё надо?", "Я тут. Излагай.", "На связи. Только не орите все сразу.",
          "Зашёл. Кому чего?", "Ну, я пришёл. Удивляйте.", "Здорово, бродяги. Слушаю.", "Явился. Чего изволите?"]
-MUSIC_HINT = "Скажите: «Швейцар, пауза» или «Швейцар, другую песню»."
-MUSIC_TOLD = 1800  # слушатель сам включился с музыкой: в том же войсе повторяем это не чаще
+MUSIC_SIGN = "🎙 Слушаю команды: «Швейцар, пауза»"  # надпись под названием войса, пока слушаем вместе с музыкой
+MUSIC_TOLD = 1800  # надпись не поставить — предупреждаем голосом, но в том же войсе не чаще
+EARS_WAIT = 100    # через столько секунд после запуска ставим слух на месте: сначала пусть бот встанет на ноги
+LONG_SEC, HEAD_SEC = 5, 3.5  # фраза длиннее — имя ищем только в её начале: бережём процессор
 WHAT = ["Ну?", "Чё?", "Говори уже.", "Слушаю, не томи.", "Я весь внимание.", "Да-да?", "Ну давай, удиви."]
 THINK = ["Ща.", "Секунду, думаю.", "Погоди, соображаю.", "Так, ща гляну.", "Момент.", "Ща-ща, не гони.", "Думаю, не мешай."]
 DONE = ["Сделано.", "Готово, шеф.", "Есть.", "Всё чётко.", "Как просил."]
+FAILED = re.compile(r"[\s\u200b*]*(?:❌|⛔|⚠️?|🚫)\s*")  # так начинаются отказы
 NOPE = ["Ладно, отбой.", "Как скажешь, отменил.", "Проехали.", "Ну и не надо."]
 
 VOICE_LEVEL = 350      # средняя громкость 20-мс кусочка, с которой считаем его речью (из 32768)
@@ -299,6 +302,7 @@ def for_voice(guild, text):
 
 
 class Listener:
+    signed = None  # войс, под названием которого стоит надпись «слушаю команды»
     auto = False   # включился сам вместе с музыкой (распознаём на месте) — с ней и выключится
     now = None     # фраза, которую распознаём прямо сейчас и ещё не записали: (приоритет, monotonic, кто, pcm, начало)
     radio = False  # Radio — только отдаёт звук на пульт сайта: не распознаёт, не копит, команд не выполняет
@@ -765,7 +769,7 @@ class Listener:
                 if talk.cut:
                     return False
                 self.talk = talk
-                return await self.cog.say(self.guild, text)
+                return await self.cog.say(self.guild, text, reply=True)
         finally:
             talk.end = time.monotonic()
             self.queued.remove(talk)
@@ -880,16 +884,27 @@ class Listener:
         """Распознать на месте, не тратя Whisper: → текст простой команды · "" — фраза не нам, дальше не отправляем · None — пусть слушает
         Whisper (не установлено, собрание, ждём ответа, или позвали с чем-то сложнее «паузы»)."""
         ears = self.cog.ears
-        if not ears.ready or self.temp or self.minutes is not None or self.capture or self.pending or not self.cog.music_words(self.guild):
+        words = self.cog.music_words(self.guild)
+        if self.auto and not (ears.ready and words) and self.minutes is None and not self.capture:
+            # включились сами, рассчитывая на свой слух, а он отказал (или команды выключили): слать в Groq все разговоры никто не просил
+            self.bot.loop.call_soon(self.cog.without_music, self.guild)
+            return ""
+        if not ears.ready or self.temp or self.minutes is not None or self.capture or self.pending or not words:
             return None
         names = [n for n in addressing.own(self.bot, self.guild) if re.fullmatch(r"[а-яё]+", n)]
-        text = await asyncio.to_thread(ears.hear, pcm, (*musicwords.VOCAB, "швейцар", *names))
-        if text is None:
-            return None
+        long = len(pcm) > LONG_SEC * BYTES_PER_SEC
+        head = pcm[: int(HEAD_SEC * BYTES_PER_SEC) // 12 * 12] if long else pcm
+        text = await asyncio.to_thread(ears.hear, head, (*musicwords.VOCAB, *musicwords.DECOYS, "швейцар", *names))
+        if text is None:  # помощник споткнулся: позвали нарочно — дослушает Whisper, включились сами — пропускаем
+            return "" if self.auto else None
         called, cmd = self.order(text)
         if not called and not self.expects(uid):
+            # имени «Легасов» модель не знает: «[unk] пауза» в начале фразы — может быть, и к нам. Проверит Whisper
+            rest = re.sub(rf"^(?:{re.escape(localears.UNK)}\s*)+", "", text)
+            if rest and rest != text and set(names) & set(ears.missing) and musicwords.parse(rest, bool(self.music and self.music.sounding(self.guild))):
+                return None
             return ""
-        if localears.UNK.strip("[]") in cmd:
+        if long or localears.UNK.strip("[]") in cmd:
             return None
         order = musicwords.parse(cmd, bool(self.music and self.music.sounding(self.guild)))
         simple = order is not None and order[0] not in ("play", "queue", "radio")
@@ -944,7 +959,7 @@ class Listener:
                 self.named = (uid, time.monotonic())  # позвал и замолчал: просьбу примем следующей фразой, уже без имени
                 if self.buf.get(uid) or any(x[2] == uid for x in self.todo):
                     return None  # уже говорит дальше — не перебиваем
-                return await self.say(random.choice(WHAT), uid)
+                return None if self.playing() else await self.say(random.choice(WHAT), uid)
             async with self.turn:
                 if uid != self.owner and time.monotonic() - t0 > STALE_SEC:
                     return None  # пока выполняли чужую просьбу, эта устарела
@@ -963,6 +978,11 @@ class Listener:
         """Просят выйти. Сначала замолкаем: с этим не ждут, пока договорим."""
         self.last_cmd, self.pending = time.monotonic(), None if boss else self.pending
         self.hush(None if boss else uid)
+        member = self.guild.get_member(uid)
+        if self.auto and member is not None and self.music is not None and self.music.may_steer(self.guild, member):
+            # включились вместе с музыкой: «выйди» — выключить её и уйти; сказать это вправе любой, кто её слушает
+            self.bot.spawn(self.music.steer(self.guild, member, "stop"), name="music-leave")
+            return None
         if not boss:
             return await self.say("Не ты меня звал — не тебе и выгонять.", uid) if called else None
         self.bot.spawn(self.cog.stop(self.guild, "голосовой командой", by_hand=True))  # отдельно: stop гасит и эту задачу
@@ -1000,16 +1020,17 @@ class Listener:
                 self.pending = None
                 res = await asst.run(pctx, plan) if asst else []
                 await self.private(member, content=("\n".join(r.lstrip("\u200b") for r in res) or "Готово.")[:1900])
-                return random.choice(DONE)
+                bad = next((r for r in res if FAILED.match(r)), None)  # не вышло — «готово» не говорим
+                return aloud(FAILED.sub("", bad)) if bad else None if self.playing() else random.choice(DONE)
             if reply == "no":
                 self.pending = None
-                return random.choice(NOPE)
+                return None if self.playing() else random.choice(NOPE)
             if not asked and not leave_cmd(cmd):  # не ответ — ничего не выполняем, один раз переспрашиваем
                 self.pending = (plan, pctx, time.monotonic(), True)
                 return self.cog.named(self.guild, AGAIN)
             self.pending = None  # опять о другом: прошлый план забыт, это новая просьба
         if not cmd:
-            return random.choice(WHAT)
+            return None if self.playing() else random.choice(WHAT)
         if NOVISIT.search(cmd) and len(cmd) < 60:
             persona = self.bot.get_cog("Persona")
             if persona:
@@ -1033,7 +1054,7 @@ class Listener:
 
         async def filler():  # ИИ думает дольше пары секунд — не молчим
             await asyncio.sleep(2.2)
-            if not job["mute"] and self.guild.id not in self.cog.meet_starting:  # включаем запись — предупреждение и есть ответ
+            if not job["mute"] and not self.playing() and self.guild.id not in self.cog.meet_starting:  # включаем запись — предупреждение и есть ответ
                 said.append(1)
                 await self.say(random.choice(THINK), uid)
         self.job, fill = job, asyncio.create_task(filler())
@@ -1049,7 +1070,13 @@ class Listener:
             self.pending = (ctx.pending, ctx, time.monotonic())
         if job["mute"] and not ctx.pending:  # сказали «не надо», пока думали
             return "Поздно, уже сделал. Скажи «отмени» — верну." if ctx.ran else None
+        if self.playing():  # поверх музыки — только ответ на вопрос или почему не вышло; сделал — молчим
+            return None if not summary or (ctx.ran and not FAILED.match(summary)) else aloud(summary, 700 if LONG.search(cmd) else 220)
         return aloud(summary or random.choice(DONE), 700 if LONG.search(cmd) else 320)
+
+    def playing(self):
+        """Играет музыка (или вот-вот заиграет): бот не болтает, а молча выполняет."""
+        return self.music is not None and self.music.busy(self.guild) is True
 
 
 class Radio(Listener):
@@ -1066,6 +1093,7 @@ class Jarvis(commands.Cog):
     key_fail: "dict[str, tuple]" = {}  # ключ Groq → (с какого времени распознавание не работает, почему)
     broken: "dict[int, list]" = {}  # id собрания → [когда оборвалась запись (None — идёт), сколько раз возвращались]
     limit_told: "dict[int, tuple]" = {}  # сервер → (счётчик, что уже сказали про лимит)
+    ears = localears.ears  # распознавание на месте, если установлено
     whisper_dead: "set[tuple]" = set()  # (ключ, модель), которых у Groq больше нет
     whisper_rpd: "dict[tuple, int]" = {}  # (ключ, модель) → настоящий предел суток
     whisper_out: "dict[tuple, float]" = {}  # (ключ, модель) → до какого момента Groq отказал из-за него
@@ -1076,8 +1104,8 @@ class Jarvis(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.listeners = {}
-        self.ears = localears.ears  # распознавание на месте, если установлено
-        self.music_told = {}  # guild_id → (войс, когда предупредили, что слушаем команды музыки)
+        self.music_told = {}  # guild_id → (войс, когда предупредили голосом, что слушаем команды музыки)
+        self.ears_asked = False
         self.deaf = set()   # guild_id — слушатель, что включается с музыкой, выключили руками: до её конца не включаем
         self.radios = {}    # guild_id → Radio: войс слушают на сайте, а голосовой Швейцар выключен
         self._whisper_by_key = {}  # (ключ Groq, модель) -> метки последних распознаваний (минутный лимит)
@@ -1120,19 +1148,16 @@ class Jarvis(commands.Cog):
         who = next((m for m in here if who is not None and m.id == who.id), here[0] if here else None)
         if who is None or guild.id in self.listeners or guild.id in self.meet_starting:
             return
-        t, (told, at) = time.monotonic(), self.music_told.get(guild.id, (0, float("-inf")))
-        said = await self.start(guild, who, hello="" if told == room.id and t - at < MUSIC_TOLD else None, quiet=True)
+        said = await self.start(guild, who, quiet=True)
         li = self.listeners.get(guild.id)
         if li is None or said.startswith("❌"):
             return log.info("Слушатель музыки не включился: %s", said[:150])
         li.auto, li.idle_stop = True, float("inf")
-        if told != room.id or t - at >= MUSIC_TOLD:
-            self.music_told[guild.id] = (room.id, t)
-        if not music.player(guild).current:  # пока подключался, музыку выключили
+        if music.vc(guild) is None:  # пока подключался, бот из войса вышел
             self.without_music(guild)
 
     def without_music(self, guild):
-        """Музыка кончилась: слушатель, который включился вместе с ней, больше не нужен. Из войса бот выйдет сам, как обычно."""
+        """Бот уходит из войса или музыку выключили кнопкой: слушатель, который включился вместе с ней, больше не нужен."""
         self.deaf.discard(guild.id)
         li = self.listeners.get(guild.id)
         if li is None or not li.auto or li.minutes is not None:
@@ -1142,7 +1167,54 @@ class Jarvis(commands.Cog):
         if music:
             music.hold.pop(guild.id, None)
         li.stop()
+        self.unsign(guild, li)
         self.show_mic(guild)
+
+    async def sign(self, guild, li):
+        """Надпись под названием войса «слушаю команды»: её видят все, и говорить об этом поверх музыки незачем. → стоит ли."""
+        ch = guild.get_channel(li.channel_id)
+        try:
+            await asyncio.wait_for(ch.edit(status=self.named(guild, MUSIC_SIGN)), 5)
+        except (discord.HTTPException, TypeError, AttributeError, asyncio.TimeoutError):  # нет права, сцена, Discord просит подождать
+            return False
+        li.signed = ch.id
+        self.bot.db.gset(guild.id, "ears:sign", ch.id)
+        return True
+
+    def unsign(self, guild, li):
+        cid, li.signed = li.signed, None
+        if cid:
+            self.bot.spawn(self._unsign(guild, cid), name="ears-unsign")
+
+    async def _unsign(self, guild, cid):
+        li, ch = self.listeners.get(guild.id), guild.get_channel(cid)
+        if li is not None and li.signed == cid:
+            return  # тем временем снова слушаем там же
+        self.bot.db.gset(guild.id, "ears:sign", "")
+        try:
+            if ch is not None:
+                await ch.edit(status=None)
+        except (discord.HTTPException, TypeError):
+            pass
+
+    @commands.Cog.listener()
+    async def on_ready(self):
+        """Запустились: снять надпись, оставшуюся с прошлого раза, и один раз поставить слух на месте."""
+        for g in list(self.bot.home_guilds):
+            cid = str(self.bot.db.gget(g.id, "ears:sign") or "")
+            if cid.isdecimal() and g.id not in self.listeners:
+                self.bot.spawn(self._unsign(g, int(cid)), name="ears-unsign")
+        if not self.ears_asked:
+            self.ears_asked = True
+            self.bot.spawn(self.get_ears(), name="ears-install")
+
+    async def get_ears(self):
+        await asyncio.sleep(EARS_WAIT)
+        if READY and any(self.music_words(g) for g in self.bot.home_guilds) and await self.ears.install():
+            music = self.bot.get_cog("Music")
+            for g in list(self.bot.home_guilds) if music else ():
+                if music.sounding(g):  # музыка уже играет — слушаем с этого места
+                    self.with_music(g, music.player(g).current.requester)
 
     def show_mic(self, guild):
         """На панели музыки видно, слушаем ли команды."""
@@ -1152,6 +1224,7 @@ class Jarvis(commands.Cog):
         self.meet_loop.cancel()
         for li in [*self.listeners.values(), *self.radios.values()]:
             li.stop()
+        self.ears.close()
 
     # ---------- звук для пульта сайта ----------
     def can_hear(self):
@@ -1511,11 +1584,14 @@ class Jarvis(commands.Cog):
                     text = (data.get("text") or "").strip()
                     return "" if JUNK.search(text) else text
 
-    async def say(self, guild, text):
-        """Сказать там, где слушаем. → прозвучало ли."""
+    async def say(self, guild, text, reply=False):
+        """Сказать там, где слушаем. reply — ответ на просьбу; остальное (встретить вошедшего, пошутить) поверх музыки не говорим.
+        → прозвучало ли."""
         music = self.bot.get_cog("Music")
         li = self.listeners.get(guild.id)
         if not (music and li and text):
+            return False
+        if not reply and not text.startswith((self.REC_HELLO, self.REC_AGAIN, self.MUSIC_HELLO)) and music.busy(guild) is True:
             return False
         own = li.talk is None or li.talk.end is not None  # сказали мимо Listener.say: встретить вошедшего, предупредить о записи
         if own:
@@ -1578,15 +1654,24 @@ class Jarvis(commands.Cog):
             old = self.listeners.pop(guild.id, None)
             if old:
                 old.stop()
+                if old.signed != ch.id:
+                    self.unsign(guild, old)
                 if old.minutes is not None and old.meeting_id:  # на всякий случай: протокол не теряем
                     self.close_minutes(guild, old, "слушатель сменился")
             music.hold[guild.id] = ch.id
             li = self.listeners[guild.id] = Listener(self, guild, ch.id, member.id)
+            li.signed = old.signed if old and old.signed == ch.id else None  # тот же войс — надпись остаётся
         if inter is not None:
             li.inter, li.inter_at = inter, time.monotonic()
         self.show_mic(guild)
-        if hello != "":  # молча не слушаем никогда: люди в войсе должны об этом знать
-            self.bot.spawn(self.say(guild, hello or self.named(guild, f"{self.MUSIC_HELLO} {MUSIC_HINT}" if quiet else random.choice(HELLO))))
+        # втихую не слушаем никогда. Играет музыка — об этом говорит надпись под войсом; голосом — если её не поставить или фразы всех слышит Groq
+        if quiet:
+            t, (told, at) = time.monotonic(), self.music_told.get(guild.id, (0, float("-inf")))
+            if not (await self.sign(guild, li) and self.ears.ready) and (told != ch.id or t - at >= MUSIC_TOLD):
+                self.music_told[guild.id] = (ch.id, t)
+                self.bot.spawn(self.say(guild, self.MUSIC_HELLO))
+        elif hello != "":
+            self.bot.spawn(self.say(guild, hello or self.named(guild, random.choice(HELLO))))
         return self.named(guild, f"🎙 Слушаю команды в {ch.mention}. Говори: «Швейцар, …». Первые 15 минут что услышал и что сделал "
                                  "покажу здесь (видишь только ты), дальше — только голосом. В чат ничего не пишу.\n"
                                  "Меня можно перебить: «стоп» — замолчу, «всё, выйди» — уйду.\n"
@@ -2113,6 +2198,7 @@ class Jarvis(commands.Cog):
                 return "🚪 Вышел из войса."
             return "🔇 Запись собрания закончил, сам не вернусь." if ended or starting and by_hand else "Я и так не слушаю."
         li.stop()
+        self.unsign(guild, li)
         rec = li.minutes is not None and li.meeting_id
         if kicked and (rec or starting):
             self.kicks[guild.id] = self.kicks.get(guild.id, 0) + 1
@@ -2282,7 +2368,9 @@ class Jarvis(commands.Cog):
             if msg.startswith("🎙"):
                 msg += ("\nПока слушаю, фразы всех, кто говорит в этом войсе, распознаёт сервис Groq. Ни звук, ни текст я не "
                         "сохраняю. Предупреди остальных." if not self.ears.ready else
-                        "\nРазговоры вокруг никуда не уходят: имя и простые команды узнаю сам, а сервис Groq слышит только фразы, где меня позвали.")
+                        "\nРазговоры вокруг никуда не уходят: имя и простые команды узнаю сам, а сервис Groq слышит только фразы, где меня позвали "
+                        "(откажет мой слух — фразы всех, как раньше).\n"
+                        "Пока играет музыка, эту кнопку можно не нажимать: команды слушаю и так.")
         await inter.followup.send(msg, ephemeral=True)
 
     @app_commands.default_permissions(manage_guild=True)  # служебное: видно только админам

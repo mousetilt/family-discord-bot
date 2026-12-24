@@ -467,6 +467,40 @@ class Player(MusicStand):
         jv.without_music.assert_called_once_with(self.g)
         self.assertEqual((ok, self.vc.left), (True, True))
 
+    async def test_listens_until_it_leaves(self):
+        """Песни кончились — команды слушаем и дальше; через пять минут тишины бот уходит, и слушатель, включённый музыкой, его не держит."""
+        li = NS(auto=True, minutes=None, channel_id=CREATOR)
+        jv = MagicMock(listeners={GID: li})
+        jv.without_music.side_effect = lambda g: (jv.listeners.clear(), self.m.hold.pop(GID, None))
+        self.m.hold[GID] = CREATOR
+        with patch.object(self.s.bot, "get_cog", {"Music": self.m, "Jarvis": jv}.get), patch.object(self.m, "autoplay_on", return_value=False):
+            p = self.playing()
+            self.vc.stop()  # доиграла последняя
+            self.assertTrue(await self.wait(lambda: p.current is None and p.leave_task))
+            jv.without_music.assert_not_called()
+            li.auto = False  # позвали слушать сами — остаёмся
+            self.m.schedule_leave(self.g, 0.01)
+            await asyncio.sleep(0.05)
+            self.assertFalse(self.vc.left)
+            li.auto = True
+            self.m.schedule_leave(self.g, 0.01)
+            self.assertTrue(await self.wait(lambda: self.vc.left))
+        jv.without_music.assert_called_once()
+
+    async def test_voice_stop_keeps_listening(self):
+        """«Швейцар, стоп» голосом: музыка молчит, бот в войсе и слушает. Кнопка ⏹ — уходит, как раньше."""
+        me, jv = self.g.get_member(HERE), MagicMock(listeners={GID: NS(auto=True, minutes=None)})
+        jv.without_music.side_effect = lambda g: self.m.hold.pop(GID, None)
+        self.m.hold[GID] = CREATOR
+        with patch.object(self.s.bot, "get_cog", {"Music": self.m, "Jarvis": jv}.get):
+            p = self.playing()
+            await self.m.perform(self.g, me, "stop", tell=AsyncMock())
+            self.assertEqual((self.vc.left, self.vc.is_playing(), p.current, p.leave_task is not None), (False, False, None, True))
+            jv.without_music.assert_not_called()
+            self.playing()
+            await self.m.steer(self.g, me, "stop")
+        self.assertTrue(self.vc.left)
+
     async def test_radio_by_words(self):
         for arg, title, radio in (("рекорд", "Радио Рекорд", True), ("тапок", "радио тапок", False)):
             ok, _ = await self.m.perform(self.g, self.g.get_member(HERE), "radio", arg)
