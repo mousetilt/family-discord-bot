@@ -22,6 +22,15 @@ def part_of_day(now=None):
     return "Доброй ночи"
 
 
+def night_part(a, b):
+    """Сколько секунд отрезка a–b пришлось на ночь (00:00–06:00 МСК)."""
+    out, day = 0, (int(a) + 10800) // 86400 * 86400 - 10800  # полночь МСК дня, в котором отрезок начался
+    while day < b:
+        out += max(0, min(b, day + 6 * 3600) - max(a, day))
+        day += 86400
+    return out
+
+
 def facts(bot, g, uid, now=None):
     """Цифры человека за 7 дней — только из базы."""
     now = int(now or time.time())
@@ -48,11 +57,8 @@ def facts(bot, g, uid, now=None):
         score = int(r["score"]) if r else 0
     except Exception:  # noqa: BLE001
         score = 0
-    night = 0
-    for s_ in stats.sessions(db, g.id, frm, now, uid=uid, extra=live):
-        h = dt.datetime.fromtimestamp(s_["start"], MSK).hour
-        if h < 6:
-            night += s_["end"] - s_["start"]
+    night = sum(night_part(max(s_["start"], frm), min(s_["end"], now))
+                for s_ in stats.sessions(db, g.id, frm, now, uid=uid, extra=live))
     return {"voice": me["voice"], "msgs": me["msgs"], "days": me["days"], "place": place, "of": len(order),
             "buddy": buddy[0] if buddy else None, "warns": warns, "fine": fine, "score": score,
             "night": night}
@@ -78,7 +84,7 @@ def jabs(f, name_of, owner=False):
         out.append(random.choice(["За неделю ни минуты в войсе. Мы уже думали подавать в розыск.",
                                   "0 минут в войсе за неделю. Микрофон хоть живой? Или ты?"]))
     if f["night"] >= 3 * 3600:
-        out.append("Сова семьи: ты больше всех сидишь в войсе по ночам. Спать — это тоже активность, если что.")
+        out.append("Сова: ночью тебя в войсе застать проще, чем днём. Спать — это тоже активность, если что.")
     if f["msgs"] >= 300:
         out.append(f"{f['msgs']} сообщений за неделю. Клавиатура просит пощады.")
     elif f["msgs"] == 0 and f["voice"] > 0:
@@ -97,11 +103,11 @@ def jabs(f, name_of, owner=False):
     return out
 
 
-def greeting(bot, g, uid, name, owner=False, now=None):
-    """→ {"hello", "jab", "chips": [(подпись, значение)]} для шапки сайта."""
+def greeting(bot, g, uid, name, owner=False, now=None, f=None):
+    """→ {"hello", "jab", "chips": [(подпись, значение)]} для шапки сайта. f — уже посчитанные facts()."""
     now = now or time.time()
     try:
-        f = facts(bot, g, uid, now)
+        f = f or facts(bot, g, uid, now)
     except Exception:  # noqa: BLE001 — приветствие не должно ломать страницу
         f = None
 

@@ -1588,6 +1588,9 @@ class Jarvis(commands.Cog):
             msg = await self.stop(inter.guild, "выключил " + inter.user.display_name)
         else:
             msg = await self.start(inter.guild, inter.user, inter)
+            if msg.startswith("🎙"):
+                msg += ("\nПока слушаю, фразы всех, кто говорит в этом войсе, распознаёт сервис Groq. Ни звук, ни текст я не "
+                        "сохраняю. Предупреди остальных.")
         await inter.followup.send(msg, ephemeral=True)
 
     @app_commands.default_permissions(manage_guild=True)  # служебное: видно только админам

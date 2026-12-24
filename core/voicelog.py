@@ -60,7 +60,8 @@ def snapshot(db, guild, ts=None):
     ts = ts or time.time()
     db.q("INSERT INTO voice_ev(guild_id, user_id, channel_id, kind, flags, ts) VALUES(?,?,?,?,?,?)",
          guild.id, 0, None, "snap", 0, ts)
-    for vc in getattr(guild, "voice_channels", []) or []:
+    stages = getattr(guild, "stage_channels", None)
+    for vc in [*(getattr(guild, "voice_channels", None) or []), *(stages if isinstance(stages, (list, tuple)) else [])]:
         for m in vc.members:
             db.q("INSERT INTO voice_ev(guild_id, user_id, channel_id, kind, flags, ts) VALUES(?,?,?,?,?,?)",
                  guild.id, m.id, vc.id, "here", flags_of(m.voice) if m.voice else 0, ts)
@@ -116,9 +117,32 @@ def unfinished(db, gid, start, end):
 
 
 def replay(db, gid, start, end, limit=20000):
-    """Для проигрывателя: начальное состояние + события отрезка (снимки — только как поправка состояния)."""
+    """Для проигрывателя: начальное состояние + события отрезка. Снимки внутри отрезка — поправка: чего бот не видел, пока был
+    выключен (кто вышел, зашёл или перешёл), дописываем событием в момент снимка — иначе ушедший «сидел» бы до конца."""
     init = state_at(db, gid, start)
     evs = db.all("SELECT user_id, channel_id, kind, flags, ts FROM voice_ev WHERE guild_id=? AND ts>? AND ts<=? "
                  "AND kind NOT IN ('snap','here') ORDER BY ts, id LIMIT ?", gid, start, end, limit)
-    return {"start": start, "end": end, "init": {str(k): v for k, v in init.items()},
-            "events": [[round(r["ts"], 1), r["user_id"], r["channel_id"], r["kind"], r["flags"] or 0] for r in evs]}
+    if len(evs) == limit:
+        end = evs[-1]["ts"]  # дальше событий не показываем — и снимки сверять не с чем
+    snaps = {}
+    for r in db.all("SELECT user_id, channel_id, kind, flags, ts FROM voice_ev WHERE guild_id=? AND ts>? AND ts<=? "
+                    "AND kind IN ('snap','here')", gid, start, end):
+        snaps.setdefault(r["ts"], {}).update({r["user_id"]: [r["channel_id"], r["flags"] or 0]} if r["kind"] == "here" else {})
+    state, out, marks = {k: list(v) for k, v in init.items()}, [], sorted(snaps)
+
+    def fix(ts):
+        here = snaps[ts]
+        for uid in [u for u in state if u not in here or here[u][0] != state[u][0]]:
+            out.append([ts, uid, state.pop(uid)[0], "leave", 0])
+        for uid, (ch, fl) in here.items():
+            if uid not in state:
+                out.append([ts, uid, ch, "join", fl])
+                state[uid] = [ch, fl]
+    for r in evs:
+        while marks and marks[0] < r["ts"]:
+            fix(marks.pop(0))
+        apply(state, r)
+        out.append([r["ts"], r["user_id"], r["channel_id"], r["kind"], r["flags"] or 0])
+    for ts in marks:
+        fix(ts)
+    return {"start": start, "end": end, "init": {str(k): v for k, v in init.items()}, "events": out}

@@ -3,9 +3,17 @@
 поддержка (обращение → владельцу бота в ЛС, ответ — с сайта, приходит человеку в ЛС), конфиденциальность и условия.
 Подмешивается в ког Web (cogs/web.py): методы используют self.bot, self.html, self.session, page()."""
 import html
+import logging
 import time
 
 import discord
+
+from core import privacy
+from core.parse import as_id
+from core.webform import form as read_form
+
+log = logging.getLogger("family-bot.webpub")
+TICKETS = 20  # обращений на странице админки
 
 SUPPORT_GAP = 600  # одно обращение от человека — не чаще раза в 10 минут
 SUPPORT_SCHEMA = """CREATE TABLE IF NOT EXISTS web_tickets(
@@ -42,8 +50,8 @@ FAQ = [
     ("Можно поменять тексты, правила, вопросы анкеты?",
      "Да — вкладка «Тексты». Сроки, лимиты и пороги — «Числа». Любую функцию можно выключить — «Модули»."),
     ("Что бот хранит обо мне?",
-     "Только то, что нужно для работы семьи: активность (войс, сообщения), выговоры, заявки, заметки Швейцара. "
-     "Подробно — на странице «Конфиденциальность». Свои заметки можно стереть: <code>/помощник забудь_меня</code>."),
+     "Активность (войс, сообщения), выговоры, заявки, заметки Швейцара, а если включены журнал, модерация и протоколы "
+     "собраний — ещё и тексты оттуда. Что, зачем и сколько дней — на странице «Конфиденциальность». Свои заметки можно стереть: <code>/помощник забудь_меня</code>."),
     ("Как отключить бота от семьи?",
      "<code>/семья отключить</code> — бот перестаёт работать на сервере, данные сохраняются (можно вернуть). Удалить "
      "всё — напиши в поддержку."),
@@ -193,7 +201,7 @@ class PublicPages:
         from cogs.web import csrf_of
         import hmac
         sess = self.need(request)
-        data = await request.post()
+        data = await read_form(request)
         if not hmac.compare_digest(str(data.get("csrf", "")).encode(), csrf_of(sess).encode()):
             raise web.HTTPFound("/support?err=" + "Форма%20устарела")
         text = str(data.get("text") or "").strip()[:3000]
@@ -202,14 +210,14 @@ class PublicPages:
         last = self.ticket_ts.get(sess["u"], 0)
         if time.time() - last < SUPPORT_GAP:
             raise web.HTTPFound("/support?err=" + "Одно%20обращение%20в%2010%20минут")
-        self.ticket_ts[sess["u"]] = time.time()
         topic = str(data.get("topic") or "other")
         topic = topic if topic in TOPICS else "other"
-        gid = int(data.get("guild")) if str(data.get("guild") or "").isdigit() else None
+        gid = as_id(data.get("guild"))
         self.ensure_tickets()
         tid = self.bot.db.q("INSERT INTO web_tickets(user_id, user_name, guild_id, topic, text, ts, status) "
                             "VALUES(?,?,?,?,?,?,?)", sess["u"], sess.get("n") or "", gid, topic, text,
                             int(time.time()), "human").lastrowid
+        self.ticket_ts[sess["u"]] = time.time()  # паузу — только после принятого обращения
         ai = None if data.get("human") == "1" else self.support_ai()
         res = None
         if ai is not None:
@@ -232,8 +240,7 @@ class PublicPages:
         from core import helpdesk
         sess = self.need(request)
         self.ensure_tickets()
-        tid = request.match_info.get("tid", "")
-        r = self.bot.db.one("SELECT * FROM web_tickets WHERE id=?", int(tid)) if tid.isdigit() else None
+        r = self.bot.db.one("SELECT * FROM web_tickets WHERE id=?", as_id(request.match_info.get("tid")) or 0)
         if not r or r["user_id"] != sess["u"]:
             return self.pub("Обращение", '<h1>Обращение не найдено</h1>', request, 404)
         st = r["status"] or "human"
@@ -245,7 +252,8 @@ class PublicPages:
                    f'value="ok">✅ Да, спасибо</button><button class="btn ghost" name="do" value="human">🙋 Нет — '
                    f'позвать разработчика</button></div></form>')
         elif st == "closed":
-            act = '<div class="flash">✅ Рады, что помогло!</div>'
+            act = ('<div class="flash">Обращение закрыто. Вопрос остался — напиши новое.</div>' if r["answered_by"] else
+                   '<div class="flash">✅ Рады, что помогло!</div>')
         else:
             act = ('<div class="flash">📨 Обращение у разработчика — ответ придёт тебе в ЛС от бота.</div>' +
                    (f'<div class="card"><h2>Ответ</h2><p style="white-space:pre-wrap">{esc(r["answer"])}</p></div>'
@@ -261,13 +269,13 @@ class PublicPages:
         from cogs.web import csrf_of
         import hmac
         sess = self.need(request)
-        data = await request.post()
+        data = await read_form(request)
         tid = request.match_info.get("tid", "")
         back = f"/support/t/{tid}"
-        if not tid.isdigit() or not hmac.compare_digest(str(data.get("csrf", "")).encode(), csrf_of(sess).encode()):
+        if not as_id(tid) or not hmac.compare_digest(str(data.get("csrf", "")).encode(), csrf_of(sess).encode()):
             raise web.HTTPFound(back)
         self.ensure_tickets()
-        r = self.bot.db.one("SELECT * FROM web_tickets WHERE id=?", int(tid))
+        r = self.bot.db.one("SELECT * FROM web_tickets WHERE id=?", as_id(tid))
         if not r or r["user_id"] != sess["u"] or r["status"] != "ai":
             raise web.HTTPFound(back)
         if data.get("do") == "ok":
@@ -293,11 +301,18 @@ class PublicPages:
             except Exception:  # noqa: BLE001
                 pass
 
-    def tickets_block(self, sess):
+    def tickets_block(self, sess, p=1):
+        """Ждут ответа — от старых к новым, по TICKETS на страницу; ниже — последние отвеченные."""
         from cogs.web import csrf_of
         self.ensure_tickets()
-        rows = self.bot.db.all("SELECT * FROM web_tickets WHERE COALESCE(status,'human')='human' "
-                               "ORDER BY answer IS NOT NULL, id DESC LIMIT 30")
+        db = self.bot.db
+        total = db.one("SELECT COUNT(*) n FROM web_tickets WHERE COALESCE(status,'human')='human' AND answer IS NULL")["n"]
+        pages = max(1, -(-total // TICKETS))
+        p = min(max(1, p), pages)
+        rows = [*db.all("SELECT * FROM web_tickets WHERE COALESCE(status,'human')='human' AND answer IS NULL ORDER BY id LIMIT ? "
+                        "OFFSET ?", TICKETS, (p - 1) * TICKETS),
+                *(db.all("SELECT * FROM web_tickets WHERE COALESCE(status,'human')='human' AND answer IS NOT NULL "
+                         "ORDER BY answered_ts DESC LIMIT 5") if p == 1 else [])]
         if not rows:
             return '<div class="card"><h2>🛟 Обращения</h2><p class="muted">Пока нет.</p></div>'
         items = []
@@ -315,10 +330,14 @@ class PublicPages:
             else:
                 tail = (f'<form method="post" action="/admin/ticket/{r["id"]}"><input type="hidden" name="csrf" '
                         f'value="{csrf_of(sess)}"><textarea name="answer" maxlength="1800" style="min-height:90px" '
-                        'placeholder="Ответ — придёт человеку в ЛС от бота" required></textarea><div style="margin-top:8px">'
-                        '<button class="btn" type="submit">Ответить</button></div></form>')
+                        'placeholder="Ответ — придёт человеку в ЛС от бота"></textarea><div class="btns"><button class="btn" '
+                        'type="submit">Ответить</button><button class="btn ghost" type="submit" name="do" value="close" '
+                        'title="Автору ничего не придёт">Закрыть без ответа</button></div></form>')
             items.append(f'<div class="item" id="t{r["id"]}">{head}{tail}</div>')
-        return f'<div class="card"><h2>🛟 Обращения</h2>{"".join(items)}</div>'
+        nav = "".join(f'<a class="btn {"sm" if i == p else "ghost sm"}" href="/admin?tp={i}#tickets">{i}</a>'
+                      for i in range(max(1, p - 4), min(pages, p + 4) + 1)) if pages > 1 else ""
+        return (f'<div class="card" id="tickets"><h2>🛟 Обращения: ждут ответа {total}</h2>{"".join(items)}'
+                f'{f"<div class=btns>{nav}</div>" if nav else ""}</div>')
 
     async def h_ticket_answer(self, request):
         from aiohttp import web
@@ -328,18 +347,21 @@ class PublicPages:
         sess = self.need(request)
         if sess["u"] not in self.owner_ids():
             raise web.HTTPFound("/")
-        data = await request.post()
+        data = await read_form(request)
         if not hmac.compare_digest(str(data.get("csrf", "")).encode(), csrf_of(sess).encode()):
             raise web.HTTPFound("/admin")
-        try:
-            tid = int(request.match_info["tid"])
-        except (KeyError, ValueError):
+        tid = as_id(request.match_info.get("tid"))
+        if not tid:
             raise web.HTTPFound("/admin")
         ans = str(data.get("answer") or "").strip()[:1800]
         self.ensure_tickets()
         r = self.bot.db.one("SELECT * FROM web_tickets WHERE id=?", tid)
+        if r and data.get("do") == "close":
+            self.bot.db.q("UPDATE web_tickets SET status='closed', answered_by=?, answered_ts=? WHERE id=?", sess["u"],
+                          int(time.time()), tid)
+            raise web.HTTPFound("/admin#tickets")
         if not r or not ans:
-            raise web.HTTPFound("/admin")
+            raise web.HTTPFound("/admin#tickets")
         self.bot.db.q("UPDATE web_tickets SET answer=?, answered_by=?, answered_ts=? WHERE id=?", ans, sess["u"],
                       int(time.time()), tid)
         self.bot.spawn(self.send_answer(r["user_id"], tid, r["text"], ans), name="web-ticket-answer")
@@ -354,36 +376,37 @@ class PublicPages:
 
     # ---------- правовое ----------
     async def h_privacy(self, request):
-        body = ('<h1>🔒 Конфиденциальность</h1><div class="card"><p>Бот работает внутри Discord-серверов, куда его '
-                'добавили, и хранит только то, что нужно для работы семьи:</p><ul>'
-                '<li>ID и ники участников, их роли в семье, анкеты и заявки на вступление;</li>'
-                '<li>активность: время в голосовых каналах и количество сообщений (текст сообщений не хранится, кроме '
-                'суточного кэша для журнала удалений);</li>'
-                '<li>выговоры, штрафы, взносы, отметки на сборах и в распределениях;</li>'
-                '<li>заметки Швейцара о людях (их можно стереть командой <code>/помощник забудь_меня</code>);</li>'
-                '<li>личные сообщения с ботом: их текст бот у себя не хранит, но разработчик бота может открыть переписку '
-                'и ответить в ней (для помощи и разбора ошибок). Ответы на анонимные обращения ему не показываются;</li>'
-                '<li>данные члена семьи, если семья включила базу данных: только игровые (номер счёта и телефона персонажа, статики); их '
-                'видит семья, а когда человек уходит из семьи, они стираются;</li>'
-                '<li>голос: разработчик бота может слушать войс через бота, только там, куда вправе зайти сам; бот заранее '
-                'предупреждает об этом всех в войсе, звук не записывается;</li>'
-                '<li>настройки сервера, ключи ИИ и ключ API игры семьи (хранятся только у бота и никому не показываются).</li></ul>'
-                '<p>Кнопка «Подтвердить Discord» в заявке — по желанию: бот один раз сверяет список твоих серверов со списком нежелательных. '
-                'Семья видит только их число и совпадения, сам список не хранится.</p><p>При входе на сайт через Discord бот узнаёт только твой ID, имя, аватар и список серверов (чтобы '
-                'показать, где можно управлять). Пароль Discord сайт не видит. Данные не продаются и не передаются '
-                'третьим лицам, кроме сервисов ИИ (Groq, Google Gemini, по выбору семьи — Anthropic Claude), которым '
-                'уходит текст обращения к боту для ответа. Если попросить картинку, её описание (без имён и ID) уходит сервису '
-                'картинок — Cloudflare или Pollinations; если попросить изменить фото, уходит и само фото (ИИ и Cloudflare).'
-                ' Автор фото может убрать результат кнопкой «Убрать».</p><p>Удалить данные — <a href="/support">напиши в '
-                'поддержку</a>.</p></div>')
-        return self.pub("Конфиденциальность", body, request)
+        return self.pub("Конфиденциальность", privacy.PRIVACY, request)
 
     async def h_terms(self, request):
-        body = ('<h1>📄 Условия использования</h1><div class="card"><ul>'
-                '<li>Бот предоставляется бесплатно и «как есть», без гарантий бесперебойной работы.</li>'
-                '<li>Не используй бота для нарушения правил Discord, игровых проектов и законов.</li>'
-                '<li>Ответы ИИ (в том числе ИИ-юриста) — подсказка, а не официальная позиция администрации проекта.</li>'
-                '<li>Владелец бота может отключить бота на сервере, который нарушает эти условия.</li>'
-                '<li>Добавляя бота, владелец сервера соглашается с этими условиями и '
-                '<a href="/privacy">политикой конфиденциальности</a>.</li></ul></div>')
-        return self.pub("Условия", body, request)
+        return self.pub("Условия", privacy.TERMS, request)
+
+    # ---------- стереть данные человека (просьба из поддержки) ----------
+    def erase_block(self, sess):
+        from cogs.web import csrf_of
+        return ('<details class="card faq"><summary>🧹 Стереть данные человека</summary><p class="muted small">По его просьбе: '
+                'активность, войс, фразы из протоколов, сохранённые сообщения, заметки Швейцара — на всех серверах сразу. Кадровое и '
+                'казна (заявки, выговоры, взносы) остаются: это записи семьи. Вернуть стёртое нельзя.</p><form method="post" '
+                f'action="/admin/erase" class="btns" onsubmit="return confirm(\'Стереть данные этого человека? Вернуть нельзя.\')">'
+                f'<input type="hidden" name="csrf" value="{csrf_of(sess)}"><input type="text" name="uid" inputmode="numeric" '
+                'placeholder="ID человека в Discord" required style="max-width:260px"><button class="btn ghost" type="submit">Стереть'
+                '</button></form></details>')
+
+    async def h_erase(self, request):
+        import hmac
+
+        from aiohttp import web
+
+        from cogs.web import csrf_of
+        sess = self.need(request)
+        if sess["u"] not in self.owner_ids():
+            raise web.HTTPFound("/")
+        data = await read_form(request)
+        uid = as_id(data.get("uid"))
+        if not uid or not hmac.compare_digest(str(data.get("csrf", "")).encode(), csrf_of(sess).encode()):
+            raise web.HTTPFound("/admin")
+        n = privacy.erase(self.bot.db, uid)
+        log.warning("Данные человека %s стёрты по просьбе (%s), строк: %s", uid, sess["u"], n)
+        return self.pub("Данные стёрты", f'<div class="card"><h2>🧹 Стёрто записей: {n}</h2><p class="muted">Человек {uid}. В копиях базы '
+                        'на хостинге данные пропадут, когда копии сменятся, — через неделю.</p><a class="btn" href="/admin">Назад</a></div>',
+                        request)

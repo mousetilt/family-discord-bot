@@ -27,6 +27,7 @@ import discord
 from aiohttp import web
 
 from core import config, uploads
+from core.webform import form as read_form
 
 log = logging.getLogger("family-bot.webapi")
 HASH, USER = "web:api_hash", "web:api_user"
@@ -105,7 +106,7 @@ class ApiPages:
         sess = self.need(request)
         if sess["u"] not in self.owner_ids():
             raise web.HTTPFound("/")
-        data = await request.post()
+        data = await read_form(request)
         if not hmac.compare_digest(str(data.get("csrf", "")).encode(), csrf_of(sess).encode()):
             raise web.HTTPFound("/admin")
         db = self.bot.db
@@ -377,7 +378,7 @@ class ApiPages:
             d["ping"] = p
         if "channel_id" in body:
             cid = str(body.get("channel_id") or "")
-            ch = g.get_channel(int(cid)) if cid.isdigit() else None
+            ch = g.get_channel(int(cid)) if cid.isdecimal() else None
             me = g.get_member(uid)
             if not ch or not isinstance(ch, discord.TextChannel) or not me or not ch.permissions_for(me).send_messages:
                 return "Канал не найден или тебе туда нельзя писать"
@@ -397,7 +398,7 @@ class ApiPages:
 
     async def api_create(self, uid, body):
         gid = str(body.get("guild_id") or "")
-        g = self.bot.get_guild(int(gid)) if gid.isdigit() else None
+        g = self.bot.get_guild(int(gid)) if gid.isdecimal() else None
         if not g or not self.can_manage(g, uid):
             return jerr("Сервер не найден или ты там не руководишь")
         news = self.bot.ch(g, "news")

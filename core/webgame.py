@@ -11,6 +11,7 @@ from aiohttp import web
 
 from . import gameapi as ga, pricechat
 from .family import set_module
+from core.webform import form as read_form
 
 
 class GamePages:
@@ -180,7 +181,7 @@ class GamePages:
         from cogs.web import csrf_of
         sess = self.need(request)
         g = self.guild_for(request, sess)
-        what, data = request.match_info.get("what"), await request.post()
+        what, data = request.match_info.get("what"), await read_form(request)
 
         def back(kind, text):
             return web.HTTPFound(f"/g/{g.id}?tab=game&{kind}=" + urllib.parse.quote(text))
@@ -255,7 +256,7 @@ class GamePages:
         db, out = self.bot.db, []
         fam, cur = str(data.get("family") or ""), str(db.gget(g.id, "game:family") or "")
         if fam != cur:
-            if fam and (not fam.isdigit() or int(fam) not in ga.families(db, g.id)):
+            if fam and (not fam.isdecimal() or int(fam) not in ga.families(db, g.id)):
                 return None, "Такой семьи в данных игры нет"
             db.gset(g.id, "game:family", fam) if fam else db.gdel(g.id, "game:family")
             out.append("наша семья — " + (ga.families(db, g.id)[int(fam)] if fam else "по названию"))

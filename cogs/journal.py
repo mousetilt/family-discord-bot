@@ -23,6 +23,7 @@ from discord.ext import commands, tasks
 
 from core import config, minutes, stats, voicelog
 from core.botcore import guarded, now, staff_only
+from core.privacy import FLAG_DAYS
 
 log = logging.getLogger("family-bot.journal")
 VIEWERS = config.LEAD + ["hr_head"]
@@ -215,6 +216,7 @@ class Journal(commands.Cog):
         for r in db.all("SELECT DISTINCT guild_id FROM member_log"):  # и отключённые семьи: срок хранения обещан всем
             days = self.bot.num(discord.Object(r["guild_id"]), "journal_days")
             db.q("DELETE FROM member_log WHERE guild_id=? AND ts<?", r["guild_id"], int(time.time()) - days * 86400)
+        db.q("DELETE FROM flags WHERE created_at<?", (now() - timedelta(days=FLAG_DAYS)).isoformat())  # и споры, и нарушения
         jarvis = self.bot.get_cog("Jarvis")
         live = set(getattr(jarvis, "closing", ())) | {li.meeting_id for li in getattr(jarvis, "listeners", {}).values()}
         for what in (stats.prune, voicelog.prune, lambda d: minutes.cleanup(d, live)):

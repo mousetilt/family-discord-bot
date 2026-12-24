@@ -14,6 +14,7 @@ import urllib.parse
 from aiohttp import web
 
 from core import billing as B
+from core.webform import form as read_form
 from core import payments as P
 from core.parse import as_id
 from core.webpub import esc
@@ -168,7 +169,7 @@ class BillingPages:
         from cogs.web import csrf_of
         sess = self.need(request)
         g = self.guild_for(request, sess)
-        data = await request.post()
+        data = await read_form(request)
         to = f"/g/{g.id}?tab=plan"
         if not hmac.compare_digest(str(data.get("csrf", "")).encode(), csrf_of(sess).encode()):
             raise web.HTTPFound(to + "&err=" + urllib.parse.quote("Форма устарела — обнови страницу"))
@@ -200,7 +201,7 @@ class BillingPages:
         from cogs.web import csrf_of
         sess = self.need(request)
         g = self.guild_for(request, sess)
-        data = await request.post()
+        data = await read_form(request)
         db = self.bot.db
         tier, cur, code = data.get("tier"), data.get("cur"), B.norm_code(data.get("promo")) or None
         months = int(num(data.get("months"), 1))
@@ -538,7 +539,7 @@ class BillingPages:
         sess = self.need(request)
         if sess["u"] not in self.owner_ids():
             raise web.HTTPFound("/")
-        data = await request.post()
+        data = await read_form(request)
         if not hmac.compare_digest(str(data.get("csrf", "")).encode(), csrf_of(sess).encode()):
             raise web.HTTPFound("/admin/billing?err=" + urllib.parse.quote("Форма устарела — обнови страницу"))
         act = request.match_info.get("act")

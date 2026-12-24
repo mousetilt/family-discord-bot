@@ -107,22 +107,32 @@ class VerifyPages:
         if int(user["id"]) != a["user_id"]:
             return self.verify_page("Другой аккаунт", '<p class="muted">Заявка подана с другого аккаунта Discord. Войди в браузере в тот, с '
                                                       'которого подавал, и открой ссылку ещё раз.</p>', 403)
+        old = a["sensor"] if a["id"] else (sensor.probe_row(self.bot.db, g.id, a["user_id"]) or {"sensor": None})["sensor"]
         bad = sensor.bad_list(self.bot.db, g.id)
         hits = []
         for d in guilds:
             s = {"id": str(d.get("id") or ""), "name": str(d.get("name") or "")[:100]}
             if why := sensor.match(s, bad):
                 hits.append([s["name"], why])
-        res = json.dumps({"t": int(time.time()), "n": len(guilds), "hits": hits[:20], "bad": len(bad)}, ensure_ascii=False)
+        res = json.dumps(sensor.with_past(old, {"t": int(time.time()), "n": len(guilds), "hits": hits[:20], "bad": len(bad)}),
+                         ensure_ascii=False)
         if a["id"]:
             self.bot.db.q("UPDATE applications SET sensor=? WHERE id=?", res, a["id"])
         else:
             self.bot.db.q("UPDATE probes SET sensor=? WHERE guild_id=? AND user_id=?", res, g.id, a["user_id"])
             self.bot.spawn(sensor.tell_result(self.bot, g, a["user_id"]), name="probe-result")
         ap = self.bot.get_cog("Applications")
-        if ap and a["id"]:
-            self.bot.spawn(ap.deliver(g, a["id"]) if a["status"] == "verify" else ap.redraw(g, a["id"]), name="app-verify")
-        resp = self.verify_page("✅ Готово", '<p class="muted">Итог передан' + (', заявка у рекрутёров: ответ придёт в личные сообщения' if a["id"] else '') +
-                                '. Страницу можно закрыть.</p>')
+        sent = True
+        if a["id"] and a["status"] == "verify":  # говорим «у рекрутёров», только когда карточка и правда ушла
+            try:
+                sent = bool(ap) and await ap.deliver(g, a["id"]) is not False
+            except Exception:  # noqa: BLE001 — итог в базе: verify_watch отправит заявку сам
+                log.exception("Заявка №%s: карточка не ушла после проверки", a["id"])
+                sent = False
+        elif ap and a["id"]:
+            self.bot.spawn(ap.redraw(g, a["id"]), name="app-verify")
+        tail = ("" if not a["id"] else ", заявка у рекрутёров: ответ придёт в личные сообщения" if sent else
+                ". Заявка уйдёт рекрутёрам чуть позже: сейчас канал заявок не ответил. Тебе ничего делать не нужно")
+        resp = self.verify_page("✅ Готово", f'<p class="muted">Итог передан{tail}. Страницу можно закрыть.</p>')
         resp.del_cookie(COOKIE_V)
         return resp

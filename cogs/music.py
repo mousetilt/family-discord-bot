@@ -969,6 +969,7 @@ class Music(commands.Cog):
                     log.warning("Озвучка не удалась: %s", e)
             if not files:
                 return False
+            spoke = False
             for cid in channel_ids:
                 ch = self.dn.get_channel(cid)
                 if not ch or self.recording(guild, cid):  # запись могла начаться, пока говорили в прошлом войсе
@@ -978,6 +979,7 @@ class Music(commands.Cog):
                     await asyncio.sleep(0.8)
                     for f in files:
                         await self._play_file(self.vc(guild), f)
+                    spoke = True
                 except Exception as e:
                     log.warning("Объявление в %s: %s", cid, e)
             vc = self.vc(guild)
@@ -990,7 +992,7 @@ class Music(commands.Cog):
                     await self.back(guild, self.dn.get_channel(music_ch))  # музыка ждёт — назад к слушателям
             elif vc and not p.current and not p.queue and not p.starting:
                 await vc.disconnect()
-            return True
+            return spoke
 
     async def alarm(self, guild, text, everywhere=True):
         targets = [c.id for c in self.voice_targets(guild, limit=6)]

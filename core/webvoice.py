@@ -10,6 +10,7 @@ import time
 from aiohttp import web
 
 from . import voicelog
+from .parse import as_id
 
 MSK = dt.timezone(dt.timedelta(hours=3))
 MAX_RANGE = 24 * 3600
@@ -225,14 +226,14 @@ class VoicePages:
     def voice_range(self, q):
         """Отрезок из параметров (?day=ГГГГ-ММ-ДД&from=ЧЧ:ММ&to=ЧЧ:ММ) → (начало, конец, живой ли)."""
         now = time.time()
-        at = str(q.get("at") or "")
-        if at.isdigit():  # «▶» из журнала: ±45 минут вокруг момента
-            t = float(at)
+        at = as_id(q.get("at"))
+        if at:  # «▶» из журнала: ±45 минут вокруг момента
+            t = float(min(at, now))
             return max(0, t - 2700), min(now, t + 2700), False
         day = str(q.get("day") or "")
         if not day:
             hrs = q.get("h", "3")
-            hrs = int(hrs) if str(hrs).isdigit() and 1 <= int(hrs) <= 24 else 3
+            hrs = int(hrs) if str(hrs).isdecimal() and 1 <= int(hrs) <= 24 else 3
             return now - hrs * 3600, now, True
         try:
             d = dt.datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=MSK)
@@ -304,8 +305,8 @@ class VoicePages:
                    "events": [sev(e) for e in data["events"]],
                    "channels": self.voice_channels(g), "users": self.voice_users(g, uids),
                    "feed": f"{base}/voice.json?x=1",
-                   "at": float(q.get("at")) if str(q.get("at") or "").isdigit() else None}
-        blob = json.dumps(payload, ensure_ascii=False).replace("</", "<\\/")
+                   "at": float(as_id(q.get("at"))) if as_id(q.get("at")) else None}
+        blob = json.dumps(payload, ensure_ascii=False).replace("<", "\\u003c")  # ник «<!--<script>» иначе ломает разбор страницы
         day = esc(q.get("day") or dt.datetime.fromtimestamp(time.time(), MSK).strftime("%Y-%m-%d"))
         hours = "".join(f'<option value="{h}"{" selected" if str(q.get("h", "3")) == str(h) else ""}>{h} ч</option>'
                         for h in (1, 3, 6, 12, 24))
@@ -357,7 +358,8 @@ class VoicePages:
         since = max(since, time.time() - 3600)
         rows = self.bot.db.all("SELECT user_id, channel_id, kind, flags, ts FROM voice_ev WHERE guild_id=? AND ts>? "
                                "AND kind NOT IN ('snap','here') ORDER BY ts, id LIMIT 2000", g.id, since)
-        evs = [[round(r["ts"], 1), r["user_id"], r["channel_id"], r["kind"], r["flags"] or 0] for r in rows]
+        # время — как в базе, без округления: по нему браузер спрашивает «что новее», и округлённое событие приходило бы снова
+        evs = [[r["ts"], r["user_id"], r["channel_id"], r["kind"], r["flags"] or 0] for r in rows]
         return web.json_response({"now": time.time(), "events": [sev(e) for e in evs],
                                   "users": self.voice_users(g, {e[1] for e in evs})})
 

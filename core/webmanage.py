@@ -19,6 +19,8 @@ from aiohttp import web
 from . import warnlist
 from .botcore import RoleError, role_why, warn_note
 from .layout import is_admin, no_new_power
+from .parse import as_id
+from core.webform import form as read_form
 
 ROLE_LIMIT = 60  # ролей сервера в форме
 
@@ -86,6 +88,7 @@ class ManagePages:
             posts.append(f'<label class="chk"><input type="checkbox" name="post" value="{k}"{" checked" if on else ""}>'
                          f' {esc(v)}</label>')
         post = form("🎖 Должности (галочка — есть)", '<div class="chks">' + "".join(posts) + "</div>"
+                    f'<input type="hidden" name="had" value="{",".join(["0", *(k for k in config.STAFF_POSTS if bot.key_roles(m, [k]))])}">'
                     '<input type="hidden" name="posts_sent" value="1">', "posts", "Сохранить должности") if posts else ""
         # роли сервера
         roles = self.editable_roles(g, by, m)
@@ -94,7 +97,8 @@ class ManagePages:
                      for r in roles)
         role = form("🎭 Роли сервера (ниже бота и тебя; с правами шире твоих — только снять)",
                     f'<div class="chks" style="max-height:260px;overflow:auto">{rl}</div>'
-                    f'<input type="hidden" name="shown" value="{",".join(str(r.id) for r in roles)}">', "roles", "Сохранить роли") if rl else ""
+                    f'<input type="hidden" name="shown" value="{",".join(str(r.id) for r in roles)}">'
+                    f'<input type="hidden" name="had" value="{",".join(["0", *(str(r.id) for r in roles if r in m.roles)])}">', "roles", "Сохранить роли") if rl else ""
         # отпуск
         vac = db.one("SELECT until, reason FROM vacations WHERE guild_id=? AND user_id=?", g.id, m.id)
         if vac:
@@ -150,12 +154,11 @@ class ManagePages:
         from core import config
         sess = self.need(request)
         g = self.guild_for(request, sess)
-        try:
-            uid = int(request.match_info["uid"])
-        except (KeyError, ValueError):
+        uid = as_id(request.match_info.get("uid"))
+        if not uid:
             raise web.HTTPFound(f"/g/{g.id}?tab=roster")
         back = f"/g/{g.id}?tab=stats&u={uid}"
-        data = await request.post()
+        data = await read_form(request)
 
         def go(err=None, ok=None):
             q = ("&err=" + urllib.parse.quote(err)) if err else ("&saved=" + urllib.parse.quote(ok or "Готово"))
@@ -188,10 +191,11 @@ class ManagePages:
                 msg = f"{m.display_name} → {config.BASE_RANKS[key]}"
             elif do == "posts":
                 want = set(data.getall("post", []))
+                had = {x for x in str(data.get("had") or "").split(",") if x}  # что стояло, когда открывали карточку
                 changes = []
                 for k, v in config.STAFF_POSTS.items():
                     r = bot.role(g, k)
-                    if r is None or (k in want) == bool(bot.key_roles(m, [k])):
+                    if r is None or (k in want) == bool(bot.key_roles(m, [k])) or (had and (k in want) == (k in had)):
                         continue
                     ok, why = bot.can_post(by, m, k)
                     if not ok:
@@ -215,8 +219,11 @@ class ManagePages:
                 if not self.can_manage(g, sess["u"]):
                     go("Роли меняют владелец, Глава и заместитель")
                 allowed = {r.id: r for r in self.editable_roles(g, by, m)}
-                shown = {int(x) for x in str(data.get("shown") or "").split(",") if x.isdigit()}
-                want = {int(x) for x in data.getall("role", []) if str(x).isdigit()}
+                shown = {int(x) for x in str(data.get("shown") or "").split(",") if x.isdecimal()}
+                want = {int(x) for x in data.getall("role", []) if str(x).isdecimal()}
+                had = {int(x) for x in str(data.get("had") or "").split(",") if x.isdecimal()}
+                if had:  # меняем только то, что человек сам отметил или снял: остальное могли поменять, пока карточка была открыта
+                    want = {i for i in allowed if (i in want if (i in want) != (i in had) else allowed[i] in m.roles)}
                 add = [r for i, r in allowed.items() if i in want and r not in m.roles and role_fits(g, by, r)]
                 # снимаем то, с чего сняли галочку: роль, которой в форме не было (выдали только что), не трогаем
                 rem = [r for i, r in allowed.items() if i not in want and r in m.roles
@@ -359,6 +366,8 @@ class ManagePages:
         flash = ""
         if request.query.get("saved"):
             flash = f'<div class="flash">{esc(request.query.get("saved"))}</div>'
+        if request.query.get("err"):
+            flash += f'<div class="flash err">❌ {esc(request.query.get("err"))}</div>'
         body = (f'<div class="mod-h" style="margin-bottom:12px"><h1>🧠 Экзамены · {esc(g.name)}</h1>'
                 f'<a class="btn ghost" href="/me/{g.id}">↩️ Мой профиль</a></div>{flash}'
                 + self.t_exam(g, sess, base=f"/exam/{g.id}"))
@@ -444,7 +453,7 @@ class ManagePages:
         from cogs.web import csrf_of
         sess = self.need(request)
         g = self.exam_guild(request, sess)
-        data = await request.post()
+        data = await read_form(request)
         back = str(data.get("back") or f"/exam/{g.id}")
         if not back.startswith((f"/exam/{g.id}", f"/g/{g.id}")):
             back = f"/exam/{g.id}"
@@ -453,12 +462,14 @@ class ManagePages:
         if not hmac.compare_digest(str(data.get("csrf", "")).encode(), csrf_of(sess).encode()):
             raise web.HTTPFound(back + sep + "err=" + urllib.parse.quote("Форма устарела — обнови страницу"))
         apps, by = self.bot.get_cog("Applications"), self.actor(g, sess)
-        uid = str(data.get("uid") or "")
-        if apps is None or by is None or not uid.isdigit():
+        uid = as_id(data.get("uid"))
+        if apps is None or by is None or not uid:
             raise web.HTTPFound(back + sep + "err=" + urllib.parse.quote("Не получилось"))
-        msg = await apps.skip_exam(g, int(uid), by)
+        msg = await apps.skip_exam(g, uid, by)
+        if not msg.startswith("✅"):  # отказ (кнопка рекрутёрам скрыта, а адрес доступен) — в журнал «пропущен» не пишем
+            raise web.HTTPFound(back + sep + "err=" + urllib.parse.quote(msg.lstrip("⛔❌ ")))
         try:
-            await self.announce(g, sess, [f"Тест пропущен: {self.name_of(g, int(uid))}"])
+            await self.announce(g, sess, [f"Тест пропущен: {self.name_of(g, uid)}"])
         except Exception:  # noqa: BLE001
             pass
         raise web.HTTPFound(back + sep + "saved=" + urllib.parse.quote(msg))
@@ -470,10 +481,7 @@ class ManagePages:
         from cogs.web import esc
         sess = self.need(request)
         g = self.exam_guild(request, sess)
-        try:
-            aid = int(request.match_info["aid"])
-        except (KeyError, ValueError):
-            raise web.HTTPFound(f"/exam/{g.id}")
+        aid = as_id(request.match_info.get("aid")) or 0
         r = self.bot.db.one("SELECT * FROM exam_attempts WHERE guild_id=? AND id=?", g.id, aid)
         if not r:
             raise web.HTTPFound(f"/exam/{g.id}")
