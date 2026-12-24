@@ -60,7 +60,7 @@ class NewbiePool(unittest.TestCase):
     def test_fresh_not_ready_old_ready(self):
         self.newbie(1, 2)    # пришёл 2 дня назад
         self.newbie(2, 30)   # месяц в семье
-        ready, idle, no_exam, fresh, higher = self.cog.newbie_pool(self.guild)
+        ready, _, _, fresh, *_ = self.cog.newbie_pool(self.guild)
         self.assertEqual(self.names(ready), {2})
         self.assertEqual(self.names(fresh), {1})
 

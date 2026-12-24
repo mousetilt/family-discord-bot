@@ -18,7 +18,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from core import addressing, agent, alive, analyst, character, config, imagine, listed, plots, pricechat, quest, vision
+from core import addressing, agent, alive, analyst, character, config, imagine, listed, plots, pricechat, quest, vision, warnlist
 from core.forum import forum_intent
 
 # «дай ссылку на сайт», «скинь мой кабинет» — без ИИ: личная ссылка в ЛС (форум — не сюда)
@@ -32,7 +32,7 @@ def site_intent(text):
 from core.names import forms, similarity
 from core.webmanage import more_power, no_new_power
 from core.botcore import (MAIL_MAX, MAIL_NOW, ONLY_USERS, RoleError, fmt_hours, mail_out, not_reached, now,
-                          parse_dt, role_why, safe_dm)
+                          parse_dt, role_why, safe_dm, warn_note)
 
 log = logging.getLogger("family-bot.assistant")
 USERS = config.ORGANIZERS + config.HR + ["senior", "treasurer"]
@@ -1206,6 +1206,10 @@ class Assistant(commands.Cog):
                 return re.sub(r"<[^>]+>|[*_`#>]|\[[^\]]*\]\([^)]*\)", "", " ".join(facts))[:380]
             return ("Не вышло. " + " ".join(r.lstrip("❌⛔⚠️ ") for r in acts if r.startswith(("❌", "⛔", "⚠️"))))[:200] \
                 if failed else (reply or "Готово")
+        for a in plan:
+            men = self.bot.get_cog("Mentorship") if a["type"] == "promote_newbies" else None
+            if men:  # переведём ровно тех, кого показали
+                a["_ids"] = men.bulk_ids(ctx.guild, ctx.author, a.get("only_active") is not False, a.get("min_days"))
         e = discord.Embed(title="🎩 Подтверди", description=(reply + "\n\n" if reply else "") +
                           "\n".join(f"• {self.describe(ctx.guild, {**a, '_author': ctx.author})}" for a in plan)[:3900],
                           color=config.COLOR)
@@ -1377,12 +1381,14 @@ class Assistant(commands.Cog):
                 return f"{LABEL[t]}: наставничество не загружено"
             from cogs.mentorship import clamp_days
             md = clamp_days(a.get("min_days"))
-            ready, idle, no_exam, fresh, _ = men.newbie_pool(g, a.get("only_active") is not False, min_days=md)
-            names = ", ".join(m.display_name for m in ready[:15]) + (" …" if len(ready) > 15 else "")
-            term = md if md is not None else men.days(g)
-            skip = " · ".join(x for x in (f"не отбыли срок {term} дн. — {len(fresh)}" if fresh else "",
-                                          f"неактив {len(idle)}" if idle else "",
-                                          f"без экзамена {len(no_exam)}" if no_exam else "") if x)
+            pool = men.newbie_pool(g, a.get("only_active") is not False, actor=a.get("_author"), min_days=md)
+            ready = [m for m in pool.ready if "_ids" not in a or m.id in a["_ids"]]
+            names = ", ".join(m.display_name for m in ready)
+            term = men.term(g, a.get("_author"), md)
+            skip = " · ".join(x for x in (f"не отбыли срок {term} дн. — {len(pool.fresh)}" if pool.fresh else "",
+                                          f"с выговорами за срок {len(pool.warned)}" if pool.warned else "",
+                                          f"неактив {len(pool.idle)}" if pool.idle else "",
+                                          f"без экзамена {len(pool.no_exam)}" if pool.no_exam else "") if x)
             return (f"{LABEL[t]}: {len(ready)} чел." + (f" ({names})" if names else "")
                     + (f" · пропущу: {skip}" if skip else "")
                     + ("" if a.get("only_active") is not False else " · включая неактивных"))
@@ -1885,11 +1891,11 @@ class Assistant(commands.Cog):
                         ids = [r["id"] for r in bot.db.all("SELECT id FROM warns WHERE guild_id=? AND user_id=? AND "
                                                           "active=1", g.id, m.id)]
                         n = len(ids)
-                        bot.db.q("UPDATE warns SET active=0 WHERE guild_id=? AND user_id=? AND active=1", g.id, m.id)
+                        bot.db.q("UPDATE warns SET active=0, closed='removed' WHERE guild_id=? AND user_id=? AND active=1", g.id, m.id)
 
                         async def back(ids=ids):
                             for i in ids:
-                                bot.db.q("UPDATE warns SET active=1 WHERE id=?", i)
+                                bot.db.q("UPDATE warns SET active=1, closed=NULL WHERE id=?", i)
                         if ids:
                             self.undo_push(g, me, f"снятие выговоров у {m.display_name}", back)
                         if n:
@@ -2125,11 +2131,11 @@ class Assistant(commands.Cog):
                                           g.id, m.id) or {"id": None})["id"]
 
                         async def back(wid=wid):
-                            bot.db.q("UPDATE warns SET active=0 WHERE id=?", wid)
+                            warnlist.lift(bot.db, g.id, wid)
                         if wid:
                             self.undo_push(g, me, f"выговор {m.display_name}" + (" (штраф отмени в казне)"
                                                                                  if a.get("fine") else ""), back)
-                        out.append(f"⚖️ Выговор {m.display_name} ({n}/{bot.num(g, 'warn_limit')}).")
+                        out.append(f"⚖️ Выговор {m.display_name} ({n}/{bot.num(g, 'warn_limit')}).{warn_note(n)}")
                         tr = bot.get_cog("Treasury")
                         if a.get("fine") and tr:  # выговор + штраф одной фразой
                             out.append(await tr.speech(g, me, {"type": "fine_add", "amount": a.get("fine"),
@@ -2143,7 +2149,7 @@ class Assistant(commands.Cog):
                 elif t == "promote_newbies":
                     men = bot.get_cog("Mentorship")
                     out.append(await men.promote_newbies(g, me, a.get("only_active") is not False,
-                                                             min_days=a.get("min_days")) if men
+                                                             min_days=a.get("min_days"), only=a.get("_ids")) if men
                                else "❌ Наставничество не загружено.")
                 elif t in ("car_add", "car_give", "car_status", "car_remove"):
                     gar = bot.get_cog("Garage")

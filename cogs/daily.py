@@ -485,7 +485,7 @@ class Daily(commands.Cog):
         rows = db.all("SELECT user_id, COUNT(*) n, MAX(created_at) last FROM warns WHERE guild_id=? AND active=1 "
                       "GROUP BY user_id HAVING MAX(created_at)<?", guild.id, border)
         for r in rows:
-            db.q("UPDATE warns SET active=0 WHERE guild_id=? AND user_id=? AND active=1", guild.id, r["user_id"])
+            db.q("UPDATE warns SET active=0, closed='expired' WHERE guild_id=? AND user_id=? AND active=1", guild.id, r["user_id"])
             await self.bot.log(guild, f"⚪ С <@{r['user_id']}> автоматически сняты выговоры ({r['n']}): "
                                       f"{days} дн. без новых нарушений.", "warns")
             m = guild.get_member(r["user_id"])

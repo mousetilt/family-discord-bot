@@ -104,7 +104,7 @@ class WarnWindow(unittest.TestCase):
         bot = self.bot = MagicMock(db=DB(":memory:"))
         self.lead = True
         bot.has.side_effect = lambda m, roles: m.id == 1 and (self.lead or "hr_head" in roles)
-        bot.num.return_value, bot.log = 3, AsyncMock()
+        bot.num.return_value, bot.log, bot.can_unwarn.return_value = 3, AsyncMock(), (True, "")
         bot.embed.side_effect = lambda t, d, *a: discord.Embed(title=t, description=d)
         self.g = types.SimpleNamespace(id=5, get_member=lambda u: None if u == 99 else MagicMock(display_name=f"Имя{u}"))
         for gid, uid, act in ((5, 2, 1), (5, 2, 1), (5, 3, 1), (5, 4, 0), (6, 8, 1), (5, 99, 1)):
