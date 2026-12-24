@@ -785,7 +785,8 @@ class GatherCancel(unittest.TestCase):
         self.gm, self.f = gatherings, Family(events=8)
         f, self.tasks = self.f, []
         f.bot.db.c.executescript(automation.SCHEMA)
-        self.ch = MagicMock(send=AsyncMock(return_value=MagicMock(id=50)))
+        self.ch = MagicMock(id=40, send=AsyncMock(return_value=MagicMock(id=50)))
+        f.g.get_channel_or_thread.side_effect = {40: self.ch}.get
         self.card = MagicMock(id=50, edit=AsyncMock(), reply=AsyncMock(), fetch=AsyncMock(), jump_url="x")
         self.ch.get_partial_message.return_value = self.card
         f.bot.ch = MagicMock(side_effect=lambda g, k: self.ch if k == "gather" else None)

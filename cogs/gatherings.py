@@ -27,6 +27,7 @@ REMIND_BEFORE = 15 * 60   # за сколько до начала пингова
 DM_BEFORE = 60 * 60       # за сколько до начала — ЛС с кнопками «Приду / Не смогу»
 EVENT_LEN = 2 * 3600      # событие Discord «снаружи» обязано иметь конец — считаем, что сбор идёт 2 часа
 CANCEL_TELL = 24 * 3600   # отменён сбор без точного времени: старше суток — уже прошёл, людям не пишем
+NOW_TELL = 2 * 3600       # сбор «сейчас»: через 2 часа он уже прошёл
 CHECK_AFTER = 10 * 60     # через сколько после начала отмечать, кто реально пришёл в войс
 
 
@@ -34,6 +35,11 @@ def parse_when(text, base=None):
     """Время сбора по часовому поясу семьи → datetime (UTC) или None. Общий разборщик (core/parse.py):
     до 30 дней вперёд, начавшийся 5 минут назад сбор — ещё «сейчас»."""
     return _parse_when(text, base, max_days=30, grace_min=5)
+
+
+def card_channel(bot, g, d):
+    """Канал, где висит карточка сбора: канал сборов в настройках могли сменить (старые записи канал не помнят)."""
+    return g.get_channel_or_thread(d["ch"]) if d.get("ch") else bot.ch(g, "gather")
 
 
 def when_note(when):
@@ -135,7 +141,7 @@ class DmRsvp(discord.ui.DynamicItem[discord.ui.Button], template=r"gdm:(?P<mid>\
                      else f"❌ Понял, на **{d['what']}** не придёшь. Передумаешь — кнопка на карточке сбора."),
             view=None)
         g = bot.get_guild(row["guild_id"])
-        ch = bot.ch(g, "gather") if g else None
+        ch = card_channel(bot, g, d) if g else None
         if ch:
             try:
                 await ch.get_partial_message(self.mid).edit(embed=event_embed(bot, d, g))
@@ -226,8 +232,17 @@ class BonusModal(discord.ui.Modal, title="Премия за сбор"):
         # отметка — ДО выплаты и без await между проверкой и записью: второе нажатие увидит «уже выдали»
         tr.bonus_mark(g.id, self.mid, inter.user.id)
         pairs = [(g.get_member(u), n) for u in d.get("came") or [] if g.get_member(u)]
-        await inter.response.defer(ephemeral=True)
-        text = await tr.payout(g, inter.user, pairs, f"премия за сбор: {d['what']}"[:120], event=self.mid)
+        last = bot.db.one("SELECT MAX(id) m FROM treasury_tx WHERE guild_id=?", g.id)["m"] or 0
+        try:
+            await inter.response.defer(ephemeral=True)
+            text = await tr.payout(g, inter.user, pairs, f"премия за сбор: {d['what']}"[:120], event=self.mid)
+        except Exception:
+            # никому не заплатили и подтверждения не ждём — отметку снимаем, премию можно выдать заново
+            paid = bot.db.one("SELECT COUNT(*) n FROM treasury_tx WHERE guild_id=? AND id>? AND kind='out' AND actor_id=?",
+                              g.id, last, inter.user.id)["n"]
+            if not paid and not isinstance(tr.bonus_waiting(g.id, self.mid), int):
+                tr.bonus_mark(g.id, self.mid, None)
+            raise
         if text.startswith("❌"):  # отказ до выплаты — премию можно выдать заново
             tr.bonus_mark(g.id, self.mid, None)
         await inter.followup.send(text[:1900], ephemeral=True)
@@ -275,7 +290,7 @@ class Gatherings(commands.Cog):
                 await ev.delete()
             except discord.HTTPException as e:
                 log.info("Отмена сбора %s: событие сервера не удалено — %s", mid, e)
-        ch = self.bot.ch(g, "gather")
+        ch = card_channel(self.bot, g, d)
         if ch and not deleted:
             try:
                 await ch.get_partial_message(mid).edit(embed=event_embed(self.bot, d, g), view=None)
@@ -305,14 +320,14 @@ class Gatherings(commands.Cog):
             await self.cancel(g, mid, deleted=True)
 
     async def gone(self, g, msg, d, t):
-        """Карточку удалили, пока бот не работал, — перед напоминанием проверяем. → True, если сбор отменили."""
+        """Перед напоминанием проверяем, на месте ли карточка. → True, если в канале её нет."""
         due = (not d.get("dm_reminded") and t >= d["ts"] - DM_BEFORE) or (not d.get("reminded") and t >= d["ts"] - REMIND_BEFORE)
         if not msg or not (due or t >= d["ts"] + CHECK_AFTER):
             return False
         try:
             await msg.fetch()
         except discord.NotFound:
-            return await self.cancel(g, msg.id, deleted=True)
+            return True
         except discord.HTTPException as e:
             log.info("Сбор: карточка не прочиталась — %s", e)
         return False
@@ -333,10 +348,13 @@ class Gatherings(commands.Cog):
                 continue
             changed = False
             for g in filter(None, [self.bot.get_guild(row["guild_id"])]):
-                ch = self.bot.ch(g, "gather")
+                ch = card_channel(self.bot, g, d)
                 msg = ch.get_partial_message(row["message_id"]) if ch else None
                 if await self.gone(g, msg, d, t):
-                    break
+                    if d.get("ch"):  # карточки нет в её канале — удалили, пока бот не работал
+                        await self.cancel(g, row["message_id"], deleted=True)
+                        break
+                    msg = None  # старая запись без канала: карточка, возможно, в прежнем канале сборов — сбор в силе
                 if not d.get("dm_reminded") and t >= ts - DM_BEFORE:
                     d["dm_reminded"], changed = True, True
                     if t < ts - REMIND_BEFORE and ts - d.get("made", 0) > DM_BEFORE + 120 and \
@@ -475,7 +493,7 @@ class Gatherings(commands.Cog):
                 if uid in d[k]:
                     d[k].remove(uid)
         self.bot.db.q("UPDATE events SET data=? WHERE message_id=?", json.dumps(d), mid)
-        ch = self.bot.ch(g, "gather")
+        ch = card_channel(self.bot, g, d)
         if ch:
             try:
                 await ch.get_partial_message(mid).edit(embed=event_embed(self.bot, d, g))
@@ -509,7 +527,7 @@ class Gatherings(commands.Cog):
         """Создать сбор (команда /сбор и помощник «Швейцар»)."""
         c = self.bot.ch(guild, "gather") or fallback
         d = {"what": what, "when": when, "where": where, "limit": limit, "author": author.id,
-             "yes": [author.id], "maybe": [], "no": []}
+             "yes": [author.id], "maybe": [], "no": [], "ch": c.id}
         start = parse_when(when)
         if start:
             d["ts"], d["made"] = int(start.timestamp()), int(now().timestamp())

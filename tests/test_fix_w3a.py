@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 """Исправления после ревью (волна 3a): роли с властью, время сбора, премия, приём заявок, проект семьи. Без сети."""
 import asyncio
+import datetime as dt
+import json
 import os
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -135,6 +137,92 @@ class NoPowerFromBot(unittest.TestCase):
         self.assertNotIn("⚠️", vac)
         self.assertIsNone(acc)
         self.assertEqual({r.name for r in m.roles}, {"vacation", "live", "extra", "newbie"})
+
+
+class GatherCard(unittest.TestCase):
+    """Карточка сбора: Р-3 — канал сборов сменили, Р-13 — чистка прошедшего сбора «сейчас»."""
+
+    def setUp(self):
+        from tests.test_fix_d2 import GatherCancel
+        self.c = GatherCancel()
+        self.c.setUp()
+        self.db = self.c.f.bot.db
+
+    def patch_data(self, hours_ago=0, drop=(), **kw):
+        d = self.c.data()
+        d.update(kw)
+        for k in drop:
+            d.pop(k, None)
+        self.db.q("UPDATE events SET data=?, created_at=?", json.dumps(d),
+                  (discord.utils.utcnow() - dt.timedelta(hours=hours_ago)).isoformat())
+
+    def tick(self, hours):
+        with patch.object(self.c.gm, "now", lambda: discord.utils.utcnow() + dt.timedelta(hours=hours)):
+            asyncio.run(type(self.c.cog).tick.coro(self.c.cog))
+        self.c.finish()
+
+    def move_channel(self):
+        """Каналом сборов назначили другой: карточки там нет."""
+        gone = discord.NotFound(MagicMock(status=404, reason="x"), "Unknown Message")
+        new = MagicMock(id=41)
+        new.get_partial_message.return_value = MagicMock(id=50, fetch=AsyncMock(side_effect=gone), edit=AsyncMock(),
+                                                         reply=AsyncMock(side_effect=gone))
+        self.c.f.bot.ch = MagicMock(side_effect=lambda g, k: new if k == "gather" else None)
+
+    def test_channel_changed(self):
+        self.move_channel()
+        self.tick(1.2)
+        self.assertIsNone(self.c.data().get("checked"))
+        self.c.ds.delete.assert_not_awaited()
+        self.assertIn("Через час", self.c.a.send.await_args.args[0])
+        self.tick(1.9)
+        self.c.card.reply.assert_awaited_once()  # напоминание — под настоящей карточкой, в прежнем канале
+        asyncio.run(self.c.cog.cancel(self.c.f.g, 50, self.c.author))
+        self.assertIn("ОТМЕНЁН", self.c.card.edit.await_args.kwargs["embed"].title)
+
+    def test_old_row_without_channel(self):
+        self.move_channel()
+        self.patch_data(drop=["ch"])
+        self.tick(1.2)
+        self.assertIsNone(self.c.data().get("checked"))
+        self.c.ds.delete.assert_not_awaited()
+        self.assertNotIn("отмен", self.c.a.send.await_args.args[0])
+
+
+class BonusAfterFailure(unittest.TestCase):
+    """Р-7: окно премии сорвалось до выплаты — премию можно выдать заново; деньги уже ушли — нельзя."""
+
+    def setUp(self):
+        from tests.test_fix_d2 import GatherBonus
+        self.b = GatherBonus()
+        self.b.setUp()
+
+    async def broken(self, **where):
+        from cogs.gatherings import BonusModal
+        modal = BonusModal(50)
+        modal.amount._value = "10к"
+        inter = MagicMock(user=self.b.boss, guild=self.b.f.g, client=self.b.f.bot, response=AsyncMock(),
+                          followup=AsyncMock())
+        for name, err in where.items():
+            getattr(inter.response, name).side_effect = err
+        with self.assertRaises(discord.HTTPException):
+            await modal.on_submit(inter)
+
+    def test_defer_failed(self):
+        async def go():
+            await self.broken(defer=discord.NotFound(MagicMock(status=404, reason="x"), "Unknown interaction"))
+            return await self.b.press(self.b.boss)
+        self.assertIn("Выплачено", asyncio.run(go()))
+        self.assertEqual(self.b.paid(), 2)
+
+    def test_failed_after_payment(self):
+        self.b.tr.journal.side_effect = discord.HTTPException(MagicMock(status=500, reason="x"), "журнал")
+
+        async def go():
+            await self.broken()
+            return await self.b.press(self.b.boss)
+        self.assertIn("уже", asyncio.run(go()))
+        self.assertEqual(self.b.paid(), 2)
 
 
 if __name__ == "__main__":
