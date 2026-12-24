@@ -80,6 +80,23 @@ class NoPowerByBinding(DeputyCase):
             await F.RoleMapSelect(self.bot, self.g, "live").callback(it)
         self.assertEqual(self.db.gget(5, "role:live"), "702")
 
+    async def test_no_leader_hint(self):
+        """Р-11: подсказка не ставит заместителю уровень «Глава», а чужой «Глава» в форме не губит остальное."""
+        self.fun.name = "Глава отдела кадров"
+        self.login(OWNER)
+        self.assertIn('data-sug="leader"', await (await self.c.get("/g/5?tab=roles")).text())  # владельцу — как раньше
+        self.csrf = self.login(LEAD)
+        page = await (await self.c.get("/g/5?tab=roles")).text()
+        self.assertNotIn('data-sug="leader"', page)
+        self.assertEqual(page.count('<option value="leader"'), 1)  # только у роли, которая уже Глава
+        self.assertIn('value="hr_head" data-sugacc', page)  # подсказка про кадры осталась
+        nxt = "/g/5?tab=setup&step=channels"
+        loc = await self.post("/g/5/rolemap", **{"rids": "700,701,703", "lv:700": "leader", "lv:703": "leader",
+                                                 "ac:703": "hr_head", "lv:701": "senior", "next": nxt})
+        self.assertTrue(loc.startswith(nxt), loc)  # из мастера не выбрасывает
+        self.assertIn("Глава", loc.split("err=")[1])
+        self.assertEqual(self.bound("leader", "hr_head", "senior"), {"leader": "700", "hr_head": "703", "senior": "701"})
+
 
 class NoPowerFromBot(unittest.TestCase):
     """Р-1, второй рубеж: роль с властью бот сам не выдаёт, даже если она уже привязана."""

@@ -170,10 +170,11 @@ class LayoutPages:
         p = getattr(getattr(getattr(g, "me", None), "top_role", None), "position", None)
         return p if isinstance(p, int) else None
 
-    def level_options(self, cur):
+    def level_options(self, cur, boss=True):
+        """boss — владелец сервера: «Главу» назначает только он, остальным этот уровень виден лишь у роли Главы."""
         return ('<option value="">— бот не учитывает —</option>' + "".join(
             f'<option value="{lv}"{" selected" if lv == cur else ""} title="{esc(about)}">{esc(name)}</option>'
-            for lv, name, _, about in layout.LEVELS))
+            for lv, name, _, about in layout.LEVELS if boss or lv != "leader" or cur == lv))
 
     def access_boxes(self, field, have=(), sug=()):
         return '<div class="acc">' + "".join(
@@ -188,7 +189,7 @@ class LayoutPages:
         top = self.bot_top(g) or 10 ** 6
         bot_made = {int(db.gget(g.id, f"role:{k}")) for k in layout.KEYS
                     if str(db.gget(g.id, f"role:{k}") or "").isdigit() and not db.gget(g.id, f"rolemap:{k}")}
-        cards, nsug = [], 0
+        cards, nsug, boss = [], 0, sess["u"] == g.owner_id
         ai = (setupwiz.saved(self.bot, g) or {}).get("roles") or {}
         for r in roles:
             lv, acc = cur.get(r.id, ("", []))
@@ -199,6 +200,8 @@ class LayoutPages:
                     hint, why = (x.get("lvl") or "", list(x.get("acc") or [])), "🤖 " + (x.get("why") or "")
                 else:
                     hint = layout.role_hint(r.name)
+                if hint[0] == "leader" and not boss:
+                    hint = ("", hint[1])
             nsug += bool(hint[0] or hint[1])
             n = len(getattr(r, "members", []) or [])
             tags = []
@@ -211,7 +214,7 @@ class LayoutPages:
                 f'<div class="rr{" on" if lv or acc else ""}"><div class="rn"><span class="dot" style="background:'
                 f'{color_of(r)}"></span><b>{esc(r.name)}</b><span class="muted small">· {n}</span>{"".join(tags)}</div>'
                 f'<select name="lv:{r.id}"{f" data-sug={chr(34)}{hint[0]}{chr(34)}" if hint[0] else ""}>'
-                f'{self.level_options(lv)}</select>{self.access_boxes(f"ac:{r.id}", acc, hint[1])}'
+                f'{self.level_options(lv, boss)}</select>{self.access_boxes(f"ac:{r.id}", acc, hint[1])}'
                 + (f'<div class="sug">💡 похоже: {esc(layout.describe(*hint))}'
                    f'{f" <span class=muted>— {esc(why)}</span>" if why else ""}</div>' if hint[0] or hint[1] else "")
                 + '</div>')
@@ -272,7 +275,7 @@ class LayoutPages:
                 f'Название (можно с эмодзи)</label><input type="text" name="name" maxlength="100" required '
                 f'placeholder="🦅 Капитан"></div><div class="colw"><label class="f small">Цвет</label><input type="color" '
                 f'name="color" value="#5865f2"></div></div><label class="f small">Уровень в семье</label><select '
-                f'name="lv">{self.level_options("member")}</select><label class="f small">Доступы через бота</label>'
+                f'name="lv">{self.level_options("member", sess["u"] == g.owner_id)}</select><label class="f small">Доступы через бота</label>'
                 f'{self.access_boxes("ac")}<label class="f small">Права в Discord</label><select name="perms">{presets}'
                 f'</select><div class="acc" style="margin-top:10px"><label><input type="checkbox" name="hoist" '
                 f'checked>показывать отдельно в списке</label><label><input type="checkbox" name="mention">можно '
