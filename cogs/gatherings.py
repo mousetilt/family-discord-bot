@@ -279,7 +279,9 @@ class Gatherings(commands.Cog):
         if not row or d.get("checked"):
             return False
         ts = d.get("ts")
-        fresh = ts + CHECK_AFTER > t if ts else row["created_at"] > (now() - dt.timedelta(seconds=CANCEL_TELL)).isoformat()
+        # времени нет: «сейчас» — это ближайшие 2 часа; непонятое время — пишем, только если отменили кнопкой, а не чистят канал
+        keep = NOW_TELL if "сейчас" in str(d.get("when")).lower() else 0 if deleted else CANCEL_TELL
+        fresh = ts + CHECK_AFTER > t if ts else row["created_at"] > (now() - dt.timedelta(seconds=keep)).isoformat()
         d["checked"], d["was"], d["ts"] = "cancelled", ts, None
         db.q("UPDATE events SET data=? WHERE message_id=?", json.dumps(d), mid)  # до первого await — второй раз не отменят
         if d.get("reminder"):

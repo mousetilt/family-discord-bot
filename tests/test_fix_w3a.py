@@ -205,6 +205,21 @@ class GatherCard(unittest.TestCase):
         self.c.ds.delete.assert_not_awaited()
         self.assertNotIn("отмен", self.c.a.send.await_args.args[0])
 
+    def told(self, by=None, **kw):
+        """Карточку удалили (или отменили кнопкой) → ушло ли записавшемуся ЛС."""
+        self.setUp()
+        self.patch_data(drop=["event_id"], ts=None, **kw)
+        asyncio.run(self.c.cog.cancel(self.c.f.g, 50, by, deleted=by is None))
+        self.c.finish()
+        return self.c.a.send.await_count > 0
+
+    def test_no_time(self):
+        self.assertFalse(self.told(when="сейчас", hours_ago=10))
+        self.assertTrue(self.told(when="прямо сейчас", hours_ago=0.5))
+        self.assertFalse(self.told(when="как соберёмся", hours_ago=3))
+        self.assertTrue(self.told(self.c.author, when="как соберёмся", hours_ago=3))
+        self.assertFalse(self.told(self.c.author, when="сейчас", hours_ago=10))
+
 
 class BonusAfterFailure(unittest.TestCase):
     """Р-7: окно премии сорвалось до выплаты — премию можно выдать заново; деньги уже ушли — нельзя."""
