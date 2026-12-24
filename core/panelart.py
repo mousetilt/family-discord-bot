@@ -1,0 +1,620 @@
+# -*- coding: utf-8 -*-
+"""Живые картинки панелей (Pillow, без сети и без Discord): общий стиль и детали, из которых собирается любая панель.
+
+Стиль: у домашней семьи — бордовый фон с хохломой, кремовый текст и герб (как на карточках новичков); у остальных — те же
+узоры в цвете семьи (`family:color`). Каждая функция ниже — одна панель: получает обычные словари (их собирает
+core/boards.py) и отдаёт JPEG. Аватарки приходят готовыми байтами. Подключение к Discord — core/livepanel.py.
+Discord показывает картинку шириной около 550 точек, поэтому мельче 21 пт здесь ничего не пишем."""
+import datetime as dt
+import hashlib
+import io
+import math
+from functools import lru_cache
+
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont, ImageOps
+
+from core import config
+from core.newsart import FONTS, GOLD, _rgb
+from core.treasuryart import MSK, plain, short
+
+W, PAD = 1200, 48
+GREEN, AMBER, RED, BLUE = (112, 204, 132), (240, 180, 92), (238, 74, 70), (132, 178, 236)
+
+
+def mix(a, b, k):
+    """k=1 — чистый a, k=0 — чистый b."""
+    return tuple(int(x * k + y * (1 - k)) for x, y in zip(a, b, strict=True))
+
+
+class Theme:
+    def __init__(self, look):
+        a = _rgb(look.get("accent") or GOLD)
+        self.home = bool(look.get("home"))
+        if self.home:
+            self.base, self.deep, self.ink, self.box = (64, 3, 8), (30, 1, 4), (164, 13, 26), (22, 2, 5)
+            self.line, self.text, self.muted, self.accent = (136, 40, 42), (247, 238, 222), (222, 178, 158), (230, 40, 44)
+            self.gold = (236, 196, 136)
+        else:
+            self.base, self.deep, self.ink, self.box = mix(a, (14, 16, 24), 0.18), (11, 12, 18), mix(a, (14, 16, 24), 0.4), (15, 17, 25)
+            self.line, self.text, self.muted, self.accent = mix(a, (44, 48, 64), 0.4), (243, 241, 235), (170, 174, 190), a
+            self.gold = a
+
+
+@lru_cache(maxsize=64)
+def font(name, size):
+    try:
+        return ImageFont.truetype(str(FONTS / name), size)
+    except OSError:
+        return ImageFont.load_default()
+
+
+def bold(size):
+    return font("Montserrat-Bold.ttf", size)
+
+
+def medium(size):
+    return font("Montserrat-Medium.ttf", size)
+
+
+def heavy(size):
+    return font("Montserrat-ExtraBold.ttf", size)
+
+
+def ruslan(size):
+    return font("RuslanDisplay.ttf", size)
+
+
+def fit(text, f, width):
+    """Обрезать текст с «…», чтобы влез."""
+    text = str(text)
+    if f.getlength(text) <= width:
+        return text
+    while text and f.getlength(text.rstrip() + "…") > width:
+        text = text[:-1]
+    return text.rstrip() + "…" if text else ""
+
+
+def fitted(text, make, sizes, width):
+    """Подобрать кегль: (шрифт, текст)."""
+    for size in sizes:
+        if make(size).getlength(str(text)) <= width:
+            return make(size), str(text)
+    return make(sizes[-1]), fit(text, make(sizes[-1]), width)
+
+
+@lru_cache(maxsize=1)
+def _ornament():
+    with Image.open(config.ASSETS / "ornament.png") as im:
+        return im.convert("L")
+
+
+@lru_cache(maxsize=48)
+def _round(w, h, r):
+    m = Image.new("L", (w * 2, h * 2), 0)
+    ImageDraw.Draw(m).rounded_rectangle((0, 0, w * 2 - 1, h * 2 - 1), r * 2, fill=255)
+    return m.resize((w, h), Image.LANCZOS)
+
+
+@lru_cache(maxsize=48)
+def icon(name, size):
+    try:
+        with Image.open(config.ASSETS / "emoji" / f"{name}.png") as im:
+            return im.convert("RGBA").resize((size, size), Image.LANCZOS)
+    except OSError:
+        return None
+
+
+@lru_cache(maxsize=1)
+def _crest():
+    try:
+        with Image.open(config.ASSETS / "family" / "crest.png") as im:
+            return im.convert("RGBA")
+    except OSError:
+        return None
+
+
+def _ground(t, h, key):
+    """Фон: переход + роспись. У каждой панели — свой кусок росписи (key), к середине она почти гаснет."""
+    seed, o = int(hashlib.md5(str(key).encode()).hexdigest(), 16), _ornament()
+    x, y = seed % (o.width - W + 1), (seed >> 16) % max(1, o.height - h + 1)
+    o = o.crop((x, y, x + W, y + h))
+    if seed >> 40 & 1:
+        o = ImageOps.mirror(o)
+    if seed >> 41 & 1:
+        o = ImageOps.flip(o)
+    im = Image.composite(Image.new("RGB", (W, h), t.deep), Image.new("RGB", (W, h), t.base), Image.linear_gradient("L").resize((W, h)))
+    shade = Image.new("L", (48, 24), 215)
+    ImageDraw.Draw(shade).ellipse((3, 2, 44, 21), fill=52)
+    shade = shade.filter(ImageFilter.GaussianBlur(4)).resize((W, h), Image.BICUBIC)
+    return Image.composite(Image.new("RGB", (W, h), t.ink), im, ImageChops.multiply(o, shade))
+
+
+def star(d, x, y, r, fill):
+    k = r * 0.28
+    d.polygon([(x, y - r), (x + k, y - k), (x + r, y), (x + k, y + k), (x, y + r), (x - k, y + k), (x - r, y), (x - k, y - k)], fill=fill)
+
+
+class Board:
+    """Холст панели: шапка, рамка и детали. Все координаты — в точках картинки 1200×h."""
+
+    def __init__(self, look, title, icon_name=None, sub="", key="", h=600, hint="", updated=None):
+        self.t, self.h, self.look = Theme(look), h, look
+        self.im = _ground(self.t, h, key or title)
+        self.d = ImageDraw.Draw(self.im)
+        t, d, m = self.t, self.d, 14
+        d.rectangle((m, m, W - m - 1, h - m - 1), outline=mix(t.text, t.base, 0.75), width=2)
+        d.rectangle((m + 6, m + 6, W - m - 7, h - m - 7), outline=t.line, width=1)
+        for x, y in ((m, m), (W - m - 1, m), (m, h - m - 1), (W - m - 1, h - m - 1)):
+            star(d, x, y, 15, t.text)
+            star(d, x, y, 9, t.accent)
+        x, right = PAD, W - PAD - self._crest_at_corner()
+        ic = icon(icon_name, 84) if icon_name else None
+        if ic is not None:
+            self.im.paste(ic, (x, 42), ic)
+            x += 104
+        f, s = fitted(plain(title, 60), ruslan, (60, 54, 48, 42, 36), right - x)
+        d.text((x, 76 if sub else 86), s, font=f, fill=t.text, anchor="lm")
+        if sub:
+            d.text((x + 2, 118), fit(plain(sub, 120), medium(25), right - x), font=medium(25), fill=t.muted, anchor="lm")
+        y = h - 40
+        if hint:
+            d.text((PAD, y), fit(plain(hint, 140), medium(21), 760), font=medium(21), fill=t.muted, anchor="lm")
+        if updated:
+            stamp = dt.datetime.fromtimestamp(int(updated), MSK).strftime("обновлено %d.%m в %H:%M")
+            d.text((W - PAD, y), stamp, font=medium(21), fill=t.muted, anchor="rm")
+        self.top, self.bottom = 156, h - 66  # между ними — содержимое панели
+
+    def _crest_at_corner(self):
+        """Герб справа сверху: у домашней — свой, у остальных — иконка сервера. → сколько места занял."""
+        if self.t.home and _crest() is not None:
+            c = _crest().resize((132, 132), Image.LANCZOS)
+            self.im.paste(c, (W - PAD - 126, 22), c)
+            return 150
+        if self.look.get("crest"):
+            self.avatar(W - PAD - 48, 84, 44, self.look["crest"], "")
+            return 120
+        return 0
+
+    # ---------- детали ----------
+    def box(self, x0, y0, x1, y1, title=None, k=0.78, line=None):
+        """Полупрозрачная плашка; title — заголовок внутри. → y, с которого писать содержимое."""
+        w, h, m = int(x1 - x0), int(y1 - y0), _round(int(x1 - x0), int(y1 - y0), 20)
+        part = self.im.crop((x0, y0, x0 + w, y0 + h))
+        self.im.paste(Image.blend(part, Image.new("RGB", (w, h), self.t.box), k), (x0, y0), m)
+        self.d.rounded_rectangle((x0, y0, x0 + w - 1, y0 + h - 1), 20, outline=line or self.t.line, width=2)
+        if title:
+            self.d.text((x0 + 24, y0 + 32), fit(title.upper(), bold(21), w - 48), font=bold(21), fill=self.t.gold, anchor="lm")
+        return y0 + (58 if title else 18)
+
+    def tile(self, x0, y0, x1, y1, label, value, color=None, sub=None, icon_name=None):
+        """Плитка: подпись, крупное значение, пояснение."""
+        self.box(x0, y0, x1, y1)
+        left, w, c = x0 + 24, x1 - x0 - 48, (y0 + y1) / 2
+        ic = icon(icon_name, 60) if icon_name else None
+        if ic is not None:
+            self.im.paste(ic, (int(left - 4), int(c - 30)), ic)
+            left, w = left + 72, w - 72
+        lf = bold(21)
+        self.d.text((left, y0 + 30), fit(label.upper(), lf, w), font=lf, fill=self.t.muted, anchor="lm")
+        f, s = fitted(value, heavy, (54, 48, 42, 36, 30, 26), w)
+        self.d.text((left, c + (6 if sub else 14)), s, font=f, fill=color or self.t.text, anchor="lm")
+        if sub:
+            self.d.text((left, y1 - 26), fit(plain(sub, 60), medium(21), w), font=medium(21), fill=self.t.muted, anchor="lm")
+
+    def tiles(self, y0, y1, items, x0=PAD, x1=W - PAD, gap=16):
+        """Ряд одинаковых плиток: items — [(подпись, значение, цвет, пояснение, значок)], хвост можно не писать."""
+        w = (x1 - x0 - gap * (len(items) - 1)) / len(items)
+        for i, it in enumerate(items):
+            label, value, color, sub, ic = (tuple(it) + (None,) * 5)[:5]
+            self.tile(int(x0 + i * (w + gap)), y0, int(x0 + i * (w + gap) + w), y1, label, value, color, sub, ic)
+
+    def rows(self, x0, y0, x1, y1, title, rows, empty="Пока пусто", step=42, more=None):
+        """Список: rows — [(слева, справа, цвет правого)]. Не влезло — «и ещё N»."""
+        y, d = self.box(x0, y0, x1, y1, title) + 16, self.d
+        room = max(1, int((y1 - 10 - y + step / 2) // step))
+        rows, extra = list(rows), more or 0
+        if len(rows) > room or extra:
+            extra += len(rows) - min(len(rows), room - 1)
+            rows = rows[:room - 1]
+        if not rows and not extra:
+            d.text((x0 + 24, y), empty, font=medium(24), fill=self.t.muted, anchor="lm")
+        for left, right, color in ((tuple(r) + (None, None))[:3] for r in rows):
+            rw = 0
+            if right:
+                f = bold(22)
+                right = fit(right, f, (x1 - x0) * 0.5)
+                rw = f.getlength(right) + 20
+                d.text((x1 - 24, y), right, font=f, fill=color or self.t.muted, anchor="rm")
+            d.text((x0 + 24, y), fit(left, medium(24), x1 - x0 - 48 - rw), font=medium(24), fill=self.t.text, anchor="lm")
+            y += step
+        if extra:
+            d.text((x0 + 24, y), f"и ещё {extra}", font=medium(22), fill=self.t.muted, anchor="lm")
+
+    def bars(self, x0, y0, x1, y1, title, items, empty="Пока пусто", unit=""):
+        """Полоски: items — [(подпись, число, цвет)]."""
+        y, d, t = self.box(x0, y0, x1, y1, title) + 6, self.d, self.t
+        if not items:
+            return d.text((x0 + 24, y + 12), empty, font=medium(24), fill=t.muted, anchor="lm")
+        step = min(56, (y1 - 12 - y) / len(items))
+        top = max([v for _, v, *_ in items] + [1])
+        lw = min((x1 - x0) * 0.44, max(medium(23).getlength(str(i[0])) for i in items) + 16)
+        for it in items:
+            label, v, color = (tuple(it) + (None,))[:3]
+            cy, bx0, bx1 = y + step / 2, x0 + 24 + lw, x1 - 92
+            d.text((x0 + 24, cy), fit(label, medium(23), lw - 12), font=medium(23), fill=t.text, anchor="lm")
+            d.rounded_rectangle((bx0, cy - 9, bx1, cy + 9), 9, fill=mix(t.line, t.box, 0.5))
+            if v:
+                d.rounded_rectangle((bx0, cy - 9, bx0 + max(18, (bx1 - bx0) * v / top), cy + 9), 9, fill=color or t.accent)
+            d.text((x1 - 24, cy), f"{v}{unit}", font=bold(24), fill=t.text, anchor="rm")
+            y += step
+
+    def ring(self, cx, cy, r, part, total, label="", color=None):
+        """Кольцо «сколько из скольких»."""
+        k, n, w = 3, int(r * 2 + 8), int(r * 0.2)
+        im = Image.new("RGBA", (n * k, n * k), (0, 0, 0, 0))
+        d, b = ImageDraw.Draw(im), (4 * k, 4 * k, (n - 4) * k, (n - 4) * k)
+        d.arc(b, 0, 360, fill=mix(self.t.line, self.t.box, 0.7) + (255,), width=w * k)
+        share = min(1.0, part / total) if total else 0
+        if share:
+            d.arc(b, -90, -90 + 360 * share, fill=(color or self.t.accent) + (255,), width=w * k)
+        im = im.resize((n, n), Image.LANCZOS)
+        self.im.paste(im, (int(cx - n / 2), int(cy - n / 2)), im)
+        f, s = fitted(f"{part}", heavy, (int(r * 0.72), int(r * 0.56), int(r * 0.44)), r * 1.3)
+        self.d.text((cx, cy - r * 0.12), s, font=f, fill=self.t.text, anchor="mm")
+        self.d.text((cx, cy + r * 0.34), f"из {total}", font=medium(max(21, int(r * 0.24))), fill=self.t.muted, anchor="mm")
+        if label:
+            self.d.text((cx, cy + r + 30), label, font=medium(23), fill=self.t.muted, anchor="mm")
+
+    def progress(self, x0, y, x1, share, color=None, marks=(), thick=26):
+        """Длинная полоса; marks — [(доля, подпись, достигнуто)]."""
+        t, d, r = self.t, self.d, thick // 2
+        d.rounded_rectangle((x0, y - r, x1, y + r), r, fill=mix(t.box, t.base, 0.8), outline=t.line, width=2)
+        if share > 0:
+            d.rounded_rectangle((x0 + 3, y - r + 3, x0 + 3 + max(thick - 6, (x1 - x0 - 6) * min(1, share)), y + r - 3), r - 3, fill=color or t.accent)
+        for pos, label, done in marks:
+            x = x0 + (x1 - x0) * pos
+            star(d, x, y, thick * 0.92, t.text)
+            star(d, x, y, thick * 0.58, GREEN if done else mix(t.box, t.accent, 0.5))
+            d.text((min(max(x, x0 + 20), x1 - 20), y + thick + 12), label, font=bold(22), fill=t.text if done else t.muted, anchor="mm")
+
+    def avatar(self, cx, cy, r, data, name="", ring=None):
+        """Круглая аватарка из байтов; нет картинки — первая буква имени."""
+        k, s = 2, int(r * 2)
+        face = None
+        if data:
+            try:
+                with Image.open(io.BytesIO(data)) as im:
+                    face = ImageOps.fit(im.convert("RGB"), (s * k, s * k), Image.LANCZOS)
+            except Exception:  # noqa: BLE001 — битая картинка из сети не должна ронять панель
+                face = None
+        if face is None:
+            face = Image.new("RGB", (s * k, s * k), mix(self.t.accent, self.t.box, 0.45))
+            ch = (plain(name, 3).strip() or "?")[0].upper()
+            ImageDraw.Draw(face).text((s, s), ch, font=heavy(int(r * 1.1 * k)), fill=self.t.text, anchor="mm")
+        m = Image.new("L", face.size, 0)
+        ImageDraw.Draw(m).ellipse((0, 0, s * k - 1, s * k - 1), fill=255)
+        self.d.ellipse((cx - r - 4, cy - r - 4, cx + r + 4, cy + r + 4), fill=ring or self.t.gold)
+        self.im.paste(face.resize((s, s), Image.LANCZOS), (int(cx - r), int(cy - r)), m.resize((s, s), Image.LANCZOS))
+
+    def people(self, x0, y0, x1, y1, title, people, empty="Никого", more=0, r=48):
+        """Люди в ряд: people — [(имя, аватар, подпись)]. Размер аватарок — по высоте плашки."""
+        y = self.box(x0, y0, x1, y1, title)
+        r = max(22, min(r, int((y1 - y - (76 if any(len(p) > 2 and p[2] for p in people) else 50)) / 2)))
+        if not people:
+            return self.d.text((x0 + 24, y + 16), empty, font=medium(24), fill=self.t.muted, anchor="lm")
+        step = max(r * 2 + 36, 128)
+        n = int((x1 - x0 - 30) // step)
+        people, more = list(people), more
+        if len(people) > n or more:
+            more += len(people) - min(len(people), n - 1)
+            people = people[:n - 1]
+        x, cy = x0 + 15 + step / 2, y + r + 4
+        for name, data, sub in ((tuple(p) + (None, None))[:3] for p in people):
+            self.avatar(x, cy, r, data, name)
+            self.d.text((x, cy + r + 22), fit(plain(name, 40), medium(21), step - 10), font=medium(21), fill=self.t.text, anchor="mm")
+            if sub:
+                self.d.text((x, cy + r + 47), fit(plain(sub, 40), bold(21), step - 8), font=bold(21), fill=self.t.gold, anchor="mm")
+            x += step
+        if more:
+            self.d.ellipse((x - r, cy - r, x + r, cy + r), fill=mix(self.t.accent, self.t.box, 0.35), outline=self.t.line, width=2)
+            self.d.text((x, cy), f"+{more}", font=heavy(28), fill=self.t.text, anchor="mm")
+
+    def chips(self, x, y, items, x1=W - PAD, size=23):
+        """Плашки-метки в строку с переносом: items — [(текст, цвет)]. → y под ними."""
+        f, x0, h = bold(size), x, size + 25
+        for text, color in items:
+            text = plain(text, 60)
+            w = f.getlength(text) + 58
+            if x + w > x1 and x > x0:
+                x, y = x0, y + h + 12
+            c = color or self.t.gold
+            self.d.rounded_rectangle((x, y, x + w, y + h), h // 2, fill=mix(c, self.t.box, 0.2), outline=c, width=2)
+            self.d.ellipse((x + 17, y + h / 2 - 6, x + 29, y + h / 2 + 6), fill=c)
+            self.d.text((x + 40, y + h / 2), text, font=f, fill=self.t.text, anchor="lm")
+            x += w + 12
+        return y + h
+
+    def chart(self, x0, y0, x1, y1, title, points, color=None, empty="Мало данных для графика"):
+        """График: points — [(подпись, число)]."""
+        y, d, t, color = self.box(x0, y0, x1, y1, title), self.d, self.t, color or self.t.accent
+        vals = [v for _, v in points]
+        if len(vals) < 2 or not any(vals):
+            return d.text((x0 + 24, y + 16), empty, font=medium(24), fill=t.muted, anchor="lm")
+        px0, px1, py0, py1, top = x0 + 26, x1 - 26, y + 14, y1 - 50, max(vals)
+        xy = [(px0 + (px1 - px0) * i / (len(vals) - 1), py1 - (py1 - py0) * v / top) for i, v in enumerate(vals)]
+        d.polygon([(px0, py1)] + xy + [(px1, py1)], fill=mix(color, t.box, 0.32))
+        d.line(xy, fill=color, width=5, joint="curve")
+        d.line((px0, py1, px1, py1), fill=t.line, width=2)
+        ex, ey = xy[-1]
+        d.ellipse((ex - 8, ey - 8, ex + 8, ey + 8), fill=t.text, outline=color, width=4)
+        d.text((px0, y1 - 26), points[0][0], font=medium(21), fill=t.muted, anchor="lm")
+        d.text((px1, y1 - 26), points[-1][0], font=medium(21), fill=t.muted, anchor="rm")
+        d.text((x1 - 24, y0 + 32), f"макс. {short(top)}", font=medium(21), fill=t.muted, anchor="rm")
+
+    def jpg(self):
+        out = io.BytesIO()
+        self.im.save(out, "JPEG", quality=91, subsampling=0)
+        return out.getvalue()
+
+
+def plural(n, one, few, many):
+    n = abs(int(n))
+    if n % 10 == 1 and n % 100 != 11:
+        return one
+    return few if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14 else many
+
+
+# ---------- панели ----------
+def room(look, d):
+    """Личная комната. d: name, owner, owner_avatar, people [(имя, аватар, подпись)], limit, locked, hidden, private, bitrate, updated."""
+    b = Board(look, d["name"], "live" if d.get("private") else "room", f"Хозяин: {plain(d['owner'], 40)} · управляй кнопками ниже", "room", 540,
+              "Все выйдут — комната удалится сама", d.get("updated"))
+    n, limit = len(d["people"]), int(d.get("limit") or 0)
+    b.tiles(b.top, b.top + 112, [
+        ("Вход", "Закрыт" if d.get("locked") else "Открыт", RED if d.get("locked") else GREEN),
+        ("Мест", f"{n} из {limit}" if limit else "без лимита", AMBER if limit and n >= limit else None),
+        ("Комнату видят", "только свои" if d.get("hidden") else "все", AMBER if d.get("hidden") else None),
+        ("Звук", f"{d.get('bitrate') or 64} кбит/с")])
+    b.people(PAD, b.top + 128, W - PAD, b.bottom, f"Сейчас в комнате: {n}", d["people"], "Пока никого")
+    return b.jpg()
+
+
+def notify(look, d):
+    """Уведомления. d: items [(название, сколько подписано, значок)], total, updated."""
+    b = Board(look, "Уведомления", "bell", "Выбери, о чём тебя звать: кнопки под картинкой", "selfroles", 560,
+              "Нажал кнопку — подписался, нажал ещё раз — отписался", d.get("updated"))
+    items, gap, total = d["items"], 16, max(1, int(d.get("total") or 1))
+    w = (W - 2 * PAD - gap * (len(items) - 1)) / max(1, len(items))
+    for i, (name, n, ic) in enumerate(items):
+        x0, x1 = int(PAD + i * (w + gap)), int(PAD + i * (w + gap) + w)
+        b.box(x0, b.top, x1, b.bottom)
+        c, im = (x0 + x1) / 2, icon(ic, 92)
+        if im is not None:
+            b.im.paste(im, (int(c - 46), b.top + 22), im)
+        b.d.text((c, b.top + 146), fitted(name, bold, (26, 24, 21), w - 20)[1], font=fitted(name, bold, (26, 24, 21), w - 20)[0], fill=b.t.text, anchor="mm")
+        b.d.text((c, b.top + 212), str(n), font=heavy(66), fill=b.t.gold, anchor="mm")
+        b.d.text((c, b.top + 264), plural(n, "подписан", "подписаны", "подписаны"), font=medium(21), fill=b.t.muted, anchor="mm")
+        b.progress(x0 + 24, b.top + 304, x1 - 24, n / total, thick=16)
+    return b.jpg()
+
+
+def boosts(look, d):
+    """Бусты. d: count, level, goal (число, что откроем) | None, goals [(число, коротко)], people, updated."""
+    count, goals = int(d["count"]), d["goals"]
+    share, prev = 1.0, 0  # цели — через равные промежутки, иначе «2» и «3» слипаются
+    for i, (n, _) in enumerate(goals):
+        if count < n:
+            share = (i + (count - prev) / (n - prev)) / len(goals)
+            break
+        prev = n
+    left = f"До цели «{d['goal'][1]}» осталось {d['goal'][0] - count}" if d.get("goal") else "Максимальный уровень. Спасибо каждому!"
+    b = Board(look, "Бусты сервера", "premium", left, "boosts", 690, "Спасибо каждому, кто поддерживает семью", d.get("updated"))
+    b.tiles(b.top, b.top + 132, [("Бустов", str(count), b.t.gold, None, "premium"), ("Уровень", f"{d['level']} из 3", None, None, "star"),
+                                 ("Бустеров", str(len(d["people"])), None, None, "crown")])
+    b.box(PAD, b.top + 148, W - PAD, b.top + 268)
+    b.progress(PAD + 34, b.top + 192, W - PAD - 90, share, (244, 127, 255),
+               [((i + 1) / len(goals), f"{n} · {what}", count >= n) for i, (n, what) in enumerate(goals)], 28)
+    b.people(PAD, b.top + 284, W - PAD, b.bottom, "Зал почёта", [(p[0], p[1]) for p in d["people"]], "Пока пусто — стань первым")
+    return b.jpg()
+
+
+def black(look, d):
+    """Чёрный список. d: total, forever, temp, month, rows [(кто, причина, срок)], updated."""
+    b = Board(look, "Чёрный список", "lock", "Кого мы не принимаем. Бот проверяет каждую заявку", "blacklist", 600,
+              "Проверить человека может любой из семьи", d.get("updated"))
+    b.tiles(b.top, b.top + 124, [("Всего", str(d["total"]), b.t.gold), ("Навсегда", str(d["forever"]), RED), ("На срок", str(d["temp"]), AMBER),
+                                 ("За 30 дней", f"+{d['month']}" if d["month"] else "0")])
+    b.rows(PAD, b.top + 140, W - PAD, b.bottom, "Последние записи", [(f"{plain(w, 30)} — {plain(r, 60)}", u, RED if u == "навсегда" else AMBER) for w, r, u in d["rows"]],
+           "Список пуст. Пусть так и останется", more=max(0, d["total"] - len(d["rows"])))
+    return b.jpg()
+
+
+def quest(look, d):
+    """База данных. d: done, total, vacation, left [имена], fresh [(имя, когда)], fields [вопросы], updated."""
+    b = Board(look, "База данных", "books", "Игровые данные семьи: счёт, телефон, персонажи", "quest", 600,
+              "Чужие данные видишь только ты: ответ бота скрыт от остальных", d.get("updated"))
+    full = d["done"] >= d["total"]
+    b.box(PAD, b.top, PAD + 340, b.bottom)
+    b.ring(PAD + 170, b.top + 150, 112, d["done"], d["total"], "заполнили", GREEN if full else None)
+    y = b.bottom - 44
+    if d.get("vacation"):
+        b.d.text((PAD + 170, y), f"в отпуске: {d['vacation']}", font=medium(23), fill=b.t.muted, anchor="mm")
+    x = PAD + 356
+    mid = b.top + 190
+    if d["left"]:
+        yy = b.box(x, b.top, W - PAD, mid, f"Ещё не заполнили: {len(d['left'])}")
+        _names(b, x + 24, yy + 14, W - PAD - 24, mid - 14, d["left"])
+    else:
+        b.box(x, b.top, W - PAD, mid, line=GREEN)
+        b.d.text(((x + W - PAD) / 2, (b.top + mid) / 2), "Заполнили все до одного!", font=ruslan(44), fill=GREEN, anchor="mm")
+    b.rows(x, mid + 16, W - PAD, b.bottom, "Последние изменения", d.get("fresh") or [], "Пока никто ничего не менял", step=38)
+    return b.jpg()
+
+
+def _names(b, x0, y, x1, y1, names, size=25, step=38):
+    """Имена через запятую в несколько строк; не влезли — «и ещё N»."""
+    f, line, lines, i = medium(size), "", [], 0
+    room = max(1, int((y1 - y) // step) + 1)
+    names = [plain(n, 28) for n in names]
+    while i < len(names):
+        add = names[i] + ("," if i < len(names) - 1 else "")
+        if f.getlength((line + " " + add).strip()) > x1 - x0:
+            lines.append(line)
+            line = ""
+            if len(lines) == room:
+                break
+            line = add
+        else:
+            line = (line + " " + add).strip()
+        i += 1
+    if line and len(lines) < room:
+        lines.append(line)
+    if i < len(names):
+        tail = f" и ещё {len(names) - i}"
+        lines[-1] = fit(lines[-1].rstrip(","), f, x1 - x0 - f.getlength(tail)) + tail
+    for s in lines:
+        b.d.text((x0, y), s, font=f, fill=b.t.text, anchor="lm")
+        y += step
+
+
+def person(look, d):
+    """Данные одного человека. d: name, rank, avatar, fields [(вопрос, ответ или None, вид)], note, updated."""
+    fields = d["fields"][:8]
+    lines = math.ceil(len(fields) / 2)
+    b = Board(look, d["name"], "me", d.get("rank") or "", f"person{d['name']}", 156 + max(188, lines * 112 + 8) + 74,
+              d.get("note") or "Это видишь только ты", d.get("updated"))
+    b.box(PAD, b.top, PAD + 220, b.bottom)
+    b.avatar(PAD + 110, (b.top + b.bottom) / 2, 78, d.get("avatar"), d["name"])
+    x0, gap = PAD + 236, 14
+    w, h = (W - PAD - x0 - gap) / 2, (b.bottom - b.top - gap * (lines - 1)) / max(1, lines)
+    for i, (q, v, kind) in enumerate(fields):
+        wide = i == len(fields) - 1 and len(fields) % 2
+        x, y = int(x0 + (i % 2) * (w + gap)), int(b.top + i // 2 * (h + gap))
+        x1 = W - PAD if wide else int(x + w)
+        b.box(x, y, x1, int(y + h), line=None if v else mix(AMBER, b.t.box, 0.7))
+        b.d.text((x + 22, y + 30), fit(plain(q, 60), medium(21), x1 - x - 44), font=medium(21), fill=b.t.muted, anchor="lm")
+        f, s = fitted(plain(v, 120) if v else "не заполнено", heavy if kind == "number" and v else bold, (36, 32, 28, 25, 23) if v else (28,), x1 - x - 44)
+        b.d.text((x + 22, y + h - 34), s, font=f, fill=b.t.text if v else AMBER, anchor="lm")
+    return b.jpg()
+
+
+def who(look, d):
+    """Кто заполнил. d: yes [имена], no [(имя, сколько осталось)], vacation [имена], updated."""
+    n = max(len(d["yes"]), len(d["no"]) + len(d["vacation"]), 3)
+    b = Board(look, "Кто заполнил данные", "stats", f"Готово: {len(d['yes'])} · осталось: {len(d['no'])}", "who", 156 + 66 + 90 + min(12, n) * 38, "", d.get("updated"))
+    c = W // 2
+    b.rows(PAD, b.top, c - 8, b.bottom, f"Заполнили: {len(d['yes'])}", [(x, "готово", GREEN) for x in d["yes"]], "Пока никто", step=38)
+    b.rows(c + 8, b.top, W - PAD, b.bottom, f"Ещё не всё: {len(d['no'])}", [(x, f"осталось {k}", AMBER) for x, k in d["no"]]
+           + [(x, "в отпуске", BLUE) for x in d["vacation"]], "Все молодцы!", step=38)
+    return b.jpg()
+
+
+def summary(look, d):
+    """Общая панель-сводка. d: title, icon, sub, key, hint, updated, h, tiles [(подпись, значение, цвет, пояснение, значок)],
+    blocks [{kind: rows | bars | chart | people | names, title, items, empty, k (доля ширины), more, color}] — в ряд под плитками,
+    wide — такой же блок во всю ширину под ними."""
+    blocks, wide, tiles = d.get("blocks") or [], d.get("wide"), d.get("tiles") or []
+    b = Board(look, d["title"], d.get("icon"), d.get("sub") or "", d.get("key") or d["title"], d.get("h") or 620, d.get("hint") or "", d.get("updated"))
+    y = b.top
+    if tiles:
+        tall = 132 if any(len(t) > 3 and t[3] for t in tiles) else 112
+        b.tiles(y, y + tall, tiles)
+        y += tall + 16
+    low = b.bottom - (d.get("wide_h") or 178) - 16 if wide and blocks else b.bottom
+    if blocks:
+        total, x = sum(q.get("k") or 1 for q in blocks), PAD
+        room_ = W - 2 * PAD - 16 * (len(blocks) - 1)
+        for i, q in enumerate(blocks):
+            x1 = W - PAD if i == len(blocks) - 1 else int(x + room_ * (q.get("k") or 1) / total)
+            _block(b, q, int(x), y, x1, low)
+            x = x1 + 16
+    if wide:
+        _block(b, wide, PAD, low + 16 if blocks else y, W - PAD, b.bottom)
+    return b.jpg()
+
+
+def _block(b, q, x0, y0, x1, y1):
+    kind, items = q.get("kind") or "rows", q.get("items") or []
+    empty = {"empty": q["empty"]} if q.get("empty") else {}
+    if kind == "bars":
+        b.bars(x0, y0, x1, y1, q["title"], items, **empty)
+    elif kind == "chart":
+        b.chart(x0, y0, x1, y1, q["title"], items, q.get("color"), **empty)
+    elif kind == "people":
+        b.people(x0, y0, x1, y1, q["title"], items, more=q.get("more") or 0, **empty)
+    elif kind == "names" and items:
+        y = b.box(x0, y0, x1, y1, q["title"])
+        _names(b, x0 + 24, y + 14, x1 - 24, y1 - 14, items)
+    else:
+        b.rows(x0, y0, x1, y1, q["title"], items, more=q.get("more") or 0, **empty)
+
+
+def jobs(look, d):
+    """Кто где работает. d: places [(место, [имена])], none (не отметились), total, updated."""
+    places = d["places"][:12]
+    lines = max(1, math.ceil(len(places) / 3))
+    b = Board(look, "Кто где работает", "jobs", "Нажми кнопку со своим местом, и все увидят, где ты", "jobs", 156 + lines * 128 + 60,
+              f"Ещё не отметились: {d['none']}" if d.get("none") else "", d.get("updated"))
+    gap = 14
+    w, h = (W - 2 * PAD - 2 * gap) / 3, (b.bottom - b.top - gap * (lines - 1)) / lines
+    for i, (place, names) in enumerate(places):
+        x, y = int(PAD + i % 3 * (w + gap)), int(b.top + i // 3 * (h + gap))
+        b.box(x, y, int(x + w), int(y + h), line=b.t.gold if names else None)
+        b.d.text((x + w - 24, y + 36), str(len(names)), font=heavy(38), fill=b.t.gold if names else b.t.muted, anchor="rm")
+        b.d.text((x + 22, y + 34), fit(plain(place, 40), bold(24), w - 100), font=bold(24), fill=b.t.text, anchor="lm")
+        if names:
+            _names(b, x + 22, y + 70, x + w - 22, y + h - 18, names, 21, 29)
+        else:
+            b.d.text((x + 22, y + 72), "никого", font=medium(21), fill=b.t.muted, anchor="lm")
+    return b.jpg()
+
+
+def apply(look, d):
+    """Подать заявку (видят гости). d: steps [(значок, заголовок, пояснение)], family, members, month, wait (строка), closed, updated."""
+    b = Board(look, "Стать частью семьи", "apps", "Набор закрыт, загляни позже" if d.get("closed") else "Нажми кнопку под картинкой, это займёт пару минут",
+              "apply", 600, "О каждом шаге бот напишет в личку", d.get("updated"))
+    steps, gap = d["steps"][:5], 34
+    w, y1 = (W - 2 * PAD - gap * (len(steps) - 1)) / len(steps), b.top + 222
+    for i, (ic, name, text) in enumerate(steps):
+        x0, x1 = int(PAD + i * (w + gap)), int(PAD + i * (w + gap) + w)
+        b.box(x0, b.top, x1, y1)
+        c, im = (x0 + x1) / 2, icon(ic, 84)
+        if im is not None:
+            b.im.paste(im, (int(c - 42), b.top + 22), im)
+        f, s = fitted(name, bold, (27, 24, 21), w - 20)
+        b.d.text((c, b.top + 138), s, font=f, fill=b.t.text, anchor="mm")
+        b.d.text((c, b.top + 178), fit(text, medium(21), w - 18), font=medium(21), fill=b.t.muted, anchor="mm")
+        if i < len(steps) - 1:
+            star(b.d, x1 + gap / 2, (b.top + y1) / 2, 15, b.t.text)
+            star(b.d, x1 + gap / 2, (b.top + y1) / 2, 9, b.t.accent)
+    b.tiles(y1 + 16, b.bottom, [("Уже с нами", str(d["members"]), b.t.gold), ("Приняли за месяц", str(d["month"]), GREEN if d["month"] else None),
+                                ("Отвечаем обычно", d.get("wait") or "в тот же день")])
+    return b.jpg()
+
+
+def treasury(look, d):
+    """Табло казны — данные Treasury.board_data()."""
+    from core.treasuryart import KINDS, money
+    b = Board(look, "Казна семьи", "treasury", d.get("dues") or "Взнос не настроен", "treasury", 720, "Обновляется после каждой операции", d.get("updated"))
+    t, bal, mid = b.t, int(d.get("balance") or 0), W // 2 + 20
+    win, wout, wdue = (int(d.get(k) or 0) for k in ("week_in", "week_out", "week_due"))
+    delta = win + wdue - wout
+    b.box(PAD, b.top, mid - 8, b.top + 178)
+    b.d.text((PAD + 26, b.top + 34), "СЕЙЧАС В КАЗНЕ", font=bold(21), fill=t.muted, anchor="lm")
+    f, s = fitted(("−" if bal < 0 else "") + money(abs(bal)), heavy, (82, 72, 62, 52, 44), mid - PAD - 60)
+    b.d.text((PAD + 26, b.top + 92), s, font=f, fill=RED if bal < 0 else t.gold, anchor="lm")
+    b.d.text((PAD + 26, b.top + 148), f"{'+' if delta >= 0 else '−'}{money(abs(delta))} за 7 дней", font=bold(24),
+             fill=GREEN if delta > 0 else RED if delta < 0 else t.muted, anchor="lm")
+    y = b.top + 194
+    b.tiles(y, y + 116, [("Приход", "+" + short(win), GREEN), ("Расход", "−" + short(wout), AMBER), ("Взносы", short(wdue))], PAD, mid - 8, 12)
+    deb, fp, fs = d.get("debtors"), int(d.get("fines_people") or 0), int(d.get("fines_sum") or 0)
+    b.tiles(y + 132, b.bottom, [("Должники", "—" if deb is None else str(deb) if deb else "нет", RED if deb else GREEN, "по взносу"),
+                                ("Штрафы", short(fs) if fs else "нет", RED if fs else GREEN, f"не оплатили: {fp}" if fp else "все чисто")], PAD, mid - 8, 12)
+    b.chart(mid + 8, b.top, W - PAD, b.top + 230, "Баланс за 30 дней", [(p, max(0, v)) for p, v in d.get("points") or []], t.gold, "Мало операций для графика")
+    rows = []
+    for kind, amount, who_, reason, day in d.get("recent") or []:
+        _, _, sign = KINDS.get(kind, ("", None, ""))
+        desc = " · ".join(x for x in (plain(who_, 22), plain(reason, 40)) if x) or "—"
+        rows.append((f"{day}  {desc}", f"{sign}{short(amount)}", GREEN if sign == "+" else AMBER if sign == "−" else t.muted))
+    b.rows(mid + 8, b.top + 246, W - PAD, b.bottom, "Последние операции", rows, "Операций пока не было", step=40)
+    return b.jpg()

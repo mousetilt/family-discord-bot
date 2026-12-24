@@ -1,0 +1,122 @@
+"""Живые картинки панелей: рисуются на любых данных, не правят сообщение зря, склеивают частые изменения."""
+import asyncio
+import io
+import os
+import tempfile
+import unittest
+from unittest.mock import AsyncMock, MagicMock
+
+os.environ.setdefault("DB_PATH", os.path.join(tempfile.mkdtemp(), "test.db"))
+
+from PIL import Image
+
+from core import livepanel, panelart
+
+HOME, OTHER = {"home": True}, {"home": False, "accent": "#4C7BD9", "crest": b"broken"}
+LONG = "Очень-Очень Длинное Имя Константинопольский-Заречный 🎩 <@123>"
+P = [(LONG, b"", "31 ч"), ("Пётр", None, None)] * 9
+DATA = {
+    panelart.room: {"name": LONG, "owner": LONG, "people": P, "limit": 5, "locked": True, "hidden": True, "private": True, "bitrate": 96},
+    panelart.notify: {"items": [("Мероприятия", 18, "gift")] * 5, "total": 0},
+    panelart.boosts: {"count": 99, "level": 3, "goal": None, "goals": [(2, "1 уровень"), (3, "тег"), (7, "2 уровень"), (14, "3 уровень")], "people": P},
+    panelart.black: {"total": 90, "forever": 80, "temp": 10, "month": 0, "rows": [(LONG, LONG * 3, "навсегда")] * 9},
+    panelart.quest: {"done": 0, "total": 0, "vacation": 2, "left": [LONG] * 60, "fresh": [(LONG, "24.12 07:02")] * 9},
+    panelart.person: {"name": LONG, "rank": "Новичок", "fields": [(LONG, LONG * 4, "long"), (LONG, None, "number"), (LONG, "1" * 60, "number")] * 5},
+    panelart.who: {"yes": [LONG] * 80, "no": [(LONG, 4)] * 50, "vacation": [LONG] * 9},
+    panelart.jobs: {"places": [(LONG, [LONG] * 9), ("Ферма", [])] * 8, "none": 5},
+    panelart.apply: {"steps": [("apps", LONG, LONG)] * 5, "members": 44, "month": 0, "closed": True},
+    panelart.treasury: {"balance": -3450000000, "points": [("24.12", -5), ("25.12", 9)], "recent": [("out", 5, LONG, LONG, "24.12")] * 9, "debtors": None},
+    panelart.summary: {"title": LONG, "icon": "нет такого", "tiles": [(LONG, LONG, None, LONG)] * 4, "wide": {"kind": "people", "title": LONG, "items": P},
+                       "blocks": [{"kind": k, "title": LONG, "items": i} for k, i in (("rows", [(LONG, LONG)] * 30), ("bars", [(LONG, 0)] * 6),
+                                                                                       ("chart", [("1", 3), ("2", 9)]), ("names", [LONG] * 30))]},
+}
+
+
+class Pictures(unittest.TestCase):
+    def test_any_data(self):
+        """Пустые, огромные и битые данные; обе темы — своя семья и чужая."""
+        for draw, data in DATA.items():
+            for look in (HOME, OTHER):
+                with self.subTest(draw.__name__, home=look["home"]):
+                    jpg = draw(look, {**data, "updated": 1798088400})
+                    im = Image.open(io.BytesIO(jpg))
+                    self.assertEqual((im.format, im.width), ("JPEG", panelart.W))
+                    self.assertLess(len(jpg), 900 * 1024)
+
+    def test_empty(self):
+        self.assertTrue(panelart.summary(HOME, {"title": "Пусто", "blocks": [{"title": "Список"}, {"kind": "chart", "title": "График"}]}))
+        self.assertTrue(panelart.jobs(HOME, {"places": []}))
+
+    def test_every_panel_is_listed(self):
+        """Новая панель без проверки на «плохих» данных не пройдёт."""
+        ours = {f for n, f in vars(panelart).items() if callable(f) and getattr(f, "__module__", "") == panelart.__name__
+                and not n.startswith("_") and getattr(f, "__code__", None) and f.__code__.co_varnames[:2] == ("look", "d")}
+        self.assertEqual(ours, set(DATA))
+
+
+class Live(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        for box in (livepanel._reg, livepanel._wait, livepanel._seen, livepanel._ava):
+            box.clear()
+        self.bot = MagicMock()
+        self.bot.db.gget.return_value = None
+        self.bot.family.return_value = {"name": "Ульяновы"}
+        self.bot.spawn = lambda c, name=None: asyncio.get_running_loop().create_task(c)
+        self.g = MagicMock(id=7, icon=None)
+
+    async def test_picture_and_attach(self):
+        jpg = await livepanel.picture(self.bot, self.g, panelart.jobs, {"places": []})
+        self.assertEqual(jpg[:2], b"\xff\xd8")
+        self.assertEqual(livepanel.attach({}, jpg)["file"].filename, "panel.jpg")
+        self.assertEqual(len(livepanel.attach({}, jpg, edit=True)["attachments"]), 1)
+        self.assertEqual(livepanel.attach({}, None, edit=True), {"attachments": []})
+        self.assertEqual(livepanel.attach({}, None), {})
+
+    async def test_off_or_broken_keeps_text(self):
+        self.bot.feature.return_value = False
+        self.assertIsNone(await livepanel.picture(self.bot, self.g, panelart.jobs, {"places": []}))
+        self.bot.feature.return_value = True
+        with self.assertLogs("family-bot.livepanel", "ERROR"):
+            self.assertIsNone(await livepanel.picture(self.bot, self.g, panelart.jobs, {}))
+
+    async def test_same_data_is_not_redrawn(self):
+        self.assertFalse(livepanel.same(self.g, "quest", {"n": 1, "a": b"x", "updated": 1}))
+        self.assertTrue(livepanel.same(self.g, "quest", {"n": 1, "a": b"x", "updated": 2}))
+        self.assertFalse(livepanel.same(self.g, "quest", {"n": 2, "a": b"x"}))
+        self.assertFalse(livepanel.same(MagicMock(id=8), "quest", {"n": 2, "a": b"x"}))  # другая семья — своя память
+        livepanel.forget(self.g, "quest")
+        self.assertFalse(livepanel.same(self.g, "quest", {"n": 2, "a": b"x"}))
+
+    async def test_touch_glues_changes(self):
+        fn = AsyncMock()
+        livepanel.register("quest", fn)
+        for _ in range(5):
+            livepanel.touch(self.bot, self.g, "quest", "нет такой", delay=0.01)
+        await asyncio.sleep(0.05)
+        fn.assert_awaited_once_with(self.g)
+        livepanel.touch(self.bot, self.g, "quest", delay=0)
+        await asyncio.sleep(0.02)
+        self.assertEqual(fn.await_count, 2)
+
+    async def test_one_broken_panel_does_not_stop_others(self):
+        good = AsyncMock()
+        livepanel.register("a", AsyncMock(side_effect=RuntimeError("нет канала")))
+        livepanel.register("b", good)
+        with self.assertLogs("family-bot.livepanel", "ERROR"):
+            await livepanel.refresh_all(self.bot, self.g, pause=0)
+        good.assert_awaited_once()
+
+    async def test_avatars_are_remembered(self):
+        m = MagicMock(id=5)
+        m.display_avatar.key = "k"
+        m.display_avatar.replace.return_value.read = AsyncMock(return_value=b"webp")
+        self.assertEqual(await livepanel.avatars([m, m]), {5: b"webp"})
+        self.assertEqual(await livepanel.avatars([m]), {5: b"webp"})
+        self.assertEqual(m.display_avatar.replace.return_value.read.await_count, 1)
+        bad = MagicMock(id=6)
+        bad.display_avatar.replace.return_value.read = AsyncMock(side_effect=OSError("сеть"))
+        self.assertEqual(await livepanel.avatars([bad]), {6: None})
+
+
+if __name__ == "__main__":
+    unittest.main()

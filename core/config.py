@@ -371,4 +371,5 @@ EXTENSIONS = [
     "cogs.treasury", "cogs.recruit", "cogs.nickcheck",
     "cogs.automation", "cogs.garage", "cogs.errorwatch", "cogs.journal", "cogs.export",
     "cogs.forumwatch", "cogs.quiz", "cogs.choices", "cogs.devrequests", "cogs.jobs", "cogs.asks", "cogs.web", "cogs.billing", "cogs.pictures", "cogs.quests", "cogs.game", "cogs.onlinewatch",
+    "cogs.livepanels",
 ]
