@@ -486,7 +486,7 @@ class AI:
                 return text.strip(), src
         raise AIUnavailable(f"Поиск не ответил: {str(last)[:120]}")
 
-    async def research(self, system, prompt, max_tokens=2500, searches=4, images=None):
+    async def research(self, system, prompt, max_tokens=2500, searches=3, images=None):
         """Вопрос обо всём на свете: Claude сам решает, искать ли в интернете (веб-поиск Anthropic, платный — за каждый поиск).
         → (текст, [(название, ссылка)]). Нет ключа Claude, лимит, сбой — AIUnavailable: пусть отвечает бесплатный ИИ."""
         model, now_ = config.CLAUDE_MODEL_SMART, time.monotonic()

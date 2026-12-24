@@ -21,6 +21,7 @@ USER = """{history}Спрашивает {name}{where}.
 
 
 def usage_key(gid, uid):
+    """Счётчик за день; uid=0 — вся семья."""
     return f"ask:{now().strftime('%Y-%m-%d')}:{gid}:{uid}"
 
 
@@ -30,7 +31,8 @@ def used(db, gid, uid):
 
 
 def spend(db, gid, uid):
-    db.q("INSERT INTO ai_usage(day, calls) VALUES(?,1) ON CONFLICT(day) DO UPDATE SET calls=calls+1", usage_key(gid, uid))
+    for who in (uid, 0):
+        db.q("INSERT INTO ai_usage(day, calls) VALUES(?,1) ON CONFLICT(day) DO UPDATE SET calls=calls+1", usage_key(gid, who))
 
 
 def links(sources, n=5):

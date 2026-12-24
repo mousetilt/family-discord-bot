@@ -45,6 +45,12 @@ class Names(unittest.TestCase):
             self.assertTrue(j.hush_cmd(t), t)
         for t in ("хватит ли денег на машину", "стоп слово какое", "тихо в чате сегодня", "включи музыку", "всё сделал"):
             self.assertFalse(j.hush_cmd(t), t)
+        self.assertTrue(j.hush_cmd("всё, хватит", "hard"))
+        for t in ("понял", "всё, ясно", "подожди"):  # это люди говорят и друг другу
+            self.assertFalse(j.hush_cmd(t, "hard"), t)
+            self.assertFalse(j.hush_cmd(t, "cancel"), t)
+        for t in ("не надо", "отбой", "всё, забей", "отмена"):
+            self.assertTrue(j.hush_cmd(t, "cancel"), t)
         for t in ("Всё, выйди", "всё выйди давай", "Выйди, да", "свали отсюда", "иди отсюда", "хватит, выйди из войса"):
             self.assertTrue(j.leave_cmd(t), t)
         for t in ("выйди на связь с Петей", "свободен ли гараж", "иди сюда"):
@@ -189,6 +195,27 @@ class Talk(JarvisCase):
         await self.say("включи музыку")
         self.assertTrue(await self.until(lambda: self.asst.handle.await_count))
         self.assertEqual(self.asst.handle.await_args.args[1], "включи музыку")
+
+    async def test_leader_talks_to_friend(self):
+        """Глава говорит приятелю «понял», пока бот отвечает другому, — бот не замолкает; на «хватит» — замолкает."""
+        await self.talking(uid=2)
+        await self.say("понял", uid=1)
+        self.assertIsNotNone(self.on)
+        await self.say("хватит", uid=1)
+        self.assertTrue(await self.until(lambda: self.on is None))
+
+    async def test_word_to_friend_does_not_cancel(self):
+        gate = asyncio.Event()
+
+        async def think(*a):
+            await gate.wait()
+            return "Ответ."
+        self.asst.handle = AsyncMock(side_effect=think)
+        await self.say("Швейцар, посчитай казну")
+        await self.until(lambda: self.li.job)
+        await self.say("всё, понял")
+        gate.set()
+        self.assertTrue(await self.until(lambda: "Ответ." in self.spoken))
 
     async def test_changed_mind_while_thinking(self):
         gate = asyncio.Event()

@@ -27,7 +27,7 @@ class Research(unittest.IsolatedAsyncioTestCase):
         text, src = await x.research("Ты бот", "курс доллара", images=[("image/png", b"x")])
         self.assertEqual((text, src), ("Доллар — 90 ₽.", [("ЦБ РФ", "https://cbr.ru/")]))
         first, second = (c.args[1] for c in x._post.await_args_list)
-        self.assertEqual((first["tools"][0]["name"], first["tools"][0]["max_uses"]), ("web_search", 4))
+        self.assertEqual((first["tools"][0]["name"], first["tools"][0]["max_uses"]), ("web_search", 3))
         self.assertEqual([b["type"] for b in first["messages"][0]["content"]], ["image", "text"])
         self.assertEqual(second["messages"][-1]["role"], "assistant")  # поиск затянулся — продолжаем с того же места
         self.assertEqual((x.used_today(), x.claude_used()), (1, 1))  # это один вопрос, а не два
@@ -72,7 +72,7 @@ class Answer(unittest.IsolatedAsyncioTestCase):
                             grounded=AsyncMock(return_value=("Бесплатный.", [])))
         self.boss, self.man = MagicMock(id=1, display_name="Глава"), MagicMock(id=2, display_name="Петя")
         self.g = MagicMock(id=5, get_member={1: self.boss, 2: self.man}.get)
-        self.bot = MagicMock(db=self.db, has=lambda m, r: m.id == 1, num=lambda g, k: 2, feature=lambda g, k: True, brand=lambda g, t: t)
+        self.bot = MagicMock(db=self.db, has=lambda m, r: m.id == 1, num=lambda g, k: {"ask_person": 2, "ask_daily": 6}[k], feature=lambda g, k: True, brand=lambda g, t: t)
         self.bot.ai_for.return_value = self.ai
         self.cog = automation.Automation.__new__(automation.Automation)
         self.cog.bot, self.cog._search_last, self.cog.on = self.bot, {}, lambda g, k: True
@@ -100,6 +100,9 @@ class Answer(unittest.IsolatedAsyncioTestCase):
         for _ in range(3):
             last = await self.cog.search_answer(self.g, 1, "вопрос", self.msg("вопрос"))
         self.assertEqual((self.ai.research.await_count, "Ответ." in last), (5, True))  # руководство — без личного лимита
+        for _ in range(3):
+            last = await self.cog.search_answer(self.g, 1, "вопрос", self.msg("вопрос"))
+        self.assertEqual((self.ai.research.await_count, last), (6, "Бесплатный."))  # но в пределах дневного потолка семьи
 
     async def test_claude_failed(self):
         self.ai.research.side_effect = A.AIUnavailable("нет средств")

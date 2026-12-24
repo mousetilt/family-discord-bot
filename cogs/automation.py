@@ -458,8 +458,10 @@ class Automation(commands.Cog):
     async def ask_claude(self, guild, user_id, query, message, history):
         """Claude отвечает как обычная нейросеть и сам ищет в интернете. Не вышло или человек исчерпал свой лимит — None: ответит бесплатный."""
         ai, db, member = self.bot.ai_for(guild), self.bot.db, guild.get_member(user_id)
-        if not ai.is_claude or anything.used(db, guild.id, user_id) >= self.bot.num(guild, "ask_person") and not (
-                member is not None and self.bot.has(member, config.LEAD)):
+        if not ai.is_claude or anything.used(db, guild.id, 0) >= self.bot.num(guild, "ask_daily"):
+            return None  # платный поиск — в пределах дневного потолка семьи
+        lead = member is not None and self.bot.has(member, config.LEAD)
+        if not lead and anything.used(db, guild.id, user_id) >= self.bot.num(guild, "ask_person"):
             return None
         voice, ch = getattr(message, "voice", False) is True, getattr(message, "channel", None)
         nsfw = bool(getattr(ch, "is_nsfw", lambda: False)())

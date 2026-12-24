@@ -754,7 +754,7 @@ class Helper(unittest.TestCase):
         def write(text, ref=None):
             m = MagicMock(author=self.all[1], content=text, reference=MagicMock(message_id=ref) if ref else None)
             m.channel.send = AsyncMock()
-            with patch("cogs.assistant.safe_dm", AsyncMock(return_value=True)) as dm:
+            with patch.object(self.a, "safe_dm", AsyncMock(return_value=True)) as dm:
                 taken = asyncio.run(self.cog.relay_answer(m, text))
             return taken, dm.await_count, m.channel.send.await_args
         self.assertEqual(write("Барон, привет")[:2], (False, 0))
