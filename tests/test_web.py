@@ -130,6 +130,7 @@ class Flexible(unittest.TestCase):
         from core import ai as ai_mod
         orig = ai_mod.AI.probe
         try:
+            secret.seal_all(self.bot.db)  # как у бота, проработавшего полчаса (П-1)
             ai_mod.AI.probe = AsyncMock(return_value=None)
             out, err = asyncio.run(self.cog.save_ai(self.g, {"primary": "gemini", "k:gemini": " AIza123 "}))
             self.assertIsNone(err)

@@ -57,7 +57,7 @@ CREATE TABLE IF NOT EXISTS bot_errors(
     reported INTEGER DEFAULT 0, issue INTEGER, version TEXT, pub TEXT);
 """
 # gh — 0: задачу ещё надо завести, 1: заведена или была не нужна · checked — когда смотрели, не закрыта ли задача ·
-# rep_ver — при какой версии бота о ней сообщили
+# rep_ver — на какой версии бота о ней последний раз знали: сообщили или видели задачу открытой
 COLUMNS = (("pub", "TEXT"), ("gh", "INTEGER DEFAULT 1"), ("checked", "INTEGER DEFAULT 0"), ("rep_ver", "TEXT"))
 CHECK_EVERY = 3600     # повторяющуюся ошибку сверяем с задачей не чаще раза в час
 CLOSED_GRACE = 86400   # задачу закрыли, а бот ещё не обновлён: повторы на старой версии сутки не в счёт
@@ -204,6 +204,7 @@ class ErrorWatch(commands.Cog):
         if "checked" not in have:  # о старом уже сообщали: сверяем только то, что повторится с этого момента
             bot.db.c.execute("UPDATE bot_errors SET checked=last_ts, rep_ver=version WHERE reported=1")
         bot.db.c.commit()
+        self.gh_denied = 0.0  # когда GitHub в последний раз отказал
         self.collector = ErrorCollector()
         logging.getLogger().addHandler(self.collector)
         self.flush_loop.start()
@@ -277,6 +278,7 @@ class ErrorWatch(commands.Cog):
     async def gh_refused(self, why):
         """GitHub не принимает задачи — разработчику в ЛС, один раз (пока доступ не вернётся)."""
         db = self.bot.db
+        self.gh_denied = time.time()
         log.warning("GitHub issue: %s", why)
         dev = self.developer()
         if db.get("dev:gh_fail") or not dev:
@@ -306,7 +308,8 @@ class ErrorWatch(commands.Cog):
             log.warning("GitHub issue: ответ %s", st)
             return None, {}
         if st < 300:
-            db.set("dev:gh_fail", "")
+            if method != "GET":  # читать публичный репозиторий может любой токен — доступ доказывает только запись
+                db.set("dev:gh_fail", "")
         elif not (method == "GET" and st in (404, 410)):  # задачу удалили — это не отказ
             await self.gh_refused(f"ответ {st}" + {
                 401: " — токен просрочен или отозван", 403: " — у токена нет прав на задачи (Issues: Read and write)",
@@ -319,6 +322,8 @@ class ErrorWatch(commands.Cog):
         db, now, ver, out = self.bot.db, int(time.time()), self.version(), []
         if not secret.read(db, "dev:gh_token"):
             return out
+        if db.get("dev:gh_fail") and now - self.gh_denied < CHECK_EVERY:
+            return out  # отказал — спросим через час; повторы ждут в базе (checked не трогаем, иначе потеряются)
         for r in db.all("SELECT * FROM bot_errors WHERE reported=1 AND gh=1 AND last_ts>checked AND checked<? "
                         "ORDER BY last_ts LIMIT ?", now - CHECK_EVERY, ISSUES_MAX):
             if not r["issue"]:
@@ -343,9 +348,9 @@ class ErrorWatch(commands.Cog):
                     continue
                 await self.gh_call("POST", f"/issues/{r['issue']}/comments", {"body": (
                     f"Ошибка повторилась после закрытия задачи. Версия **{ver}**, всего повторов: {r['count']}.")})
-                db.q("UPDATE bot_errors SET rep_ver=? WHERE sig=?", ver, r["sig"])
                 out.append(r)
-            db.q("UPDATE bot_errors SET checked=? WHERE sig=?", now, r["sig"])
+            # задача открыта: на этой версии ошибка известна. Закроют раньше, чем бот обновится, — это ещё не возврат
+            db.q("UPDATE bot_errors SET checked=?, rep_ver=? WHERE sig=?", now, ver, r["sig"])
         return out
 
     # ---------- отчёт ----------

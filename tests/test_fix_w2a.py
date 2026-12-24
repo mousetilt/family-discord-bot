@@ -408,7 +408,7 @@ FAM_KEY, GH_KEY = "gsk_" + "a1B2" * 12, "github_pat_" + "Zz9" * 20
 
 
 class KeysAtRest(unittest.TestCase):
-    """В-13: ключи ИИ семей и токен GitHub в базе только зашифрованы; старые открытые — шифруются при старте."""
+    """В-13: ключи ИИ семей и токен GitHub в базе только зашифрованы; старые открытые шифрует seal_all (когда — П-1, test_fix_w4b)."""
 
     def setUp(self):
         d = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
@@ -424,6 +424,7 @@ class KeysAtRest(unittest.TestCase):
         with patch.object(config, "DB_PATH", self.path), patch.object(config, "GUILD_ID", 0):
             bot = FamilyBot()
         self.addCleanup(bot.db.c.close)
+        secret.seal_all(bot.db)
         return bot
 
     def on_disk(self):
@@ -434,7 +435,7 @@ class KeysAtRest(unittest.TestCase):
                     blob += f.read()
         return [k for k in (FAM_KEY, GH_KEY) if k.encode() in blob]
 
-    def test_sealed_on_start(self):
+    def test_sealed(self):
         self.assertEqual(self.on_disk(), [FAM_KEY, GH_KEY])
         for _ in range(2):  # второй старт ничего не портит
             bot = self.start()
@@ -459,6 +460,7 @@ class KeysAtRest(unittest.TestCase):
             self.assertNotIn(FAM_KEY, "".join(log_.output))
             self.assertEqual(bot.db.gget(GID, "ai:groq"), FAM_KEY)  # не потеряли
             self.assertEqual(bot.ai_for(GID).keys["groq"], FAM_KEY)
+            bot.db.set(secret.SEALED, "1")  # шифрование уже было, а ключ из окружения пропал
             with self.assertLogs("family-bot.secret", "WARNING"):
                 secret.write(bot.db, "ai:gemini", "AIza-new", GID)
             self.assertEqual(secret.read(bot.db, "ai:gemini", GID), "AIza-new")
