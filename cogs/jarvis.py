@@ -65,9 +65,10 @@ _WORDS = re.compile(r"[a-zа-яё]+", re.I)
 JUNK = re.compile(r"субтитр|продолжение следует|спасибо за просмотр|подписывайтесь|dimatorzok|редактор|"
                   r"корректор|amara\.org", re.I)
 # «выйди», «всё, ты свободен», «уходи из войса» — только фраза целиком: «свободен ли гараж?» — это вопрос, а не команда
-STOP = re.compile(r"(?:(?:ну|все|ладно|пожалуйста|ты|можешь|давай|спасибо)\s+)*"
-                  r"(?:(?:выйди|выходи|уходи|уйди|отключись|выключись|(?:можешь\s+)?(?:уходить|идти))(?:\s+(?:отсюда|из\s+(?:войса|канала|чата|"
-                  r"голосового(?:\s+(?:канала|чата))?)))?|(?:будь\s+)?свободен|(?:хватит|перестань)\s+(?:нас\s+|меня\s+)?слушать)"
+STOP = re.compile(r"(?:(?:ну|все|ладно|хватит|пожалуйста|ты|можешь|давай|спасибо)\s+)*"
+                  r"(?:(?:выйди|выходи|уходи|уйди|отключись|выключись|(?:можешь\s+)?(?:уходить|идти))(?:\s+пожалуйста)?"
+                  r"(?:\s+(?:отсюда|[ис][зс]?\s+(?:войса|канала|чата|собрания|голосового(?:\s+(?:канала|чата))?)))?|(?:будь\s+)?свободен|"
+                  r"оставь(?:те)?\s+нас(?:\s+(?:одних|наедине))?|(?:хватит|перестань)\s+(?:нас\s+|меня\s+)?слушать)"
                   r"(?:\s+(?:пожалуйста|уже|на\s+сегодня|спасибо))*", re.I)
 
 
@@ -88,7 +89,9 @@ TAIL_SEC = 180         # собрание кончилось — столько 
 IDLE_STOP = 30 * 60    # нет команд 30 минут — уходим
 DAILY_LIMIT = int(getattr(config, "WHISPER_DAILY", 0) or 1800)  # бесплатный Groq даёт 2000 распознаваний в сутки
 DAILY_KEEP = 600       # из них бережём: болтовня вокруг их не тратит — только тот, кто позвал, голосовые сообщения и собрания
+KICK_SEC = 8              # пропали из войса: столько ждём переподключения, потом считаем, что выкинули
 MEET_LOW = 300         # осталось меньше — предупреждаем, что протокол может быть неполным
+PAUSE_SEC = 3 * 3600     # перезапустились: просьбу не писать собрание помним столько (дольше собрания не идут)
 RESUME_SEC = 10 * 60   # запись собрания оборвалась — столько пробуем её продолжить (раз в минуту), потом закрываем с отчётом
 WHISPER_RPM = int(getattr(config, "WHISPER_RPM", 0) or 18)  # у Groq лимит 20/мин — держим с запасом, чтобы не ловить 429
 OWNER_RESERVE = 5      # из минутного лимита столько распознаваний держим для того, кто позвал (остальные их не тратят)
@@ -274,6 +277,7 @@ class Listener:
         self.inter_at = 0
         self.pending = None     # (plan, ctx, monotonic) — ждём «Швейцар, да/нет»
         self.minutes = None     # протокол собрания: не None — записываем всех, а не только команды (строки — в базе)
+        self.rec_at = None      # с какого момента (monotonic) пишем без обрывов
         self.meeting_id = None  # запись в meetings
         self.auto_meeting = False  # сам зашёл на «📋 Собрание» — сам и уйдёт, когда оно кончится
         self.warned = set()     # кто на этом собрании уже знает, что идёт запись
@@ -753,12 +757,12 @@ class Listener:
                 if persona:
                     persona.set_novisit(self.guild, uid, True)
                 await self.cog.say(self.guild, "Понял, больше сам не зайду. Передумаешь — команда «помощник визиты».")
-                self.bot.spawn(self.cog.stop(self.guild, "попросили не заходить"))  # отдельно: stop гасит и эту задачу
+                self.bot.spawn(self.cog.stop(self.guild, "попросили не заходить", by_hand=True))  # отдельно: stop гасит и эту задачу
                 return None
             if leave_cmd(cmd):
                 if uid != self.owner and not self.bot.has(member, self.cog.users_roles):
                     return await self.cog.say(self.guild, "Не ты меня звал — не тебе и выгонять.")
-                self.bot.spawn(self.cog.stop(self.guild, "голосовой командой"))
+                self.bot.spawn(self.cog.stop(self.guild, "голосовой командой", by_hand=True))
                 return None
             asst = self.bot.get_cog("Assistant")
             if not asst:
@@ -807,6 +811,8 @@ class Jarvis(commands.Cog):
     broken: "dict[int, list]" = {}  # id собрания → [когда оборвалась запись (None — идёт), сколько раз возвращались]
     limit_told: "dict[int, tuple]" = {}  # сервер → (счётчик, что уже сказали про лимит)
     late_said: "dict[int, float]" = {}  # сервер → когда предупреждали опоздавшего голосом
+    meet_starting: "dict[int, int]" = {}  # сервер → войс, где сейчас включаем запись (0 — уже попросили не включать)
+    kicks: "dict[int, int]" = {}  # сервер → сколько раз выкинули с этой записи
 
     def __init__(self, bot):
         self.bot = bot
@@ -818,11 +824,15 @@ class Jarvis(commands.Cog):
         self.asking = set()  # guild_id — сейчас ходим спрашивать человека в войсе (ask_voice)
         self.meet_checking = set()  # guild_id — уже ждём, чтобы проверить «📋 Собрание»
         self.meet_fail = {}         # guild_id -> когда не смогли включить запись (не повторяем 10 минут)
-        self.meet_paused = set()    # guild_id — запись на собрании выключили руками: не включаем, пока не разойдутся
+        self.meet_paused = set()    # guild_id — запись на собрании закончили руками: не включаем, пока не разойдутся
         self._last_status = None
         self.closing, self.key_fail, self.broken, self.limit_told, self.late_said = set(), {}, {}, {}, {}
+        self.meet_starting, self.kicks = {}, {}
         self.resumed = False
         bot.db.c.executescript(mins.SCHEMA)
+        for r in bot.db.all("SELECT guild_id, value FROM guild_settings WHERE key='meet:paused'"):
+            if time.time() - int(r["value"]) < PAUSE_SEC:  # перезапуск посреди собрания: «выйди» остаётся в силе
+                self.meet_paused.add(r["guild_id"])
         from cogs.assistant import USERS
         self.users_roles = USERS
 
@@ -982,13 +992,13 @@ class Jarvis(commands.Cog):
         mark = (self.whisper_counter(guild), level)
         if self.limit_told.get(guild.id) in (mark, (mark[0], "full")):
             return
-        self.limit_told[guild.id] = mark
         text = ("На сегодня лимит слуха кончился: голосом не слышу до трёх ночи по Москве. Пишите в чат." if level == "full" else
                 "Лимит слуха на сегодня подходит к концу: дальше слышу только того, кто меня позвал, и записываю собрания.")
         li = self.listeners.get(guild.id)
         ch = guild.get_channel(li.channel_id) if li else None
         if ch is None:
-            return
+            return  # сказать негде — скажем, когда позовут в войс
+        self.limit_told[guild.id] = mark
         try:
             await ch.send("🔇 " + text)
         except (discord.HTTPException, AttributeError):
@@ -1126,6 +1136,8 @@ class Jarvis(commands.Cog):
             return "❌ Сначала зайди в голосовой канал."
         if guild.id in self.asking:
             return "❌ Я сейчас пошёл спрашивать человека в войсе — позови через полминуты."
+        if guild.id in self.meet_starting and hello != "":  # "" — зовёт само включение записи
+            return "❌ Я как раз включаю запись собрания — позови через полминуты."
         if not self.whisper_key(guild):
             return "❌ Для голосовых команд нужен бесплатный ключ Groq — руководство может вставить его: `/ии ключ`."
         rec = self.listeners.get(guild.id)
@@ -1180,7 +1192,17 @@ class Jarvis(commands.Cog):
     async def minutes_start(self, guild, member, auto=False, resume=None):
         """Зайти в войс автора и записывать всё сказанное. Вслух и текстом предупреждаем, что идёт запись.
         auto — сам зашёл на «📋 Собрание» (и сам уйдёт, когда оно кончится); resume — продолжить запись после
-        перезапуска бота (id из meetings)."""
+        перезапуска бота (id из meetings). Одно включение за раз: предупреждение звучит до 40 секунд."""
+        if guild.id in self.meet_starting:
+            return "📝 Уже включаю запись — сначала предупреждаю людей."
+        self.meet_starting[guild.id] = member.voice.channel.id if member.voice and member.voice.channel else -1
+        try:
+            return await self._minutes_start(guild, member, auto, resume)
+        finally:
+            self.meet_starting.pop(guild.id, None)
+
+    async def _minutes_start(self, guild, member, auto, resume):
+        cancelled = "❌ Меня попросили выйти или увели из войса, пока я предупреждал о записи, — запись не включил."
         li = self.listeners.get(guild.id)
         if li and li.minutes is not None and member.voice and li.channel_id == member.voice.channel.id:
             return f"📝 Протокол в <#{li.channel_id}> уже ведётся."
@@ -1191,9 +1213,13 @@ class Jarvis(commands.Cog):
         if came:
             res = await self.start(guild, member, hello="")
             li = self.listeners.get(guild.id)
+            if not self.meet_starting.get(guild.id):  # попросили выйти, пока заходил
+                await self.stop(guild)
+                return cancelled
             if not li or str(res).startswith("❌"):
                 return res
         ch = guild.get_channel(li.channel_id)
+        room = li.channel_id
         wrote = await self.warn(ch, "🔴 **Идёт запись собрания.** Всё, что здесь говорят, расшифровывается — после собрания "
                                     "руководство получит протокол." + (" (продолжаю прерванную запись)" if resume else ""))
         try:  # запись включаем после предупреждения, но голосового сервиса ждём не вечно
@@ -1202,8 +1228,14 @@ class Jarvis(commands.Cog):
         except Exception as e:  # noqa: BLE001
             log.warning("Протокол: голосом не предупредил — %s", type(e).__name__)
             said = False
-        if self.listeners.get(guild.id) is not li:
-            return "❌ Пока предупреждал о записи, меня увели из войса — запись не включил."
+        if self.listeners.get(guild.id) is li and li.channel_id != room:  # перенесли в другой войс
+            await self.stop(guild, "меня увели в другой войс", by_hand=True)
+        if self.listeners.get(guild.id) is not li or not self.meet_starting.get(guild.id):
+            return cancelled
+        if resume and not self.bot.db.one("SELECT 1 FROM meetings WHERE id=? AND status='open'", resume):
+            if came:
+                await self.stop(guild)
+            return "❌ Эту запись уже закончили — не продолжаю."
         if li.minutes is not None:
             return f"📝 Протокол в <#{li.channel_id}> уже ведётся."
         if not wrote and not said:
@@ -1212,7 +1244,9 @@ class Jarvis(commands.Cog):
             return ("❌ Не смог предупредить людей о записи ни голосом, ни в чате войса — запись не включил. Дай мне право писать "
                     f"в чат <#{li.channel_id}>.")
         here = [m.id for m in getattr(ch, "members", []) if not m.bot]
-        li.minutes, li.auto_meeting, li.skipped = [], auto, 0
+        li.minutes, li.auto_meeting, li.skipped, li.rec_at = [], auto, 0, time.monotonic()
+        if self.is_meet(guild, li.channel_id):
+            self.meet_free(guild, keep_kicks=resume or auto)
         li.warned = set(here) | set(mins.people(self.bot.db.one("SELECT people FROM meetings WHERE id=?", resume)) if resume else ())
         li.meeting_id = resume or mins.open_meeting(self.bot.db, guild.id, li.channel_id, member.id, auto, here)
         if resume:
@@ -1246,30 +1280,77 @@ class Jarvis(commands.Cog):
 
     async def minutes_stop(self, guild, by):
         li = self.listeners.get(guild.id)
-        if not li or li.minutes is None:
-            return "Протокол сейчас не ведётся."
-        meet = self.bot.ch(guild, "meeting")
-        if meet and li.channel_id == meet.id:
-            self.meet_paused.add(guild.id)  # выключили руками — сам заново не включаю, пока собрание не разойдётся
         name = getattr(by, "display_name", str(by))
+        if not li or li.minutes is None:
+            rows, starting = self.resumable(guild), guild.id in self.meet_starting
+            task = self.end_broken(guild, rows, "выключил " + name) if rows else None  # запись прервалась, вернуться не успел
+            if starting:
+                await self.stop(guild, "выключил " + name, by_hand=True)
+            if not task:
+                return "📝 Хорошо, запись не включаю." if starting else "Протокол сейчас не ведётся."
+            return await self.report_soon(task, li)
+        self.meet_pause(guild, li.channel_id)  # выключили руками — сам заново не включаю, пока собрание не разойдётся
         auto = li.auto_meeting
         if auto:
             li.stop()  # собрание кончилось — звук больше не принимаем
         task = self.close_minutes(guild, li, name)
         if auto:
             self.bot.spawn(self.stop(guild, "выключил " + name))
-        # голосом просят изнутри слушателя — там не ждём; остальным отвечаем, как только отчёт готов
-        if not li.inside():
+        return await self.report_soon(task, li)
+
+    @staticmethod
+    async def report_soon(task, li=None):
+        """Голосом просят изнутри слушателя — там не ждём; остальным отвечаем, как только отчёт готов."""
+        if not li or not li.inside():
             await asyncio.wait([task], timeout=ANSWER_SEC)
             if task.done():
                 return task.result()
         return "📝 Заканчиваю протокол: дораспознаю последние фразы — отчёт придёт в ЛС Главе и в канал совета."
+
+    def is_meet(self, guild, channel_id):
+        meet = self.bot.ch(guild, "meeting")
+        return bool(meet) and meet.id == channel_id
+
+    def meet_pause(self, guild, channel_id):
+        """Запись на «📋 Собрание» закончена по просьбе (или бота упорно выкидывают): сама не вернётся, пока не разойдутся."""
+        if self.is_meet(guild, channel_id):
+            self.meet_paused.add(guild.id)
+            self.bot.db.gset(guild.id, "meet:paused", int(time.time()))
+
+    def meet_free(self, guild, keep_kicks=False):
+        if not keep_kicks or guild.id in self.meet_paused:
+            self.kicks.pop(guild.id, None)
+        if guild.id in self.meet_paused:
+            self.meet_paused.discard(guild.id)
+            self.bot.db.gdel(guild.id, "meet:paused")
+
+    def end_broken(self, guild, rows, why):
+        """Прерванные записи закончить насовсем → задача: дождаться, пока распознается уже сказанное, и разослать отчёт."""
+        since = {r["id"]: self.broken.get(r["id"], (None, 0))[0] or time.time() for r in rows}
+        for r in rows:
+            self.broken[r["id"]] = [since[r["id"]], RETURN_MAX]  # больше не возвращаемся
+            self.meet_pause(guild, r["channel_id"])
+        self.kicks.pop(guild.id, None)
+
+        async def close():
+            said = []
+            for mid, ts in since.items():
+                for _ in range(TAIL_SEC * 10 + 50):  # прерванная запись дораспознаётся не дольше TAIL_SEC
+                    if mid not in self.closing:
+                        break
+                    await asyncio.sleep(0.1)
+                self.broken.pop(mid, None)
+                if self.bot.db.one("SELECT 1 FROM meetings WHERE id=? AND status='open'", mid):
+                    said.append(await self.finish(guild, mid, why, diag=self.diagnose(guild), ended=ts))
+            return "\n".join(said) or "📝 Запись закончена, отчёт уже отправил."
+        return self.bot.spawn(close())
 
     def close_minutes(self, guild, li, why):
         """Закончить запись у слушателя li → задача: дораспознать то, что уже сказано, и разослать отчёт."""
         mid, tail, skipped = li.cut()
         self.closing.add(mid)
         self.broken.pop(mid, None)  # закрываем насовсем — продолжать нечего
+        self.kicks.pop(guild.id, None)
         ended = int(time.time())
 
         async def close():
@@ -1479,6 +1560,8 @@ class Jarvis(commands.Cog):
             self.meet_checking.discard(guild.id)
 
     async def _meeting_check(self, guild):
+        if guild.id in self.meet_starting:
+            return  # запись как раз включается — не перебиваем предупреждение; дальше проверит meet_loop
         li = self.listeners.get(guild.id)
         rec = li if li and li.minutes is not None else None
         if rec:  # идёт запись: закончилась ли встреча?
@@ -1505,7 +1588,7 @@ class Jarvis(commands.Cog):
             return
         ch, humans, council = st
         if len(humans) < 2:
-            self.meet_paused.discard(guild.id)
+            self.meet_free(guild)
         if len(humans) < 2 or not council or guild.id in self.asking or guild.id in self.meet_paused:
             return
         if self.orphans(guild):
@@ -1520,6 +1603,8 @@ class Jarvis(commands.Cog):
         if li and li.minutes is not None:
             self.meet_fail.pop(guild.id, None)
             return
+        if guild.id in self.meet_paused or guild.id in self.meet_starting:
+            return  # попросили не писать — или запись в этот же миг включают командой
         self.meet_fail[guild.id] = (time.time(), n + 1)
         log.warning("Собрание: не включил запись — %s", res)
         if not n:  # об этом — один раз, дальше молча пробуем ещё
@@ -1547,11 +1632,17 @@ class Jarvis(commands.Cog):
         return [r for r in self.bot.db.all("SELECT * FROM meetings WHERE guild_id=? AND status='open' ORDER BY id", guild.id)
                 if r["id"] != live and (r["id"] not in self.closing or r["id"] in self.broken)]
 
+    def resumable(self, guild):
+        """Прерванные записи, к которым бот ещё собирается вернуться."""
+        return [r for r in self.orphans(guild) if self.broken.get(r["id"], (None, 0))[1] < RETURN_MAX]
+
     async def meet_tick(self, guild):
         """Продолжить прерванные записи (или закрыть с отчётом, если люди разошлись) и включить запись, если собрание есть."""
         def recording():
             li = self.listeners.get(guild.id)
             return li if li and li.minutes is not None else None
+        if guild.id in self.meet_starting:
+            return
         for row in self.orphans(guild):
             mid = row["id"]
             state = self.broken.setdefault(mid, [None, 0])  # нет отметки — запись осталась от прошлого запуска бота
@@ -1560,7 +1651,8 @@ class Jarvis(commands.Cog):
             humans = [m for m in getattr(ch, "members", []) if not m.bot]
             council = [m for m in humans if self.bot.has(m, config.LEAD)]
             wanted = council and self.bot.feature(guild, "voice:minutes") if row["auto"] else humans
-            if wanted and not recording() and guild.id not in self.meet_paused \
+            paused = guild.id in self.meet_paused and self.is_meet(guild, row["channel_id"])
+            if wanted and not recording() and not paused \
                     and state[1] < RETURN_MAX and time.time() - state[0] < RESUME_SEC:
                 if guild.id in self.asking:
                     continue
@@ -1577,11 +1669,21 @@ class Jarvis(commands.Cog):
             self.broken.pop(mid, None)
             await self.finish(guild, mid, "запись прервалась", diag=self.diagnose(guild))
         st = None if recording() else self.meeting_state(guild)
-        if st and len(st[1]) >= 2 and st[2]:
+        if st and len(st[1]) < 2:
+            self.meet_free(guild)
+        if st and len(st[1]) >= 2 and st[2] and guild.id not in self.meet_paused:
             self.schedule_check(guild)
 
-    async def stop(self, guild, why="", lost=False):
-        """lost — не выключили, а оборвалась связь или выкинули: запись собрания продолжим, если люди на месте."""
+    async def stop(self, guild, why="", lost=False, by_hand=False, kicked=False):
+        """lost — не выключили, а оборвалась связь или выкинули (kicked): запись собрания продолжим, если люди на месте.
+        by_hand — попросили выйти или увели: запись собрания закончена и сама не вернётся, пока люди не разойдутся."""
+        starting = self.meet_starting.get(guild.id)
+        ended = self.resumable(guild) if by_hand else []
+        if ended:
+            self.end_broken(guild, ended, why)
+        if by_hand and starting:
+            self.meet_starting[guild.id] = 0
+            self.meet_pause(guild, starting)
         li = self.listeners.pop(guild.id, None)
         music = self.bot.get_cog("Music")
         if music:
@@ -1594,11 +1696,19 @@ class Jarvis(commands.Cog):
                 except Exception:
                     pass
                 return "🚪 Вышел из войса."
-            return "Я и так не слушаю."
+            return "🔇 Запись собрания закончил, сам не вернусь." if ended or starting and by_hand else "Я и так не слушаю."
         li.stop()
-        if li.minutes is not None and li.meeting_id:
+        rec = li.minutes is not None and li.meeting_id
+        if kicked and (rec or starting):
+            self.kicks[guild.id] = self.kicks.get(guild.id, 0) + 1
+        if lost and rec and not kicked and li.rec_at and time.monotonic() - li.rec_at > RESUME_SEC:
+            self.broken[rec] = [None, 0]  # долго писали спокойно: редкие обрывы связи возвратов не тратят
+        enough = lost and (self.kicks.get(guild.id, 0) >= RETURN_MAX or self.broken.get(rec or 0, (None, 0))[1] >= RETURN_MAX)
+        if (rec or starting) and (by_hand or enough):
+            self.meet_pause(guild, li.channel_id)
+        if rec:
             ch = guild.get_channel(li.channel_id)
-            if lost and any(not m.bot for m in getattr(ch, "members", [])) and self.broken.get(li.meeting_id, (0, 0))[1] < RETURN_MAX:
+            if lost and not enough and any(not m.bot for m in getattr(ch, "members", [])):
                 self.pause_minutes(guild, li)
             else:
                 self.close_minutes(guild, li, why)  # протокол не теряем, как бы ни ушли
@@ -1616,13 +1726,13 @@ class Jarvis(commands.Cog):
     async def kicked(self, guild, li):
         """Бот пропал из войса. Даём 8 секунд на переподключение (Discord иногда сам перекидывает на другой сервер);
         не вернулся — выключаем прослушивание и убираем зависшее соединение."""
-        await asyncio.sleep(8)
+        await asyncio.sleep(KICK_SEC)
         if self.listeners.get(guild.id) is not li:
             return
         me = guild.me
         if me and me.voice and me.voice.channel:
             return
-        await self.stop(guild, "меня отключили от голосового канала", lost=True)
+        await self.stop(guild, "меня отключили от голосового канала", lost=True, kicked=True)
 
     async def return_back(self, guild, li):
         """Бота увели с места — объявление или кто-то перенёс. Дожидаемся конца фразы и возвращаемся. Не вышло или
@@ -1649,7 +1759,8 @@ class Jarvis(commands.Cog):
                     return
         finally:
             li.returning = False
-        await self.stop(guild, "меня увели в другой войс, вернуться не вышло")
+        await self.stop(guild, "меня увели в другой войс, вернуться не вышло",
+                        by_hand=li.minutes is not None or guild.id in self.meet_starting)
 
     async def follow(self, guild, li, channel):
         music = self.bot.get_cog("Music")
@@ -1735,7 +1846,7 @@ class Jarvis(commands.Cog):
                                                      ephemeral=True)
         await inter.response.defer(ephemeral=True)
         if inter.guild.id in self.listeners:
-            msg = await self.stop(inter.guild, "выключил " + inter.user.display_name)
+            msg = await self.stop(inter.guild, "выключил " + inter.user.display_name, by_hand=True)
         else:
             msg = await self.start(inter.guild, inter.user, inter)
         await inter.followup.send(msg, ephemeral=True)

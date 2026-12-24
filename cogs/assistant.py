@@ -2769,8 +2769,9 @@ class Assistant(commands.Cog):
                 elif t == "leave":
                     jv = bot.get_cog("Jarvis")
                     was = bool(g.me.voice and g.me.voice.channel)
-                    if jv and g.id in jv.listeners:
-                        await jv.stop(g, "по просьбе")
+                    rec = jv.resumable(g) if jv else []  # выкинуло с собрания, вернуться не успел — больше не возвращаемся
+                    if jv and (g.id in jv.listeners or rec or g.id in jv.meet_starting):
+                        await jv.stop(g, "по просьбе", by_hand=True)
                     if music:
                         music.hold.pop(g.id, None)
                         vc = music.vc(g)
@@ -2785,7 +2786,7 @@ class Assistant(commands.Cog):
                             await g.me.move_to(None)
                         except discord.HTTPException:
                             pass
-                    out.append("🚪 Вышел из войса." if was else "Я и так не в войсе.")
+                    out.append("🚪 Вышел из войса." if was else "🔇 Запись собрания закончил, сам не вернусь." if rec else "Я и так не в войсе.")
                 elif t in ("listen", "listen_stop"):
                     jv = bot.get_cog("Jarvis")
                     if not jv:
@@ -2793,7 +2794,7 @@ class Assistant(commands.Cog):
                     elif t == "listen":
                         out.append(await jv.start(g, me))
                     else:
-                        out.append(await jv.stop(g, "по просьбе"))
+                        out.append(await jv.stop(g, "по просьбе", by_hand=True))
                 elif t == "purge":
                     n = max(1, min(100, int(a.get("count") or 10)))
                     left = [n]
