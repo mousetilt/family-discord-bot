@@ -40,7 +40,10 @@ if not exist ".env" (
 )
 
 :run
+set "SHVEICAR_BAT=1"
 ".venv\Scripts\python.exe" bot.py
+rem 75 - bot asked to restart itself
+if %errorlevel%==75 goto run
 if errorlevel 2 (
   echo.
   echo Исправь ошибку выше и запусти start.bat снова.

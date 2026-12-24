@@ -10,6 +10,7 @@ from aiohttp import web
 
 from core import presence as pr, tgonline as tg
 from core.webpub import esc
+from core.webform import form as read_form
 
 PERIODS = ((7, "7 дней"), (30, "30 дней"), (90, "90 дней"))
 CSS = """#day{scroll-margin-top:130px}.stats.tgs{grid-template-columns:repeat(3,1fr);gap:10px}
@@ -153,10 +154,10 @@ class TgPages:
             raise web.HTTPFound("/")
         db = self.bot.db
         if request.method == "POST":
-            data = await request.post()
+            data = await read_form(request)
             if hmac.compare_digest(str(data.get("csrf", "")).encode(), csrf_of(sess).encode()):
                 if data.get("act") == "discord":
-                    tg.set_discord(db, me, [int(x) for x in data.getall("id", []) if str(x).isdigit()])
+                    tg.set_discord(db, me, [int(x) for x in data.getall("id", []) if str(x).isdecimal()])
                 else:
                     tg.set_notify(db, me, data.get("notify") == "1")
             raise web.HTTPFound("/admin/tg")

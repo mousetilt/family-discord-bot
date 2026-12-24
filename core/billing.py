@@ -53,6 +53,7 @@ CREATE TABLE IF NOT EXISTS payments(
     id INTEGER PRIMARY KEY AUTOINCREMENT, provider TEXT NOT NULL, ext_id TEXT NOT NULL, guild_id INTEGER NOT NULL,
     user_id INTEGER, tier TEXT, months INTEGER, amount REAL, currency TEXT, promo TEXT, status TEXT, ts INTEGER,
     UNIQUE(provider, ext_id));
+CREATE TABLE IF NOT EXISTS bill_once(key TEXT PRIMARY KEY, ts INTEGER NOT NULL);
 """
 
 
@@ -63,6 +64,14 @@ def ensure(db):
 
 def now():
     return int(time.time())
+
+
+def first_time(db, key):
+    """Номер формы: первый раз — True, повтор (двойной клик, обновление страницы) — False. Без номера — всегда True."""
+    if not key:
+        return True
+    db.q("DELETE FROM bill_once WHERE ts<?", now() - 30 * DAY)
+    return db.q("INSERT OR IGNORE INTO bill_once(key, ts) VALUES(?,?)", str(key)[:80], now()).rowcount == 1
 
 
 def tier_name(t):
@@ -86,7 +95,7 @@ def fmt_until(until):
     return time.strftime("%d.%m.%Y", time.gmtime(int(until) + 3 * 3600))
 
 
-# ---------- цены ----------
+# ---------- цены (0 — тариф в этой валюте не продаётся) ----------
 def base_price(db, tier, cur):
     v = db.get(f"bill:price:{tier}:{cur}")
     try:
@@ -109,6 +118,15 @@ def price(db, tier, months, cur):
         return 0.0
     full = base_price(db, tier, cur) * months * (100 - period_disc(db, months)) / 100
     return round(full, 2) if cur != "RUB" else float(int(full + 0.5))
+
+
+def ratio(db, old, new):
+    """Сколько дней тарифа new стоит день тарифа old. Берём валюту, где продаются оба; нет такой — обычные цены."""
+    for cur in CURRENCIES:
+        a, b = base_price(db, old, cur), base_price(db, new, cur)
+        if a > 0 and b > 0:
+            return a / b
+    return DEFAULT_PRICES[(old, "RUB")] / DEFAULT_PRICES[(new, "RUB")]
 
 
 def claude_cap(db):
@@ -142,21 +160,53 @@ def tier_of(db, gid, home=False, at=None):
     return r["tier"] if r else "free"
 
 
+def in_the_way(db, gid, tier, at=None):
+    """Почему покупка или код тарифа tier семье сейчас не нужны: тариф выше ещё действует или такой уже навсегда. None — можно."""
+    r = row(db, gid)
+    if not r or r["tier"] not in PAID or (r["until"] and r["until"] <= (at or now())):
+        return None
+    if rank(r["tier"]) > rank(tier):
+        till = f"до {fmt_until(r['until'])}" if r["until"] else "навсегда"
+        return (f"Сейчас у вас {tier_name(r['tier'])} {till} — {tier_name(tier)} его бы понизил. "
+                + ("Вернись к этому, когда он кончится" if r["until"] else "Он больше не понадобится"))
+    if not r["until"] and r["tier"] == tier:
+        return f"{tier_name(tier)} у вас уже навсегда"
+    return None
+
+
+def state_text(db, gid):
+    """«💎 Про до 01.02.2027» — что у семьи на самом деле (после покупки тарифа ниже это не то, что купили)."""
+    r = row(db, gid)
+    if not r:
+        return tier_name("free")
+    return f"{tier_name(r['tier'])} " + (f"до {fmt_until(r['until'])}" if r["until"] else "навсегда")
+
+
 def log(db, gid, tier, days, kind, source, by=None, note=None):
     db.q("INSERT INTO sub_log(guild_id, tier, days, kind, source, by_id, note, ts) VALUES(?,?,?,?,?,?,?,?)",
          int(gid), tier, days, kind, source, by, (note or "")[:300], now())
 
 
-def grant(db, gid, tier, days, source="gift", by=None, note=None, at=None):
+def grant(db, gid, tier, days, source="gift", by=None, note=None, at=None, keep=False):
     """Выдать/продлить тариф на days дней (0 — навсегда). Тот же тариф — продлевается с конца текущего;
     другой — оставшиеся дни старого пересчитываются по цене (Плюс → Про: меньше дней, Про → Плюс: больше).
+    keep — тариф не понижать: действует тариф выше → купленные дни пересчитываются в него.
     Возвращает новую дату конца (0 — навсегда)."""
     if tier not in PAID:
         raise ValueError("tier")
+    with db.tx():
+        return _grant(db, gid, tier, days, source, by, note, at, keep)
+
+
+def _grant(db, gid, tier, days, source, by, note, at, keep):
     at = at or now()
     days = max(0, int(days))
     cur = row(db, gid)
     left = 0
+    if keep and cur and cur["until"] > at and rank(cur["tier"]) > rank(tier) and days:
+        add = max(1, round(days * ratio(db, tier, cur["tier"])))
+        note = f"{note or ''} · {days} дн. {tier_name(tier)} = {add} дн. {tier_name(cur['tier'])}"
+        tier, days = cur["tier"], add
     if cur and cur["tier"] in PAID:
         if not cur["until"]:
             if cur["tier"] == tier or rank(cur["tier"]) > rank(tier):
@@ -165,8 +215,7 @@ def grant(db, gid, tier, days, source="gift", by=None, note=None, at=None):
         else:
             left = max(0, cur["until"] - at)
             if left and cur["tier"] != tier:
-                ratio = base_price(db, cur["tier"], "RUB") / max(1.0, base_price(db, tier, "RUB"))
-                left = int(left * ratio)
+                left = int(left * ratio(db, cur["tier"], tier))
     until = 0 if days == 0 else at + left + days * DAY
     db.q("INSERT INTO subs(guild_id, tier, until, source, note, updated) VALUES(?,?,?,?,?,?) ON CONFLICT(guild_id) "
          "DO UPDATE SET tier=excluded.tier, until=excluded.until, source=excluded.source, note=excluded.note, "
@@ -302,7 +351,8 @@ def check_promo(db, code, gid, tier=None, months=None, purpose="pay", at=None):
     if purpose == "gift":
         if p["kind"] != "days":
             return None, "Это код на скидку — введи его при оплате"
-        return p, None
+        why = in_the_way(db, gid, p["tier"], at)
+        return (None, f"{why}. Код не потрачен") if why else (p, None)
     if p["kind"] == "days":
         return None, "Это подарочный код — активируй его кнопкой «Активировать»"
     if p["tier"] and tier and p["tier"] != tier:
@@ -317,6 +367,12 @@ def quote(db, gid, tier, months, cur, code=None, at=None):
     base = price(db, tier, months, cur)
     res = {"tier": tier, "months": months, "currency": cur, "base": base, "discount": 0.0, "total": base,
            "bonus_days": 0, "days": months * 30, "promo": None, "error": None}
+    if base <= 0:
+        res["error"] = f"{tier_name(tier)} в {cur} сейчас не продаётся"
+        return res
+    res["error"] = in_the_way(db, gid, tier, at)
+    if res["error"]:
+        return res
     if not code:
         return res
     p, err = check_promo(db, code, gid, tier, months, "pay", at)
@@ -349,29 +405,33 @@ def redeem_gift(db, code, gid, uid=None, at=None):
     p, err = check_promo(db, code, gid, purpose="gift", at=at)
     if err:
         return None, err
-    until = grant(db, gid, p["tier"], int(p["value"]), "code", uid, f"код {p['code']}", at)
-    use_promo(db, p["code"], gid, uid)
+    with db.tx():  # тариф и отметка о коде — вместе
+        until = grant(db, gid, p["tier"], int(p["value"]), "code", uid, f"код {p['code']}", at)
+        use_promo(db, p["code"], gid, uid)
     return until, None
 
 
 # ---------- оплаты ----------
 def apply_payment(db, provider, ext_id, gid, tier, months, amount, currency, uid=None, promo_code=None, days=None,
-                  at=None):
+                  at=None, test=False):
     """Зачислить оплату (вебхук или вручную). Повтор того же (provider, ext_id) → None (ничего не делаем).
-    Возвращает дату конца подписки."""
+    Оплата, промокод и подписка — одной записью: сбой посередине не оставит деньги без тарифа. test — тестовые деньги:
+    в выручку не идут. Возвращает дату конца подписки."""
     if tier not in PAID:
         raise ValueError("tier")
     ext_id = str(ext_id)[:120]
     if db.one("SELECT 1 FROM payments WHERE provider=? AND ext_id=?", provider, ext_id):
         return None
-    cur = db.q("INSERT INTO payments(provider, ext_id, guild_id, user_id, tier, months, amount, currency, promo, "
-               "status, ts) VALUES(?,?,?,?,?,?,?,?,?,'paid',?)", provider, ext_id, int(gid), uid, tier,
-               int(months or 0), float(amount or 0), currency, norm_code(promo_code) or None, at or now())
-    if promo_code:
-        use_promo(db, promo_code, gid, uid, cur.lastrowid)
-    src = "pay" if provider != "manual" else "manual"
-    return grant(db, gid, tier, days if days is not None else int(months) * 30, src, uid,
-                 f"оплата {fmt_money(amount, currency)} ({provider})", at)
+    with db.tx():
+        cur = db.q("INSERT INTO payments(provider, ext_id, guild_id, user_id, tier, months, amount, currency, promo, "
+                   "status, ts) VALUES(?,?,?,?,?,?,?,?,?,?,?)", provider, ext_id, int(gid), uid, tier,
+                   int(months or 0), float(amount or 0), currency, norm_code(promo_code) or None,
+                   "test" if test else "paid", at or now())
+        if promo_code:
+            use_promo(db, promo_code, gid, uid, cur.lastrowid)
+        src = "pay" if provider != "manual" else "manual"
+        return grant(db, gid, tier, days if days is not None else int(months) * 30, src, uid,
+                     f"{'тестовая ' if test else ''}оплата {fmt_money(amount, currency)} ({provider})", at, keep=True)
 
 
 def revenue(db, since=0):

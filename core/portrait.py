@@ -94,13 +94,12 @@ def facts(bot, g, member, now=None, ctx=None):
     f["newbie"] = bool(new and new in member.roles)
     if getattr(member, "voice", None) and getattr(member.voice, "channel", None):
         f["last"] = now
-    if not f["last"]:
-        try:
-            from core.people import last_seen
-            d = last_seen(bot, g, member)
-            f["last"] = int(d.timestamp()) if d else 0
-        except Exception:  # noqa: BLE001
-            pass
+    try:  # не только войс: кто каждый день пишет в чат, тот не пропал
+        from core.people import last_seen
+        d = last_seen(bot, g, member)
+        f["last"] = max(f["last"], int(d.timestamp()) if d else 0)
+    except Exception:  # noqa: BLE001
+        pass
     return f
 
 

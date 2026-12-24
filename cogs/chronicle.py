@@ -8,6 +8,7 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from core import config, uploads
+from core.family import quote
 from core.botcore import guarded, MONTHS_NOM, now, now_iso, parse_dt, ru_date, staff_only
 
 log = logging.getLogger("family-bot.chronicle")
@@ -54,11 +55,11 @@ class Chronicle(commands.Cog):
         elif kind == "relation":
             emoji, name, _ = config.RELATIONS.get(data.get("status"), ("", "", 0))
             if data.get("status") in ("ally", "pact", "war"):
-                text = f"{emoji} С семьёй **{data.get('family')}**: {name.lower()}."
+                text = f"{emoji} С семьёй **{quote(data.get('family'))}**: {name.lower()}."
             elif data.get("status") == "neutral" and data.get("previous") == "war":
-                text = f"🕊 Война с семьёй **{data.get('family')}** окончена."
+                text = f"🕊 Война с семьёй **{quote(data.get('family'))}** окончена."
         elif kind == "treaty":
-            text = f"📜 Заключён договор «{data.get('title')}» с семьёй **{data.get('family')}**."
+            text = f"📜 Заключён договор «{quote(data.get('title'))}» с семьёй **{quote(data.get('family'))}**."
         if text:
             await self.record(guild, kind, text, m.id if m else None)
         if kind == "accepted":
@@ -167,7 +168,7 @@ class Chronicle(commands.Cog):
                 bot = self.bot
                 bot.db.q("INSERT INTO chronicle(guild_id, kind, text, user_id, created_at) VALUES(?,?,?,?,?)",
                          inter.guild.id, "manual", f"✍️ {text}", inter.user.id, now_iso())
-                e = bot.embed(f"📖 {ru_date(now())}", f"✍️ {text}", config.GOLD, inter.guild)
+                e = bot.embed(f"📖 {ru_date(now())}", f"✍️ {quote(text)}", config.GOLD, inter.guild)
                 e.set_image(url=f"attachment://{f.filename}")
                 await arch.send(embed=e, file=f)
                 return await inter.followup.send("✅ Записано в летопись.", ephemeral=True)

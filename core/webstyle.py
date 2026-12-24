@@ -92,7 +92,41 @@ var K=[38,38,40,40,37,39,37,39,66,65],kp=0;document.addEventListener('keydown',f
 var bar=document.createElement('div');bar.id='loadbar';document.body.appendChild(bar);
 function go(){bar.style.opacity=1;bar.style.width='35%';setTimeout(function(){bar.style.width='75%'},350)}
 document.addEventListener('click',function(e){var a=e.target.closest&&e.target.closest('a');if(a&&a.href&&!a.target&&a.origin===location.origin&&!e.ctrlKey&&!e.metaKey&&a.getAttribute('href').charAt(0)!=='#')go()});
-document.addEventListener('submit',function(e){if(!e.defaultPrevented)go()});
-window.addEventListener('pageshow',function(){bar.style.width='0';bar.style.opacity=0});
+// картинка больше предела — говорим сразу, до отправки: сервер такую форму не примет целиком
+document.addEventListener('submit',function(e){var n=0;e.target.querySelectorAll('input[type=file]').forEach(function(i){
+ Array.prototype.forEach.call(i.files||[],function(f){n+=f.size})});
+ if(n>8*1048576){e.preventDefault();e.stopImmediatePropagation();alert('Файл больше 8 МБ — прикрепи поменьше.')}},true);
+// набранное не пропадает: перед отправкой текст формы запоминает сама вкладка браузера. Ошибка, кончился вход, файл не
+// прошёл — вернёмся на страницу, и он снова в полях. Сохранилось — забываем. Пароли, ключи и файлы не запоминаем
+var DK='shv_form',Q=new URLSearchParams(location.search),here=location.pathname+'?'+(Q.get('tab')||'');
+function fields(f){return Array.prototype.filter.call(f.elements,function(x){return x.name&&x.name!=='csrf'&&x.name!=='once'&&x.name!=='next'&&
+ !/^(hidden|password|file|submit|button)$/.test(x.type)&&x.type!=='fieldset'&&x.autocomplete!=='off'})}
+function keep(f){var typed=false,v=fields(f).map(function(x){var on=x.type==='checkbox'||x.type==='radio';
+ if((x.tagName==='TEXTAREA'||x.type==='text')&&x.value!==x.defaultValue)typed=true;
+ return[x.name,x.value,on?x.checked:x.multiple?Array.prototype.map.call(x.selectedOptions,function(o){return o.value}):null]});
+ if(typed)try{sessionStorage.setItem(DK,JSON.stringify({a:f.getAttribute('action')||'',p:here,t:Date.now(),v:v}))}catch(_){}}
+function forget(){try{sessionStorage.removeItem(DK)}catch(_){}}
+(function(){var d;try{d=JSON.parse(sessionStorage.getItem(DK)||'null')}catch(_){}if(!d)return;
+ var nav=(performance.getEntriesByType('navigation')[0]||{}).type,ref=null;try{ref=new URL(document.referrer)}catch(_){}
+ // сервер вернул нас на ту же страницу без ошибки — форма принята (у чата и поддержки пометки saved нет)
+ var same=nav==='navigate'&&ref&&ref.origin===location.origin&&ref.pathname+'?'+(ref.searchParams.get('tab')||'')===here;
+ if(Date.now()-d.t>432e5||(!Q.get('err')&&(Q.get('saved')||Q.get('sent')||same)))return forget();
+ if(d.p!==here){ // другая страница: ошибка или вход — ждём возвращения, иначе форма ушла успешно
+  if(!Q.get('err')&&!Q.get('next')&&!document.querySelector('[data-oops]')&&!/^\/(login|callback|magic)?$/.test(location.pathname))forget();return}
+ var f=Array.prototype.find.call(document.forms,function(x){return(x.getAttribute('action')||'')===d.a&&(x.method||'').toLowerCase()==='post'});if(!f)return;
+ var used={},n=0;fields(f).forEach(function(x){var i=used[x.name]=(used[x.name]||0)+1,k=0,s=d.v.find(function(y){return y[0]===x.name&&++k===i});if(!s)return;
+  if(s[2]===true||s[2]===false){if(x.checked!==s[2]){x.checked=s[2];n++}}
+  else if(s[2]){Array.prototype.forEach.call(x.options,function(o){o.selected=s[2].indexOf(o.value)>=0})}
+  else if(x.value!==s[1]){x.value=s[1];n++}
+  x.dispatchEvent(new Event('input',{bubbles:true}));if(x.tagName==='SELECT')x.dispatchEvent(new Event('change',{bubbles:true}))});
+ if(!n)return;var b=document.createElement('div');b.className='flash';b.textContent='Вернул то, что ты набрал: оно ещё не сохранено. Файл, если был, прикрепи заново. ';
+ var x=document.createElement('button');x.type='button';x.className='btn ghost sm';x.textContent='Убрать';x.onclick=function(){forget();location.reload()};b.appendChild(x);
+ f.parentNode.insertBefore(b,f)})();
+// отправили форму — кнопки гаснут: второй клик, пока сервер думает, отправил бы её ещё раз
+var held=[];function free(){held.forEach(function(b){b.disabled=false});held=[]}
+document.addEventListener('submit',function(e){if(e.defaultPrevented)return;go();var f=e.target;
+ if((f.method||'').toLowerCase()!=='post')return;keep(f);setTimeout(function(){
+ f.querySelectorAll('button:not([type=button])').forEach(function(b){if(!b.disabled){b.disabled=true;held.push(b)}})},0);setTimeout(free,15000)});
+window.addEventListener('pageshow',function(){free();bar.style.width='0';bar.style.opacity=0});
 })();
 """

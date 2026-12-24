@@ -18,6 +18,8 @@ from aiohttp import web
 from discord.ext import commands
 
 from . import config
+from .parse import as_id
+from .webform import form as read_form
 from .webdm import DmLog, avatar_of, hide, secretly
 from .webears import EarPages
 
@@ -27,6 +29,7 @@ PAGE = 50
 TEXT_MAX = 2000
 SAY_MAX = 400
 FILES_MAX = 5
+SEND_MAX = 50 * 1024 * 1024  # все файлы одного сообщения; каждый — не больше, чем примет сам Discord (file_max)
 MEMBERS_MAX = 300
 PEERS = 1000
 
@@ -52,6 +55,12 @@ def can_see(ch, member):
 def can_write(ch, member):
     p = ch.permissions_for(member)
     return p.send_messages_in_threads if isinstance(ch, discord.Thread) else p.send_messages
+
+
+def file_max(ch=None):
+    """Сколько Discord примет одним файлом: 10 МБ, на серверах с бустами больше."""
+    n = getattr(getattr(ch, "guild", None), "filesize_limit", None)
+    return min(SEND_MAX, max(n if isinstance(n, int) else 0, discord.utils.DEFAULT_FILE_SIZE_LIMIT_BYTES))
 
 
 class ConsolePages(DmLog, EarPages):
@@ -119,7 +128,7 @@ class ConsolePages(DmLog, EarPages):
 
     def con_channel(self, raw, uid, write=False):
         """Канал/ветка сервера по id — если владелец видит её сам (write — может и писать)."""
-        ch = self.bot.get_channel(int(raw)) if str(raw).isdigit() and len(str(raw)) < 21 else None
+        ch = self.bot.get_channel(as_id(raw) or 0)
         g = getattr(ch, "guild", None)
         me = g.get_member(uid) if g is not None and g in self.bot.home_guilds else None
         if me is None or isinstance(ch, (discord.CategoryChannel, discord.ForumChannel)) or not can_see(ch, me):
@@ -133,7 +142,7 @@ class ConsolePages(DmLog, EarPages):
         if not key.startswith("u"):
             return self.con_channel(key, uid, write)
         raw = key[1:]
-        peer = int(raw) if raw.isdigit() and len(raw) < 21 else 0
+        peer = as_id(raw) or 0
         if not peer or not (self.dm_member(peer) or self.bot.db.one("SELECT 1 FROM dm_peers WHERE user_id=?", peer)):
             raise Bad("Такого собеседника нет")
         try:
@@ -149,7 +158,7 @@ class ConsolePages(DmLog, EarPages):
             raise web.HTTPFound("/")
         self.dm_scan_start()
         html = await asyncio.to_thread((config.ASSETS / "console.html").read_text, "utf-8")
-        return self.html(html.replace("__CSRF__", csrf_of(sess)))
+        return self.html(html.replace("__CSRF__", csrf_of(sess)).replace("__FILES__", f"{FILES_MAX},{SEND_MAX}"))
 
     async def h_console_api(self, request):
         what = request.match_info["what"]
@@ -160,6 +169,8 @@ class ConsolePages(DmLog, EarPages):
             return web.json_response(await fn(request, self.con_user(request)), headers={"Cache-Control": "no-store"})
         except Bad as e:
             return web.json_response({"err": str(e)}, status=400)
+        except web.HTTPRequestEntityTooLarge:
+            return web.json_response({"err": f"Слишком много за раз: до {SEND_MAX // 2 ** 20} МБ на сообщение"}, status=413)
         except discord.Forbidden as e:
             text = ("Не дошло: у человека закрыта личка или он заблокировал бота" if e.code == 50007 else
                     "Discord не пустил: у бота нет на это прав")
@@ -181,7 +192,7 @@ class ConsolePages(DmLog, EarPages):
     async def api_get_boot(self, request, uid):
         u = self.bot.user
         return {"me": {"id": str(u.id), "name": u.display_name, "avatar": avatar_of(u)}, "dms": self.con_dms(),
-                "scan": self.scan, "guilds": [{"id": str(g.id), "name": g.name,
+                "fmax": file_max(), "scan": self.scan, "guilds": [{"id": str(g.id), "name": g.name,
                                                "icon": str(g.icon.with_size(64).url) if g.icon else ""}
                                               for g in self.con_guilds(uid)]}
 
@@ -249,7 +260,7 @@ class ConsolePages(DmLog, EarPages):
             if rows:
                 cats.append({"id": str(cat.id) if cat else "", "name": cat.name if cat else "", "channels": rows})
         return {"id": str(g.id), "name": g.name, "cats": cats, "voice": self.con_voice(g, me), "bot": self.con_bot_voice(g),
-                "ver": self.con_vers(g)}
+                "ver": self.con_vers(g), "fmax": file_max(g.me)}
 
     async def api_get_members(self, request, uid):
         ch = self.con_channel(request.query.get("c"), uid)
@@ -344,7 +355,7 @@ class ConsolePages(DmLog, EarPages):
         q, key = request.query, str(request.query.get("c") or "")
         ver = self.con_ver.get(key, 0)
         ch = await self.con_target(key, uid)
-        before = discord.Object(int(q["before"])) if str(q.get("before") or "").isdigit() else None
+        before = discord.Object(int(q["before"])) if str(q.get("before") or "").isdecimal() else None
         raw = [m async for m in ch.history(limit=PAGE, before=before)]
         texts, dm = [], key.startswith("u")
         msgs = [self.con_json(m, dm, texts) for m in reversed(raw) if not (dm and secretly(m, self.bot.db))]
@@ -355,18 +366,22 @@ class ConsolePages(DmLog, EarPages):
 
     # ---------- действия ----------
     async def api_post_send(self, request, uid):
-        data = await request.post()
+        data = await read_form(request.clone(client_max_size=SEND_MAX + 2 ** 20))
         key = str(data.get("c") or "")
         ch = await self.con_target(key, uid, write=True)
         text = str(data.get("text") or "").replace("\r\n", "\n").strip()
         if len(text) > TEXT_MAX:
             raise Bad(f"Слишком длинно: до {TEXT_MAX} знаков")
-        files = [discord.File(io.BytesIO(f.file.read()), f.filename[:100] or "file")
-                 for f in data.getall("file", []) if hasattr(f, "file")][:FILES_MAX]
+        files, top = [], file_max(ch)
+        for f in [f for f in data.getall("file", []) if hasattr(f, "file")][:FILES_MAX]:
+            raw = f.file.read(top + 1)
+            if len(raw) > top:
+                raise Bad(f"«{f.filename[:60]}» не отправить: Discord примет здесь файл до {top // 2 ** 20} МБ")
+            files.append(discord.File(io.BytesIO(raw), f.filename[:100] or "file"))
         if not text and not files:
             raise Bad("Пустое сообщение не отправляю")
         kw, dm = {}, key.startswith("u")
-        if str(data.get("reply") or "").isdigit():
+        if str(data.get("reply") or "").isdecimal():
             kw["reference"] = discord.MessageReference(message_id=int(data["reply"]), channel_id=ch.id,
                                                        fail_if_not_exists=False)
         if not dm:  # @everyone — только если владелец сам вправе
@@ -382,9 +397,9 @@ class ConsolePages(DmLog, EarPages):
         return {"ok": True}
 
     async def con_own(self, data, uid):
-        """Своё (бота) сообщение для правки/удаления."""
-        ch = await self.con_target(data.get("c"), uid)
-        if not str(data.get("id") or "").isdigit():
+        """Своё (бота) сообщение для правки/удаления — там же, где владельцу можно и писать от лица бота."""
+        ch = await self.con_target(data.get("c"), uid, write=True)
+        if not str(data.get("id") or "").isdecimal():
             raise Bad("Не понял, какое сообщение")
         m = await ch.fetch_message(int(data["id"]))
         if m.author.id != self.bot.user.id or secretly(m, self.bot.db):
@@ -392,7 +407,7 @@ class ConsolePages(DmLog, EarPages):
         return m
 
     async def api_post_edit(self, request, uid):
-        data = await request.post()
+        data = await read_form(request)
         text = str(data.get("text") or "").strip()
         if not text or len(text) > TEXT_MAX:
             raise Bad(f"Нужен текст до {TEXT_MAX} знаков")
@@ -400,21 +415,21 @@ class ConsolePages(DmLog, EarPages):
         return {"ok": True}
 
     async def api_post_delete(self, request, uid):
-        await (await self.con_own(await request.post(), uid)).delete()
+        await (await self.con_own(await read_form(request), uid)).delete()
         return {"ok": True}
 
     async def api_post_react(self, request, uid):
-        data = await request.post()
-        ch = await self.con_target(data.get("c"), uid)
+        data = await read_form(request)
+        ch = await self.con_target(data.get("c"), uid, write=True)
         emoji = str(data.get("e") or "")[:60]
-        if not str(data.get("id") or "").isdigit() or not emoji:
+        if not str(data.get("id") or "").isdecimal() or not emoji:
             raise Bad("Не понял, на что реагировать")
         m = ch.get_partial_message(int(data["id"]))
         await (m.remove_reaction(emoji, self.bot.user) if data.get("off") else m.add_reaction(emoji))
         return {"ok": True}
 
     async def api_post_typing(self, request, uid):
-        ch = await self.con_target((await request.post()).get("c"), uid, write=True)
+        ch = await self.con_target((await read_form(request)).get("c"), uid, write=True)
         await ch.typing()
         return {"ok": True}
 
@@ -427,7 +442,7 @@ class ConsolePages(DmLog, EarPages):
 
     def con_voice_channel(self, g, me, raw):
         """Войс, куда владелец вправе зайти сам, а бот — зайти и говорить."""
-        ch = g.get_channel(int(raw)) if str(raw or "").isdigit() else None
+        ch = g.get_channel(int(raw)) if str(raw or "").isdecimal() else None
         if not isinstance(ch, (discord.VoiceChannel, discord.StageChannel)) or not ch.permissions_for(me).view_channel \
                 or not ch.permissions_for(me).connect:
             raise Bad("Этот войс тебе недоступен")
@@ -460,7 +475,7 @@ class ConsolePages(DmLog, EarPages):
             music.hold[g.id] = ch.id  # сидим, пока не выгонят с пульта (или все не выйдут)
 
     async def api_post_voice(self, request, uid):
-        data = await request.post()
+        data = await read_form(request)
         do, music = str(data.get("do") or ""), self.con_music()
         g, me = self.con_guild(data.get("g"), uid)
         if do == "leave":
@@ -482,7 +497,7 @@ class ConsolePages(DmLog, EarPages):
             if not text or len(text) > SAY_MAX:
                 raise Bad(f"Нужна фраза до {SAY_MAX} знаков")
             if not await music.announce(g, [ch.id], text=text):
-                raise Bad("Не получилось сказать: бот занят музыкой или голос сейчас недоступен")
+                raise Bad("Не прозвучало: бот занят музыкой, не смог зайти или голос сейчас недоступен. Попробуй ещё раз")
             log.info("Пульт: владелец бота %s сказал голосом в %s", uid, ch.id)
             return {"bot": self.con_bot_voice(g)}
         raise Bad("Не понял действие")

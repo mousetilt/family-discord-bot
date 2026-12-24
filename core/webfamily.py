@@ -8,8 +8,10 @@ import time
 
 import discord
 from aiohttp import web
+from discord.ext import commands
 
 from . import stats, uploads
+from .parse import as_id
 
 
 def esc(x):
@@ -24,19 +26,54 @@ class FamilyPages:
     def public_families(self):
         return [g for g in self.bot.home_guilds if is_public(self.bot.db, g.id)]
 
+    def public_family(self, request):
+        """Семья страницы /f/<id> и её картинки: подключена и сама открыла страницу. Иначе — 404."""
+        g = self.bot.get_guild(as_id(request.match_info.get("gid")) or 0)
+        if not g or g not in self.bot.home_guilds or not is_public(self.bot.db, g.id):
+            raise web.HTTPNotFound()
+        return g
+
+    def invite_reset(self, g):
+        """Приглашение отозвали или канал удалили, страницу выключили: старый код забыть, на новый — новая попытка."""
+        self.bot.db.gdel(g.id, "site:invite")
+        self.inv_try.pop(g.id, None)
+
+    @commands.Cog.listener("on_invite_delete")
+    async def family_invite_gone(self, invite):
+        g = invite.guild
+        if g is not None and self.bot.db.gget(g.id, "site:invite") == invite.code:
+            self.invite_reset(g)
+
+    @commands.Cog.listener("on_guild_channel_delete")
+    async def family_channel_gone(self, channel):
+        """Вместе с каналом Discord удаляет и его приглашения — проверим своё при следующем открытии страницы."""
+        self.inv_try.pop(channel.guild.id, None)
+
     async def invite_for(self, g):
-        """Постоянное приглашение семьи (создаём один раз). Нет прав — None."""
+        """Постоянное приглашение семьи (создаём один раз). Нет прав — None. Страницу открывает кто угодно и сколько угодно,
+        поэтому в Discord ходим редко: живо ли приглашение — раз в сутки, не вышло создать — повтор через час."""
         code = self.bot.db.gget(g.id, "site:invite")
+        now = time.monotonic()
+        if now < self.inv_try.get(g.id, float("-inf")):
+            return f"https://discord.gg/{code}" if code else None
+        self.inv_try[g.id] = now + (86400 if code else 3600)
         if code:
-            return f"https://discord.gg/{code}"
+            try:
+                await self.bot.fetch_invite(code, with_counts=False)
+                return f"https://discord.gg/{code}"
+            except discord.NotFound:
+                self.bot.db.gdel(g.id, "site:invite")  # отозвали, пока бот не видел, — сделаем новое
+            except (discord.HTTPException, OSError, TypeError):
+                return f"https://discord.gg/{code}"
         ch = self.bot.ch(g, "welcome") or self.bot.ch(g, "apply") or getattr(g, "system_channel", None)
-        if not ch:
+        if not ch or not ch.permissions_for(g.me).create_instant_invite:
             return None
         try:
             inv = await ch.create_invite(max_age=0, max_uses=0, unique=False, reason="Публичная страница семьи на сайте")
         except (discord.HTTPException, AttributeError):
             return None
         self.bot.db.gset(g.id, "site:invite", inv.code)
+        self.inv_try[g.id] = now + 86400
         return inv.url
 
     def family_numbers(self, g):
@@ -52,15 +89,10 @@ class FamilyPages:
 
     async def h_family(self, request):
         from cogs.web import page
-        try:
-            g = self.bot.get_guild(int(request.match_info["gid"]))
-        except (KeyError, ValueError):
-            g = None
-        if not g or g not in self.bot.home_guilds or not is_public(self.bot.db, g.id):
-            raise web.HTTPNotFound()
+        g = self.public_family(request)
         p = self.bot.family(g)
         welcome = self.bot.welcome_text(g)
-        n = self.family_numbers(g)
+        n = self.recall(("family", g.id), 60, lambda: self.family_numbers(g))
         inv = await self.invite_for(g)
         pic = uploads.resolve(self.bot.db, g.id, "welcome")
         img = f'<img class="fam-img" src="/f/{g.id}/img" alt="">' if pic else ""
@@ -84,12 +116,7 @@ class FamilyPages:
         return self.html(page(p["name"], body, self.session(request), self.bot_name(), self.invite()))
 
     async def h_family_img(self, request):
-        try:
-            g = self.bot.get_guild(int(request.match_info["gid"]))
-        except (KeyError, ValueError):
-            g = None
-        if not g or not is_public(self.bot.db, g.id):
-            raise web.HTTPNotFound()
+        g = self.public_family(request)
         pic = uploads.resolve(self.bot.db, g.id, "welcome")
         if not pic:
             raise web.HTTPNotFound()

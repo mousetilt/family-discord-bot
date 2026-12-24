@@ -2,6 +2,8 @@
 """Профиль семьи на конкретном сервере: название, родительный падеж, игровой сервер, «титул» для пиара.
 Хранится в guild_settings (family:*); чего нет — берётся из окружения (config), т.е. у домашней семьи всё как было.
 brand() подставляет профиль в любой текст, написанный под семью по умолчанию."""
+import re
+
 from . import config
 
 DEFAULT_TITLE = "Ульяновская Династия"
@@ -296,6 +298,16 @@ def profile(db, gid):
         out[k] = (v or "").strip() or (default if default is not None else projects.PROJECTS.get(
             projects.DEFAULT, projects.PROJECTS["ro"])["name"] or "RP-проект")
     return out
+
+
+def quote(text):
+    """Название или текст, который написал человек, — внутрь шаблона бота. brand() подставляет профиль семьи во весь готовый текст,
+    и договор с настоящими «Ульяновыми» вышел бы от себя к себе; невидимый знак внутри слова его останавливает."""
+    text = str(text or "")
+    from . import projects
+    for word in {DEFAULT_TITLE, config.FAMILY_GEN, config.FAMILY, config.GAME_SERVER, projects.PROJECTS["ro"]["name"]} - {"", None}:
+        text = re.sub(re.escape(word), lambda m: m[0][0] + "\u2060" + m[0][1:], text, flags=re.I)
+    return text
 
 
 def brand(db, gid, text):

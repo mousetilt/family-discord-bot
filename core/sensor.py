@@ -297,6 +297,20 @@ class PasteView(discord.ui.View):
         await inter.response.send_modal(PasteModal(self.name))
 
 
+def with_past(raw, new):
+    """Подтвердил ещё раз: прошлые совпадения не теряем — иначе вышел с сервера, открыл ссылку снова, и карточка «чистая»."""
+    try:
+        old = json.loads(raw or "{}")
+    except ValueError:
+        old = {}
+    if "n" not in old:
+        return new
+    now = {tuple(h) for h in new["hits"]}
+    past = {(n, w): t for n, w, t in old.get("past", []) if (n, w) not in now}
+    past.update({(n, w): old.get("t", 0) for n, w in old.get("hits", []) if (n, w) not in now})
+    return {**new, "past": [[n, w, t] for (n, w), t in past.items()][:20], "times": old.get("times", 1) + 1}
+
+
 def verdict(raw):
     """Итог «Подтвердить Discord» (applications.sensor) → строка для карточки; None — человек ещё не подтверждал."""
     try:
@@ -307,8 +321,12 @@ def verdict(raw):
         return f"⏭ без проверки — пропустил <@{d['skip']}>"
     if "n" not in d:
         return None
+    esc = discord.utils.escape_markdown
+    if d.get("past"):  # в прошлый раз совпадение было, сейчас его нет — это само по себе ответ
+        gone = [f"• **{esc(n)}** — {esc(w)} (<t:{int(t)}:d>)" for n, w, t in d["past"]]
+        return _cut([f"⚠️ **Проверялся {d['times']} раза, раньше было совпадений: {len(gone)}** — потом вышел с сервера:"] + gone +
+                    [f"Сейчас совпадений: {len(d['hits'])} (серверов: {d['n']})"] + [f"• **{esc(n)}** — {esc(w)}" for n, w in d["hits"]])
     if d["hits"]:
-        esc = discord.utils.escape_markdown
         return _cut([f"⚠️ **Совпадений со списком: {len(d['hits'])}** (серверов проверено: {d['n']})"] +
                     [f"• **{esc(n)}** — {esc(w)}" for n, w in d["hits"]])
     if not d.get("bad"):

@@ -11,7 +11,9 @@ import urllib.parse
 from aiohttp import web
 
 from core import presence as pr
+from core.parse import as_id
 from core.webpub import esc
+from core.webform import form as read_form
 
 CSS = """.wl td{vertical-align:middle;word-break:normal;overflow-wrap:normal}.wl td:first-child{min-width:84px}.hrs{display:grid;grid-template-columns:repeat(24,1fr);gap:2px}
 .hrs div{height:26px;border-radius:3px;background:var(--gold);}.hrs div.z{background:var(--panel2)}
@@ -67,7 +69,7 @@ class WatchPages:
         warn = ("" if self.bot.presences_on else '<div class="flash err">⚠️ У бота выключен Presence Intent — статусы не '
                 'видны. Developer Portal → Bot → Presence Intent.</div>')
         rows = pr.targets(db, me)
-        uid = int(q["u"]) if str(q.get("u", "")).isdigit() else None
+        uid = as_id(q.get("u"))
         if uid and uid in {r["user_id"] for r in rows}:
             try:
                 days = max(1, min(90, int(q.get("d", 7))))
@@ -174,12 +176,12 @@ class WatchPages:
         me = sess["u"]
         if me not in self.owner_ids():
             raise web.HTTPFound("/")
-        data = await request.post()
+        data = await read_form(request)
         if not hmac.compare_digest(str(data.get("csrf", "")).encode(), csrf_of(sess).encode()):
             self.watch_back("Форма устарела — обнови страницу", err=True)
         cog, db = self.watch_cog(), self.bot.db
         act, u = request.match_info.get("act"), str(data.get("u", ""))
-        if not cog or not u.isdigit():
+        if not cog or not as_id(u):
             self.watch_back("Не выбран человек", err=True)
         uid = int(u)
         mine = {r["user_id"] for r in pr.targets(db, me)}

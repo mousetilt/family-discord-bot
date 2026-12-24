@@ -78,12 +78,17 @@ def clean_tasks(raw):
     return out
 
 
+def harmless(raw):
+    """Проверенные задания без вопросов про настоящие пароли и документы."""
+    return [t for t in clean_tasks(raw) if not _REAL.search(t["q"] + " " + t["hint"])]
+
+
 def tasks(db, gid):
     raw = db.gget(gid, KEY)
     if raw is None:
         return [dict(t) for t in DEFAULT]
     try:  # пароли и документы не спрашиваем, откуда бы вопрос ни взялся: сайт, ИИ или перенос настроек с другого сервера
-        return [t for t in clean_tasks(json.loads(raw)) if not _REAL.search(t["q"] + " " + t["hint"])]
+        return harmless(json.loads(raw))
     except (TypeError, ValueError):
         return [dict(t) for t in DEFAULT]
 

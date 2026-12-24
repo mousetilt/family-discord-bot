@@ -28,11 +28,15 @@ import urllib.parse
 import aiohttp
 import discord
 from aiohttp import web
+from aiohttp.http_exceptions import HttpProcessingError
 from discord import app_commands
 from discord.ext import commands
+from yarl import URL
 
-from core import layout, livepanel, secret, sitepost, uploads
-from core.botcore import safe_dm
+from core import layout, livepanel, secret, sitepost, uploads, webform
+from core.botcore import owner_ids, safe_dm
+from core.parse import as_id
+from core.webform import form as read_form
 from core.webpub import PublicPages
 from core.webvoice import VoicePages
 from core import webstyle
@@ -61,7 +65,8 @@ from core.family import (FIELDS, MODULES, NUMBER_GROUPS, NUMBERS, TEXTS, action_
 log = logging.getLogger("web")
 
 API = "https://discord.com/api/v10"
-SESSION_DAYS = 7
+SESSION_DAYS = 7   # не заходил столько — войди снова; пока пользуется сайтом, срок продлевается
+SESSION_MAX = 30   # но не дольше стольких дней с самого входа
 COOKIE = "shv_s"
 STATE_COOKIE = "shv_st"
 DEFAULT_URL = "https://shveicar.apps.bot-hosting.cloud"  # псевдоним на bot-hosting.net (вкладка «Домены»)
@@ -93,7 +98,7 @@ def esc(x):
 def port():
     for k in ("WEB_PORT", "SERVER_PORT"):
         v = (os.getenv(k) or "").strip()
-        if v.isdigit():
+        if v.isdecimal():
             return int(v)
     return None
 
@@ -109,13 +114,14 @@ def sign(data):
     return f"{raw}.{sig}"
 
 
-def unsign(value):
+def unsign(value, stale=False):
+    """Проверить подпись и срок. stale — срок вышел, но подпись наша: вернуть и такое (узнать, куда вела старая ссылка)."""
     try:
         raw, sig = str(value).rsplit(".", 1)
         if not hmac.compare_digest(sig.encode(), hmac.new(_key(), raw.encode(), hashlib.sha256).hexdigest()[:40].encode()):
             return None
         data = json.loads(base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4)))
-        return data if isinstance(data, dict) and data.get("e", 0) > time.time() else None
+        return data if isinstance(data, dict) and (stale or data.get("e", 0) > time.time()) else None
     except Exception:  # noqa: BLE001 — битая/чужая кука
         return None
 
@@ -123,7 +129,13 @@ def unsign(value):
 def safe_path(to):
     """Куда вернуть после входа: только свой путь («/me/5»), не чужой сайт."""
     to = str(to or "")
-    return to if to.startswith("/") and not to.startswith("//") and "\\" not in to and len(to) < 200 else "/"
+    # табы и переводы строк браузер из адреса выбрасывает: «/<таб>/чужой» стало бы «//чужой»
+    if not to.startswith("/") or to.startswith("//") or len(to) >= 200 or re.search(r"[\x00-\x20\x7f\\]", to):
+        return "/"
+    try:
+        return "/" if URL(to).host else to
+    except ValueError:
+        return "/"
 
 
 def host_of(url):
@@ -156,7 +168,19 @@ def manageable(guilds):
 
 
 def csrf_of(sess):
-    return hmac.new(_key(), f"csrf:{sess['u']}:{sess['e']}".encode(), hashlib.sha256).hexdigest()[:32]
+    """Подпись форм: одна на весь вход — продление срока открытую форму не портит."""
+    return hmac.new(_key(), f"csrf:{sess['u']}:{sess.get('c') or sess['e']}".encode(), hashlib.sha256).hexdigest()[:32]
+
+
+def new_session(uid, name, avatar=None):
+    now = time.time()
+    return {"k": "s", "u": int(uid), "n": str(name or "")[:40], "a": avatar, "c": pysecrets.token_hex(8), "t": now,
+            "e": int(now) + SESSION_DAYS * 86400}
+
+
+def started(sess):
+    """Когда человек вошёл (у входов до 2026.12.24 этой отметки нет — считаем по сроку)."""
+    return float(sess.get("t") or sess["e"] - SESSION_DAYS * 86400)
 
 
 # ─────────────── оформление ───────────────
@@ -437,7 +461,9 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         self.started = None  # порт, если сервер поднят
         self.fail = None
         self.uguilds = {}  # uid → {"t": время, "list": [серверы, где человек админ]} — из входа через Discord
-        self.used = {}
+        self.inv_try = {}  # сервер → раньше этого момента приглашение публичной страницы не трогаем
+        self.renames = {}  # канал → когда его переименовывали с сайта (Discord даёт 2 раза за 10 минут)
+        self.memo = {}  # тяжёлые цифры страниц на минуту: ключ → (когда, что)
         self.sends = {}  # отправленные формы «Сообщения»: (сервер, кто, что) → (когда, ответ) — защита от двойного клика
         self.q = {}
         self.ticket_ts = {}
@@ -452,7 +478,8 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
             webapi.ensure(bot.db)
             tgonline.ensure(bot.db)
             from core import stats
-            stats.ensure(bot.db)  # одноразовые ссылки входа, уже использованные: nonce → срок
+            stats.ensure(bot.db)
+            webform.ensure(bot.db)
             from core import billing
             billing.ensure(bot.db)
             from core import payments
@@ -489,7 +516,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
                 OG["image"] = av
         except Exception:  # noqa: BLE001
             pass
-        app = web.Application(client_max_size=9 * 1024 * 1024, middlewares=[self.guard])
+        app = web.Application(client_max_size=webform.BODY_MAX, middlewares=[self.guard])
         r = app.router
         r.add_get("/", self.h_index)
         r.add_get("/login", self.h_login)
@@ -497,6 +524,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         r.add_get("/verify/{token}", self.h_verify)
         r.add_post("/verify/{token}", self.h_verify_go)
         r.add_get("/logout", self.h_logout)
+        r.add_post("/logout", self.h_logout)
         r.add_get("/magic", self.h_magic)
         r.add_get("/g/{gid}/export", self.h_export)
         r.add_get("/g/{gid}/stats.csv", self.h_stats_csv)
@@ -514,6 +542,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         r.add_get("/support/t/{tid}", self.h_ticket)
         r.add_post("/support/t/{tid}", self.h_ticket_post)
         r.add_post("/admin/ticket/{tid}", self.h_ticket_answer)
+        r.add_post("/admin/erase", self.h_erase)
         r.add_get("/health", self.h_health)
         r.add_get("/admin", self.h_admin)
         r.add_get("/admin/billing", self.h_billing)
@@ -574,12 +603,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
 
     # ---------- настройки ----------
     def owner_ids(self):
-        home = self.bot.get_guild(self.bot.home_id) if self.bot.home_id else None
-        ids = {home.owner_id} if home else set()
-        dev = self.bot.db.get("dev:user")
-        if dev and str(dev).isdigit():
-            ids.add(int(dev))
-        return ids
+        return owner_ids(self.bot)
 
     def client_secret(self):
         env = (os.getenv("DISCORD_CLIENT_SECRET") or "").strip()
@@ -622,32 +646,60 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
 
     def session(self, request):
         s = unsign(request.cookies.get(COOKIE, ""))
-        return s if s and s.get("k") == "s" else None
+        return s if s and s.get("k") == "s" and not webform.is_gone(self.bot.db, s, started(s)) else None
 
-    def login_resp(self, sess, to="/"):
-        resp = web.HTTPFound(safe_path(to))
+    def set_session(self, resp, sess):
         resp.set_cookie(COOKIE, sign(sess), max_age=SESSION_DAYS * 86400, httponly=True, secure=self.secure(),
                         samesite="Lax")
         return resp
 
+    def login_resp(self, sess, to="/"):
+        return self.set_session(web.HTTPFound(safe_path(to)), sess)
+
+    def renew(self, request, resp):
+        """Человек пользуется сайтом — раз в сутки двигаем срок входа, чтобы он не кончился посреди набранной формы."""
+        s, now = self.session(request), time.time()
+        if request.path.startswith(("/callback", "/verify/", "/api/")):
+            return  # вход и проверка заявки — отдельные дела, кабинет тут ни при чём
+        if s and not resp.prepared and s["e"] - now < (SESSION_DAYS - 1) * 86400 and now - started(s) < SESSION_MAX * 86400:
+            self.set_session(resp, {**s, "t": started(s), "c": s.get("c") or str(s["e"]),
+                                    "e": int(now) + SESSION_DAYS * 86400})
+
     async def h_magic(self, request):
         """Вход по ссылке из /семья сайт: одноразовая, 10 минут. Токен из адреса сразу меняем на куку."""
-        d = unsign(request.query.get("t", ""))
+        d = unsign(request.query.get("t", ""), stale=True)
         if d and d.get("k") == "m" and self.wrong_host(d):
             log.warning("Сайт: ссылка входа %s выпущена для %s — такого адреса у сайта нет, не пускаю", d.get("u"), d["h"])
             d = None
-        if not d or d.get("k") != "m" or d.get("j") in self.used:
-            return self.html(page("Вход", '<div class="card"><h2>Ссылка не подошла</h2><p class="muted">Она '
-                                  f'одноразовая и живёт {MAGIC_MIN} минут. Возьми новую в Discord: '
-                                  '<code>/семья сайт</code>.</p><a class="btn" href="/">На главную</a></div>',
-                                  bot_name=self.bot_name()), 400)
-        now = time.time()
-        for j in [j for j, e in self.used.items() if e < now]:
-            self.used.pop(j, None)
-        self.used[d["j"]] = d["e"]
+        ours = bool(d) and d.get("k") == "m"
+        if not ours or d.get("e", 0) <= time.time() or not webform.retire(self.bot.db, f"m:{d.get('j')}", d["e"]):
+            to, sess = safe_path(d.get("r")) if ours else "/", self.session(request)
+            if ours and sess and sess["u"] == d["u"]:  # открыл старую ссылку, а сам уже вошёл — просто пускаем дальше
+                raise web.HTTPFound(to)
+            return self.html(page("Вход", self.stale_link(to), bot_name=self.bot_name()), 400)
         log.info("Сайт: вход по ссылке %s", d["u"])
-        raise self.login_resp({"k": "s", "u": int(d["u"]), "n": d.get("n") or "", "a": d.get("a"),
-                               "e": int(now) + SESSION_DAYS * 86400}, d.get("r") or "/")
+        raise self.login_resp(new_session(d["u"], d.get("n"), d.get("a")), d.get("r") or "/")
+
+    def stale_link(self, to):
+        """Ссылка входа кончилась: войти через Discord и попасть туда же; новую ссылку — той командой, что человеку доступна."""
+        cmd = ("/семья сайт" if to.startswith(("/g/", "/admin")) else
+               "/помощник кабинет" if to != "/" and not to.startswith("/setup/") else None)
+        btn = (f'<a class="btn discord" href="/login?next={urllib.parse.quote(to)}">Войти через Discord</a> '
+               if self.client_secret() else "")
+        how = (f'{"Или возьми" if btn else "Возьми"} новую ссылку в Discord: <code>{cmd}</code>.' if cmd else
+               "" if btn else "Возьми новую в Discord: на сервере семьи — <code>/помощник кабинет</code>.")
+        return (f'<div class="card"><h2>Ссылка уже не действует</h2><p class="muted">Она одноразовая и живёт {MAGIC_MIN} '
+                f'минут. {"Войди через Discord — попадёшь туда же. " if btn else ""}{how}</p><div class="btns">{btn}'
+                '<a class="btn ghost" href="/">На главную</a></div></div>')
+
+    def oops(self, request, title, text, status):
+        """Страница отказа по-русски. Пульту и API — то же самое, но данными: они ждут JSON."""
+        if request.path.startswith(("/api/", "/admin/console/")):
+            return web.json_response({"ok": False, "error": text, "err": text}, status=status)
+        return self.html(page(title, f'<div class="card" data-oops="1"><h2>{esc(title)}</h2><p class="muted">{esc(text)}</p><div class="btns">'
+                              '<button class="btn" type="button" onclick="history.back()">← Вернуться</button>'
+                              '<a class="btn ghost" href="/">На главную</a></div></div>', self.session(request),
+                              self.bot_name()), status)
 
     @web.middleware
     async def guard(self, request, handler):
@@ -658,13 +710,28 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
                                   'Швейцар обошёл все этажи — такой комнаты нет. Может, её снесли при последнем '
                                   'ремонте?</p><div class="cta"><a class="btn" href="/">На главную</a></div></div>',
                                   self.session(request), self.bot_name(), self.invite()), 404)
+        except web.HTTPMethodNotAllowed:
+            to = webform.tab_of(request.path) if request.method == "GET" else None
+            if to:  # адрес отправки формы открыли как страницу (так бывало после входа) — ведём на саму форму
+                raise web.HTTPFound(to)
+            return self.oops(request, "Эту страницу так не открыть", "Она работает только по кнопке на сайте.", 405)
+        except web.HTTPRequestEntityTooLarge:
+            return self.oops(request, "Файл слишком большой", "Картинка — до 8 МБ. Вернись назад: то, что ты набрал, цело, "
+                             "прикрепи файл поменьше.", 413)
+        except (web.HTTPBadRequest, HttpProcessingError):
+            return self.oops(request, "Запрос не разобрать", "Браузер прислал что-то непонятное. Обнови страницу и попробуй "
+                             "ещё раз.", 400)
         except web.HTTPException:
             raise
+        except OverflowError as e:  # номер в адресе или форме больше, чем бывает: это не ошибка бота
+            log.info("Сайт: %s — %s", request.path, e)
+            return self.oops(request, "Такого не бывает", "В адресе или форме неправильный номер.", 400)
         except Exception:  # noqa: BLE001
             log.exception("Сайт: ошибка страницы %s", request.path)
-            return self.html(page("Ошибка", '<div class="card"><h2>Что-то сломалось</h2><p class="muted">Ошибка '
+            return self.html(page("Ошибка", '<div class="card" data-oops="1"><h2>Что-то сломалось</h2><p class="muted">Ошибка '
                                   'записана, разработчик увидит её. Попробуй ещё раз позже.</p>'
                                   '<a class="btn" href="/">На главную</a></div>', bot_name=self.bot_name()), 500)
+        self.renew(request, resp)
         resp.headers.setdefault("X-Frame-Options", "DENY")
         resp.headers.setdefault("X-Content-Type-Options", "nosniff")
         resp.headers.setdefault("Referrer-Policy", "same-origin")
@@ -701,6 +768,11 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
             body.append('<h2 class="section">Твои семьи</h2><div class="grid">' + "".join(cards) + "</div>")
         connect, add = [], []
         known = self.uguilds.get(uid)
+        if known and time.time() - known["t"] > 86400:  # вчерашний список уже врёт: серверы появляются и пропадают
+            known = self.uguilds.pop(uid, None) and None
+        if known and self.client_secret():
+            body.append(f'<p class="muted small">Список твоих серверов — на {time.strftime("%H:%M", time.gmtime(known["t"] + 10800))} '
+                        'МСК. Создал новый сервер или стал админом? <a href="/login">Обновить список</a></p>')
         for d in (known or {}).get("list", []):
             g = self.bot.get_guild(int(d["id"]))
             if g and (g in gs or (g in self.bot.home_guilds and self.bot.is_family(g))):
@@ -740,6 +812,9 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         if uid in self.owner_ids():
             body.append('<div class="card" style="margin-top:18px"><h2>🛠 Владелец бота</h2><p class="muted">Все '
                         'семьи, ошибки, версия.</p><a class="btn" href="/admin">Открыть раздел «Бот»</a></div>')
+        body.append(f'<form method="post" action="/logout" style="margin-top:22px" onsubmit="return confirm(\'Выйти на всех '
+                    f'устройствах, включая это?\')"><input type="hidden" name="csrf" value="{csrf_of(sess)}"><button '
+                    'class="btn ghost sm" name="all" value="1">🔒 Выйти на всех устройствах</button></form>')
         return self.html(page("Мои семьи", "".join(body), sess, self.bot_name(), self.invite()))
 
     def landing(self, nxt=None):
@@ -811,7 +886,13 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         state, code = request.query.get("state", ""), request.query.get("code", "")
         if state.startswith(VERIFY):  # кандидат подтверждает Discord для заявки — это не вход на сайт
             return await self.verify_callback(request)
-        if not code or not state or not hmac.compare_digest(state.encode(), request.cookies.get(STATE_COOKIE, "").encode()):
+        mine = request.cookies.get(STATE_COOKIE, "")
+        same = bool(state) and hmac.compare_digest(state.encode("utf-8", "replace"), mine.encode("utf-8", "replace"))
+        if same and request.query.get("error") == "access_denied":
+            return self.html(page("Вход", '<div class="card"><h2>Ты отменил вход</h2><p class="muted">Сайт ничего не узнал. '
+                                  'Передумаешь — войди снова.</p><a class="btn" href="/login">Войти через Discord</a> '
+                                  '<a class="btn ghost" href="/">На главную</a></div>', bot_name=self.bot_name()))
+        if not code or not same:
             return self.html(page("Вход", '<div class="card"><h2>Вход не удался</h2><p class="muted">Ссылка '
                                   'устарела или открыта в другом браузере. Попробуй ещё раз.</p>'
                                   '<a class="btn" href="/login">Войти снова</a></div>', bot_name=self.bot_name()), 400)
@@ -825,8 +906,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
                                   '<a class="btn" href="/">На главную</a></div>', bot_name=self.bot_name()), 502)
         av = (f"https://cdn.discordapp.com/avatars/{user['id']}/{user['avatar']}.png?size=64"
               if user.get("avatar") else None)
-        sess = {"k": "s", "u": int(user["id"]), "n": (user.get("global_name") or user.get("username") or "")[:40], "a": av,
-                "e": int(time.time()) + SESSION_DAYS * 86400}
+        sess = new_session(user["id"], user.get("global_name") or user.get("username"), av)
         resp = self.login_resp(sess, request.cookies.get("shv_next") or "/")
         resp.del_cookie(STATE_COOKIE)
         resp.del_cookie("shv_next")
@@ -862,17 +942,26 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         return user, guilds
 
     async def h_logout(self, request):
+        """«Выйти» гасит этот вход на сервере (кука, оставшаяся у кого-то, больше не пустит); POST с all — все входы."""
         sess = self.session(request)
         if sess:
             self.uguilds.pop(sess["u"], None)
+            db, till = self.bot.db, time.time() + (SESSION_MAX + SESSION_DAYS) * 86400
+            if request.method == "POST":
+                data = await read_form(request)
+                if not hmac.compare_digest(str(data.get("csrf", "")).encode(), csrf_of(sess).encode()):
+                    raise web.HTTPFound("/")
+                webform.retire_all(db, sess["u"], till)
+                log.warning("Сайт: %s вышел на всех устройствах", sess["u"])
+            webform.retire(db, webform.sess_key(sess), till)
         resp = web.HTTPFound("/")
         resp.del_cookie(COOKIE)
         raise resp
 
     def need(self, request):
         sess = self.session(request)
-        if not sess:  # после входа — обратно сюда
-            raise web.HTTPFound("/?next=" + urllib.parse.quote(safe_path(request.path_qs)))
+        if not sess:  # после входа — обратно сюда (от отправки формы — на страницу с формой, а не на адрес отправки)
+            raise web.HTTPFound("/?next=" + urllib.parse.quote(safe_path(webform.page_of(request))))
         return sess
 
     def guild_for(self, request, sess):
@@ -945,7 +1034,20 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
                       for r in rows)
         return (f'<div class="card"><h2>🕘 Изменения на сайте</h2><div class="tbl"><table>{trs}</table></div></div>')
 
+    def recall(self, key, sec, fn):
+        """Тяжёлые цифры страницы — не чаще раза в sec секунд: несколько человек обновляют «Обзор», считаем один раз."""
+        now = time.monotonic()
+        hit = self.memo.get(key)
+        if hit is None or now - hit[0] > sec:
+            for k in [k for k, v in self.memo.items() if now - v[0] > 600]:
+                self.memo.pop(k)
+            hit = self.memo[key] = (now, fn())
+        return hit[1]
+
     def spark(self, g):
+        return self.recall(("spark", g.id), 60, lambda: self.spark_html(g))
+
+    def spark_html(self, g):
         from core import stats
         now = time.time()
         frm = now - 14 * 86400
@@ -987,10 +1089,12 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
     def hello_card(self, g, sess):
         """Шапка: «Добрый вечер, Даша 👋», подкол Швейцара по её цифрам и сводка недели."""
         from core.webfun import greeting
+        f = None
         m = g.get_member(sess["u"]) if g else None
         name = getattr(m, "display_name", None) or sess.get("n") or "друг"
         try:
-            gr = greeting(self.bot, g, sess["u"], str(name), owner=sess["u"] in self.owner_ids())
+            f = self.week_facts(g, sess["u"])
+            gr = greeting(self.bot, g, sess["u"], str(name), owner=sess["u"] in self.owner_ids(), f=f)
         except Exception:  # noqa: BLE001
             log.exception("Сайт: приветствие")
             return f'<h1>Привет, {esc(name)} 👋</h1>'
@@ -1046,7 +1150,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
     async def h_suggest(self, request):
         sess = self.need(request)
         g = self.guild_for(request, sess)
-        data = await request.post()
+        data = await read_form(request)
         if not hmac.compare_digest(str(data.get("csrf", "")).encode(), csrf_of(sess).encode()):
             raise web.HTTPFound(f"/g/{g.id}")
         done, by = [], g.get_member(sess["u"])
@@ -1080,12 +1184,12 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
             if k.startswith("n_"):
                 continue
             rid = self.bot.db.gget(g.id, f"role:{k}")
-            r = g.get_role(int(rid)) if rid and str(rid).isdigit() else None
+            r = g.get_role(int(rid)) if rid and str(rid).isdecimal() else None
             out.append((k, config.ROLE_NAMES.get(k, k), r, bool(self.bot.db.gget(g.id, f"rolemap:{k}"))))
         return out
 
     def extra_ids(self, g, k):
-        return [int(x) for x in str(self.bot.db.gget(g.id, f"rolex:{k}") or "").split(",") if x.strip().isdigit()]
+        return [int(x) for x in str(self.bot.db.gget(g.id, f"rolex:{k}") or "").split(",") if x.strip().isdecimal()]
 
     def can_edit_role(self, g, r):
         me = getattr(g, "me", None)
@@ -1149,7 +1253,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
             for spec in cat.get("channels", []):
                 ctype, key, name = spec[0], spec[1], spec[2]
                 cid = self.bot.db.gget(g.id, f"ch:{key}")
-                c = g.get_channel(int(cid)) if cid and str(cid).isdigit() else None
+                c = g.get_channel(int(cid)) if cid and str(cid).isdecimal() else None
                 own = bool(self.bot.db.gget(g.id, f"chmap:{key}"))
                 pool = texts if ctype == "text" else voices
                 opts = '<option value="">— не привязан (создаст «Собрать сервер») —</option>' + "".join(
@@ -1262,7 +1366,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
     def t_stats(self, g, sess):
         from core import stats
         if self.q.get("u"):
-            return self.person(g, sess, int(self.q.get("u")) if str(self.q.get("u")).isdigit() else 0)
+            return self.person(g, sess, as_id(self.q.get("u")) or 0)
         q = self.q
         who = q.get("who", "family")
         sort = q.get("sort", "voice")
@@ -1279,10 +1383,11 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         tm = sum(d["msgs"] for _, _, d in rows)
         active = sum(1 for _, _, d in rows if d["voice"] or d["msgs"])
         top = max((d["voice"] for _, _, d in rows), default=0) or 1
+        none = (0, None)
         prev = self.prev_period(g, rows)
-        cards = [("Войс всего", stats.hours(tv), self.delta(tv, prev.get("voice"))),
-                 ("Сообщений", tm, self.delta(tm, prev.get("msgs"))),
-                 ("Активных", f"{active} из {len(rows)}", self.delta(active, prev.get("active"))),
+        cards = [("Войс всего", stats.hours(tv), self.delta(*prev.get("voice", none))),
+                 ("Сообщений", tm, self.delta(*prev.get("msgs", none))),
+                 ("Активных", f"{active} из {len(rows)}", self.delta(*prev.get("active", none))),
                  ("Период", label, "")]
         st = "".join(f'<div class="card"><div class="muted small">{esc(k)}</div><div class="stat{" s" if len(str(v)) > 9 else ""}">'
                      f'{esc(v)}</div>{d}</div>' for k, v, d in cards)
@@ -1304,10 +1409,14 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
                 f'{csv_q}">⬇️ CSV</a></div>{note}<div class="tbl"><table class="nw"><tr><th>Ник</th><th>Ранг</th><th>Войс</th>'
                 f'<th>Сообщ.</th><th>Дней</th><th>Последний войс</th></tr>{body}</table></div></div>')
 
+    def week_facts(self, g, uid):
+        from core.webfun import facts
+        return self.recall(("facts", g.id, uid), 45, lambda: facts(self.bot, g, uid))
+
     def badges_html(self, g, uid):
-        from core.webfun import badges, facts
+        from core.webfun import badges
         try:
-            bs = badges(facts(self.bot, g, uid))
+            bs = badges(self.week_facts(g, uid))
         except Exception:  # noqa: BLE001
             return ""
         if not bs:
@@ -1327,17 +1436,13 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
                 f'place-items:center;font-weight:700;color:#fff">{esc(name[:1].upper())}</div>')
 
     def prev_period(self, g, rows):
-        """Те же цифры за предыдущий такой же отрезок (для ▲/▼). «Всё время» — не сравниваем."""
+        """{цифра: (сейчас, в прошлом таком же отрезке)} для ▲/▼. «Всё время» — не сравниваем."""
         from core import stats
         kind, frm, to, _ = self.period()
         if kind == "all" or frm <= 0:
             return {}
-        span = to - frm
-        tot = stats.totals(self.bot.db, g.id, frm - span, frm)
-        uids = {uid for uid, _, _ in rows}
-        sub = [d for u, d in tot.items() if u in uids]
-        return {"voice": sum(d["voice"] for d in sub), "msgs": sum(d["msgs"] for d in sub),
-                "active": sum(1 for d in sub if d["voice"] or d["msgs"])}
+        return stats.before(self.bot.db, g.id, frm, to, {uid for uid, _, _ in rows},
+                            stats.live_sessions(self.bot, g, frm, to))
 
     @staticmethod
     def delta(now, before):
@@ -1497,7 +1602,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         q = self.q
         kind, frm, to, label = self.period()
         k = q.get("k", "")
-        uid = int(q.get("who")) if str(q.get("who", "")).isdigit() else None
+        uid = as_id(q.get("who"))
         sql, args = "SELECT * FROM member_log WHERE guild_id=? AND ts>=? AND ts<?", [g.id, frm, to]
         if k in KINDS:
             sql += " AND kind=?"
@@ -1607,7 +1712,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         sess = self.need(request)
         g = self.guild_for(request, sess)
         back = f"/g/{g.id}?tab=post"
-        data = await request.post()
+        data = await read_form(request)
         if not hmac.compare_digest(str(data.get("csrf", "")).encode(), csrf_of(sess).encode()):
             raise web.HTTPFound(back + "&err=" + urllib.parse.quote("Форма устарела — обнови страницу"))
         now = time.time()
@@ -1642,7 +1747,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         ping, color = str(data.get("ping") or ""), str(data.get("color") or "#d9b25f")
         img = str(data.get("image") or "").strip()
         cid = str(data.get("channel") or "")
-        ch = g.get_channel(int(cid)) if cid.isdigit() else None
+        ch = g.get_channel(as_id(cid) or 0)
         later, ts = str(data.get("when_kind")) == "later", 0
         if later:  # всё, что помешает в назначенный час, — сказать сейчас
             import datetime as dt
@@ -1691,11 +1796,11 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
     async def h_unschedule(self, request):
         sess = self.need(request)
         g = self.guild_for(request, sess)
-        data = await request.post()
+        data = await read_form(request)
         if hmac.compare_digest(str(data.get("csrf", "")).encode(), csrf_of(sess).encode()):
-            sid = request.match_info.get("sid", "")
-            if sid.isdigit():
-                r = self.bot.db.one("SELECT * FROM scheduled WHERE id=? AND guild_id=? AND status='wait'", int(sid), g.id)
+            sid = as_id(request.match_info.get("sid"))
+            if sid:
+                r = self.bot.db.one("SELECT * FROM scheduled WHERE id=? AND guild_id=? AND status='wait'", sid, g.id)
                 if r:
                     self.bot.db.q("UPDATE scheduled SET status='cancel' WHERE id=?", r["id"])
                     uploads.drop_post(g.id, r["image"] if "image" in r.keys() else None)
@@ -1768,8 +1873,8 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
 
         def amount(field):
             raw = str(data.get(field) or "").strip()
-            if not raw:
-                return 0
+            if not raw or re.fullmatch(r"(?i)[-—–]|нет|0+([.,]0+)?\s*(₽|р|руб\w*|вирт\w*|к|кк)?\.?", raw):
+                return 0  # «0 — нет взноса»: так и подсказано у поля
             n = parse_amount(raw)
             if n is None or n < 0:
                 raise ValueError(raw)
@@ -1926,7 +2031,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         back = f"/g/{g.id}?tab=texts"
         if key not in uploads.KINDS:
             raise web.HTTPFound(back)
-        data = await request.post()
+        data = await read_form(request)
         if not hmac.compare_digest(str(data.get("csrf", "")).encode(), csrf_of(sess).encode()):
             raise web.HTTPFound(back + "&err=" + urllib.parse.quote("Форма устарела — обнови страницу"))
         do = str(data.get("do") or "upload")
@@ -2009,7 +2114,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         from core import portable
         sess = self.need(request)
         g = self.guild_for(request, sess)
-        payload = portable.export(self.bot.db, g.id, self.bot.family(g)["name"])
+        payload = portable.export(self.bot.db, g.id, self.bot.family(g)["name"], people=False)
         return web.Response(body=portable.dumps(payload), content_type="application/json", headers={
             "Content-Disposition": "attachment; filename=family-settings.json"})
 
@@ -2088,9 +2193,10 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         sess = self.need(request)
         g = self.guild_for(request, sess)
         what = request.match_info.get("what")
-        data = await request.post()
+        data = await read_form(request)
         if not hmac.compare_digest(str(data.get("csrf", "")).encode(), csrf_of(sess).encode()):
-            raise web.HTTPFound(f"/g/{g.id}?err=" + urllib.parse.quote("Форма устарела — обнови страницу"))
+            raise web.HTTPFound(f"/g/{g.id}?tab={webform.SAVE_TABS.get(what, what)}&err=" + urllib.parse.quote(
+                "Форма устарела — нажми «Сохранить» ещё раз"))
         fn = {"modules": self.save_modules, "numbers": self.save_numbers, "texts": self.save_texts,
               "profile": self.save_profile, "roles": self.save_roles, "channels": self.save_channels,
               "ai": self.save_ai, "more": self.save_more, "rolemap": self.save_rolemap,
@@ -2196,7 +2302,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
                         out.append(f"{name}: привязка снята")
                         cur = None
                 else:
-                    role = g.get_role(int(raw)) if raw.isdigit() else None
+                    role = g.get_role(as_id(raw) or 0)
                     if not role or role.managed or role.is_default():
                         return out, f"{name}: такую роль привязать нельзя"
                     if not (cur and cur.id == role.id):  # созданную ботом роль не превращаем в «вашу»
@@ -2213,7 +2319,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
                 vals = v if isinstance(v, list) else ([v] if v else [])
             want = []
             for raw in vals:
-                r = g.get_role(int(raw)) if str(raw).isdigit() else None
+                r = g.get_role(as_id(raw) or 0)
                 if r and not r.managed and not r.is_default() and not (cur and r.id == cur.id) and r.id not in want:
                     want.append(r.id)
             if f"r:{k}" in data and sorted(want) != sorted(self.extra_ids(g, k)):
@@ -2245,14 +2351,14 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
 
     async def save_channels(self, g, data):
         from core import config
-        db, out, errs = self.bot.db, [], []
+        db, out, errs, till = self.bot.db, [], [], time.monotonic() + 20
         for cat in config.STRUCTURE:
             for spec in cat.get("channels", []):
                 ctype, key, name = spec[0], spec[1], spec[2]
                 if f"c:{key}" not in data:
                     continue
                 cid = db.gget(g.id, f"ch:{key}")
-                cur = g.get_channel(int(cid)) if cid and str(cid).isdigit() else None
+                cur = g.get_channel(int(cid)) if cid and str(cid).isdecimal() else None
                 raw = str(data.get(f"c:{key}") or "").strip()
                 if not raw:
                     if cur:
@@ -2260,7 +2366,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
                         db.gdel(g.id, f"chmap:{key}")
                         out.append(f"{name}: отвязан")
                     continue
-                c = g.get_channel(int(raw)) if raw.isdigit() else None
+                c = g.get_channel(as_id(raw) or 0)
                 if not c:
                     return out, f"{name}: канал не найден"
                 is_voice = getattr(c, "type", None) in (discord.ChannelType.voice, discord.ChannelType.stage_voice)
@@ -2273,11 +2379,11 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
                     continue  # переименование — уже для нового канала, в следующий раз
                 new = str(data.get(f"cn:{key}") or "").strip()[:100]
                 if new and new != c.name:
-                    try:
-                        await c.edit(name=new, reason="Сайт-панель")
+                    why = await self.rename_channel(c, new, till)
+                    if why:
+                        errs.append(f"{name}: {why}")
+                    else:
                         out.append(f"{name}: переименован в «{new}»")
-                    except discord.HTTPException as e:
-                        errs.append(f"{name}: Discord не дал переименовать ({e.status}; не чаще 2 раз в 10 минут)")
         return out + [f"⚠️ {x}" for x in errs], None
 
     async def save_ai(self, g, data):
@@ -2344,6 +2450,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
             want = data.get("public") == "1"
             if want != (self.bot.db.gget(g.id, "site:public") == "1"):
                 self.bot.db.gset(g.id, "site:public", "1" if want else "0")
+                self.invite_reset(g)
                 out.append("Публичная страница: " + ("включена" if want else "выключена"))
         if "names" in data:
             from core.addressing import names_of
@@ -2423,7 +2530,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
                 "start": int(START_TS), "local": local[0]["v"] if local else "?", "remote": new["v"] if new else "",
                 "title": str(new.get("title") or "") if new else "",
                 "rec": any(li.minutes is not None for li in jv.listeners.values()) if jv else False})
-        data = await request.post()
+        data = await read_form(request)
         if not hmac.compare_digest(str(data.get("csrf", "")).encode(), csrf_of(sess).encode()):
             return web.json_response({"ok": False, "text": "Страница устарела — обнови её и нажми ещё раз."})
         cog = self.bot.get_cog("Maintenance")
@@ -2464,7 +2571,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
             line = ""
             if fam:
                 try:
-                    n = self.family_numbers(g)
+                    n = self.recall(("family", g.id), 60, lambda g=g: self.family_numbers(g))
                     line = (f'<div class="fmini"><span>👥 <b>{n["members"]}</b> в семье</span><span>🔥 <b>{n["active"]}</b> '
                             f'активных</span><span>🎙 <b>{n["voice"] // 3600}</b> ч за неделю</span><span>🟢 <b>'
                             f'{n["online"]}</b> в войсе</span></div>')
@@ -2496,7 +2603,8 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
                 f'<h2 class="section">Серверы</h2><div class="grid">{"".join(cards)}</div>'
                 f'<div class="card" style="margin-top:16px"><h2>Последние ошибки</h2><table><tr>'
                 f'<th>Ошибка</th><th>Раз</th><th>Когда (МСК)</th></tr>{er}</table></div>'
-                + self.api_block(sess) + self.pending_block(sess) + self.famauto_block(sess) + self.tickets_block(sess)
+                + self.api_block(sess) + self.pending_block(sess) + self.famauto_block(sess) + self.erase_block(sess)
+                + self.tickets_block(sess, as_id(request.query.get("tp")) or 1)
                 + '<a class="btn ghost" href="/">↩️ Назад</a>')
         return self.html(page("Бот", body, sess, self.bot_name(), self.invite()))
 

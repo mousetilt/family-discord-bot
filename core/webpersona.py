@@ -12,6 +12,7 @@ import urllib.parse
 from aiohttp import web
 
 from . import character
+from core.webform import form as read_form
 
 TRY_MSG = "Швейцар, привет! Как дела в семье?"
 AI_GAP = 15  # сек между запросами к ИИ с этой вкладки у одной семьи
@@ -36,8 +37,13 @@ class PersonaPages:
                       f'</p><div class="dpv"><div class="dbar"></div><div class="dbody"><div class="dd">'
                       f'{esc(draft["sample"])}</div></div></div></div>')
         note = ('<p class="muted small">⚠️ Это черновик (сгенерирован или проверен) — он ещё НЕ сохранён. Нажми '
-                '«💾 Сохранить», чтобы Швейцар заговорил так.</p>' if draft.get("text") else "")
+                '«💾 Сохранить», чтобы Швейцар заговорил так, или отбрось.</p><div class="btns"><button class="btn ghost sm" '
+                'type="submit" form="dropf">🗑 Отбросить черновик</button></div><details class="faq"><summary>Как Швейцар говорит '
+                f'сейчас</summary><p style="white-space:pre-wrap">{esc(own or character.DEFAULT)}</p></details>'
+                if draft.get("text") else "")
         csrf = csrf_of(sess)
+        drop = (f'<form id="dropf" method="post" action="/g/{g.id}/persona_ai"><input type="hidden" name="csrf" value="{csrf}">'
+                '<input type="hidden" name="do" value="drop"></form>' if note else "")
         hard = character.hard(db, g.id)
         rules_note = ("⚠️ Включён <b>жёсткий режим</b>: мат, грубость и жёсткий стёб без смягчений, 18+ — только в "
                       "каналах с отметкой 18+." if hard else
@@ -69,7 +75,7 @@ class PersonaPages:
               'document.getElementById("tryf").addEventListener("submit",function(){'
               'document.getElementById("chr2").value=t.value})})()</script>')
         return self.form(g, sess, "persona", form, "Сохранится сразу — бот подхватит без перезапуска") + gen + test + \
-            sample + self.hard_block(g, sess, hard) + js
+            sample + self.hard_block(g, sess, hard) + drop + js
 
     def hard_block(self, g, sess, on):
         from cogs.web import csrf_of
@@ -100,7 +106,7 @@ class PersonaPages:
         sess = self.need(request)
         g = self.guild_for(request, sess)
         back = f"/g/{g.id}?tab=persona"
-        data = await request.post()
+        data = await read_form(request)
         if not hmac.compare_digest(str(data.get("csrf", "")).encode(), csrf_of(sess).encode()):
             raise web.HTTPFound(back + "&err=" + urllib.parse.quote("Форма устарела — обнови страницу"))
         if sess.get("u") != getattr(g, "owner_id", None):
@@ -121,8 +127,13 @@ class PersonaPages:
         raise web.HTTPFound(back + "&saved=" + urllib.parse.quote(msg))
 
     def save_persona(self, g, data):
+        out, err = self.keep_persona(g, data)
+        if not err:  # не сохранилось — черновик остаётся: в нём то, что человек набрал
+            self.bot.db.gdel(g.id, "persona:draft")
+        return out, err
+
+    def keep_persona(self, g, data):
         db = self.bot.db
-        db.gdel(g.id, "persona:draft")
         if data.get("reset") == "1":
             if character.get(db, g.id):
                 db.gdel(g.id, character.KEY)
@@ -146,15 +157,18 @@ class PersonaPages:
         sess = self.need(request)
         g = self.guild_for(request, sess)
         back = f"/g/{g.id}?tab=persona"
-        data = await request.post()
+        data = await read_form(request)
         if not hmac.compare_digest(str(data.get("csrf", "")).encode(), csrf_of(sess).encode()):
             raise web.HTTPFound(back + "&err=" + urllib.parse.quote("Форма устарела — обнови страницу"))
         db = self.bot.db
+        if data.get("do") == "drop":
+            db.gdel(g.id, "persona:draft")
+            raise web.HTTPFound(back + "&saved=" + urllib.parse.quote("Черновик отброшен, в поле — сохранённый характер"))
         ai = self.bot.ai_for(g)
         if not getattr(ai, "on", False):
             raise web.HTTPFound(back + "&err=" + urllib.parse.quote("ИИ у семьи выключен — добавь ключ во вкладке «ИИ»"))
         last = str(db.gget(g.id, "persona:ai_at") or "")
-        if last.isdigit() and time.time() - int(last) < AI_GAP:
+        if last.isdecimal() and time.time() - int(last) < AI_GAP:
             raise web.HTTPFound(back + "&err=" + urllib.parse.quote("Подожди пару секунд и попробуй снова"))
         db.gset(g.id, "persona:ai_at", int(time.time()))
         draft = json.loads(db.gget(g.id, "persona:draft") or "null") or {}

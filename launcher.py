@@ -200,7 +200,7 @@ def mark_alive():
 
 
 def mark_told(what="last"):
-    """Владелец узнал о возврате (last) или о непоставленных библиотеках (libs) — второй раз не пишем."""
+    """Владелец узнал о возврате (last), о непоставленных библиотеках (libs) или коде (skip) — второй раз не пишем."""
     st = load_state()
     st[what]["told"] = True
     save_state(st)
@@ -316,9 +316,15 @@ def _sync(latest, install):
     elif new:
         # нет bot.py — запускать пока нечего, выбирать не из чего
         why = may_install(new) if os.path.isfile(os.path.join(ROOT, "bot.py")) else ""
-        st["skip"] = {"sha": new, "why": why} if why else {}
+        was, st["skip"] = st["skip"], {"sha": new, "why": why} if why else {}
         if not why:
-            install(new)
+            try:
+                install(new)
+            except Exception as e:  # владелец нажал «Обновить» и ждёт — бот после старта скажет ему, почему не вышло
+                st["skip"] = {"sha": new, "why": f"не поставился: {str(e)[:200]}", "fail": True,
+                              "told": was.get("sha") == new and was.get("told") is True}
+                save_state(st)
+                raise
             log(f"код обновлён: {cur[:7] or '—'} → {new[:7]}")
         save_state(st)
         if not why:
@@ -343,6 +349,12 @@ def _git_latest():
 
 
 def _git_install(sha):
+    # замок остался от git, который убили вместе с контейнером: других git при старте нет, а с ним reset не работает никогда
+    for name in ("index.lock", "HEAD.lock"):
+        path = os.path.join(ROOT, ".git", name)
+        if os.path.exists(path):
+            log(f"⚠️ убираю забытый .git/{name}")
+            os.remove(path)
     # reset --hard меняет только отслеживаемые файлы; игнорируемые (.db, .env, .local) не трогает
     git("reset", "-q", "--hard", sha)
 

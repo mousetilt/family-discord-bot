@@ -5,6 +5,7 @@
 сообщений этого сервера (на новом сервере их создаст/привяжет мастер), служебные отметки «уже сделано».
 """
 import json
+import re
 import time
 
 FORMAT = "family-bot-settings"
@@ -14,19 +15,20 @@ PREFIXES = ("mod:", "set:", "text:", "salary:", "recruit:rate:", "alias:", "pers
 KEYS = {"family:name", "family:gen", "family:server", "family:title", "family:project", "nick:template",
         "probation:days", "tts:voice", "ai:primary", "dues:amount", "dues:period", "forum:titles", "forum:ignore",
         "forum:interval", "forum:surname", "music:autoplay", "jobs:list", "game:zones", "quest:form", "quest:who", "sensor:bad", "sensor:must", "apply:form", "rt:apply", "rt:accept", "rt:quest", "bot:names", "site:public", "family:color", "family:footer"}
-SECRET_WORDS = ("pass", "cookie", "token", "ai:groq", "ai:gemini", "ai:claude", "ai:cloudflare", "game:key")
+# личное: ID людей и их прозвища — только по просьбе, для своего переезда, а не «поделиться настройками»
+PEOPLE = ("alias:", "persona:novisit:", "persona:catchup:")
 MAX_BYTES = 512 * 1024
 
 
 def portable(key):
-    if any(w in key for w in SECRET_WORDS):
-        return False
+    """Переносим только то, что перечислено выше: ключей ИИ, паролей и ID этого сервера в списках нет."""
     return key in KEYS or key.startswith(PREFIXES)
 
 
-def export(db, gid, name=""):
+def export(db, gid, name="", people=True):
+    """people — вместе с прозвищами и личными настройками людей (в ключах — их ID)."""
     rows = db.all("SELECT key, value FROM guild_settings WHERE guild_id=? ORDER BY key", gid)
-    data = {r["key"]: r["value"] for r in rows if portable(r["key"])}
+    data = {r["key"]: r["value"] for r in rows if portable(r["key"]) and (people or not r["key"].startswith(PEOPLE))}
     return {"format": FORMAT, "version": VERSION, "family": name, "exported": int(time.time()), "settings": data}
 
 
@@ -56,15 +58,160 @@ def parse(raw: bytes):
     return out, str(payload.get("family") or "")[:60]
 
 
-def apply(db, gid, data):
-    """Записывает настройки (поверх текущих). Возвращает число записанных. Негодный шаблон ника не берём."""
+def _line(v, n):
+    return " ".join(str(v).split())[:n]
+
+
+def _money(v):
+    n = int(float(v))
+    if not 0 <= n < 10 ** 13:
+        raise ValueError("сумма")
+    return str(n)
+
+
+def _flag(v):
+    if str(v) not in ("0", "1"):
+        raise ValueError("нужно 0 или 1")
+    return str(v)
+
+
+def _one_of(*allowed):
+    def f(v):
+        if v not in allowed:
+            raise ValueError("нет такого варианта")
+        return v
+    return f
+
+
+def _quest(v):
+    from . import quest
+    items = quest.harmless(json.loads(v))
+    if not items:
+        raise ValueError("нет годных пунктов")
+    return json.dumps(items, ensure_ascii=False)
+
+
+def _form(v):
+    from . import quest
+    from cogs.applications import FORM_FIELDS
+    out = {}
+    for k, pair in json.loads(v).items():
+        if k in FORM_FIELDS and isinstance(pair, list) and len(pair) == 2:
+            q, h = _line(pair[0], 45), _line(pair[1], 100)
+            if quest.asks_real(q + " " + h):
+                raise ValueError("просит настоящие личные данные")
+            out[k] = [q, h]
+    return json.dumps(out, ensure_ascii=False)
+
+
+def _nick(v):
     from cogs.nickcheck import compile_template
-    n = 0
+    if compile_template(v) is None:
+        raise ValueError("непонятный шаблон")
+    return v
+
+
+def _jobs(v):
+    from cogs.jobs import parse_jobs
+    out = parse_jobs(v)
+    if len(out) < 2:
+        raise ValueError("меньше двух мест")
+    return ", ".join(out)
+
+
+def _names(v):
+    from .addressing import names_of
+    return ", ".join(n.capitalize() for n in names_of(v))
+
+
+def _bad(v):
+    from . import sensor
+    return "\n".join(w + (f" | {n}" if n else "") for w, n in sensor.parse_bad(v))
+
+
+def _match(rx):
+    def f(v):
+        if not re.fullmatch(rx, v):
+            raise ValueError("непонятное значение")
+        return v
+    return f
+
+
+CHECKS = {"family:color": _match(r"[0-9a-f]{6}"), "family:footer": lambda v: _line(v, 80), "nick:template": _nick,
+          "tts:voice": _match(r"[a-z]{2}-[A-Z]{2}-\w{3,50}"), "ai:primary": _one_of("groq", "gemini", "claude"),
+          "dues:amount": _money, "dues:period": _one_of("week", "month"), "forum:titles": lambda v: _line(v, 300),
+          "forum:ignore": lambda v: _line(v, 500), "forum:surname": lambda v: _line(v, 60),
+          "forum:interval": lambda v: str(max(5, min(120, int(v)))), "music:autoplay": _flag, "jobs:list": _jobs,
+          "game:zones": _one_of("ours", "all"), "quest:form": _quest, "quest:who": _one_of("newbie", "all", "family"),
+          "sensor:bad": _bad, "sensor:must": _flag, "apply:form": _form, "bot:names": _names, "site:public": _flag,
+          "relay:filter": lambda v: _line(v, 300), "relay:mode": _one_of("draft", "auto")}
+
+
+def _number(name, v):
+    from .family import NUMBERS
+    _, _, lo, hi = NUMBERS[name][:4]
+    return str(max(lo, min(hi, int(v))))
+
+
+def check(key, v):
+    """Те же правила, что у формы на сайте и команды: значение поправлено или ValueError/KeyError — не годится."""
+    from . import config, quest
+    from .family import FIELDS, MODULES, TEXTS
+    if key in CHECKS:
+        return CHECKS[key](v)
+    head, _, rest = key.partition(":")
+    if key == "relay:rss":
+        # лента без отметки «это уже было» сразу вывалила бы в новости старые анонсы — отмечает их команда
+        raise ValueError("ленту подключи командой /ретранслятор rss")
+    if head == "mod":
+        mod, _, act = rest.partition(":")
+        if mod not in MODULES or act and act not in MODULES[mod][1]:
+            raise ValueError("такого модуля нет")
+        return _flag(v)
+    if head == "set" or key == "probation:days":
+        return _number(rest if head == "set" else "probation_days", v)
+    if head == "text":
+        val = str(v).replace("\r\n", "\n").strip()[:4000]
+        if rest not in TEXTS or rest == "situational" and len([x for x in val.splitlines() if x.strip()]) < 2:
+            raise ValueError("не подходит")
+        if rest == "situational" and quest.asks_real(val):
+            raise ValueError("просит настоящие личные данные")
+        return val
+    if head == "family":
+        if rest not in FIELDS or not _line(v, 40):
+            raise ValueError("пусто")
+        return _line(v, 40)
+    if head in ("salary", "recruit"):
+        if head == "salary" and rest not in config.ROSTER_ORDER or head == "recruit" and rest not in ("rate:interview", "rate:accepted"):
+            raise ValueError("такой ставки нет")
+        return _money(v)
+    if head == "rt":
+        return str(v).replace("\r\n", "\n").strip()[:1500]
+    if key.startswith(PEOPLE) and re.fullmatch(r"[0-9]{15,20}|[0-9]{1,14}", key.rsplit(":", 1)[1]):
+        return _line(v, 60)
+    raise ValueError("не знаю такой настройки")
+
+
+def apply(db, gid, data):
+    """Записывает настройки (поверх текущих), негодные пропускает. → Applied: сколько записано, `.bad` — что не взято и почему."""
+    good, bad = {}, []
     for k, v in data.items():
-        if portable(k) and not (k == "nick:template" and compile_template(v) is None):
+        if not portable(k):
+            continue
+        try:
+            good[k] = check(k, str(v))
+        except (ValueError, KeyError, TypeError, AttributeError, OverflowError) as e:
+            bad.append(f"{k} — {e if isinstance(e, ValueError) and re.search('[а-я]', str(e)) else 'непонятное значение'}")
+    with db.tx():
+        for k, v in good.items():
             db.gset(gid, k, v)
-            n += 1
+    n = Applied(len(good))
+    n.bad = bad
     return n
+
+
+class Applied(int):
+    bad: list = []
 
 
 def describe(data):

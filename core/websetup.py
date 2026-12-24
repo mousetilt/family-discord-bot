@@ -16,6 +16,7 @@ from aiohttp import web
 
 from . import layout, setupwiz
 from .webmanage import is_admin
+from core.webform import form as read_form
 
 log = logging.getLogger("family-bot.web")
 
@@ -72,7 +73,10 @@ class SetupPages:
             return self.html(self.page_of("Настройка", body, sess))
         from cogs.web import csrf_of
         st = request.query.get("st", "")
-        req = self.bot.db.gget(g.id, "family:requested")
+        # заявка нужна не всегда, а старая — уже не заявка: кнопку прячем, только пока владелец бота и правда думает
+        db, req = self.bot.db, str(self.bot.db.gget(g.id, "family:requested") or "")
+        req = (req.isdecimal() and time.time() - int(req) < 86400 and not db.gget(g.id, "family:approved")
+               and (db.get("fam:manual") == "1" or bool(db.gget(g.id, "family:denied"))))
         msg = {"sent": "📨 Заявка ушла владельцу бота. Как только он разрешит — эта страница сама откроет мастер "
                        "(обнови её) и я напишу тебе в ЛС.",
                "pending": "⏳ Заявка уже у владельца бота — ждём ответа.",
@@ -102,7 +106,7 @@ class SetupPages:
             g = self.bot.get_guild(int(request.match_info["gid"]))
         except (KeyError, ValueError):
             g = None
-        data = await request.post()
+        data = await read_form(request)
         if g is None or not self.owner_of(g, sess["u"]) or \
                 not hmac.compare_digest(str(data.get("csrf", "")).encode(), csrf_of(sess).encode()):
             raise web.HTTPFound("/")
@@ -135,7 +139,7 @@ class SetupPages:
         sess = self.need(request)
         if sess["u"] not in self.owner_ids():
             raise web.HTTPFound("/")
-        data = await request.post()
+        data = await read_form(request)
         if not hmac.compare_digest(str(data.get("csrf", "")).encode(), csrf_of(sess).encode()):
             raise web.HTTPFound("/admin")
         try:
@@ -156,7 +160,7 @@ class SetupPages:
         sess = self.need(request)
         if sess["u"] not in self.owner_ids():
             raise web.HTTPFound("/")
-        data = await request.post()
+        data = await read_form(request)
         if hmac.compare_digest(str(data.get("csrf", "")).encode(), csrf_of(sess).encode()):
             self.bot.db.set("fam:manual", "1" if data.get("manual") == "1" else "0")
         raise web.HTTPFound("/admin")
@@ -239,7 +243,7 @@ class SetupPages:
         from cogs.web import csrf_of
         sess = self.need(request)
         g = self.guild_for(request, sess)
-        data = await request.post()
+        data = await read_form(request)
         back = f"/g/{g.id}?tab=setup&step=scan"
         if not hmac.compare_digest(str(data.get("csrf", "")).encode(), csrf_of(sess).encode()):
             raise web.HTTPFound(back)
@@ -261,7 +265,7 @@ class SetupPages:
         chans, off = [], 0
         for key, _, name, _ in layout.purposes():
             raw = db.gget(g.id, f"ch:{key}")
-            if raw and str(raw).isdigit() and g.get_channel(int(raw)):
+            if raw and str(raw).isdecimal() and g.get_channel(int(raw)):
                 continue
             if key in OPTIONAL_CHANNELS and not self.bot.feature(g, OPTIONAL_CHANNELS[key]):
                 continue
@@ -308,7 +312,7 @@ class SetupPages:
         from cogs.web import csrf_of
         sess = self.need(request)
         g = self.guild_for(request, sess)
-        data = await request.post()
+        data = await read_form(request)
         back = f"/g/{g.id}?tab=setup&step=build"
         if not hmac.compare_digest(str(data.get("csrf", "")).encode(), csrf_of(sess).encode()):
             raise web.HTTPFound(back)

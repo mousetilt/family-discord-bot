@@ -63,8 +63,8 @@ def period(kind, frm=None, to=None, now=None):
     today = dt.datetime.fromtimestamp(now, MSK).replace(hour=0, minute=0, second=0, microsecond=0)
     if kind == "day":
         return int(today.timestamp()), now, "сегодня"
-    if kind == "month":
-        return now - 30 * 86400, now, "30 дней"
+    if kind == "month":  # целые сутки по Москве: сообщения хранятся по дням, иначе пограничный день попадал бы в оба отрезка
+        return int(today.timestamp()) - 29 * 86400, now, "30 дней"
     if kind == "all":
         return 0, now, "всё время"
     if kind == "custom":
@@ -75,7 +75,24 @@ def period(kind, frm=None, to=None, now=None):
                 return int(a.timestamp()), min(int(b.timestamp()), now), f"{a:%d.%m.%Y} — {(b - dt.timedelta(days=1)):%d.%m.%Y}"
         except (TypeError, ValueError):
             pass
-    return now - 7 * 86400, now, "7 дней"
+    return int(today.timestamp()) - 6 * 86400, now, "7 дней"
+
+
+def before(db, gid, frm, to, uids, extra=()):
+    """▲/▼ к прошлому отрезку такой же длины → {что: (сейчас, тогда)}; None вместо «тогда» — сравнивать не с чем.
+    Войс — с теми же часами (сегодня к 10 утра — со вчера к 10 утра). Сообщения и число активных — только за полные дни:
+    по часам их не разложить, утро против целого вчерашнего дня всегда выглядело бы провалом."""
+    shift = -(-(to - frm) // 86400) * 86400
+    full = (int(to) + 10800) // 86400 * 86400 - 10800  # начало последнего, ещё не полного дня
+
+    def add(a, b, live=()):
+        got = [d for u, d in totals(db, gid, a, b, extra=live).items() if u in uids]
+        return (sum(d["voice"] for d in got), sum(d["msgs"] for d in got), sum(1 for d in got if d["voice"] or d["msgs"]))
+    out = {"voice": (add(frm, to, extra)[0], add(frm - shift, to - shift)[0]), "msgs": (0, None), "active": (0, None)}
+    if full > frm:
+        a, b = add(frm, full, extra), add(frm - shift, full - shift)
+        out.update(msgs=(a[1], b[1]), active=(a[2], b[2]))
+    return out
 
 
 def _clip(a, b, frm, to):

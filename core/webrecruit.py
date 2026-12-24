@@ -14,6 +14,8 @@ from aiohttp import web
 
 from . import quest, sensor
 from .family import NUMBERS, set_action
+from .parse import as_id
+from core.webform import form as read_form
 
 log = logging.getLogger("family-bot.webrecruit")
 
@@ -232,7 +234,7 @@ class RecruitPages:
         if data.get("mode") == "only":
             good = {str(r.id) for r in g.roles if not r.is_default()}
             new = {"roles": [int(x) for x in data.getall("role", []) if x in good],
-                   "users": [int(x) for x in data.getall("user", []) if x.isdigit() and g.get_member(int(x))]}
+                   "users": [int(x) for x in data.getall("user", []) if x.isdecimal() and g.get_member(int(x))]}
         if new == sensor.who(self.bot.db, g.id):
             return [], None
         if new is None:
@@ -310,7 +312,7 @@ class RecruitPages:
         from cogs.web import csrf_of
         sess = self.need(request)
         g = self.guild_for(request, sess)
-        data = await request.post()
+        data = await read_form(request)
 
         def go(key, text):
             raise web.HTTPFound(f"/g/{g.id}?tab=recruit&{key}=" + urllib.parse.quote(text[:300]))
@@ -364,7 +366,7 @@ class RecruitPages:
         from .botcore import now_iso
         db, qid, do = self.bot.db, request.query.get("id", ""), data.get("do")
         if qid:
-            row = db.one("SELECT * FROM exam_questions WHERE id=? AND guild_id=?", int(qid), g.id) if qid.isdigit() else None
+            row = db.one("SELECT * FROM exam_questions WHERE id=? AND guild_id=?", as_id(qid) or 0, g.id)
             if row is None:
                 return [], "Такого вопроса уже нет"
             if do == "del":
@@ -375,7 +377,7 @@ class RecruitPages:
                 db.q("UPDATE exam_questions SET enabled=? WHERE id=?", int(not row["enabled"]), row["id"])
                 return [f"Вопрос экзамена {'выключен' if row['enabled'] else 'включён'}"], None
         right = str(data.get("right") or "0")
-        res = clean_question(data.get("q"), [data.get(f"o{i}") for i in range(4)], int(right) if right.isdigit() else 0,
+        res = clean_question(data.get("q"), [data.get(f"o{i}") for i in range(4)], int(right) if right.isdecimal() else 0,
                              str(data.get("topic") or ""))
         if isinstance(res, str):
             return [], res
@@ -446,7 +448,7 @@ class RecruitPages:
 
     async def rec_exam_gen(self, ai, g, wish, data):
         src, raw = str(data.get("src") or "family"), str(data.get("count") or "6")
-        n = max(1, min(15, int(raw) if raw.isdigit() else 6))
+        n = max(1, min(15, int(raw) if raw.isdecimal() else 6))
         text = ""
         if src == "family":
             text = str(self.bot.rules_text(g) or "")[:9000]
@@ -481,7 +483,7 @@ class RecruitPages:
         db.gdel(g.id, DRAFT)
         if not d or data.get("do") != "add":
             return [], None
-        pick = [d["items"][int(i)] for i in data.getall("i", []) if str(i).isdigit() and int(i) < len(d["items"])]
+        pick = [d["items"][int(i)] for i in data.getall("i", []) if str(i).isdecimal() and int(i) < len(d["items"])]
         if not pick:
             return [], None
         if d["kind"] == "exam":
