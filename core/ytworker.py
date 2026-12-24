@@ -32,7 +32,7 @@ SECRET = re.compile(r"TOKEN|KEY|SECRET|PASS|WEBHOOK", re.I)
 FAKE_IP = ipaddress.ip_network("198.18.0.0/15")  # так VPN-программы подменяют обычные сайты — это не внутренний адрес
 YTDL = {"format": "bestaudio/best", "quiet": True, "no_warnings": True, "noplaylist": True,
         "default_search": "ytsearch", "source_address": "0.0.0.0"}
-FLAT = {"noplaylist": False, "extract_flat": "in_playlist"}
+FLAT = {"extract_flat": "in_playlist"}  # одиночный трек разбирается целиком, набор — только списком ссылок
 FIELDS = ("title", "url", "webpage_url", "duration", "thumbnail", "artist", "uploader")
 
 
@@ -110,7 +110,7 @@ def handle(req, local=False):
     import yt_dlp
     opts = dict(YTDL)
     if op == "flat":
-        opts.update(FLAT, playlistend=int(req.get("limit") or 25))
+        opts.update(FLAT, playlistend=int(req.get("limit") or 25), noplaylist="list=" not in q)
     with yt_dlp.YoutubeDL(opts) as y:
         out = slim(y.extract_info(q, download=False))
     if not local and op == "extract":  # готовую ссылку на звук откроет ffmpeg — проверяем и её
@@ -202,7 +202,7 @@ class Pool:
         self.workers, self.free, self.closed = [], [], False
 
     async def extract(self, query, playlist=False):
-        """Трек (или первые 25 треков плейлиста) — как extract_info у yt-dlp, но только нужные поля."""
+        """Трек, а с playlist — ещё и первые 25 треков набора, если ссылка ведёт на набор, — как extract_info у yt-dlp, но только нужные поля."""
         return await self.request("flat" if playlist else "extract", query)
 
     async def request(self, op, q, limit=25):

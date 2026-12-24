@@ -5,6 +5,7 @@ import datetime as dt
 import io
 import os
 import sqlite3
+import sys
 import tempfile
 import time
 import unittest
@@ -15,9 +16,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import discord
 
 from cogs import daily
+from core import ytworker
 from core.db import DB
 from core.forum import analyze, find_person, surname_rx
 from tests.test_fix_d3 import Cycle, folk
+from tests.test_fix_d4 import music_cog
 
 RX = surname_rx("Ульянов")
 
@@ -203,3 +206,68 @@ class BackupSpace(unittest.TestCase):
         with patch.object(daily, "sweep") as sw:
             asyncio.run(c._before())
         sw.assert_called_once()
+
+
+class Sets(unittest.IsolatedAsyncioTestCase):
+    """Р-6: набор SoundCloud берём списком — сами треки разбираются перед проигрыванием, по одному."""
+    SET = "https://soundcloud.com/chill/sets/planet-wild"
+
+    def setUp(self):
+        self.mod, self.m = music_cog()
+        self.m.show_panel = AsyncMock()
+        self.vc = MagicMock(is_playing=lambda: True, is_paused=lambda: False)
+        self.m.join = AsyncMock(return_value=self.vc)
+        self.inter = MagicMock(response=MagicMock(defer=AsyncMock()), followup=MagicMock(send=AsyncMock()))
+        self.inter.guild.id, self.inter.user.id = 5, 7
+
+    async def ops(self, query, assistant=False):
+        """Каким способом ушёл запрос помощнику yt-dlp."""
+        self.m.yt = ytworker.Pool()
+        self.m.yt.request = AsyncMock(return_value={"entries": []})
+        self.m.turns.clear()
+        if assistant:
+            self.m.dn = MagicMock()
+            self.m.recording = lambda *a: None
+            self.m.vc = lambda g: None
+            self.m.dn.get_channel.return_value.connect = AsyncMock(return_value=self.vc)
+            await self.m.enqueue(self.inter.guild, self.inter.user, query)
+        else:
+            await self.mod.Music.play.callback(self.m, self.inter, query)
+        return self.m.yt.request.await_args.args[0]
+
+    async def test_mode(self):
+        video = "https://www.youtube.com/watch?v=x&list=PL1"
+        for q, play, speech in ((self.SET, "flat", "flat"), ("https://on.soundcloud.com/AbC", "flat", "flat"), (video, "flat", "extract"),
+                                ("https://www.youtube.com/playlist?list=PL1", "flat", "flat"), ("кино", "extract", "extract")):
+            self.assertEqual(await self.ops(q), play, q)
+            self.assertEqual(await self.ops(q, assistant=True), speech, q)
+
+    def test_worker_options(self):
+        seen = []
+
+        class Y:
+            def __init__(self, opts):
+                seen.append(opts)
+            __enter__ = lambda s: s
+            __exit__ = lambda s, *a: None
+            extract_info = lambda s, q, download: {"entries": []}
+        with patch.dict(sys.modules, {"yt_dlp": SimpleNamespace(YoutubeDL=Y)}):
+            ytworker.handle({"op": "flat", "q": self.SET, "limit": 25})
+            ytworker.handle({"op": "flat", "q": "https://youtu.be/x?list=PL1"})
+            ytworker.handle({"op": "extract", "q": self.SET})
+        self.assertEqual([(o.get("extract_flat"), o.get("playlistend"), o["noplaylist"]) for o in seen],
+                         [("in_playlist", 25, True), ("in_playlist", 25, False), (None, None, True)])
+
+    async def test_names(self):
+        """SoundCloud в списке не отдаёт названий: до проигрывания — из ссылки, потом — настоящее."""
+        self.m.yt = MagicMock(extract=AsyncMock(return_value={"title": "Planet Wild", "entries": [
+            {"url": "https://soundcloud.com/some-artist/night-drive_2?in=x"}, {"url": "https://api-v2.soundcloud.com/tracks/123"},
+            {"url": "https://soundcloud.com/a/b", "title": "Есть имя"}]}))
+        await self.mod.Music.play.callback(self.m, self.inter, self.SET)
+        q = list(self.m.player(self.inter.guild).queue)
+        self.assertEqual([t.title for t in q], ["night drive 2", "Planet Wild — №2", "Есть имя"])
+        self.m.yt = MagicMock(extract=AsyncMock(return_value={"url": "https://cdn.example/1.mp3", "title": "Night Drive (Remix)"}))
+        with patch.object(self.mod, "disnake", MagicMock()), patch.object(self.mod, "Overlay", MagicMock(), create=True):
+            for t in q:
+                await self.m.source(self.inter.guild, t, 0.5)
+        self.assertEqual([t.title for t in q], ["Night Drive (Remix)", "Night Drive (Remix)", "Есть имя"])

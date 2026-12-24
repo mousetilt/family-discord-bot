@@ -154,12 +154,41 @@ class Track:
         self.title, self.url, self.requester = title, url, requester
         self.duration, self.radio, self.thumb = duration, radio, thumb
         self.artist, self.auto = artist, auto  # auto — подобран автоплеем
+        self.guessed = False  # название — догадка по ссылке
 
 
 def norm_title(title):
     """«Кино - Группа крови (Live)» → «киногруппакрови»: одну песню у разных загрузчиков считаем одной."""
     t = re.sub(r"[\(\[].*?[\)\]]", "", (title or "").lower())
     return re.sub(r"\W+", "", t)
+
+
+def by_list(query, whole=True):
+    """Разбирать запрос списком? Любую ссылку — да: набор это или один трек, видно только по ответу сайта, а полный
+    разбор десятков треков не укладывается в срок. whole=False — ролик из плейлиста YouTube включаем один, без плейлиста."""
+    return bool(re.match(r"https?://", query)) and (whole or "list=" not in query or "/playlist?" in query)
+
+
+def tracks_of(info, member):
+    """Ответ yt-dlp → [Track]. В списках SoundCloud названий нет: пока берём из ссылки, настоящее придёт перед проигрыванием."""
+    entries = info.get("entries") if info.get("entries") is not None else [info]
+    out = []
+    for i, en in enumerate(entries, 1):
+        if not en:
+            continue
+        url = en.get("webpage_url") or en.get("url")
+        if url and not url.startswith("http"):
+            url = f"https://www.youtube.com/watch?v={url}"
+        t = Track(en.get("title") or "Без названия", url, member, en.get("duration"), thumb=en.get("thumbnail"))
+        if not en.get("title"):
+            t.guessed = True
+            slug = re.match(r"https?://(?:www\.|m\.)?soundcloud\.com/[^/?#]+/([^/?#]+)", url or "")
+            if slug:
+                t.title = " ".join(re.split(r"[-_]+", slug.group(1))).strip() or t.title
+            elif info.get("title") and len(entries) > 1:
+                t.title = f"{info['title']} — №{i}"
+        out.append(t)
+    return out
 
 
 GO_SETTLE, GO_WAIT = 0.6, 12   # переход между войсами: пауза до смены сервера и сколько ждём новую связь
@@ -372,6 +401,9 @@ class Music(commands.Cog):
                 info = info["entries"][0]
             url = info["url"]
             headers = info.get("http_headers")
+            if track.guessed and info.get("title"):
+                track.title, track.guessed = info["title"], False
+                self.player(guild).remember(track)  # автоплей узнаёт песню по настоящему названию
             track.duration = track.duration or info.get("duration")
             track.thumb = track.thumb or info.get("thumbnail")
             track.artist = track.artist or info.get("artist") or info.get("uploader")
@@ -604,22 +636,11 @@ class Music(commands.Cog):
         if not vc:
             return
         p = self.player(inter.guild)
-        is_url = re.match(r"https?://", query)
-        playlist = bool(is_url and "list=" in query)
         try:
-            info = await self.search(inter.guild, inter.user.id, query, playlist)
+            info = await self.search(inter.guild, inter.user.id, query, by_list(query))
         except Exception as e:
             return await inter.followup.send("❌ Не получилось включить. YouTube блокирует хостинги — напиши название песни (ищу на SoundCloud), дай ссылку SoundCloud или включи /радио." if "Sign in" in str(e) else f"❌ {'Не нашёл' if isinstance(e, NotFound) else 'Не получилось'}: {str(e)[:200]}")
-        entries = info.get("entries") if info.get("entries") is not None else [info]
-        added = []
-        for en in entries:
-            if not en:
-                continue
-            url = en.get("webpage_url") or en.get("url")
-            if url and not url.startswith("http"):
-                url = f"https://www.youtube.com/watch?v={url}"
-            added.append(Track(en.get("title") or "Без названия", url, inter.user, en.get("duration"),
-                               thumb=en.get("thumbnail")))
+        added = tracks_of(info, inter.user)
         if not added:
             return await inter.followup.send("❌ Ничего не нашлось.")
         p.queue.extend(added)
@@ -655,18 +676,10 @@ class Music(commands.Cog):
         if text_channel:
             p.text = text_channel
         try:
-            info = await self.search(guild, member.id, query)
+            info = await self.search(guild, member.id, query, by_list(query, whole=False))
         except Exception as e:
             return f"{'не нашёл' if isinstance(e, NotFound) else 'не получилось'}: {str(e)[:120]}"
-        entries = info.get("entries") if info.get("entries") is not None else [info]
-        added = []
-        for en in entries:
-            if en:
-                url = en.get("webpage_url") or en.get("url")
-                if url and not url.startswith("http"):
-                    url = f"https://www.youtube.com/watch?v={url}"
-                added.append(Track(en.get("title") or "Без названия", url, member, en.get("duration"),
-                                   thumb=en.get("thumbnail")))
+        added = tracks_of(info, member)
         if not added:
             return "ничего не нашлось"
         p.queue.extend(added)
