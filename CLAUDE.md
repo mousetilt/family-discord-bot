@@ -268,7 +268,14 @@
 - Тема — словарь (цвета `COLORS`, остальное `CHOICES`/`LIMITS`); чужой словарь — только через `design.clean`, читаемость — `design.readable`. Слои: основа → `design:base` →
   `design:panel:<ключ>`; `save/undo` хранят 10 прошлых. Хохлома (`flora`) и герб — ТОЛЬКО главному серверу, остальным по умолчанию «Спокойный» в цвете семьи; готовые стили — `PRESETS`.
 - `panelart` берёт тему из `look["design"]`; цвет состояния на светлой плашке — `Theme.tone`. Значки — `iconart.tile(имя, тема, размер)` из `assets/glyphs` (плитка, заливка, в два цвета).
-- Примеры всех панелей с выдуманными данными — `core/design_demo.PANELS` / `render`. План вкладки «Оформление» и запросов на дизайн — в заметках владельца.
+- Примеры всех панелей с выдуманными данными — `core/design_demo.PANELS` / `render`.
+- **Вкладка «Оформление»** (`core/webdesign.py`, `DesignPages`, `tab=design`): сохраняем только отличия (общая тема — от стандартной, панель — от общей), просмотр рисуется до сохранения.
+  Картинки — `uploads.save_design/read_design` (`uploads/<семья>/design`; не больше `DESIGN_HOUR` в час и `DESIGN_ALL` на семью, лишние убирает `tidy_design`, из закрытых заказов —
+  через `TALK_DAYS`). Новая живая панель: строка в `design_demo.PANELS`, её ключ — в `livepanel.picture(..., data, "ключ")` и `livepanel.style(bot, guild, "ключ")` в `livepanel.same`,
+  иначе смена стиля её не перерисует (держит тест; `livepanel.build` делает это сам). Сменили оформление — `livepanel.repaint` + `appemoji.want_set`.
+- **Заказ дизайна**: `design_req`/`design_msg` (заготовка — JSON `{"theme", "panels"}`), владелец бота — `/admin/design`, Claude — `/api/v1/design`. **В начале сессии проверять запросы:**
+  `python tools/design.py list` → `show N` → `file` (примеры) → `preview theme.json папка` (посмотреть глазами) → `send N --text … --theme theme.json [--panels …]` только после «да»
+  владельца. Тесты — `tests/test_webdesign.py`.
 
 ## Живые панели (`core/panelart` + `core/livepanel`, тумблер `service:boards`)
 - `panelart` — только рисование (Pillow, без Discord): `Board` (плитки, списки, полосы, кольцо, график, аватарки), готовые панели и общая
