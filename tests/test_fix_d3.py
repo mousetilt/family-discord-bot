@@ -10,6 +10,7 @@ import os
 import tempfile
 import time
 import unittest
+import unittest.mock
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
@@ -791,6 +792,12 @@ class GuestLawyer(unittest.TestCase):
         self.bot.ai_for.return_value.vision = False
         asyncio.run(self.cog.on_message(m))
         return m
+
+    def test_fresh_machine(self):
+        """Машину только что включили, monotonic() ещё мал — первый ответ гостю всё равно уходит, второй ждёт."""
+        with unittest.mock.patch("time.monotonic", return_value=30.0):
+            self.assertEqual(self.cog.cooldown_left(5, 600), 0)
+            self.assertGreater(self.cog.cooldown_left(5, 600), 0)
 
     def test_guest_gets_a_polite_no(self):
         m = self.ask()

@@ -407,7 +407,7 @@ class Lawyer(commands.Cog):
         return bool(self.bot.in_family(member) or self.bot.has(member, config.FAMILY_PLUS))
 
     def cooldown_left(self, uid, sec=15):
-        last = self.cool.get(uid, 0)
+        last = self.cool.get(uid, float("-inf"))  # не 0: у только что включённой машины monotonic() сам меньше паузы
         left = sec - (time.monotonic() - last)
         if left > 0:
             return int(left) + 1

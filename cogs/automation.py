@@ -379,7 +379,7 @@ class Automation(commands.Cog):
         query = str(query or "").strip()[:200]
         if not query:
             return "🔎 А искать-то что?"
-        if time.monotonic() - self._search_last.get(user_id, 0) < 15:
+        if time.monotonic() - self._search_last.get(user_id, float("-inf")) < 15:
             return "🔎 Не так часто — дай передохнуть, секунд 15."
         self._search_last[user_id] = time.monotonic()
         ai = self.bot.ai_for(guild)

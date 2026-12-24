@@ -854,13 +854,13 @@ class Assistant(commands.Cog):
             return  # это ответ на сообщение «от руководства» — переслали отправителю
         member = self.dm_home(message.author)
         if not member:
-            if time.monotonic() - self.last.get(message.author.id, 0) > 600:
+            if time.monotonic() - self.last.get(message.author.id, float("-inf")) > 600:
                 self.last[message.author.id] = time.monotonic()
                 await message.channel.send("🎩 Я Швейцар семьи — болтаю в личке только со своими (семья и друзья "
                                            "семьи). Хочешь к нам — подай заявку на сервере.")
             return
         boss = self.bot.has(member, USERS)
-        if time.monotonic() - self.last.get(member.id, 0) < (4 if boss else 8):
+        if time.monotonic() - self.last.get(member.id, float("-inf")) < (4 if boss else 8):
             return
         self.last[member.id] = time.monotonic()
         if not boss and not self.spend(member.id):
@@ -914,7 +914,7 @@ class Assistant(commands.Cog):
             return await message.reply("Слушаю 🎩 Например: «Швейцар, перенеси нас всех в балкон».",
                                        mention_author=False)
         boss = self.bot.has(message.author, USERS)
-        if time.monotonic() - self.last.get(message.author.id, 0) < (4 if boss else 8):
+        if time.monotonic() - self.last.get(message.author.id, float("-inf")) < (4 if boss else 8):
             return
         self.last[message.author.id] = time.monotonic()
         if not boss and not self.spend(message.author.id):
