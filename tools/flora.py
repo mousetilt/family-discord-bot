@@ -2,23 +2,28 @@
 """Роспись в духе хохломы, нарисованная кодом: травка, листья с прожилками, цветы, ягоды, завитки. Возвращает маску
 (255 — рисунок), цвет накладывает tools/brand_family.py. Всё считаем крупно и уменьшаем — края ровные."""
 import math
+import random
 
 from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
-K = 3  # во сколько раз крупнее рисуем
+K = 2  # во сколько раз крупнее рисуем
 
 
 class Pen:
-    def __init__(self, w, h):
-        self.w, self.h = w, h
+    def __init__(self, w, h, ox=0.0, oy=0.0):
+        self.w, self.h, self.ox, self.oy = w, h, ox, oy
         self.im = Image.new("L", (w * K, h * K), 0)
         self.d = ImageDraw.Draw(self.im)
 
     def poly(self, pts, fill=255):
-        self.d.polygon([(x * K, y * K) for x, y in pts], fill=fill)
+        self.d.polygon([((x - self.ox) * K, (y - self.oy) * K) for x, y in pts], fill=fill)
 
     def dot(self, x, y, r, fill=255):
+        x, y = x - self.ox, y - self.oy
         self.d.ellipse(((x - r) * K, (y - r) * K, (x + r) * K, (y + r) * K), fill=fill)
+
+    def dot_at(self, p, r):
+        self.dot(*p, r)
 
     def ribbon(self, pts, width, fill=255, peak=0.45):
         """Мазок кистью вдоль точек: тонкий в начале и в конце, толще всего на peak."""
@@ -35,20 +40,30 @@ class Pen:
             b.append((x + (y1 - y0) / q * r, y - (x1 - x0) / q * r))
         self.poly(a + b[::-1], fill)
 
-    def layer(self, draw, *args, gap=2.2, **kw):
-        """Нарисовать элемент поверх остальных с просветом вокруг — иначе листья и цветы слипаются в пятно."""
-        base, self.im = self.im, Image.new("L", self.im.size, 0)
-        self.d = ImageDraw.Draw(self.im)
-        draw(self, *args, **kw)
-        box = self.im.getbbox()
-        if box:
-            r = int(gap * K)
-            box = (max(0, box[0] - r * 2), max(0, box[1] - r * 2), min(base.width, box[2] + r * 2), min(base.height, box[3] + r * 2))
-            new = self.im.crop(box)
-            halo = new.filter(ImageFilter.MaxFilter(r * 2 + 1))
-            base.paste(ImageChops.lighter(ImageChops.subtract(base.crop(box), halo), new), box[:2])
-        self.im = base
-        self.d = ImageDraw.Draw(base)
+    def stamp(self, draw, at, reach, *args, gap=2.0, tone=1.0):
+        """Элемент поверх остальных с просветом вокруг. at, reach — где он и насколько далеко тянется, tone — яркость:
+        травка темнее листьев, листья темнее цветов — появляется глубина."""
+        r = int(reach) + 6
+        t = Pen(2 * r, 2 * r, int(at[0]) - r, int(at[1]) - r)
+        draw(t, at, *args)
+        x, y = t.ox * K, t.oy * K
+        box = (max(0, x), max(0, y), min(self.im.width, x + t.im.width), min(self.im.height, y + t.im.height))
+        if box[0] >= box[2] or box[1] >= box[3]:
+            return
+        cut = (box[0] - x, box[1] - y, box[2] - x, box[3] - y)
+        halo = t.im.filter(ImageFilter.MaxFilter(int(gap * K) * 2 + 1)).crop(cut)
+        ink = t.im.crop(cut).point(lambda v: int(v * tone))
+        self.im.paste(ImageChops.lighter(ImageChops.subtract(self.im.crop(box), halo), ink), box[:2])
+
+    def hole(self, rnd, blur):
+        """Самое пустое место рисунка: x, y и половина стороны пустого квадрата вокруг."""
+        t = self.im.reduce(4 * K).filter(ImageFilter.GaussianBlur(blur / 4))
+        low = t.getextrema()[0]
+        i = rnd.choice([i for i, v in enumerate(t.getdata()) if v <= low + 1])
+        x, y, r = (i % t.width + 0.5) * 4, (i // t.width + 0.5) * 4, 0
+        while r < 80 and not self.im.crop(tuple(int(v * K) for v in (x - r - 2, y - r - 2, x + r + 2, y + r + 2))).getbbox():
+            r += 2
+        return x, y, r
 
     def done(self):
         return self.im.resize((self.w, self.h), Image.LANCZOS)
@@ -128,70 +143,144 @@ def berries(pen, p, ang, r, n=3):
         pen.dot(q[0] - r * 0.3, q[1] - r * 0.3, r * 0.24, 0)
 
 
-def dots(pen, p, ang, n=5, step=11, r=4.2):
-    for i in range(n):
-        pen.dot(*polar(p, ang, step * i), r * (1 - 0.13 * i))
+def daisy(pen, p, r, turn=0.0, petals=11):
+    """Ромашка: узкие лепестки в два ряда."""
+    for row, q in ((petals, 1.0), (petals, 0.62)):
+        for i in range(row):
+            a = turn + 2 * math.pi * (i + (0.5 if q < 1 else 0)) / row
+            pen.ribbon([polar(p, a, r * q * (0.3 + 0.7 * t / 14)) for t in range(15)], r * 0.36 * q, 255 if q == 1 else 0, 0.72)
+    pen.dot(*p, r * 0.3, 0)
+    pen.dot(*p, r * 0.23)
+    for i in range(6):
+        pen.dot(*polar(p, turn + i * math.pi / 3, r * 0.13), r * 0.035, 0)
 
 
-def corner(s):
-    """Букет левого верхнего угла (квадрат 380·s) — остальные углы получаются отражением."""
-    t = round(380 * s)
-    pen = Pen(t, t)
+def rose(pen, p, r, turn=0.0):
+    """Розан: лепестки кругами, один за другим."""
+    for q, n, sh in ((1.0, 7, 0.0), (0.7, 6, 0.4), (0.42, 5, 0.1)):
+        for i in range(n):
+            c = polar(p, turn + sh + 2 * math.pi * i / n, r * q * 0.62)
+            pen.dot(*c, r * q * 0.42, 0)
+            pen.dot(*c, r * q * 0.42 - 1.7)
+    pen.dot(*p, r * 0.17, 0)
+    pen.dot(*p, r * 0.11)
 
-    def at(a, b):
-        return a * s, b * s
-    rad = math.radians
-    put = pen.layer
-    for p, a, n, side in (((40, 30), 8, 250, 1), ((30, 40), 82, 250, -1), ((110, 70), 22, 215, -1), ((70, 110), 68, 215, 1),
-                          ((120, 110), 38, 190, 1), ((110, 120), 55, 190, -1), ((-10, 150), 60, 150, -1), ((150, -10), 30, 150, 1)):
-        put(fern, at(*p), rad(a), n * s, side, 9, 12 * s)
-    for p, a, r, side in (((250, 118), 20, 27, 1), ((118, 250), 70, 27, -1), ((206, 196), 45, 22, 1)):
-        put(curl, at(*p), rad(a), r * s, side, 9 * s)
-    put(leaf, at(104, 58), rad(12), 150 * s, 0.33)
-    put(leaf, at(58, 104), rad(78), 150 * s, 0.33)
-    put(leaf, at(118, 118), rad(45), 128 * s, 0.35)
-    put(leaf, at(-22, 40), rad(-4), 96 * s, 0.4)
-    put(leaf, at(40, -22), rad(94), 96 * s, 0.4)
-    put(berries, at(286, 60), rad(8), 8.5 * s)
-    put(berries, at(60, 286), rad(82), 8.5 * s)
-    put(berries, at(222, 168), rad(30), 7.5 * s)
-    put(flower, at(226, 30), 36 * s, 0.9)
-    put(flower, at(30, 226), 36 * s, 0.3)
-    put(flower, at(92, 92), 58 * s, 0.35)
-    put(flower, at(178, 104), 30 * s, 0.2)
-    put(flower, at(104, 178), 30 * s, 0.8)
-    dots(pen, at(214, 226), rad(47), 6, 13 * s, 4.8 * s)
+
+def tulip(pen, p, r, turn=0.0):
+    """Тюльпан сбоку: три лепестка и чашечка, растёт в сторону turn."""
+    for a, w, q in ((-0.5, 0.5, 0.95), (0.5, 0.5, 0.95), (0.0, 0.52, 1.0)):
+        end, base = polar(p, turn + a * 0.7, r * q), polar(p, turn + math.pi, r * 0.5)
+        for k in (0, 1):
+            b = r * w - k * 2.2
+            pen.poly(bez(base, polar(polar(p, turn + a, r * 0.1), turn + math.pi / 2, b), end)
+                     + bez(end, polar(polar(p, turn + a, r * 0.1), turn - math.pi / 2, b), base), 0 if k == 0 else 255)
+        pen.ribbon([polar(polar(p, turn + math.pi, r * 0.25), turn + a * 0.5, r * 0.09 * t) for t in range(11)], r * 0.06, 0)
+    pen.dot(*polar(p, turn + math.pi, r * 0.52), r * 0.15)
+
+
+def firebud(pen, p, r, turn=0.0):
+    """Жар-цвет: веер капель, как на кокошнике герба."""
+    root = polar(p, turn + math.pi, r * 0.62)
+    for a, q in ((-1.15, 0.86), (1.15, 0.86), (-0.58, 1.18), (0.58, 1.18), (0.0, 1.5)):
+        pts = [polar(root, turn + a * (0.55 + 0.45 * t / 16), r * q * (0.16 + 0.84 * t / 16)) for t in range(17)]
+        pen.ribbon(pts, r * 0.44, peak=0.72)
+        pen.ribbon(pts[5:14], r * 0.13, 0, 0.6)
+    pen.dot(*root, r * 0.13)
+
+
+def berry(pen, p, r, turn=0.0):
+    """Клубника: ягода в крапинку с листиками."""
+    tip = polar(p, turn, r)
+    a, b = polar(p, turn + 2.0, r * 0.95), polar(p, turn - 2.0, r * 0.95)
+    pen.poly(bez(a, polar(p, turn + 1.0, r * 1.15), tip) + bez(tip, polar(p, turn - 1.0, r * 1.15), b) + bez(b, polar(p, turn + math.pi, r * 0.95), a))
+    for q, n in ((0.1, 3), (-0.28, 4), (0.48, 2)):
+        for i in range(n):
+            pen.dot(*polar(polar(p, turn, r * q), turn + math.pi / 2, (i - (n - 1) / 2) * r * 0.36), r * 0.055, 0)
+    for k in (-0.9, -0.35, 0.35, 0.9):
+        blade(pen, polar(p, turn + math.pi, r * 0.5), turn + math.pi + k, r * 0.66, k * 0.7, r * 0.2)
+
+
+def split_leaf(pen, p, ang, length):
+    """Лист наполовину сплошной, наполовину из мазков."""
+    end = polar(p, ang, length)
+    mid = bez(p, polar(polar(p, ang, length * 0.5), ang + math.pi / 2, length * 0.07), end)
+    pen.poly(bez(p, polar(polar(p, ang, length * 0.4), ang + math.pi / 2, length * 0.52), end) + mid[::-1])
+    for i in range(1, 8):
+        q = mid[2 + i * 3]
+        blade(pen, q, ang - 0.85, length * (0.34 - 0.03 * abs(i - 3)), 0.5, length * 0.06)
+    pen.ribbon(mid, length * 0.035)
+
+
+def sprig(pen, p, ang, length, side):
+    """Веточка: три листика разной длины из одной точки."""
+    for k, q in ((-0.75, 0.72), (0.0, 1.0), (0.75, 0.62)):
+        leaf(pen, p, ang + k * side, length * q, 0.3)
+
+
+def tuft(pen, p, ang, length, width):
+    """Кустик травы: три мазка."""
+    for k, q in ((-0.55, 0.85), (0.0, 1.0), (0.55, 0.8)):
+        blade(pen, p, ang + k, length * q, k + 0.2, width)
+
+
+PETALS = {flower: (5, 6, 7, 8), daisy: (9, 11, 13, 15)}
+
+
+def grow(w, h, s, seed):
+    """Роспись на всё поле. Крупные цветы — каждый своего вида, размера и поворота — соединены стеблями, вокруг них листья.
+    Потом ищем на самом рисунке пустые места и заполняем их веточками, травкой и ягодами, пока просветов не останется.
+    seed — «почерк»: у каждой картинки свой рисунок."""
+    rnd = random.Random(seed)
+    pen, big = Pen(w, h), []
+    for _ in range(90):  # цветок — в самое свободное из случайных мест
+        x, y = max(((rnd.uniform(-20, w + 20), rnd.uniform(-20, h + 20)) for _ in range(60)),
+                   key=lambda p: min((math.hypot(p[0] - a, p[1] - b) - r for a, b, r in big), default=0))
+        if min((math.hypot(x - a, y - b) - r for a, b, r in big), default=1e9) < 72 * s:
+            break
+        big.append((x, y, rnd.uniform(33, 54) * s))
+    for i in range(1, len(big)):  # стебель — от ближайшего соседа
+        x, y, _ = big[i]
+        a, b, _ = min(big[:i], key=lambda c: math.hypot(c[0] - x, c[1] - y))
+        q = math.hypot(a - x, b - y)
+        if q < 330 * s:
+            side = rnd.choice((-1, 1)) * rnd.uniform(0.25, 0.5) * q
+            mid = ((x + a) / 2 - (b - y) / q * side, (y + b) / 2 + (a - x) / q * side)
+            pen.ribbon(bez((a, b), mid, (x, y), 40), 6.5 * s, 185)
+    for x, y, r in big:  # листья — под цветами
+        a0, n = rnd.uniform(0, 6.28), rnd.choice((3, 4, 5))
+        for i in range(n):
+            a, size = a0 + 6.283 * i / n + rnd.uniform(-0.35, 0.35), r * rnd.uniform(1.1, 1.8)
+            if rnd.random() < 0.65:
+                pen.stamp(leaf, polar((x, y), a, r * 0.72), size * 1.25, a, size, rnd.uniform(0.27, 0.42), tone=0.86)
+            else:
+                pen.stamp(split_leaf, polar((x, y), a, r * 0.72), size * 1.25, a, size, tone=0.86)
+    kinds = [flower, rose, daisy, tulip, firebud, berry]
+    for i, (x, y, r) in enumerate(big):
+        if i % len(kinds) == 0:
+            rnd.shuffle(kinds)
+        kind = kinds[i % len(kinds)]
+        more = (rnd.choice(PETALS[kind]),) if kind in PETALS else ()
+        pen.stamp(kind, (x, y), r * 1.9, r, rnd.uniform(0, 6.28), *more)
+    for _ in range(700):
+        x, y, r = pen.hole(rnd, 9 * s)
+        if r < 5 * s:
+            break
+        a = math.atan2(y - h / 2, x - w / 2) + rnd.choice((-1, 1)) * rnd.uniform(0.8, 2.0)  # завитки идут вокруг середины
+        root, side, pick = polar((x, y), a + math.pi, r * 1.05), rnd.choice((-1, 1)), rnd.random()
+        if r >= 22 * s and pick < 0.6:
+            pen.stamp(fern, root, r * 3.2, a, r * 2.4, side, rnd.choice((6, 7, 8)), rnd.uniform(8, 11) * s, tone=0.74)
+        elif r >= 12 * s:
+            if pick < 0.3:
+                kind = rnd.choice((flower, daisy, rose))
+                pen.stamp(kind, (x, y), r * 1.8, r * 1.06, rnd.uniform(0, 6), *((rnd.choice(PETALS[kind]),) if kind in PETALS else ()), tone=0.94)
+            elif pick < 0.55:
+                pen.stamp(sprig, root, r * 2.9, a, r * 2.2, side, tone=0.82)
+            elif pick < 0.78:
+                pen.stamp(berries, root, r * 2.9, a, r * 0.36, tone=0.92)
+            else:
+                pen.stamp(curl, polar((x, y), a + math.pi, r * 0.8), r * 2.6, a, r * 0.86, side, 7.5 * s, tone=0.8)
+        elif r >= 7.5 * s:
+            pen.stamp(tuft, root, r * 2.7, a, r * 2.2, 6.5 * s, gap=1.4, tone=0.74)
+        else:
+            pen.stamp(Pen.dot_at, (x, y), r * 1.5, r * 0.6, gap=1, tone=0.8)
     return pen.done()
-
-
-def middle(s):
-    """Украшение середины верхней кромки (360·s × 130·s)."""
-    w, h = round(360 * s), round(130 * s)
-    pen = Pen(w, h)
-    for k in (-1, 1):
-        base = (w / 2 + k * 22 * s, 4 * s)
-        pen.layer(fern, base, math.atan2(0.34, k), 168 * s, k, 8, 11 * s)
-        pen.layer(fern, base, math.atan2(1.0, k), 104 * s, -k, 6, 9 * s)
-        pen.layer(leaf, base, math.atan2(0.52, k), 84 * s, 0.34)
-        pen.layer(curl, (w / 2 + k * 104 * s, 52 * s), math.atan2(0.5, k), 15 * s, k, 6 * s)
-    pen.layer(flower, (w / 2, 14 * s), 38 * s, math.pi / 2)
-    dots(pen, (w / 2, 66 * s), math.pi / 2, 5, 11 * s, 4 * s)
-    return pen.done()
-
-
-def border(w, h, s, corners="tl tr bl br", mid=True, s_mid=None):
-    """Роспись по краям холста, середина пустая."""
-    out = Image.new("L", (w, h), 0)
-
-    def put(im, x, y):
-        out.paste(ImageChops.lighter(out.crop((x, y, x + im.width, y + im.height)), im), (x, y))
-    c = corner(s)
-    for k in corners.split():
-        im = c if k[1] == "l" else c.transpose(Image.FLIP_LEFT_RIGHT)
-        im = im if k[0] == "t" else im.transpose(Image.FLIP_TOP_BOTTOM)
-        put(im, 0 if k[1] == "l" else w - im.width, 0 if k[0] == "t" else h - im.height)
-    if mid:
-        m = middle(s_mid or s)
-        put(m, (w - m.width) // 2, 0)
-        put(m.transpose(Image.FLIP_TOP_BOTTOM), (w - m.width) // 2, h - m.height)
-    return out
