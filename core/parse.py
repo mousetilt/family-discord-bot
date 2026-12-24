@@ -356,6 +356,66 @@ def _duration(s):
     return max(1, round(total)) if was and total > 0 else None
 
 
+_DOTTED = re.compile(r"(?<![\d.,])(\d{1,2})[./](\d{1,2})(?:[./](\d{2,4}))?(?!\d)")
+_UNIT_NEXT = re.compile(r"\s*(?:нед|мес|год|лет|дн|сут)")
+_TO = r"(?:\s*[-–—]\s*|\s*,?\s+(?:по|до)\s+)"  # «с 25 декабря по 8 января», «25.12-08.01»
+_FROM = re.compile(r"(?<![а-яa-z\d])[сc]о?\s+(?=\S)")
+_BARE = re.compile(rf"(?<![\w.,])(?:{_DOTTED.pattern}|{_DATE_WORD.pattern}|\d{{1,2}}(?=\s*[-–—]\s*\d{{1,2}}\s+{_MONTH}))"
+                   rf"(?={_TO}\d|\s+на\s)")  # начало без «с»: «28 декабря на неделю», «25-28 декабря»
+
+
+def _start_day(t, local):
+    """Начало срока в начале строки t: «28 декабря», «28.12», «завтра», «понедельника», «5 числа» → (дата, год назван?, остаток) или None."""
+    if (m := _DOTTED.match(t)) and (m[3] or not _UNIT_NEXT.match(t[m.end():])) or (m := _DATE_WORD.match(t)):
+        day = _until_day(m[0], local)
+        return day and (day, bool(m[3]), t[m.end():])
+    if m := re.match(r"(сегодня|завтра|послезавтра)(?:шн\w+(?:\s+дня)?)?(?![а-я])", t):
+        return local.date() + dt.timedelta(days=_DAY_WORDS[m[1]]), True, t[m.end():]
+    if m := re.match(r"следующей\s+недели", t):
+        return local.date() + dt.timedelta(days=7 - local.weekday()), True, t[m.end():]
+    if m := re.match(rf"(?:конца\s+(?:недели|месяца|года|{_MONTH})|нов\w+\s+года)", t):
+        day = _until_day("до " + m[0], local)
+        return day and (day, True, t[m.end():])
+    if (m := re.match(r"(следующ\w+\s+)?([а-я]+)", t)) and (wd := _weekday(m[2])) is not None:
+        days = (wd - local.weekday()) % 7
+        return local.date() + dt.timedelta(days=(days or 7) if m[1] else days), True, t[m.end():]
+    if (m := re.match(r"(\d{1,2})(?:-?(?:го|е|ое))?(?:\s+числа)?", t)) and (
+            m[0] != m[1] or re.match(rf"{_TO}\d|\s+на\s|\s*$", t[m.end():])):
+        day = _until_day("до " + m[1], local)
+        return day and (day, True, t[m.end():])
+    return None
+
+
+def _from_day(s, local):
+    """Срок с названным началом: «с 28 декабря на 10 дней», «на 2 недели с завтра», «с 25.12 по 08.01» → последний день. Начала в
+    тексте нет — None, начало есть, а конца нет — False. Уже начавшийся отпуск («с 20-го», а сегодня 24-е) считаем от его начала."""
+    for m in [*_FROM.finditer(s), *_BARE.finditer(s)]:
+        bare = m.re is _BARE
+        if bare and re.search(r"(?:^|\s)(?:до|по|к)\s*$", s[:m.start()]):
+            continue
+        got = _start_day(s[m.start() if bare else m.end():], local)
+        if not got:
+            continue
+        day, exact, tail = got
+        rest = s[:m.start()] + (" | " if s[:m.start()].strip() else " ") + tail
+        starts = [day]
+        if not exact and (day - local.date()).days > 300:  # ближайшая такая дата прошла недавно — отпуск уже идёт
+            starts.insert(0, day - dt.timedelta(days=365 + ((day - dt.timedelta(days=365)).day != day.day)))
+        for at in starts:
+            if e := re.search(r"(?:(?<![а-я])(?:до|по)\s+|^\s*[-–—]\s*)(.+)", rest):
+                to = "до " + re.sub(r"\s+(?:число|числа)\b", "", e[1])
+                soon = re.match(r"до\s+(?:завтра|послезавтра|сегодня)\b", to)
+                end = _until_day(to, local if soon else dt.datetime(at.year, at.month, at.day, tzinfo=MSK))
+            else:
+                n = _duration(rest)
+                end = at + dt.timedelta(days=n) if n else _until_day(rest, dt.datetime(at.year, at.month, at.day, tzinfo=MSK))
+            if end and end >= max(at, local.date()):
+                return end
+        if not bare:
+            return False
+    return None
+
+
 def _until_day(s, local):
     """«до 15 марта», «до конца месяца», «до марта», «до 15 числа», «до понедельника», «до завтра» → дата или None."""
     def month(raw):
@@ -370,6 +430,8 @@ def _until_day(s, local):
         day = first - dt.timedelta(days=1)
         return day if day >= local.date() else first.replace(year=first.year + 1) - dt.timedelta(days=1)
     try:
+        if (m := _DOTTED.search(s)) and (m[3] or not _UNIT_NEXT.match(s[m.end():])):  # «1.5 месяца» — срок, а не первое мая
+            return ahead(int(m[2]), int(m[1]), (int(m[3]) + 2000 if len(m[3]) == 2 else int(m[3])) if m[3] else None)
         if m := _DATE_WORD.search(s):
             return ahead(month(m[2]), int(m[1]), int(m[3]) if m[3] else None)
         if m := re.search(rf"\bконца\s+{_MONTH}", s):
@@ -402,35 +464,24 @@ def _until_day(s, local):
 def parse_period(text, base=None, max_days=FOREVER_DAYS):
     """Срок до даты (конец дня МСК) → datetime UTC или None. Понимает: число дней (7), «2 недели», «3 месяца»,
     «год», «полгода», «до 15.03», «до 15.03.2027», «15.03.27», «бессрочно», «до возвращения», «армия»,
-    числа словами («три месяца», «полтора месяца») и дни словами («до 15 марта», «до конца месяца», «до понедельника»).
+    числа словами («три месяца», «полтора месяца») и дни словами («до 15 марта», «до конца месяца», «до понедельника»),
+    срок с началом («с 28 декабря на 10 дней», «с 25.12 по 08.01», «с завтра на неделю») и ISO-даты.
     Прошедшая дата без года — следующий год. Больше max_days — max_days."""
     base = base or dt.datetime.now(dt.timezone.utc)
     if isinstance(text, (int, float)) and not isinstance(text, bool):
         days = int(text)
         return base + dt.timedelta(days=max(1, min(max_days, days))) if days > 0 else None
     s = " ".join(str(text or "").lower().replace("ё", "е").split())
+    s = re.sub(r"(?<!\d)(20\d\d)-(\d\d)-(\d\d)(?!\d)", r"\3.\2.\1", s)  # ISO: так дату любит писать ИИ
     if not s:
         return None
     if re.search(r"бессроч|до возвращ|пока не верн|неопредел|навсегда|арми|служб", s):
         return base + dt.timedelta(days=max_days)
-    m = re.search(r"(?<![\d.,])(\d{1,2})[./](\d{1,2})(?:[./](\d{2,4}))?(?!\d)", s)
-    if m and re.match(r"\s*(?:нед|мес|год|лет|дн|сут)", s[m.end():]) and not m[3]:
-        m = None  # «1.5 месяца» — это срок, а не первое мая
-    if m:
-        d, mo, y = int(m.group(1)), int(m.group(2)), m.group(3)
-        local = base.astimezone(MSK)
-        year = (int(y) + 2000 if len(y) == 2 else int(y)) if y else local.year
-        try:
-            day = dt.datetime(year, mo, d, 23, 59, tzinfo=MSK)
-        except ValueError:
-            return None
-        if not y and day < local:
-            day = day.replace(year=year + 1)
-        if day <= base:
-            return None
-        return min(day.astimezone(dt.timezone.utc), base + dt.timedelta(days=max_days))
     local = base.astimezone(MSK)
-    if day := _until_day(s, local):
+    day = _from_day(s, local)
+    if day is False:
+        return None
+    if day := day or _until_day(s, local):
         end = dt.datetime(day.year, day.month, day.day, 23, 59, tzinfo=MSK).astimezone(dt.timezone.utc)
         return min(end, base + dt.timedelta(days=max_days)) if end > base else None
     if days := _duration(s):

@@ -445,8 +445,10 @@ class Staff(commands.Cog):
         if not self.bot.in_family(member):
             return "Только для членов семьи."
         # срок назван, но не понят — переспросить, а не ставить неделю молча
-        asked = next((x for x in (until, days) if x not in (None, "", 0)), 7)
-        end = parse_period(asked)
+        # «до» и «дней» пришли вместе — берём то, что понято: «с завтра» + 10 → десять дней с завтра
+        n = f"{days} дней" if str(days or "").strip().isdigit() else str(days or "")
+        asked = [x for x in (until, f"{n} {until}" if n and until else None, days) if x not in (None, "", 0)] or [7]
+        end = next((e for x in asked if (e := parse_period(x))), None)
         if end is None:
             return "❌ Не понял срок. Пример: «14», «3 месяца», «до 15.03.2027», «бессрочно»."
         until = end

@@ -38,6 +38,7 @@ FREE = ("gemini", "groq")             # бесплатные — запасны�
 SHORT = {"groq": "Groq", "gemini": "Gemini", "ollama": "Ollama", "claude": "Claude"}
 REST_SEC = 90        # не ответил вовремя или 5xx — столько секунд к нему не ходим
 REFUSED_SEC = 3600   # отвергнутый ключ или пустой счёт: проверяем раз в час
+HUNG = "не отвечает"
 ASK_SEC = 60         # дольше этого запрос не держим: пробуем только провайдеров, до которых ещё не дошли
 KEYED = ("groq", "gemini", "claude")  # провайдеры с ключом семьи (guild_settings ai:<провайдер>)
 VISION = ("gemini", "claude")         # кто читает картинки
@@ -254,13 +255,23 @@ class AI:
                 raise AIUnavailable("Картинки разбирают Gemini (бесплатный ключ) или Claude — /ии ключ. "
                                     "Или пришли текстом.")
         last_err, limited, why, tried, start = None, set(), {}, set(), time.monotonic()
-        for prov, model in chain:
+        # завис один — сперва пробуем других провайдеров, а его нетронутые модели (later) — если больше никто не ответил
+        queue, later, hung, last = list(chain), [], set(), False
+        while queue or later:
+            if not queue:
+                queue, later, last = later, [], True
+            prov, model = queue.pop(0)
             key, now = (prov, model), time.monotonic()
             if key in self.dead or (prov in tried and now - start > ASK_SEC):
                 continue
-            if rest := next((r for r in (self.rest.get(prov), self.rest.get(key)) if r and r[0] > now), None):
-                why[prov] = rest[1]
-                continue
+            own, whole = ((r if r and r[0] > now else None) for r in (self.rest.get(key), self.rest.get(prov)))
+            if own or whole:
+                why[prov] = (own or whole)[1]
+                if own or whole[1] != HUNG:
+                    continue
+                if not last:
+                    later.append(key)
+                    continue
             if self.cool.get(key, 0) > now:
                 limited.add(prov)
                 continue
@@ -277,6 +288,10 @@ class AI:
                     self._bump(self._claude_key())
                 self.refused.pop(prov, None)
                 self.good.add(prov)
+                if self.rest.get(prov, (0, ""))[1] == HUNG:
+                    del self.rest[prov]
+                for p in hung - {prov}:  # есть кому ответить вместо него — отдыхает весь провайдер, а не одна модель
+                    self.rest[p] = (time.monotonic() + REST_SEC, HUNG)
                 return (text or "").strip()
             except _ModelMissing as e:
                 last_err = e
@@ -298,17 +313,19 @@ class AI:
                 log.warning("Модель %s: %s — пробую следующую", model, str(e)[:120])
             except AIUnavailable as e:
                 last_err = e
-                if (prov, model) == chain[-1] and not why and not limited:
+                if not queue and not later and not why and not limited:
                     raise
                 why[prov] = str(e)[:150]
                 log.warning("Модель %s: %s — пробую следующую", model, str(e)[:120])
             except (aiohttp.ClientError, asyncio.TimeoutError, json.JSONDecodeError, KeyError, IndexError) as e:
                 last_err = e
                 if isinstance(e, (aiohttp.ClientError, asyncio.TimeoutError)):
-                    why[prov] = "не отвечает"
-                    # есть кому ответить вместо него — отдыхает весь провайдер, иначе каждая его модель висела бы по очереди
-                    spare = any(p != prov and self.rest.get(p, (0,))[0] <= now for p, _ in chain)
-                    self.rest[prov if spare else key] = (time.monotonic() + REST_SEC, why[prov])
+                    why[prov] = HUNG
+                    self.rest[key] = (time.monotonic() + REST_SEC, HUNG)
+                    hung.add(prov)
+                    if not last:
+                        later += [pm for pm in queue if pm[0] == prov]
+                        queue = [pm for pm in queue if pm[0] != prov]
                 log.warning("Модель %s не ответила (%s) — пробую следующую", model, type(e).__name__)
         if limited and not why:
             if limited <= set(FREE):
