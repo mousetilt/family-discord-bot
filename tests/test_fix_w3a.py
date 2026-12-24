@@ -252,5 +252,31 @@ class ReplyToPicture(unittest.TestCase):
             self.assertIsNone(prompt, text)
 
 
+class AcceptWithoutNewbie(unittest.TestCase):
+    """Р-9: у семьи нет ранга «Новичок» — заявки принимаются сразу в члены семьи."""
+
+    def accept(self, **off):
+        from cogs.applications import Applications
+        from tests.test_fix_d2 import GID, Family
+        f = Family()
+        f.bot.ch = MagicMock(return_value=None)
+        f.bot.get_cog = MagicMock(return_value=None)
+        for k in off:
+            f.bot.db.gset(GID, f"roleoff:{k}", 1)
+        cog = object.__new__(Applications)
+        cog.bot, cog.stat, cog.refresh_panel, cog.to_archive = f.bot, MagicMock(), MagicMock(), MagicMock()
+        m = f.member(2, "guest")
+        ok, text = asyncio.run(cog.manual_accept(f.g, f.member(1, "leader"), m, "Тест", "77"))
+        return ok, text, [r.name for r in m.roles]
+
+    def test_ranks(self):
+        self.assertEqual(self.accept()[2], ["newbie"])
+        ok, _, roles = self.accept(newbie=1)
+        self.assertEqual((ok, roles), (True, ["member"]))
+        ok, text, roles = self.accept(newbie=1, member=1)
+        self.assertEqual((ok, roles), (False, ["guest"]))
+        self.assertIn("члена семьи не выдалась", text)
+
+
 if __name__ == "__main__":
     unittest.main()
