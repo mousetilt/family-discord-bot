@@ -47,6 +47,9 @@ class Base(unittest.TestCase):
         p = patch.object(uploads, "DIR", pathlib.Path(d.name))
         p.start()
         self.addCleanup(p.stop)
+        p = patch.object(webdesign.appemoji, "want_set")  # сами наборы — tests/test_appemoji, здесь только просьба о них
+        self.want_set = p.start()
+        self.addCleanup(p.stop)
         for box in (uploads._pics, webdesign._seen, livepanel._paint, livepanel._seen, livepanel._reg):
             box.clear()
         self.bot, self.g = make_bot()
@@ -231,6 +234,8 @@ class Tab(Base):
             await post("/g/5/design", do="reset", p="ch_review")
             self.assertEqual((design.saved(self.db, 5)["bg"], design.saved(self.db, 5, "ch_review")), ("#102030", {}))
             fn.panel.assert_awaited()  # панели в Discord перерисованы
+            self.assertEqual({c.args for c in self.want_set.call_args_list}, {(self.bot, self.g)})  # и значки на кнопках — в том же стиле
+            self.assertEqual(self.want_set.call_count, 5)  # на каждое применение, сброс и отмену
             self.assertTrue(self.cog.announce.await_args.args[2][0].startswith("Оформление панелей"))
         fn.panel = AsyncMock()
         with patch.object(livepanel.asyncio, "sleep", AsyncMock()):
