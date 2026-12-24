@@ -21,7 +21,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from core import config, family, livepanel, net, sitepost, uploads
+from core import anything, character, config, family, livepanel, net, sitepost, uploads, vision
 from core.botcore import guarded, staff_only
 from core.parse import parse_when as _parse_when
 
@@ -68,6 +68,9 @@ def parse_when(text, base=None):
 
 
 # ─────────────────────────────── поиск ───────────────────────────────
+ASK_GAP = 6  # секунд между вопросами одного человека
+
+
 async def web_search(query, n=5):
     """Запасной поиск без ключей — официальное API мгновенных ответов DuckDuckGo: [{title, url, snippet}].
     Хорошо находит конкретные названия (город, игра, человек), на вопросы целиком отвечает редко."""
@@ -451,16 +454,41 @@ class Automation(commands.Cog):
                                           ephemeral=True)
         return False
 
-    # ---------- поиск ----------
-    async def search_answer(self, guild, user_id, query):
+    # ---------- любые вопросы и поиск ----------
+    async def ask_claude(self, guild, user_id, query, message, history):
+        """Claude отвечает как обычная нейросеть и сам ищет в интернете. Не вышло или человек исчерпал свой лимит — None: ответит бесплатный."""
+        ai, db, member = self.bot.ai_for(guild), self.bot.db, guild.get_member(user_id)
+        if not ai.is_claude or anything.used(db, guild.id, user_id) >= self.bot.num(guild, "ask_person") and not (
+                member is not None and self.bot.has(member, config.LEAD)):
+            return None
+        voice, ch = getattr(message, "voice", False) is True, getattr(message, "channel", None)
+        nsfw = bool(getattr(ch, "is_nsfw", lambda: False)())
+        said = " ".join(str(getattr(message, "content", "") or "").split())[:4000]  # модель могла пересказать вопрос короче, чем он был
+        question = query if not said or voice else f"{said}\n(коротко: {query})" if query[:60].lower() not in said.lower() else said
+        system = self.bot.brand(guild, character.apply(anything.SYSTEM + (anything.VOICE if voice else ""), db, guild.id, nsfw))
+        prompt = anything.USER.format(history=history, name=getattr(member, "display_name", "человек"), where=" голосом" if voice else "", question=question)
+        try:
+            images = await vision.read_images(message) if message is not None and vision.has_images(message) else None
+            text, src = await ai.research(system, prompt, max_tokens=500 if voice else 2500, images=images)
+        except Exception as e:  # noqa: BLE001 — лимит, сеть, отказ: дальше ответит бесплатный ИИ
+            log.warning("Вопрос обо всём: Claude — %s", str(e)[:200])
+            return None
+        anything.spend(db, guild.id, user_id)
+        return text if voice else f"{text}\n\n{anything.links(src)}".strip()
+
+    async def search_answer(self, guild, user_id, query, message=None, history=""):
+        """Ответ на любой вопрос не о семье (message — само сообщение: полный текст, картинки, голос)."""
         if not self.on(guild, "search"):
-            return "🔎 Поиск в интернете у семьи выключен (`/настройки` → «Автоматизация»)."
-        query = str(query or "").strip()[:200]
+            return "🔎 Вопросы обо всём и поиск в интернете у семьи выключены (`/настройки` → «Автоматизация»)."
+        query = str(query or "").strip()[:1500]
         if not query:
             return "🔎 А искать-то что?"
-        if time.monotonic() - self._search_last.get(user_id, float("-inf")) < 15:
-            return "🔎 Не так часто — дай передохнуть, секунд 15."
+        if time.monotonic() - self._search_last.get(user_id, float("-inf")) < ASK_GAP:
+            return f"🔎 Не так часто — дай передохнуть, секунд {ASK_GAP}."
         self._search_last[user_id] = time.monotonic()
+        own = await self.ask_claude(guild, user_id, query, message, history)
+        if own:
+            return own
         ai = self.bot.ai_for(guild)
         system = self.bot.brand(guild, f"Ты Швейцар — помощник RP-семьи «{config.FAMILY}». Найди в интернете и ответь "
                                        "коротко (до 5 предложений), по-русски, в своём дерзком стиле, но точно, со "
@@ -1176,7 +1204,8 @@ class Automation(commands.Cog):
         if not self.bot.has(inter.user, config.FAMILY_PLUS):
             return await inter.response.send_message("Это для семьи.", ephemeral=True)
         await inter.response.defer(ephemeral=True, thinking=True)
-        await inter.followup.send((await self.search_answer(inter.guild, inter.user.id, query))[:1990], ephemeral=True)
+        for part in anything.chunks(await self.search_answer(inter.guild, inter.user.id, query)):
+            await inter.followup.send(part, ephemeral=True)
 
     @app_commands.command(name="черновик", description="ИИ напишет объявление, анонс ивента, пиар-пост или поздравление")
     @app_commands.rename(kind="что", topic="тема", picture="картинка")

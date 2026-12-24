@@ -19,7 +19,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from core import addressing, agent, alive, analyst, character, config, family, imagine, listed, plots, pricechat, quest, vision, warnlist
+from core import addressing, agent, alive, analyst, anything, character, config, family, imagine, listed, plots, pricechat, quest, vision, warnlist
 from core.forum import forum_intent
 
 # «дай ссылку на сайт», «скинь мой кабинет» — без ИИ: личная ссылка в ЛС (форум — не сюда). «Дай / скинь … сайт» — наш с любым
@@ -316,8 +316,10 @@ ACT_ALL = """ДЕЙСТВИЯ, доступные всем (поле "type"):
   сообщений, заявок, рекрутёров, сборов, казны, выговоров, ролей. "reply" оставь пустым
 - law: {"question":"вопрос целиком"} — ЛЮБОЙ вопрос про законы, штрафы, правила проекта и устав, в т.ч. как
   правильно действовать и что говорить по закону (Миранда, задержание, обыск, суд); сам по памяти не отвечай
-- web_search: {"query":"что искать"} — свежие факты, новости, курсы, погода, что угодно из интернета, чего ты
-  точно не знаешь. Анекдоты, шутки, тосты, стишки — рассказывай САМ в "reply", без поиска
+- web_search: {"query":"вопрос целиком, своими словами"} — ЛЮБОЙ вопрос не о семье, её данных и законах сервера: наука, учёба и задачи, техника,
+  код, здоровье, рецепты, кино, спорт, игры, покупки, новости, погода, курсы, перевод, сравнить, посоветовать, написать или
+  исправить текст. Отвечает сильная модель, сама ищет в интернете. НИКОГДА не говори «не знаю», «не умею», «это не ко мне» — верни
+  web_search. Сам в "reply" — болтовня, анекдоты, шутки, тосты и то, на что хватит одной фразы (столица Франции)
 - missed: {"hours":1..72} — «что я пропустил», сводка семьи за последние часы (по умолчанию 12)
 - chat_find: {"question":"вопрос целиком","user":id или null,"names":["про кого"],"words":["улетел","уехал","армия"],
   "days":1..400,"channel":id или null} — ЛЮБОЙ вопрос о том, что, когда и кто писал в чатах сервера: «когда Вова
@@ -475,7 +477,7 @@ SYSTEM_LITE = CORE + ACT_ALL + TAIL              # для рядовых: вдв
 ACT_ALL_SHORT = """ДЕЙСТВИЯ для всех (поле "type"; null — не нужно):
 music_play {query}; music_skip; music_stop; music_pause; music_resume; music_volume {percent}; queue; jobs {place,user,names} — кто где
 работает; image {text} — нарисовать; image_edit {text} — изменить приложенное фото; data {question} — любой вопрос по данным семьи;
-law {question} — законы и правила; web_search {query} — свежее из интернета; missed {hours} — что пропустил; chat_find
+law {question} — законы и правила; web_search {query} — любой вопрос не о семье и законах: наука, учёба, код, совет, новости, погода; missed {hours} — что пропустил; chat_find
 {question,user,names,words,days} — кто что писал в чатах; events {days} — ближайшие сборы; market {query}; top {period:week|all};
 roll {max}; profile {user}; remind {minutes,text}; listen — зайти слушать команды; listen_stop; leave — выйти из войса;
 invite {user,names,text} — позвать в войс; forget — стереть досье; vacation {days,until,reason,user,names}; vacation_end;
@@ -675,7 +677,7 @@ class Assistant(commands.Cog):
         if not t or time.monotonic() - t["t"] > TALK_SEC:
             t = self.talk[key] = {"turns": []}
         t["t"], t["ask"], t["taken"] = time.monotonic(), ask, False
-        t["turns"] = (t["turns"] + [(str(request)[:300], str(reply)[:300])])[-4:]
+        t["turns"] = (t["turns"] + [(str(request)[:300], str(reply)[:1200])])[-4:]
         for k in [k for k, v in self.talk.items() if time.monotonic() - v["t"] > TALK_SEC]:
             self.talk.pop(k, None)
 
@@ -695,11 +697,11 @@ class Assistant(commands.Cog):
         return data_block("Чат (последние сообщения канала, сверху старые)", "\n".join(f"{w}: {t}" for _, w, t in rows)) + "\n\n" \
             if rows else ""
 
-    def history(self, ctx):
+    def history(self, ctx, size=300):
         t = self.talk.get((ctx.channel.id, ctx.author.id))
         if not t or time.monotonic() - t["t"] > TALK_SEC:
             return ""
-        return "Недавний разговор с автором:\n" + "\n".join(f"Автор: {q}\nТы: {a}" for q, a in t["turns"]) + "\n\n"
+        return "Недавний разговор с автором:\n" + "\n".join(f"Автор: {q}\nТы: {a[:size]}" for q, a in t["turns"]) + "\n\n"
 
     def spend(self, uid, warn=False):
         """Суточный лимит болтовни для тех, у кого нет прав помощника. warn=True — «предупреждали ли уже»."""
@@ -1550,7 +1552,7 @@ class Assistant(commands.Cog):
                 text = reply + "\n-# " + " · ".join(acts)[:300]
             said = (text if facts or failed else reply or "Готово")
             # справка закончилась вопросом («кто ты по игре?») — следующий ответ автора без «Швейцар» тоже наш
-            self.remember(ctx, request, said[:300], ask=str(said).rstrip().endswith("?"))
+            self.remember(ctx, request, said[:1200], ask=str(said).rstrip().endswith("?"))
             await send(content=(text or "Готово.")[:1900])
             for e in extra[:2]:
                 await (send(**e) if isinstance(e, dict) else send(embed=e))
@@ -2185,7 +2187,9 @@ class Assistant(commands.Cog):
             if not auto:
                 return "Модуль автоматизации не загружен."
             if t == "web_search":
-                return await auto.search_answer(g, me.id, str(a.get("query") or "")[:200])
+                first, *rest = anything.chunks(await auto.search_answer(g, me.id, str(a.get("query") or ""), message, self.history(message, 1200)))
+                extra += [{"content": x} for x in rest]
+                return first
             if t == "missed":
                 try:
                     hours = int(a.get("hours") or 12)
