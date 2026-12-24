@@ -2,6 +2,7 @@
 import asyncio
 import io
 import os
+import time
 import types
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -129,7 +130,7 @@ class Case(unittest.IsolatedAsyncioTestCase):
 
         async def remove(role, reason=None):
             m.roles = [r for r in m.roles if r is not role]
-        m.add_roles, m.remove_roles, m.send = AsyncMock(side_effect=add), AsyncMock(side_effect=remove), AsyncMock()
+        m.add_roles, m.remove_roles, m.send = AsyncMock(side_effect=add), AsyncMock(side_effect=remove), AsyncMock(return_value=MagicMock(id=uid))
         self.g.members.append(m)
         return m
 
@@ -424,6 +425,151 @@ class Work(Case):
         await modal.on_submit(inter)
         self.assertIn("руководство", self.said(inter))
         self.assertIsNone(self.db.gget(GID, "jobs:list"))
+
+
+class Appeal(Case):
+    """Обращения к руководству: на панели только числа; недошедшее обращение не остаётся «открытым»."""
+    CHANNELS = ("appeals", "council_chat")
+
+    def setUp(self):
+        super().setUp()
+        from cogs.appeals import Appeals
+        self.cog = Appeals(self.bot)
+        self.bot.get_cog = MagicMock(return_value=self.cog)
+        self.c, self.desk = self.chans["appeals"], self.chans["council_chat"]
+        self.boss, self.me = self.person("Глава", "leader"), self.person("Андрей Легасов", "member")
+        self.thread = MagicMock(spec=discord.Thread, id=900, mention="<#900>")
+        self.thread.send = AsyncMock(return_value=MagicMock(id=901))
+        self.c.create_thread = AsyncMock(return_value=self.thread)
+
+    def old(self, hours_ago, took=None, gid=GID, **kw):
+        """Готовое обращение: открыто hours_ago часов назад, закрыто через took часов."""
+        from cogs.appeals import dt, now
+        start = now() - dt.timedelta(hours=hours_ago)
+        row = {"guild_id": gid, "user_id": 2, "kind": "complaint", "anon": 0, "topic": "Секрет", "text": "Тайна", "message_id": 1,
+               "status": "open" if took is None else "closed", "created_at": start.isoformat(),
+               "closed_at": None if took is None else (start + dt.timedelta(hours=took)).isoformat(), **kw}
+        return self.db.q(f"INSERT INTO appeals({','.join(row)}) VALUES({','.join('?' * len(row))})", *row.values()).lastrowid
+
+    async def test_numbers(self):
+        for took in (2, 5, 9):
+            self.old(100, took)
+        self.old(24 * 40, 5)          # ответили больше месяца назад
+        self.old(3)
+        self.old(3, message_id=None)  # до руководства не дошло
+        self.old(3, gid=77)           # чужая семья
+        aid = self.old(30, anon=1, kind="anon")
+        self.assertEqual(self.cog.numbers(GID), (2, 3, "за 5 часов"))
+        self.db.q("INSERT INTO appeal_replies(msg_id, guild_id, appeal_id, ts) VALUES(1,?,?,?)", GID, aid, int(time.time()))
+        self.assertEqual(self.cog.numbers(GID)[:2], (2, 4))  # ответ анониму — тоже ответ, даже если ещё не закрыто
+        self.assertEqual(self.cog.numbers(77), (1, 0, None))
+
+    async def test_nothing_personal_on_panel(self):
+        self.old(3)
+        seen = self.drawn()
+        shown = words(await self.cog.panel(self.g)) + repr(seen)
+        for secret in ("Секрет", "Тайна", "Андрей", "<@"):
+            self.assertNotIn(secret, shown)
+        kw = await self.cog.panel(self.g)
+        self.assertEqual(buttons(kw), [f"appeal:new:{k}" for k in ("complaint", "question", "request", "idea", "anon")])
+        self.boards(False)
+        self.assertIn("приватную ветку", words(await self.cog.panel(self.g)))
+
+    async def send(self, kind="complaint"):
+        inter = self.click(self.me)
+        await self.cog.create(inter, kind, "Тема", "Мой длинный текст")
+        return inter
+
+    def rows(self):
+        return [r["status"] for r in self.db.all("SELECT status FROM appeals WHERE guild_id=?", GID)]
+
+    async def test_sent(self):
+        with patch.object(livepanel, "touch") as touch:
+            self.assertIn("создано: <#900>", self.said(await self.send()))
+            self.assertEqual(self.rows(), ["open"])
+            touch.assert_called_once_with(self.bot, self.g, "appeals")
+        inter = self.click(self.me)  # второе окно, открытое заранее, паузу не обходит
+        await self.cog.create(inter, "idea", "Ещё", "Второй текст")
+        self.assertIn("через 10 минут", self.said(inter))
+        self.assertIn("Второй текст", words(inter.followup.send.await_args.kwargs))
+        self.assertEqual(self.rows(), ["open"])
+
+    async def test_not_delivered(self):
+        """С-166: не дошло — записи нет, пауза не включилась, текст вернули."""
+        from cogs.appeals import AppealButton
+        self.c.create_thread.side_effect = http_error(discord.Forbidden, 403)
+        for kind in ("complaint", "anon"):
+            if kind == "anon":
+                self.db.gdel(GID, "ch:council_chat")
+            inter = await self.send(kind)
+            self.assertIn("не ушло", self.said(inter))
+            self.assertIn("Мой длинный текст", words(inter.followup.send.await_args.kwargs))
+            self.assertEqual(self.rows(), [])
+        inter = self.click(self.me)
+        await AppealButton("idea").callback(inter)
+        inter.response.send_modal.assert_awaited_once()
+        self.c.create_thread.side_effect, self.thread.send.side_effect = None, http_error(discord.Forbidden, 403)
+        self.assertIn("не ушло", self.said(await self.send()))
+        self.thread.delete.assert_awaited_once()  # пустая ветка не остаётся
+
+    async def press(self, a, aid, m=None, channel=None):
+        from cogs.appeals import AppealAction
+        inter = self.click(m or self.boss)
+        inter.channel, inter.edit_original_response = channel or MagicMock(), AsyncMock()
+        await AppealAction(a, aid).callback(inter)
+        return inter
+
+    async def test_reopen_brings_thread_back(self):
+        """С-189: закрытой ветки нет в памяти бота — берём её запросом и только потом открываем обращение."""
+        aid = self.old(5, 1, thread_id=900)
+        self.g.get_thread.return_value = None
+        self.g.fetch_channel = AsyncMock(return_value=self.thread)
+        inter = await self.press("reopen", aid)
+        self.thread.edit.assert_awaited_once_with(archived=False, locked=False)
+        self.assertEqual(self.rows(), ["open"])
+        self.assertIn("close", str(inter.edit_original_response.await_args.kwargs["view"].to_components()))
+
+    async def test_reopen_failed(self):
+        aid = self.old(5, 1, thread_id=900)
+        self.g.get_thread.return_value = None
+        self.g.fetch_channel = AsyncMock(side_effect=http_error(discord.NotFound, 404))
+        inter = await self.press("reopen", aid)
+        self.assertIn("осталось закрытым", self.said(inter))
+        self.assertEqual(self.rows(), ["closed"])
+        inter = await self.press("reopen", aid, self.me)  # не руководство
+        self.assertIn("Только для руководства", self.said(inter))
+
+    async def test_close(self):
+        aid = self.old(5, thread_id=900)
+        with patch.object(livepanel, "touch") as touch:
+            await self.press("close", aid, channel=self.thread)  # кнопка внутри самой ветки
+            touch.assert_called_once()
+        self.thread.edit.assert_awaited_once_with(archived=True, locked=True)
+        self.assertEqual(self.rows(), ["closed"])
+
+    async def test_answer_window_checks_rights(self):
+        from cogs.appeals import ReplyModal
+        aid = self.old(5, anon=1, kind="anon")
+        self.bot.get_user = MagicMock(return_value=self.me)
+        modal = ReplyModal(aid)
+        modal.text._value = "Разберёмся"
+        inter = self.click(self.me)
+        await modal.on_submit(inter)
+        self.me.send.assert_not_awaited()
+        inter = self.click(self.boss)
+        await modal.on_submit(inter)
+        inter.response.defer.assert_awaited_once()  # ЛС бывает дольше 3 секунд
+        self.me.send.assert_awaited_once()
+
+
+class Usual(unittest.TestCase):
+    def test_words(self):
+        h = 3600
+        for spans, text in (([60, 70, 80], "за 5 минут"), ([20 * 60] * 3, "за 20 минут"), ([h, h, 90 * h], "за 1 час"),
+                            ([3 * h] * 4, "за 3 часа"), ([21 * h] * 3, "за 21 час"), ([50 * h] * 3, "за 2 дня"), ([24 * h * 6] * 3, "за 6 дней")):
+            self.assertEqual(panelart.usual(spans), text)
+        self.assertIsNone(panelart.usual([h, h]))       # по двум ответам судить рано
+        self.assertIsNone(panelart.usual([h, h, -5]))
 
 
 if __name__ == "__main__":

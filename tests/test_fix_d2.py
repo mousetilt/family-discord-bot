@@ -352,7 +352,7 @@ class AnonymousAnswer(unittest.TestCase):
         from cogs.appeals import ReplyModal
         modal = ReplyModal(9)
         modal.text._value = "Разберёмся"
-        inter = MagicMock(client=self.bot, guild=self.guild, response=AsyncMock())
+        inter = MagicMock(client=self.bot, guild=self.guild, response=AsyncMock(), followup=AsyncMock())
         asyncio.run(modal.on_submit(inter))
 
     def dm(self, text, ref=None):

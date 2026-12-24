@@ -9,6 +9,7 @@ import datetime as dt
 import hashlib
 import io
 import math
+import statistics
 from functools import lru_cache
 
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont, ImageOps
@@ -362,6 +363,21 @@ def plural(n, one, few, many):
     if n % 10 == 1 and n % 100 != 11:
         return one
     return few if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14 else many
+
+
+def usual(spans):
+    """Обычное время ответа словами («за 3 часа») — середина списка секунд. Ответов меньше трёх — None: судить рано."""
+    spans = [s for s in spans if s >= 0]
+    if len(spans) < 3:
+        return None
+    s = statistics.median(spans)
+    if s < 45 * 60:
+        return f"за {max(1, round(s / 300)) * 5} минут"
+    if s < 36 * 3600:
+        n = max(1, round(s / 3600))
+        return f"за {n} {plural(n, 'час', 'часа', 'часов')}"
+    n = round(s / 86400)
+    return f"за {n} {plural(n, 'день', 'дня', 'дней')}"
 
 
 # ---------- панели ----------
