@@ -21,12 +21,12 @@ HOME, OTHER = 10, 20
 class Pictures(unittest.TestCase):
     def test_sizes(self):
         for name, size in (("emblem.png", (1024, 1024)), ("family/icon.png", (1024, 1024)), ("banner.png", (960, 540)),
-                           ("splash.png", (1920, 1080)), ("welcome_bg.png", images.CARD_SIZE)):
+                           ("splash.png", (1920, 1080)), ("family/arch.png", (512, 512)), ("welcome_bg.png", images.CARD_SIZE)):
             with Image.open(config.ASSETS / name) as im:
                 self.assertEqual(im.size, size, name)
 
     def test_card_is_readable(self):
-        """На бордовом текст светлый, герб справа не задет даже длинным именем."""
+        """На бордовом текст светлый, девушка справа не задета даже длинным именем."""
         png = images.welcome_card(None, "Новый член семьи", "Константин Константинопольский-Заречный", "Принят в семью " * 9)
         im = Image.open(io.BytesIO(png.getvalue() if hasattr(png, "getvalue") else png)).convert("RGB")
         self.assertEqual(im.size, images.CARD_SIZE)
