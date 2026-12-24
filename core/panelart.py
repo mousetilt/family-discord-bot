@@ -549,23 +549,57 @@ def _block(b, q, x0, y0, x1, y1):
         b.rows(x0, y0, x1, y1, q["title"], items, more=q.get("more") or 0, **empty)
 
 
+def wrap_names(names, f, width, room=99):
+    """Имена через запятую построчно, каждое целиком; не влезли в room строк — в конце «и ещё N»."""
+    names = [fit(plain(n, 32), f, width - 10) for n in names]
+    for k in range(min(len(names), room * 20), 0, -1):
+        rest = [f"и ещё {len(names) - k}"] if k < len(names) else []
+        lines = [""]
+        for s in [n + "," for n in names[:k - 1]] + [names[k - 1]] + rest:
+            if lines[-1] and f.getlength(f"{lines[-1]} {s}") > width:
+                lines.append(s)
+            else:
+                lines[-1] = f"{lines[-1]} {s}".strip()
+        if len(lines) <= room or k == 1:
+            return lines[:room]
+    return []
+
+
 def jobs(look, d):
-    """Кто где работает. d: places [(место, [имена])], none (не отметились), total, updated."""
-    places = d["places"][:12]
-    lines = max(1, math.ceil(len(places) / 3))
-    b = Board(look, "Кто где работает", "jobs", "Нажми кнопку со своим местом, и все увидят, где ты", "jobs", 156 + lines * 128 + 60,
-              f"Ещё не отметились: {d['none']}" if d.get("none") else "", d.get("updated"))
-    gap = 14
-    w, h = (W - 2 * PAD - 2 * gap) / 3, (b.bottom - b.top - gap * (lines - 1)) / lines
-    for i, (place, names) in enumerate(places):
-        x, y = int(PAD + i % 3 * (w + gap)), int(b.top + i // 3 * (h + gap))
-        b.box(x, y, int(x + w), int(y + h), line=b.t.gold if names else None)
-        b.d.text((x + w - 24, y + 36), str(len(names)), font=heavy(38), fill=b.t.gold if names else b.t.muted, anchor="rm")
-        b.d.text((x + 22, y + 34), fit(plain(place, 40), bold(24), w - 100), font=bold(24), fill=b.t.text, anchor="lm")
-        if names:
-            _names(b, x + 22, y + 70, x + w - 22, y + h - 18, names, 21, 29)
-        else:
-            b.d.text((x + 22, y + 72), "никого", font=medium(21), fill=b.t.muted, anchor="lm")
+    """Кто где работает. d: places [(место, [имена])], left — имена тех, кто не отметился, total — сколько отметились, updated.
+    Высота ряда — по числу людей в нём, вся картинка — до 760 точек (выше Discord её уменьшает), остальные — «и ещё N»."""
+    places, left, gap, step, f, f2 = list(d["places"]), list(d.get("left") or []), 14, 29, medium(21), medium(25)
+    if len(places) > 12:  # мест много — рисуем те, где кто-то есть
+        places = [p for p in places if p[1]] or places[:12]
+    total = d.get("total") or sum(len(names) for _, names in places)
+    w = (W - 2 * PAD - 2 * gap) / 3
+    rows = [places[i:i + 3] for i in range(0, len(places), 3)]
+    need = [max(1, *(len(wrap_names(names, f, w - 44)) for _, names in r)) for r in rows]
+    room = 760 - 156 - 66 - gap * max(0, len(rows) - 1) - 72 * len(rows)
+    while sum(need) * step > room and max(need, default=1) > 1:
+        need[need.index(max(need))] -= 1
+    spare = room - sum(need) * step - gap - 72  # хватает ли места ещё и на имена тех, кто не отметился
+    tail = wrap_names(left, f2, W - 2 * PAD - 48, spare // 38 + 1) if left and spare >= 0 else []
+    high = [72 + n * step for n in need]
+    b = Board(look, "Кто где работает", "jobs", "Нажми кнопку со своим местом, и все увидят, где ты", "jobs",
+              156 + sum(high) + gap * max(0, len(rows) - 1) + (gap + 62 + len(tail) * 38 if tail else 0) + 66,
+              " · ".join(([f"Отметились: {total}"] if total else ["Пока никто не отметился, будь первым"])
+                         + ([f"ещё нет: {len(left)}"] if left and not tail else [])), d.get("updated"))
+    y = b.top
+    for r, h, n in zip(rows, high, need, strict=True):
+        for i, (place, names) in enumerate(r):
+            x, num = int(PAD + i * (w + gap)), str(len(names))
+            b.box(x, y, int(x + w), y + h, line=b.t.gold if names else None)
+            b.d.text((x + w - 24, y + 36), num, font=heavy(38), fill=b.t.gold if names else b.t.muted, anchor="rm")
+            pf, title = fitted(plain(place, 40), bold, (24, 22, 21), w - 56 - heavy(38).getlength(num))
+            b.d.text((x + 22, y + 34), title, font=pf, fill=b.t.text, anchor="lm")
+            for k, line in enumerate(wrap_names(names, f, w - 44, n) or ["никого"]):
+                b.d.text((x + 22, y + 71 + k * step), line, font=f, fill=b.t.text if names else b.t.muted, anchor="lm")
+        y += h + gap
+    if tail:
+        b.box(PAD, y, W - PAD, b.bottom, f"Ещё не отметились: {len(left)}")
+        for k, line in enumerate(tail):
+            b.d.text((PAD + 24, y + 72 + k * 38), line, font=f2, fill=b.t.text, anchor="lm")
     return b.jpg()
 
 

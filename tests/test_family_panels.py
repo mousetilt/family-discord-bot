@@ -331,5 +331,100 @@ class Notify(Case):
         self.assertEqual(buttons(self.c.edits[0]), ["selfrole:n_gather"])
 
 
+class Work(Case):
+    """Кто где работает: картинка — обзор, под ней — имена, на которые можно нажать."""
+    CHANNELS = ("jobs",)
+
+    def setUp(self):
+        super().setUp()
+        from cogs.jobs import Jobs
+        with patch.object(Jobs, "loop", MagicMock()):
+            self.cog = Jobs(self.bot)
+        self.c = self.chans["jobs"]
+        self.a = self.person("Андрей Легасов [137700]", "member")
+        self.b = self.person("Мария Легасова [55]", "newbie")
+        self.guest = self.person("Чужак")
+        self.cog.set_job(self.g, self.a.id, "🚓 МВД", "лейтенант")
+        self.cog.set_job(self.g, self.guest.id, "🚓 МВД")
+
+    async def show(self, edit=False):
+        return await self.cog.panel(self.g, edit)
+
+    async def test_picture_and_contacts(self):
+        seen = self.drawn()
+        kw = await self.show()
+        places = dict(seen[0]["places"])
+        self.assertEqual(places["🚓 МВД"], ["Андрей", "Чужак"])
+        self.assertEqual((places["🪖 Армия"], seen[0]["left"], seen[0]["total"]), ([], ["Мария"], 2))
+        text = words(kw)
+        self.assertIn("**🚓 МВД:** <@1> · лейтенант, <@3> · 🤝 не из семьи", text)  # на имя можно нажать
+        for extra in ("Армия", "Отметились", "<@2>"):  # это уже нарисовано
+            self.assertNotIn(extra, text)
+        self.assertEqual(len([b for b in buttons(kw) if b.startswith("job:")]), 9)
+
+    async def test_family_only_setting(self):
+        """Показ чужих выключен — их нет ни на картинке, ни в тексте."""
+        seen = self.drawn()
+        family.set_action(self.db, GID, "jobs", "guests", False)
+        kw = await self.show()
+        self.assertEqual((dict(seen[0]["places"])["🚓 МВД"], seen[0]["total"]), (["Андрей"], 1))
+        self.assertNotIn("Чужак", repr(seen))
+        self.assertNotIn("<@3>", words(kw))
+        self.assertIn("только семья", words(kw))
+
+    async def test_no_pictures_full_table(self):
+        self.boards(False)
+        text = words(await self.show())
+        for part in ("Кто где работает", "Отметились: **2**", "<@1>", "Ещё не отметились (1)", "<@2>"):
+            self.assertIn(part, text)
+
+    async def test_removed_place_and_limits(self):
+        seen = self.drawn()
+        self.cog.set_job(self.g, self.b.id, "Старое место")
+        self.assertIn("**📌 Другие места:** <@2> (Старое место)", words(await self.show()))
+        self.assertEqual(seen[0]["places"][-1], ("Другие места", ["Мария"]))
+        for i in range(300):  # большая семья: текст режем по людям, а не по знакам
+            self.cog.set_job(self.g, self.person(f"Человек {i}", "member").id, "🚓 МВД", "очень длинная должность")
+        kw = await self.show()
+        self.assertLess(len(kw["embed"]), 6000)
+        self.assertLess(len(kw["embed"].description), 4096)
+        self.assertRegex(words(kw), r"должность и ещё \d+ \(`/работа кто`\)")
+        self.boards(False)
+        self.assertLess(len((await self.show())["embed"]), 6000)
+
+    async def test_deleted_panel_comes_back(self):
+        with patch("asyncio.sleep", AsyncMock()):
+            await self.cog.post_panels(self.g, False)
+            self.c.gone = True
+            self.cog.set_job(self.g, self.b.id, "📰 Вести")
+            await self.cog.refresh(self.g)
+        self.assertEqual(len(self.c.sent), 2)
+        self.assertEqual(self.db.gget(GID, "panel:jobs"), str(self.chans["jobs"].id * 100 + 2))
+
+    async def test_switched_off(self):
+        """Модуль выключен: панель не трогаем, кнопки и окна отвечают, а не молчат."""
+        with patch("asyncio.sleep", AsyncMock()):
+            await self.cog.post_panels(self.g, False)
+            family.set_module(self.db, GID, "jobs", False)
+            self.cog.set_job(self.g, self.b.id, "📰 Вести")
+            await self.cog.refresh(self.g)
+        self.assertEqual(self.c.edits, [])
+        for act in (lambda i: self.cog.pick(i, 0), self.cog.clear, self.cog.ask_post, lambda i: self.cog.set_post(i, "x")):
+            inter = self.click(self.a)
+            await act(inter)
+            self.assertIn("выключена", self.said(inter))
+        self.assertEqual(self.db.one("SELECT post FROM member_jobs WHERE user_id=1")["post"], "лейтенант")
+
+    async def test_places_window_checks_rights(self):
+        """Окно мест висит до 20 минут — права проверяем, когда его отправили."""
+        from cogs.jobs import PlacesModal
+        modal = PlacesModal(self.cog, ["А", "Б"])
+        modal.places._value = "Такси, Шахта"
+        inter = self.click(self.a)
+        await modal.on_submit(inter)
+        self.assertIn("руководство", self.said(inter))
+        self.assertIsNone(self.db.gget(GID, "jobs:list"))
+
+
 if __name__ == "__main__":
     unittest.main()
