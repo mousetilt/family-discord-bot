@@ -2114,6 +2114,9 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
             if what in ("numbers", "texts"):
                 from cogs.control import refresh_after_settings
                 self.bot.spawn(refresh_after_settings(self.bot, g), name="web-refresh")
+            elif what == "profile":
+                from cogs.control import refresh_brand
+                self.bot.spawn(refresh_brand(self.bot, g), name="web-refresh")
             elif what in ("roles", "rolemap"):  # другая роль стала рангом или подпиской — состав и кнопки уже не те
                 livepanel.touch(self.bot, g, "roster", "selfroles")
         msg = f"Сохранено: {len(changes)} изм." if changes else "Ничего не поменялось"

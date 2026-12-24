@@ -213,10 +213,9 @@ class Diplomacy(commands.Cog):
                 e.add_field(name="📜 Действующие договоры", inline=False, value=livepanel.clip(
                     [f"`№{t['id']}` {t['title']} — **{t['family']}**"
                      f"{' до ' + discord.utils.format_dt(parse_dt(t['until']), 'd') if t['until'] else ''}" for t in treaties], 850))
-            if not rows and not treaties:
-                e.description = "Пока ни с кем нет официальных отношений."
             if pic or not e.fields:
-                e.description = f"{e.description or ''} Записать отношения — `/отношения установить`, договор — `/договор заключить`.".strip()
+                e.description = ("" if pic else "Пока ни с кем нет официальных отношений.\n") + \
+                    "Дипломатам и руководству: записать отношения — `/отношения установить`, договор — `/договор заключить`."
             return e
         return await livepanel.build(bot, guild, "relations_board", "relations", panelart.summary, data, embed, None, edit)
 

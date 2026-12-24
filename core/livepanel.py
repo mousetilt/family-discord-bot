@@ -101,11 +101,11 @@ def attach(kw, jpg, name="panel.jpg", edit=False):
 async def build(bot, guild, key, channel, draw, data, embed, view=None, edit=False):
     """Панель целиком — аргументы send или edit. embed(pic) → Embed: pic=True — короткий, под картинку, False — полный.
     draw=None — без живой картинки. Нет права прикладывать файлы или рисование не вышло — полный текст.
-    При правке None: на панели уже всё это есть (сравниваем и цифры, и текст, и кнопки)."""
+    При правке None: на панели уже всё это есть (сравниваем цифры, текст, кнопки, название и цвет семьи)."""
     c = bot.ch(guild, channel)
     pic = draw is not None and on(bot, guild) and bool(c and c.permissions_for(guild.me).attach_files)
     e = embed(pic)
-    if same(guild, key, [data, e.to_dict(), view.to_components() if view is not None else None]) and edit:
+    if same(guild, key, [newsart.family_look(bot, guild), data, e.to_dict(), view.to_components() if view is not None else None]) and edit:
         return None
     jpg = await picture(bot, guild, draw, data) if pic else None
     if pic and not jpg:

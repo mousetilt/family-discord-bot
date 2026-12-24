@@ -167,6 +167,14 @@ async def refresh_after_settings(bot, guild):
         log.exception("Обновление панелей после настроек «%s»", guild.name)
 
 
+async def refresh_brand(bot, guild):
+    """Сменили название, цвет или подпись семьи — они на каждой панели и картинке: обновить все сразу."""
+    await refresh_after_settings(bot, guild)
+    for key in livepanel.keys():
+        livepanel.forget(guild, key)
+    await livepanel.refresh_all(bot, guild)
+
+
 class NumbersModal(discord.ui.Modal):
     def __init__(self, bot, guild, group):
         title, keys = NUMBER_GROUPS[group]

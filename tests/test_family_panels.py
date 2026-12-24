@@ -959,6 +959,18 @@ class Switches(Case):
         await change("garage", "log", False)  # к панелям не относится
         self.assertEqual(len(edits), 3)
 
+    async def test_new_name_and_color(self):
+        """М-77: сменили название или цвет семьи — панели и картинки перерисованы, а не через три часа."""
+        from cogs import control
+        cog = MagicMock(refresh=AsyncMock())
+        self.bot.get_cog = MagicMock(return_value=None)
+        livepanel.register("чужая панель", cog.refresh)
+        livepanel.same(self.g, "чужая панель", {"n": 1})
+        with patch.object(livepanel.asyncio, "sleep", AsyncMock()):
+            await control.refresh_brand(self.bot, self.g)
+        cog.refresh.assert_awaited_once_with(self.g)
+        self.assertFalse(livepanel.same(self.g, "чужая панель", {"n": 1}))  # те же цифры, но рисовать надо заново
+
 
 class Usual(unittest.TestCase):
     def test_words(self):
