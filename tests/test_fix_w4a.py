@@ -546,5 +546,68 @@ class LibsTold(w2b.LauncherCase):
         msg.edit.assert_awaited_once()
 
 
+class StoppedOnPc(unittest.TestCase):
+    """П-12: бота на ПК остановили руками — файл для переноса и напоминание есть всё равно."""
+
+    def setUp(self):
+        w2b.RunOnPc.setUp(self)
+        self.exits = patch.object(launcher, "forgive_start")
+        self.forgive = self.exits.start()
+        self.addCleanup(self.exits.stop)
+
+    make, log = w2b.RunOnPc.make, w2b.RunOnPc.log
+
+    def main(self, alive=False, proc=None, **more):
+        rp = w2b.run_pc
+        ps = [patch.object(rp, "host_alive", return_value=alive), patch.object(rp, "has_token", return_value=True),
+              patch.object(rp, "update"), patch.object(rp, "take_db", return_value=None),
+              patch.object(rp.sys, "argv", ["run_pc.py"]), patch.object(rp.subprocess, "Popen", return_value=proc),
+              *(patch.object(rp.time, k, v) for k, v in more.items())]
+        with w2b.contextlib.ExitStack() as st:
+            for p in ps:
+                st.enter_context(p)
+            return rp.main()
+
+    def bot(self, *waits):
+        """Подставной бот: чем кончаются ожидания по очереди."""
+        p = w2b.MagicMock(returncode=None)
+        p.poll.return_value = None
+        p.wait.side_effect = waits
+        return p
+
+    def zips(self):
+        d = os.path.join(self.dir, "backups")
+        return [os.path.join(d, x) for x in os.listdir(d)] if os.path.isdir(d) else []
+
+    def test_ctrl_c(self):
+        self.make(self.db, -0.05)  # писал в базу после запуска
+        proc = self.bot(KeyboardInterrupt(), 0)
+        self.assertEqual(self.main(proc=proc), 0)
+        proc.terminate.assert_not_called()  # закрылся сам, как и положено по Ctrl+C
+        self.forgive.assert_not_called()
+        self.assertEqual(len(self.zips()), 1)
+        self.assertIn(self.zips()[0], self.log())
+        self.assertEqual(self.main(alive=True), 1)  # хостинг уже работает — напоминаем про файл
+        self.assertIn(self.zips()[0], self.said[-1])
+
+    def test_does_not_close(self):
+        self.make(self.db, 5)
+        proc = self.bot(KeyboardInterrupt(), KeyboardInterrupt(), subprocess.TimeoutExpired("bot", 30), 0)
+        self.assertEqual(self.main(proc=proc), 0)
+        proc.terminate.assert_called_once()
+        proc.kill.assert_called_once()
+        self.forgive.assert_called_once()  # выключили сами — новый код ни при чём
+        self.assertEqual(self.zips(), [])  # после запуска ничего не записано — переносить нечего
+        self.main(alive=True)
+        self.assertNotIn("family-pc-", self.said[-1])
+
+    def test_ctrl_c_between_starts(self):
+        self.make(self.db, -0.05)
+        proc = w2b.MagicMock(returncode=1)
+        proc.poll.return_value = 1
+        self.assertEqual(self.main(proc=proc, sleep=w2b.MagicMock(side_effect=KeyboardInterrupt)), 0)
+        self.assertEqual(len(self.zips()), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

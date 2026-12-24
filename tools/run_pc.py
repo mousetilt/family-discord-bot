@@ -191,6 +191,31 @@ def hand_over(since):
     return name
 
 
+def last_zip():
+    """Самый свежий файл для переноса на хостинг (дата — в имени) или None."""
+    return max(glob.glob(os.path.join(os.path.dirname(DB), "backups", "family-pc-*.zip")), default=None)
+
+
+def stop(p, by_itself=False):
+    """Выключить бота и дождаться, пока он закроется: иначе последние записи не попадут в файл для переноса.
+    by_itself — нажали Ctrl+C: его получил и сам бот, даём ему закрыться спокойно (ещё раз Ctrl+C — не ждём)."""
+    if by_itself:
+        try:
+            p.wait(20)
+            return
+        except (subprocess.TimeoutExpired, KeyboardInterrupt):
+            say("сам не закрылся — выключаю")
+    p.terminate()
+    try:
+        p.wait(30)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        p.wait()
+    sys.path.insert(0, ROOT)
+    import launcher
+    launcher.forgive_start()  # выключили мы, а не упал новый код
+
+
 def update():
     try:
         sys.path.insert(0, ROOT)
@@ -203,31 +228,37 @@ def update():
 def main():
     downloads = os.path.join(os.path.expanduser("~"), "Downloads")
     bad = [] if has_token() else ["нет токена: впиши DISCORD_TOKEN в " + os.path.join(ROOT, ".env")]
+    left = None
     if host_alive():
         bad.append("бот на хостинге работает — второй запускать нельзя")
+        left = last_zip()
     base = take_db(downloads, OLD_KEY in sys.argv[1:])
     if base:
         bad.append(base)
     for b in bad:
         say("❌ " + b)
+    if left:
+        say(f"❗ Записанное на ПК в последний раз — в файле {left} (от {dt.datetime.fromtimestamp(os.path.getmtime(left)):%d.%m.%Y %H:%M}). "
+            "Если на хостинг его ещё не переносил: на главном сервере в Discord — /бот копия, поле «файл» — этот zip. "
+            "То, что хостинг записал сам, при этом заменится")
     if bad or "check" in sys.argv[1:]:
         if not bad:
             say("✅ всё готово к запуску")
         return 1 if bad else 0
     env = dict(os.environ, SHVEICAR_PC="1", PYTHONUTF8="1")
     env.setdefault("WEB_PORT", "26076")  # сюда программа журнала Telegram шлёт данные, пока сайта нет
-    since = 0.0
-    while True:
-        if host_alive():
-            note("хостинг ожил — на ПК не запускаю")
-            hand_over(since)
-            return 0
-        update()
-        say("запускаю бота…")
-        since = since or time.time()
-        p = subprocess.Popen([sys.executable, "-u", "bot.py"], cwd=ROOT, env=env)
-        seen = 0
-        try:
+    since, p = 0.0, None
+    try:
+        while True:
+            if host_alive():
+                note("хостинг ожил — на ПК не запускаю")
+                hand_over(since)
+                return 0
+            update()
+            say("запускаю бота…")
+            since = since or time.time()
+            p = subprocess.Popen([sys.executable, "-u", "bot.py"], cwd=ROOT, env=env)
+            seen = 0
             while p.poll() is None:
                 try:
                     p.wait(60)
@@ -235,22 +266,21 @@ def main():
                     seen = seen + 1 if host_alive() else 0
                     if seen >= 2:
                         note("хостинг ожил — выключаю бота на ПК")
-                        p.terminate()
-                        try:
-                            p.wait(30)
-                        except subprocess.TimeoutExpired:
-                            p.kill()
-                            p.wait()
+                        stop(p)
                         hand_over(since)
                         return 0
-        except KeyboardInterrupt:
-            p.terminate()
-            return 0
-        if p.returncode == 2:
-            say("бот не запустился: проверь токен (сообщение выше)")
-            return 2
-        say(f"бот остановился (код {p.returncode}), поднимаю снова")
-        time.sleep(3 if p.returncode == 75 else 20)
+            if p.returncode == 2:
+                say("бот не запустился: проверь токен (сообщение выше)")
+                hand_over(since)
+                return 2
+            say(f"бот остановился (код {p.returncode}), поднимаю снова")
+            time.sleep(3 if p.returncode == 75 else 20)
+    except KeyboardInterrupt:
+        note("остановлено на ПК (Ctrl+C)")
+        if p:
+            stop(p, by_itself=True)
+        hand_over(since)
+        return 0
 
 
 if __name__ == "__main__":
