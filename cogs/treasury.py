@@ -278,7 +278,10 @@ class Treasury(commands.Cog):
         if not self.cards_on(guild):
             return None
         try:
-            return await asyncio.to_thread(fn, await livepanel.look(self.bot, guild), data)
+            look = await livepanel.look(self.bot, guild, "ch_treasury_log")
+            if fn is panelart.receipt:  # свой заголовок — у табло; на чеке написано, что это за операция
+                look["design"] = {k: v for k, v in look["design"].items() if k not in ("title", "sub")}
+            return await asyncio.to_thread(fn, look, data)
         except Exception:  # noqa: BLE001 — без картинки запись и панель всё равно уйдут
             log.exception("Картинка казны %s", fn.__name__)
             return None

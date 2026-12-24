@@ -173,7 +173,7 @@ class Quests(commands.Cog):
 
     def mark(self, g, parts, data):
         """По чему видно, что панель изменилась: данные картинки, весь текст (вопросы, вступление) и тумблер картинок."""
-        return {**data, "text": self.panel(g, parts).to_dict(), "boards": self.pics(g)}
+        return {**data, "text": self.panel(g, parts).to_dict(), "boards": self.pics(g), "style": livepanel.style(self.bot, g, "quest")}
 
     def pics(self, g):
         """Рисовать ли на панели: картинки включены и боту можно прикладывать файлы в этом канале."""
@@ -182,7 +182,7 @@ class Quests(commands.Cog):
 
     async def face(self, g, parts, data, edit=False):
         """Панель целиком: картинка и короткий текст под ней; без картинки — подробный текст."""
-        jpg = await livepanel.picture(self.bot, g, panelart.quest, data) if self.pics(g) else None
+        jpg = await livepanel.picture(self.bot, g, panelart.quest, data, "quest") if self.pics(g) else None
         return livepanel.attach({"embed": self.panel(g, parts, jpg is not None)}, jpg, "database.jpg", edit)
 
     async def post_panels(self, guild, repost):
@@ -295,7 +295,7 @@ class Quests(commands.Cog):
         """«Кто заполнил»: картинка с двумя списками; что на неё не влезло — упоминаниями под ней."""
         yes, no, vac = self.split(g)
         jpg = await livepanel.picture(self.bot, g, panelart.who, {"yes": [call(m) for m in yes], "no": [(call(m), n) for m, n in no],
-                                                                 "vacation": [call(m) for m in vac]})
+                                                                 "vacation": [call(m) for m in vac]}, "who")
 
         def rows(people, sep="\n"):
             t = sep.join(people)
@@ -336,7 +336,7 @@ class Quests(commands.Cog):
             jpg = await livepanel.picture(self.bot, g, panelart.person, {
                 "name": m.display_name, "rank": self.bot.rank_name(m), "avatar": (await livepanel.avatars([m])).get(m.id),
                 "fields": [(t["q"], self.said(t, r), t["kind"], "" if t["need"] else "по желанию" if me.id == m.id else "не указано", not t["open"])
-                           for t, r in self.seen(g, m, me)[0]]})
+                           for t, r in self.seen(g, m, me)[0]]}, "person")
         return livepanel.attach({"embed": self.person(g, m, me, note, jpg is not None)}, jpg, "person.jpg", edit)
 
     def person(self, g, m, me, note="", drawn=False):

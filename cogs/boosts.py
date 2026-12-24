@@ -222,13 +222,14 @@ class Boosts(commands.Cog):
 
     def drawn(self, guild, data):
         """Это уже на панели? (Имена двух бустеров могут совпасть — сверяем и номера; включили картинки — перерисовать.)"""
-        return livepanel.same(guild, "boosts", {**data, "ids": [m.id for m in self.boosters(guild)], "pic": self.pics(guild)})
+        return livepanel.same(guild, "boosts", {**data, "ids": [m.id for m in self.boosters(guild)], "pic": self.pics(guild),
+                                                   "style": livepanel.style(self.bot, guild, "boosts")})
 
     async def _kw(self, guild, data=None, edit=False):
         if data is None:
             data = await self.board(guild)
             self.drawn(guild, data)
-        jpg = await livepanel.picture(self.bot, guild, panelart.boosts, data) if self.pics(guild) else None
+        jpg = await livepanel.picture(self.bot, guild, panelart.boosts, data, "boosts") if self.pics(guild) else None
         return livepanel.attach({"embed": self.panel_embed(guild, bool(jpg)), "view": self.view()}, jpg, edit=edit)
 
     async def post_panels(self, guild, repost):

@@ -597,9 +597,9 @@ class VoiceRooms(commands.Cog):
                            for m in inside],
                 "limit": ch.user_limit, "locked": self.shut(ch, "connect"), "hidden": self.shut(ch, "view_channel"),
                 "bitrate": ch.bitrate // 1000}
-        if livepanel.same(guild, key, {**data, "id": row["owner_id"], "pic": pic}) and row["panel_id"]:
+        if livepanel.same(guild, key, {**data, "id": row["owner_id"], "pic": pic, "style": livepanel.style(self.bot, guild, "room")}) and row["panel_id"]:
             return False
-        jpg = await livepanel.picture(self.bot, guild, panelart.room, data) if pic else None
+        jpg = await livepanel.picture(self.bot, guild, panelart.room, data, "room") if pic else None
         kw = {"content": f"<@{row['owner_id']}>, это твой закрытый стрим." if private else f"<@{row['owner_id']}>, это твоя комната.",
               "embed": self.room_embed(ch, row, data, inside, bool(jpg)),
               "view": room_view(cid, data["locked"], data["hidden"], private)}

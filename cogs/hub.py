@@ -23,7 +23,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from core import appemoji, boards, config, gameapi, livepanel, newsart, panelart
+from core import appemoji, boards, config, gameapi, livepanel, panelart
 from core.botcore import RoleError, fail_text, role_why
 from core.family import MODULES, module_on, action_on
 
@@ -1185,7 +1185,7 @@ class Hub(commands.Cog):
         if data and key == "ch_treasury_log":
             jpg = await self.bot.get_cog("Treasury").board_jpg(guild, data)
         elif data:
-            jpg = await livepanel.picture(self.bot, guild, BOARDS[key][1], data)
+            jpg = await livepanel.picture(self.bot, guild, BOARDS[key][1], data, key)
         return livepanel.attach({"embed": panel_embed(self.bot, guild, key, bool(jpg)), "view": panel_buttons(key, guild)}, jpg, edit=edit)
 
     async def redraw(self, guild, key):
@@ -1197,7 +1197,7 @@ class Hub(commands.Cog):
             return
         data = await self.data(guild, key)
         text = panel_embed(self.bot, guild, key, data is not None).to_dict()
-        if livepanel.same(guild, key, [data, text, newsart.family_look(self.bot, guild), appemoji.text("🎩", guild)]):
+        if livepanel.same(guild, key, [data, text, livepanel.style(self.bot, guild, key), appemoji.text("🎩", guild)]):
             return
         try:
             await c.get_partial_message(int(mid)).edit(**await self.content(guild, key, data, edit=True))
