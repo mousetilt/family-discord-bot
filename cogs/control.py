@@ -65,6 +65,9 @@ class KeyModal(discord.ui.Modal, title="Ключи ИИ семьи"):
         ai = self.bot.ai_for(g)
         out.append(f"\nСейчас у семьи: **{ai.name if ai.on else 'ИИ выключен'}**"
                    + (f" (резерв — {NAMES[ai.backup]})" if ai.on and ai.backup else ""))
+        if ai.tight and "gemini" not in ai.keys:
+            out.append("У бесплатного Groq маленький лимит (8000 токенов в минуту): руководству помощник отвечает примерно раз в "
+                       "минуту и видит меньше людей и каналов. Добавь ещё и ключ Gemini — он тоже бесплатный.")
         if "claude" in ai.keys and not ai.is_claude:
             out.append("Claude подключён, но основной — бесплатный. Сделать Claude основным: `/ии основной`.")
         log.warning("ИИ-ключи семьи на «%s» изменены (%s)", g.name, inter.user)

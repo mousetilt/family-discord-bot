@@ -36,7 +36,8 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 import launcher
-from core import config
+from core import config, secret
+from core.ai import SHORT
 from core.botcore import guarded
 from cogs.errorwatch import clean
 
@@ -446,6 +447,8 @@ class Maintenance(commands.Cog):
                 await ai.ask("Ответь одним словом: ок", "проверка связи", max_tokens=5, light=True)
             except Exception:
                 pass
+        for g in self.bot.home_guilds:
+            await self.key_refused(g, self.bot.ai_for(g))
         bad = {k: (t, s, r) for k, t, s, r in self.problems()}
         for k, (t, s, r) in bad.items():
             if now_ - s >= 600 and k not in self._alerted:
@@ -457,6 +460,18 @@ class Maintenance(commands.Cog):
                 self._alerted.discard(k)
                 await self.alert(f"✅ {dict(ai='🤖 ИИ', whisper='🎙 Распознавание речи', voice='🔊 Голосовой модуль', mem='🧠 Память').get(k, k)}"
                                  " снова работает.")
+
+    async def key_refused(self, g, ai):
+        """Провайдер отверг ключ семьи или на счёте пусто: отвечает запасной, и сами об этом не узнают — говорим один раз."""
+        db, told = self.bot.db, self.bot.db.gget(g, "ai:refused")
+        prov = ai.provider if ai.provider in ai.refused else next(iter(ai.refused), None)
+        if prov is None:
+            if told in ai.good:  # снова отвечает — о новом отказе скажем опять
+                db.gdel(g, "ai:refused")
+        elif told != prov and (self.bot.is_home(g) or secret.read(db, f"ai:{prov}", g.id)):  # ключ хоста чужой семье не починить
+            db.gset(g, "ai:refused", prov)
+            await self.bot.log(g, f"🤖 **{SHORT[prov]}** не отвечает: {ai.refused[prov]}\n" + (
+                "Пока отвечает запасной ИИ." if len(ai.keys) > 1 else "Помощник пока молчит."), "botcmd", 0xFB8C00)
 
     @watchdog.before_loop
     async def _wd_before(self):

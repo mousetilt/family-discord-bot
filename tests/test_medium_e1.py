@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Помощник и всё вокруг: план действий, отмена, пересылка ответов, сроки, аналитик, поиск по чату, сбои ИИ (аудит, часть e1)."""
 import asyncio
+import copy
 import datetime as dt
 import os
 import sqlite3
@@ -13,10 +14,96 @@ os.environ.setdefault("DISCORD_TOKEN", "test-token")
 
 import discord  # noqa: E402
 
-from core import addressing, analyst, character, chatsearch, people, plots, quest  # noqa: E402
+from core import addressing, ai as ai_mod, analyst, character, chatsearch, people, plots, quest  # noqa: E402
 from core.db import DB  # noqa: E402
 from core.parse import MSK, find_amount, parse_period  # noqa: E402
 from tests.test_analyst import DAY, NOW, family, person, q  # noqa: E402
+
+
+class AI(unittest.TestCase):
+    def make(self, primary=None, **keys):
+        ai = ai_mod.AI(DB(":memory:"), keys=keys, scope=5, primary=primary)
+        self.calls = []
+        return ai
+
+    def answer(self, ai, prov, what):
+        async def fn(model, *a, **k):
+            self.calls.append(model)
+            if isinstance(what, Exception):
+                raise what
+            return what
+        setattr(ai, f"_{prov}", fn)
+
+    def test_hung_provider_rests(self):
+        """С-99: Gemini завис — ждём его один раз, а не по 30 секунд на каждую модель и каждый запрос."""
+        ai = self.make(gemini="g", groq="q")
+        self.answer(ai, "gemini", asyncio.TimeoutError())
+        self.answer(ai, "groq", "ок")
+        for _ in range(3):
+            self.assertEqual(asyncio.run(ai.ask("s", "p")), "ок")
+        self.assertEqual(sum("gemini" in m for m in self.calls), 1)
+
+    def test_bad_key(self):
+        """С-99: отозванный ключ — час не ходим; руководству говорим один раз, хотя запасной отвечает."""
+        from cogs.maintenance import Maintenance
+        ai = self.make(gemini="g", groq="q")
+        self.answer(ai, "gemini", ai_mod._Refused("Ключ ИИ не подходит"))
+        self.answer(ai, "groq", "ок")
+        asyncio.run(ai.ask("s", "p"))
+        asyncio.run(ai.ask("s", "p"))
+        self.assertEqual(sum("gemini" in m for m in self.calls), 1)
+        cog = Maintenance.__new__(Maintenance)
+        cog.bot = MagicMock(db=ai.db, log=AsyncMock())
+        for _ in range(3):
+            asyncio.run(cog.key_refused(types.SimpleNamespace(id=5, guild_id=5), ai))
+        self.assertEqual(cog.bot.log.await_count, 1)
+        self.assertIn("Gemini", cog.bot.log.await_args.args[1])
+
+    def post(self, ai, *answers):
+        """Ответы провайдера по очереди (код, текст) — через настоящий _post."""
+        left, self.sent = list(answers), []
+
+        class Resp:
+            def __init__(self, status, text):
+                self.status, self.body = status, text
+
+            async def text(self):
+                return self.body
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_):
+                return False
+
+        class Session(Resp):
+            def __init__(self, **_):
+                pass
+
+            def post(_, url, json=None, headers=None):  # noqa: N805
+                self.sent.append(copy.deepcopy(json))
+                return Resp(*left.pop(0))
+        return patch.object(ai_mod.aiohttp, "ClientSession", Session)
+
+    def test_empty_balance(self):
+        """С-192: ключ Claude без денег — не «рабочий», и в чате не «лимит бесплатного ИИ»."""
+        ai, broke = self.make(claude="c"), (400, '{"error": "Your credit balance is too low"}')
+        with self.post(ai, broke):
+            self.assertIn("на счёте нет средств", asyncio.run(ai.probe("claude")))
+        with self.post(ai, broke), self.assertRaises(ai_mod.AIUnavailable) as e:
+            asyncio.run(ai.ask("s", "p"))
+        self.assertIn("Claude: на счёте нет средств", str(e.exception))
+
+    def test_groq_too_large(self):
+        """С-111: 413 — один повтор с урезанной серединой, просьба в конце цела; запас на мысли меньше."""
+        ai = self.make(groq="q")
+        self.assertTrue(ai.tight)
+        with self.post(ai, (413, "Request too large: Limit 8000, Requested 9500"), (200, '{"choices": [{"message": {"content": "ок"}}]}')):
+            self.assertEqual(asyncio.run(ai.ask("s" * 9000, "данные " * 1500 + "ПРОСЬБА", 600)), "ок")
+        first, again = self.sent
+        self.assertLessEqual(first["max_completion_tokens"], 1400)
+        self.assertLess(len(again["messages"][1]["content"]), len(first["messages"][1]["content"]))
+        self.assertTrue(again["messages"][1]["content"].endswith("ПРОСЬБА"))
 
 
 class Parse(unittest.TestCase):
