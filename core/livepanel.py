@@ -133,6 +133,15 @@ async def update(bot, guild, key, channel, make):
     return True
 
 
+def clip(lines, room=1000, sep="\n"):
+    """Строки в поле эмбеда (предел Discord — 1024 знака) целиком; не влезли — «… и ещё N»."""
+    for k in range(len(lines), 0, -1):
+        text = sep.join(lines[:k]) + (f"{sep}… и ещё {len(lines) - k}" if k < len(lines) else "")
+        if len(text) <= room:
+            return text
+    return lines[0][:room - 1] + "…" if lines else ""
+
+
 def _print(v):
     if isinstance(v, dict):
         return {str(k): _print(x) for k, x in sorted(v.items(), key=lambda p: str(p[0])) if k != "updated"}

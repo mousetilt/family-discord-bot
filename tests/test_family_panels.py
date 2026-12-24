@@ -697,6 +697,108 @@ class Apply(Case):
         self.assertIn("настоящий тест", self.said(await self.practice()))  # подсмотреть ответы в тренировке нельзя
 
 
+class Relations(Case):
+    """Доска отношений: картинка — кто друг и враг, в тексте — заметки и договоры; одна семья — одна запись."""
+    CHANNELS = ("relations", "treaties")
+
+    def setUp(self):
+        super().setUp()
+        self.boss = self.person("Глава", "leader")
+        self.c = self.chans["relations"]
+        self.cog = self.make()
+
+    def make(self):
+        from cogs.diplomacy import Diplomacy
+        with patch.object(Diplomacy, "expire", MagicMock()):
+            return Diplomacy(self.bot)
+
+    async def put(self, family, status, note=None):
+        return await self.cog.set_relation(self.g, family, status, note, self.boss)
+
+    def rows(self, gid=GID):
+        return [(r["family"], r["status"]) for r in self.db.all("SELECT * FROM relations WHERE guild_id=? ORDER BY family", gid)]
+
+    async def test_picture_and_text(self):
+        seen = self.drawn()
+        await self.put("Петровы", "ally", "помогаем на каптах")
+        await self.put("Ивановы", "war")
+        await self.put("Сидоровы 🐺", "neutral")
+        self.db.q("INSERT INTO relations(guild_id, family, status) VALUES(77, 'Чужие', 'war')")
+        self.db.q("INSERT INTO treaties(guild_id, family, title, until) VALUES(?, 'Петровы', 'О дружбе', '2027-01-01T00:00:00+00:00')", GID)
+        text = words(await self.cog.board(self.g))
+        d = seen[0]
+        self.assertEqual([b["items"] for b in d["blocks"]], [[("Петровы", "союз", panelart.GREEN)], [("Ивановы", "война", panelart.RED)]])
+        self.assertEqual(d["wide"]["items"], [("Сидоровы",)])
+        self.assertEqual([t[1] for t in d["tiles"]], ["1", "1", "0", "1"])
+        self.assertIn("**Петровы** — помогаем на каптах", text)
+        self.assertRegex(text, r"О дружбе — \*\*Петровы\*\* до <t:\d+:d>")
+        for drawn in ("Ивановы", "Сидоровы", "Чужие"):  # уже на картинке, добавить к ним нечего
+            self.assertNotIn(drawn, text)
+        self.boards(False)
+        text = words(await self.cog.board(self.g))
+        self.assertIn("Отношения семьи Легасовых", text)
+        self.assertIn("**Ивановы**", text)
+
+    async def test_full_list_when_picture_is_short(self):
+        await self.put("Константинопольские-Заречные-Приморские", "ally")
+        self.assertIn("Приморские", words(await self.cog.board(self.g)))  # на картинке имя обрезано
+        for i in range(200):
+            self.db.q("INSERT INTO relations(guild_id, family, status, note) VALUES(?,?,?,?)", GID, f"Очень длинное имя семьи {i}",
+                      ("ally", "pact", "war", "tension", "neutral")[i % 5], "подробная заметка " * 5)
+        for i in range(60):
+            self.db.q("INSERT INTO treaties(guild_id, family, title) VALUES(?,?,?)", GID, f"Семья {i}", "Договор о совместной охране " * 2)
+        for on in (True, False):
+            self.boards(on)
+            kw = await self.cog.board(self.g)
+            self.assertLess(len(kw["embed"]), 6000)
+            self.assertTrue(all(len(f.value) <= 1024 for f in kw["embed"].fields))
+            self.assertIn("… и ещё", words(kw))
+
+    async def test_empty(self):
+        text = words(await self.cog.board(self.g))
+        self.assertIn("/отношения установить", text)
+
+    async def test_one_family_one_record(self):
+        """С-82: «петровы» и «Петровы» — одна семья; название на доске не портим."""
+        await self.put("Петровы", "ally")
+        self.assertIn("Петровы: Война", await self.put("  петровы ", "war"))
+        self.assertEqual(self.rows(), [("Петровы", "war")])
+        self.assertEqual(self.bot.emit.call_args.kwargs["previous"], "ally")
+        await self.put("Пётр и Ко", "pact")
+        await self.put("ПЕТР И КО", "neutral")
+        self.assertEqual(self.rows(), [("ПЕТР И КО", "neutral"), ("Петровы", "war")])
+
+    async def test_delete(self):
+        await self.put("Петровы", "ally")
+        inter = self.click(self.boss)
+        await self.cog.rel_del.callback(self.cog, inter, "Сидоровы")
+        self.assertIn("на доске нет", self.said(inter))
+        inter = self.click(self.boss)
+        await self.cog.rel_del.callback(self.cog, inter, "ПЕТРОВЫ")
+        self.assertIn("Убрал: Петровы", self.said(inter))
+        self.assertEqual(self.rows(), [])
+
+    async def test_old_twins_merge_on_start(self):
+        for gid, name, status, at in ((GID, "Петровы", "ally", "2026-01"), (GID, "петровы", "war", "2026-02"),
+                                      (GID, "Ивановы", "pact", "2026-01"), (77, "ПЕТРОВЫ", "neutral", "2025-01")):
+            self.db.q("INSERT INTO relations(guild_id, family, status, updated_at) VALUES(?,?,?,?)", gid, name, status, at)
+        self.make()
+        self.assertEqual(self.rows(), [("Ивановы", "pact"), ("петровы", "war")])
+        self.assertEqual(self.rows(77), [("ПЕТРОВЫ", "neutral")])  # у чужой семьи — своя доска
+
+    async def test_answer_before_board(self):
+        """С картинкой доска обновляется дольше: расторжение договора сначала отвечает."""
+        self.db.q("INSERT INTO treaties(id, guild_id, family, title) VALUES(3, ?, 'Петровы', 'О дружбе')", GID)
+        self.db.gset(GID, "panel:relations_board", 1)
+        inter = self.click(self.boss)
+        real, self.cog.update_board = self.cog.update_board, AsyncMock(side_effect=lambda g: self.assertTrue(inter.response.is_done()))
+        await self.cog.treaty_end.callback(self.cog, inter, 3, "надоело")
+        self.cog.update_board.assert_awaited_once()
+        self.assertIn("Расторгнут", self.said(inter))
+        await real(self.g)
+        self.assertEqual(len(self.c.edits), 1)
+
+
 class Usual(unittest.TestCase):
     def test_words(self):
         h = 3600
