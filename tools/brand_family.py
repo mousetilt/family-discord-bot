@@ -1,11 +1,11 @@
 # -*- coding: utf-8 -*-
-"""Оформление домашней семьи из двух гербов владельца: woman.webp (девушка в кокошнике) и arch.webp (кокошник-арка) — оба
-прямо на бордовом фоне с росписью в духе хохломы (tools/flora.py). Лица и буквы не перерисовываем.
+"""Оформление домашней семьи: arch.webp — герб владельца (кокошник-арка), maiden.webp — девушка в этом кокошнике (собрана из
+картинки владельца и герба, прозрачный фон). Оба — прямо на бордовом фоне с росписью в духе хохломы (tools/flora.py).
 Запуск: python tools/brand_family.py [папка] — по умолчанию пишет в assets/."""
 import os
 import sys
 
-from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import flora  # noqa: E402 — соседний файл
@@ -13,12 +13,8 @@ import flora  # noqa: E402 — соседний файл
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FONTS = os.path.join(ROOT, "assets", "fonts")
 CREAM, PEACH, RED, WINE = (242, 232, 216), (232, 190, 160), (208, 20, 24), (64, 2, 4)
-WORD_Y = 716  # на гербе с девушкой ниже — надпись
-FIGURE = [(627, 18), (705, 66), (806, 142), (876, 226), (894, 300), (884, 384), (846, 432), (892, 466), (944, 536), (980, 636),
-          (1006, 690), (1010, 716), (246, 716), (250, 690), (276, 636), (312, 536), (364, 466), (410, 432), (372, 384), (360, 300),
-          (376, 226), (448, 142), (549, 66)]
-WHOLE = FIGURE[:11] + [(1022, 720), (1022, 1006), (960, 1000), (926, 1080), (700, 1160), (627, 1196), (554, 1160), (330, 1080),
-                       (296, 1000), (230, 1006), (230, 720)] + FIGURE[13:]
+MID, TOP, BUST, LOW = 842, 44, 1690, 2620  # maiden.webp: середина лица, верх кокошника, низ портрета, низ герба с надписью
+WORD = [(204, 578), (1050, 578), (1050, 680), (1058, 760), (1058, 1253), (196, 1253), (196, 740), (204, 680)]  # надпись и птицы
 
 
 def font(name, size):
@@ -105,33 +101,44 @@ def frame(im, m, w=2):
         star(d, x, y, 9, RED)
 
 
-def figure(im, xy, height, whole=False):
-    """Девушка с герба (whole — вместе с надписью и птицами) с мягким краем поверх узора; xy — середина и верх."""
-    src = load("woman.webp")
-    m = Image.new("L", src.size, 0)
-    ImageDraw.Draw(m).polygon(WHOLE if whole else FIGURE, fill=255)
-    m = m.filter(ImageFilter.GaussianBlur(9))
-    box = (0, 0, src.width, 1210 if whole else WORD_Y)
-    k = height / box[3]
-    size = (round(src.width * k), height)
-    im.paste(src.crop(box).resize(size, Image.LANCZOS), (round(xy[0] - 627 * k), xy[1]), m.crop(box).resize(size, Image.LANCZOS))
-    return im
+def maiden(whole=False):
+    """Девушка на прозрачном фоне; whole — ниже надпись и птицы с герба, плечи под ними растворяются."""
+    m = Image.open(os.path.join(ROOT, "assets", "family", "maiden.webp")).convert("RGBA")
+    if not whole:
+        return m
+    show = Image.new("L", m.size, 255)
+    show.paste(ImageOps.invert(Image.linear_gradient("L").resize((m.width, 170))), (0, 1540))
+    show.paste(0, (0, 1710, m.width, m.height))
+    m.putalpha(ImageChops.multiply(m.getchannel("A"), show))
+    e, keep = arch_light(1254), Image.new("L", (1254, 1254), 0)
+    ImageDraw.Draw(keep).polygon(WORD, fill=255)
+    e.putalpha(ImageChops.multiply(e.getchannel("A"), keep))
+    e = e.crop((196, 578, 1058, 1225)).resize((1293, 970), Image.LANCZOS)
+    out = Image.new("RGBA", (m.width, LOW + 20), (0, 0, 0, 0))
+    out.alpha_composite(m)
+    out.alpha_composite(e, (MID - 646, 1645))
+    return out
 
 
 def girl(im, xy, height, whole=False):
-    """Девушка прямо на росписи: вокруг фон темнеет мягко, без краёв и рамок."""
-    probe = figure(Image.new("RGB", im.size, (0, 0, 0)), xy, height, whole).convert("L").point(lambda v: 255 if v > 26 else 0)
-    m = probe.filter(ImageFilter.MaxFilter(9)).filter(ImageFilter.GaussianBlur(height / 30)).point(lambda v: min(255, int(v * 1.35)))
-    return figure(Image.composite(Image.new("RGB", im.size, (50, 1, 5)), im, m), xy, height, whole)
+    """Девушка прямо на росписи: вокруг фон темнеет мягко, без краёв и рамок. xy — середина и верх кокошника."""
+    m, k = maiden(whole), height / ((LOW if whole else BUST) - TOP)
+    m = m.resize((round(m.width * k), round(m.height * k)), Image.LANCZOS)
+    at, shade = (round(xy[0] - MID * k), round(xy[1] - TOP * k)), Image.new("L", im.size, 0)
+    shade.paste(m.getchannel("A"), at)
+    shade = shade.filter(ImageFilter.MaxFilter(9)).filter(ImageFilter.GaussianBlur(height / 30)).point(lambda v: min(255, int(v * 1.35)))
+    im = Image.composite(Image.new("RGB", im.size, (44, 1, 5)), im, shade)
+    im.paste(m, at, m)
+    return im
 
 
 def icon():
     """Иконка сервера: только портрет — лицо узнаётся и в мелком круге."""
-    return girl(ground(1024, 1024, 1.5, 11, ink=(140, 10, 20)), (512, 60), 964)
+    return girl(ground(1024, 1024, 1.5, 11, ink=(140, 10, 20)), (512, 44), 1010)
 
 
 def emblem():
-    return girl(ground(1024, 1024, 1.25, 23), (512, 22), 980, whole=True)
+    return girl(ground(1024, 1024, 1.25, 23), (512, 24), 976, whole=True)
 
 
 def arch():
@@ -139,7 +146,7 @@ def arch():
 
 
 def banner(w=960, h=540):
-    im = girl(ground(w, h, 0.95, 7, dim=0.4), (258, 10), h - 10)
+    im = girl(ground(w, h, 0.95, 7, dim=0.4), (252, 12), 560)
     im = hero(im, 744, 216, 404)
     im = calm(im, (580, 424, 908, 498), 0.88, 16)
     text(im, (744, 414), "Честь · Верность · Семья", font("CormorantSC-Bold.ttf", 28), CREAM, 1)
@@ -159,7 +166,7 @@ def splash(w=1920, h=1080):
 def welcome_bg(w=1100, h=400):
     """Фон карточек: слева круг с аватаром, посередине текст (рисует core/images.brand_card), справа девушка."""
     im = calm(ground(w, h, 0.72, 31, dim=0.3), (262, 62, 752, 338), 0.92, 28)
-    im = girl(im, (930, 18), h - 28)
+    im = girl(im, (928, 20), 408)
     frame(im, 10)
     return im
 
