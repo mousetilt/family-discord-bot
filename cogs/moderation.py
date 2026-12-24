@@ -9,7 +9,7 @@ import time
 import discord
 from discord.ext import commands, tasks
 
-from core import config
+from core import config, livepanel
 from core.botcore import ONLY_USERS, guarded, now, now_iso, safe_dm
 
 log = logging.getLogger("family-bot.mod")
@@ -83,6 +83,7 @@ class FlagAction(discord.ui.DynamicItem[discord.ui.Button], template=r"flag:(?P<
         result = {"del": "🗑 Удалено", "warn": "⚖️ Удалено + выговор", "mute": "🔇 Мут 30 мин",
                   "ok": "👌 Ложная тревога"}[self.a]
         bot.db.q("UPDATE flags SET status=? WHERE id=?", self.a, self.fid)
+        livepanel.touch(bot, inter.guild, "ch_modqueue")
         e = inter.message.embeds[0]
         e.color = config.GREEN if self.a == "ok" else 0x757575
         e.add_field(name="Решение", value=f"{result} — {inter.user.mention}", inline=False)
@@ -180,6 +181,7 @@ class Moderation(commands.Cog):
                        "VALUES(?,?,?,?,?,?,?,?)", message.guild.id, message.author.id, message.channel.id, message.id,
                        message.content[:1500], category, reason, now_iso())
         fid = cur.lastrowid
+        livepanel.touch(bot, message.guild, "ch_modqueue")
         auto = ""
         lead = bot.has(message.author, config.MOD_EXEMPT)
         if severity == "high" and not lead and bot.feature(message.guild, "moderation:autopunish"):

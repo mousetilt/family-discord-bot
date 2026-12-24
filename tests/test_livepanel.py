@@ -26,6 +26,8 @@ DATA = {
     panelart.jobs: {"places": [(LONG, [LONG] * 9), ("Ферма", [])] * 8, "none": 5},
     panelart.apply: {"steps": [("apps", LONG, LONG)] * 5, "members": 44, "month": 0, "closed": True},
     panelart.treasury: {"balance": -3450000000, "points": [("24.12", -5), ("25.12", 9)], "recent": [("out", 5, LONG, LONG, "24.12")] * 9, "debtors": None},
+    panelart.receipt: {"kind": "recount", "amount": 10 ** 12, "who": LONG, "reason": LONG * 3, "extra": LONG * 3, "actor": LONG, "balance": -10 ** 12,
+                       "when": 1798088400},
     panelart.summary: {"title": LONG, "icon": "нет такого", "tiles": [(LONG, LONG, None, LONG)] * 4, "wide": {"kind": "people", "title": LONG, "items": P},
                        "blocks": [{"kind": k, "title": LONG, "items": i} for k, i in (("rows", [(LONG, LONG)] * 30), ("bars", [(LONG, 0)] * 6),
                                                                                        ("chart", [("1", 3), ("2", 9)]), ("names", [LONG] * 30))]},

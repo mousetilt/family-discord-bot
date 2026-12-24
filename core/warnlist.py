@@ -2,7 +2,7 @@
 """Окно «Все выговоры»: список всех, у кого они есть → выбрал человека → его выговоры → снял нужные. Без номеров."""
 import discord
 
-from core import config
+from core import config, livepanel
 
 VIEW = config.LEAD + ["hr_head"]  # смотрят
 REMOVE = config.LEAD              # снимают
@@ -31,6 +31,8 @@ async def remove(bot, guild, ids, by):
         bot.db.q("UPDATE warns SET active=0 WHERE guild_id=? AND id=?", guild.id, r["id"])
         n += 1
         await bot.log(guild, f"⚪ Снят выговор №{r['id']} с <@{r['user_id']}> ({by.mention}) · {r['reason']}", "warns")
+    if n:
+        livepanel.touch(bot, guild, "ch_warns")
     return n
 
 

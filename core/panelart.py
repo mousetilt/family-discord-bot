@@ -15,7 +15,7 @@ from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 from core import config
 from core.newsart import FONTS, GOLD, _rgb
-from core.treasuryart import MSK, plain, short
+from core.treasuryart import KINDS, MSK, money, plain, short
 
 W, PAD = 1200, 48
 GREEN, AMBER, RED, BLUE = (112, 204, 132), (240, 180, 92), (238, 74, 70), (132, 178, 236)
@@ -420,11 +420,13 @@ def boosts(look, d):
 
 def black(look, d):
     """Чёрный список. d: total, forever, temp, month, rows [(кто, причина, срок)], updated."""
-    b = Board(look, "Чёрный список", "lock", "Кого мы не принимаем. Бот проверяет каждую заявку", "blacklist", 600,
+    high = 428 + 42 * min(6, max(2, len(d["rows"])))  # короткий список — картинка ниже
+    b = Board(look, "Чёрный список", "lock", "Кого мы не принимаем. Бот проверяет каждую заявку", "blacklist", high,
               "Проверить человека может любой из семьи", d.get("updated"))
-    b.tiles(b.top, b.top + 124, [("Всего", str(d["total"]), b.t.gold), ("Навсегда", str(d["forever"]), RED), ("На срок", str(d["temp"]), AMBER),
-                                 ("За 30 дней", f"+{d['month']}" if d["month"] else "0")])
-    b.rows(PAD, b.top + 140, W - PAD, b.bottom, "Последние записи", [(f"{plain(w, 30)} — {plain(r, 60)}", u, RED if u == "навсегда" else AMBER) for w, r, u in d["rows"]],
+    b.tiles(b.top, b.top + 124, [("Всего", str(d["total"]), b.t.gold), ("Навсегда", str(d["forever"]), RED if d["forever"] else None),
+                                 ("На срок", str(d["temp"]), AMBER if d["temp"] else None), ("За 30 дней", f"+{d['month']}" if d["month"] else "0")])
+    b.rows(PAD, b.top + 140, W - PAD, b.bottom, "Последние записи",
+           [(f"{plain(w, 46)} — {plain(r, 60)}", u, RED if u == "навсегда" else AMBER) for w, r, u in d["rows"]],
            "Список пуст. Пусть так и останется", more=max(0, d["total"] - len(d["rows"])))
     return b.jpg()
 
@@ -594,8 +596,8 @@ def apply(look, d):
 
 def treasury(look, d):
     """Табло казны — данные Treasury.board_data()."""
-    from core.treasuryart import KINDS, money
-    b = Board(look, "Казна семьи", "treasury", d.get("dues") or "Взнос не настроен", "treasury", 720, "Обновляется после каждой операции", d.get("updated"))
+    b = Board(look, "Казна семьи", "treasury", d.get("dues") or "Взнос не настроен", "treasury", 720, "Обновляется после каждой операции",
+              d.get("updated"))
     t, bal, mid = b.t, int(d.get("balance") or 0), W // 2 + 20
     win, wout, wdue = (int(d.get(k) or 0) for k in ("week_in", "week_out", "week_due"))
     delta = win + wdue - wout
@@ -603,18 +605,57 @@ def treasury(look, d):
     b.d.text((PAD + 26, b.top + 34), "СЕЙЧАС В КАЗНЕ", font=bold(21), fill=t.muted, anchor="lm")
     f, s = fitted(("−" if bal < 0 else "") + money(abs(bal)), heavy, (82, 72, 62, 52, 44), mid - PAD - 60)
     b.d.text((PAD + 26, b.top + 92), s, font=f, fill=RED if bal < 0 else t.gold, anchor="lm")
-    b.d.text((PAD + 26, b.top + 148), f"{'+' if delta >= 0 else '−'}{money(abs(delta))} за 7 дней", font=bold(24),
-             fill=GREEN if delta > 0 else RED if delta < 0 else t.muted, anchor="lm")
+    moved = f"{'+' if delta > 0 else '−'}{money(abs(delta))} за 7 дней" if delta else "за 7 дней без изменений"
+    b.d.text((PAD + 26, b.top + 148), moved, font=bold(24), fill=GREEN if delta > 0 else RED if delta < 0 else t.muted, anchor="lm")
     y = b.top + 194
-    b.tiles(y, y + 116, [("Приход", "+" + short(win), GREEN), ("Расход", "−" + short(wout), AMBER), ("Взносы", short(wdue))], PAD, mid - 8, 12)
+    b.tiles(y, y + 116, [("Приход", "+" + short(win) if win else "0", GREEN if win else None),
+                         ("Расход", "−" + short(wout) if wout else "0", AMBER if wout else None), ("Взносы", short(wdue))], PAD, mid - 8, 12)
     deb, fp, fs = d.get("debtors"), int(d.get("fines_people") or 0), int(d.get("fines_sum") or 0)
-    b.tiles(y + 132, b.bottom, [("Должники", "—" if deb is None else str(deb) if deb else "нет", RED if deb else GREEN, "по взносу"),
-                                ("Штрафы", short(fs) if fs else "нет", RED if fs else GREEN, f"не оплатили: {fp}" if fp else "все чисто")], PAD, mid - 8, 12)
-    b.chart(mid + 8, b.top, W - PAD, b.top + 230, "Баланс за 30 дней", [(p, max(0, v)) for p, v in d.get("points") or []], t.gold, "Мало операций для графика")
+    b.tiles(y + 132, b.bottom, [("Должники", "—" if deb is None else str(deb) if deb else "нет", None if deb is None else RED if deb else GREEN,
+                                 "взноса нет" if deb is None else "по взносу" if deb else "сдали все"),
+                                ("Штрафы", short(fs) if fs else "нет", RED if fs else GREEN, f"не оплатили: {fp}" if fp else "все чисто")],
+            PAD, mid - 8, 12)
+    pts = d.get("points") or []
+    b.chart(mid + 8, b.top, W - PAD, b.top + 204, "Баланс за 30 дней", [(p, max(0, v)) for p, v in pts], t.gold,
+            "Весь месяц в минусе" if pts and min(v for _, v in pts) < 0 else "Мало операций для графика")
     rows = []
     for kind, amount, who_, reason, day in d.get("recent") or []:
-        _, _, sign = KINDS.get(kind, ("", None, ""))
+        sign = KINDS.get(kind, ("", ""))[1]
         desc = " · ".join(x for x in (plain(who_, 22), plain(reason, 40)) if x) or "—"
         rows.append((f"{day}  {desc}", f"{sign}{short(amount)}", GREEN if sign == "+" else AMBER if sign == "−" else t.muted))
-    b.rows(mid + 8, b.top + 246, W - PAD, b.bottom, "Последние операции", rows, "Операций пока не было", step=40)
+    b.rows(mid + 8, b.top + 220, W - PAD, b.bottom, "Последние операции", rows, "Операций пока не было", step=40)
+    return b.jpg()
+
+
+RECEIPT = {"in": ("treasury", GREEN), "due": ("ok", GREEN), "out": ("salary", AMBER), "salary": ("salary", AMBER), "fine": ("fine", RED),
+           "fine_paid": ("ok", GREEN), "fine_cancel": ("no", None), "recount": ("stats", None)}
+
+
+def receipt(look, d):
+    """Чек к операции казны. d: kind, amount, who, reason, extra, actor, balance (число или None), when (unix)."""
+    kind, bal = d.get("kind"), d.get("balance")
+    label, sign = KINDS.get(kind, ("ОПЕРАЦИЯ", ""))
+    ic, color = RECEIPT.get(kind, ("treasury", None))
+    actor = plain(d.get("actor"), 40)
+    b = Board(look, label.capitalize(), ic, f"{plain(look['name'], 40)} · казна" if look.get("name") else "Казна семьи", "receipt", 400,
+              f"Провёл: {actor}" if actor else "")
+    t, right = b.t, W - PAD
+    if bal is not None:  # справа — сколько осталось
+        right = W - PAD - 356
+        b.tile(right + 16, b.top, W - PAD, b.bottom, "Стало в казне", ("−" if bal < 0 else "") + money(abs(bal)), RED if bal < 0 else t.gold)
+    b.box(PAD, b.top, right, b.bottom)
+    x, w = PAD + 28, right - PAD - 56
+    f, s = fitted(sign + money(d.get("amount")), heavy, (82, 72, 62, 52, 44), w)
+    b.d.text((x, b.top + 54), s, font=f, fill=color or (t.muted if kind == "fine_cancel" else t.gold), anchor="lm")
+    if kind == "fine_cancel":  # отменён — сумма зачёркнута
+        b.d.line((x, b.top + 56, x + f.getlength(s), b.top + 56), fill=t.text, width=6)
+    who_, why, extra = (plain(str(d.get(k) or "").replace("−", "–"), 120) for k in ("who", "reason", "extra"))
+    lines = [f"{who_} · {why}" if who_ and why else who_ or why, extra] if extra else [who_, why]
+    line, extra = ([v for v in lines if v] + ["", ""])[:2]
+    b.d.text((x, b.top + (112 if extra else 126)), fit(line, bold(28), w), font=bold(28), fill=t.text, anchor="lm")
+    if extra:
+        b.d.text((x, b.top + 150), fit(extra, medium(22), w), font=medium(22), fill=t.muted, anchor="lm")
+    if d.get("when"):
+        stamp = dt.datetime.fromtimestamp(int(d["when"]), MSK).strftime("%d.%m.%Y в %H:%M")
+        b.d.text((W - PAD, b.h - 40), stamp, font=medium(21), fill=t.muted, anchor="rm")
     return b.jpg()

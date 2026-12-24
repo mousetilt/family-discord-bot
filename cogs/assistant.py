@@ -31,7 +31,7 @@ def site_intent(text):
     return bool(SITE_RX.search(t)) and "форум" not in t.lower()
 from core.names import forms, similarity
 from core.webmanage import more_power, no_new_power
-from core.botcore import (MAIL_MAX, MAIL_NOW, ONLY_USERS, RoleError, fmt_hours, mail_out, not_reached, now, now_iso,
+from core.botcore import (MAIL_MAX, MAIL_NOW, ONLY_USERS, RoleError, fmt_hours, mail_out, not_reached, now,
                           parse_dt, role_why, safe_dm)
 
 log = logging.getLogger("family-bot.assistant")
@@ -1671,8 +1671,8 @@ class Assistant(commands.Cog):
             return f"💤 Не появлялись {days}+ дн. ({len(out)}): " + (", ".join(out[:40]) or "таких нет, все молодцы")
         if t == "bl_check":
             m = self.one(g, a)
-            hit = bot.blacklist_find(g, discord_id=m.id if m else None, static=a.get("static") or None,
-                                     nick=a.get("nick") or (a.get("names") or [None])[0] if not m else None)
+            bl = bot.get_cog("Blacklist")
+            hit = bl.find(g, m, a.get("static") or (None if m else a.get("nick") or (a.get("names") or [None])[0])) if bl else None
             if not hit:
                 return "✅ В чёрном списке не найден."
             return f"⛔ В чёрном списке (№{hit['id']}): {hit['nick'] or ''} — {str(hit['reason'])[:300]}"
@@ -1923,31 +1923,11 @@ class Assistant(commands.Cog):
                         out.append("❌ ЧС: Static ID — только цифры.")
                     elif m and (m.bot or not bot.outranks(me, m)):
                         out.append(f"⛔ {m.display_name}: нельзя — он не ниже тебя по иерархии.")
+                    elif (bl := bot.get_cog("Blacklist")) is None:
+                        out.append("❌ Чёрный список не загружен.")
                     else:
-                        if m and not static:
-                            app = bot.db.one("SELECT static_id, nick FROM applications WHERE guild_id=? AND user_id=? "
-                                             "AND static_id IS NOT NULL ORDER BY id DESC LIMIT 1", g.id, m.id)
-                            if app:
-                                static, nick = app["static_id"], nick or app["nick"]
-                        days = max(0, min(3650, int(a.get("days") or 0)))
-                        cur = bot.db.q("INSERT INTO blacklist(guild_id, discord_id, static_id, nick, reason, added_by, "
-                                       "created_at, until) VALUES(?,?,?,?,?,?,?,?)", g.id, m.id if m else None, static or None, nick or None,
-                                       reason, me.id, now_iso(),
-                                       (now() + dt.timedelta(days=days)).isoformat() if days else None)
-                        if m and bot.in_family(m):
-                            try:
-                                await bot.expel(m, me, f"Чёрный список: {reason}")
-                            except (RoleError, discord.HTTPException) as err:
-                                out.append(f"⚠️ {m.display_name}: в ЧС внесён, но из семьи не исключён — {role_why(err)}")
-                        await bot.log(g, f"⛔ ЧС №{cur.lastrowid}: {m.mention if m else nick or static} — {reason} "
-                                         f"({me.mention})", "hrlog", 0x212121)
-                        c = bot.ch(g, "blacklist_ch")
-                        if c:
-                            await c.send(embed=bot.embed("⛔ Внесён в чёрный список",
-                                                         f"{m.mention if m else ''} **{nick}** "
-                                                         f"{('ID `' + static + '`') if static else ''}\n{reason}\n\n"
-                                                         f"Внёс: {me.mention}", 0x212121, g))
-                        out.append(f"⛔ Внёс в ЧС под №{cur.lastrowid}.")
+                        r, notes = await bl.enter(g, me, reason, m, static, nick, max(0, min(3650, int(a.get("days") or 0))))
+                        out.append("\n".join([f"⛔ Внёс в ЧС, запись №{r['id']}.", *notes]))
                 elif t == "raid":
                     sec = bot.get_cog("Security")
                     on = a.get("on", True) is not False

@@ -173,21 +173,23 @@ class TreasuryCards(unittest.TestCase):
 
     def setUp(self):
         from core.db import DB
-        from cogs.treasury import Treasury
+        from cogs.treasury import RECOUNT_SCHEMA, Treasury
         self.db = DB(":memory:")
+        self.db.c.executescript(RECOUNT_SCHEMA)
         self.bot = MagicMock()
         self.bot.db = self.db
         self.bot.feature.return_value = True
+        self.bot.is_home.return_value = True
         self.bot.family.return_value = {"name": "Ульяновы"}
         self.bot.family_members.return_value = []
         self.bot.role.return_value = None
-        self.g = types.SimpleNamespace(id=5, guild_id=5, name="Тест", get_member=lambda uid: None)
+        self.g = types.SimpleNamespace(id=5, guild_id=5, name="Тест", icon=None, get_member=lambda uid: None)
         self.tr = Treasury.__new__(Treasury)
         self.tr.bot = self.bot
 
     def test_board_and_receipt(self):
         from PIL import Image
-        from core import treasuryart as ta
+        from core import panelart, treasuryart as ta
         t = int(time.time())
         for kind, amount, reason, ago in (("in", 5_000_000, "продажа 🚗", 20), ("out", 250_000, "ремонт после ДТП", 3),
                                           ("due", 100_000, "взнос", 1), ("out", 1_200_000, "зарплата: неделя", 0)):
@@ -200,18 +202,27 @@ class TreasuryCards(unittest.TestCase):
         self.assertEqual((d["week_in"], d["week_out"], d["week_due"]), (0, 1_450_000, 100_000))
         self.assertEqual((d["fines_people"], d["fines_sum"]), (1, 50_000))
         self.assertEqual(len(d["points"]), 31)
-        self.assertEqual(d["points"][-1][1], d["balance"])
+        self.assertEqual((d["points"][9][1], d["points"][11][1], d["points"][-1][1]), (0, 5_000_000, d["balance"]))  # по дням
         self.assertEqual(d["recent"][0][0], "salary")
-        png = asyncio.run(self.tr.board_png(self.g))
-        self.assertEqual(Image.open(io.BytesIO(png)).size, (1280, 720))
+        jpg = asyncio.run(self.tr.board_jpg(self.g))
+        self.assertEqual((Image.open(io.BytesIO(jpg)).format, Image.open(io.BytesIO(jpg)).size), ("JPEG", (panelart.W, 720)))
+        self.assertEqual(set(panelart.RECEIPT), set(ta.KINDS))
         for kind in ta.KINDS:
-            img = ta.receipt(kind, 123456, "Петя 🦊", "за **что-то** <@1>", "Глава", -5, "Ульяновы")
-            self.assertEqual(Image.open(io.BytesIO(img)).size, (1200, 400))
+            img = panelart.receipt({"home": True, "name": "Ульяновы"}, dict(kind=kind, amount=123456, who="Петя 🦊", reason="за **что-то** <@1>",
+                                                                            actor="Глава", balance=-5, when=t))
+            self.assertEqual(Image.open(io.BytesIO(img)).size, (panelart.W, 400))
         self.assertEqual(ta.short(3_450_000), "3,45 млн")
         self.assertEqual(ta.short(-900_000), "−900 тыс")
         self.assertEqual(ta.plain("Петя 🦊 **жирный** <@1>"), "Петя жирный")
         self.bot.feature.return_value = False  # картинки выключены — табло нет
-        self.assertIsNone(asyncio.run(self.tr.board_png(self.g)))
+        self.assertIsNone(asyncio.run(self.tr.board_jpg(self.g)))
+
+    def test_only_cards_toggle_matters(self):
+        """treasury:cards — главный для казны: общий тумблер картинок на панелях её не выключает."""
+        self.bot.feature.side_effect = lambda g, k: k != "service:boards"
+        self.assertEqual(asyncio.run(self.tr.board_jpg(self.g))[:2], b"\xff\xd8")
+        self.bot.feature.side_effect = lambda g, k: k != "treasury:cards"
+        self.assertIsNone(asyncio.run(self.tr.board_jpg(self.g)))
 
     def test_journal_sends_card(self):
         ch = MagicMock()
@@ -221,7 +232,9 @@ class TreasuryCards(unittest.TestCase):
         self.bot.log = AsyncMock()
         asyncio.run(self.tr.journal(self.g, "➖ Расход", card=dict(kind="out", amount=5, reason="ДТП", actor="Глава",
                                                                      balance=10)))
-        self.assertIn("file", ch.send.await_args.kwargs)
+        kw = ch.send.await_args.kwargs
+        self.assertEqual(kw["file"].fp.read(2), b"\xff\xd8")
+        self.assertEqual((kw["embed"].description, kw["embed"].image.url), ("➖ Расход", None))  # чек — над текстом, а не внутри
         self.bot.log.assert_not_awaited()
         self.bot.feature.return_value = False
         asyncio.run(self.tr.journal(self.g, "➖ Расход", card=dict(kind="out", amount=5)))

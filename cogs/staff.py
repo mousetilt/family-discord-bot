@@ -7,7 +7,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from core import config, quest, warnlist
+from core import config, livepanel, quest, warnlist
 from core.botcore import (RoleError, answer_after, attach_image, guarded, image_error, now, now_iso, role_why, safe_dm,
                           staff_only)
 from core.webmanage import more_power, no_new_power
@@ -238,6 +238,7 @@ class Staff(commands.Cog):
                            g.id, m.id)
             if r:
                 bot.db.q("UPDATE warns SET active=0 WHERE id=?", r["id"])
+                livepanel.touch(bot, g, "ch_warns")
                 await bot.log(g, f"⚪ Снят выговор №{r['id']} с {m.mention} ({inter.user.mention}, по лимиту)", "warns")
             return await self.limit_close(inter, f"⚪ Снят последний выговор ({inter.user.mention}).")
         await bot.log(g, f"🤝 {m.mention}: лимит выговоров — решили дать шанс ({inter.user.mention})", "hrlog", 0x26A69A)
@@ -319,6 +320,7 @@ class Staff(commands.Cog):
         if not r:
             return await inter.response.send_message("Не найден.", ephemeral=True)
         self.bot.db.q("UPDATE warns SET active=0 WHERE id=?", warn_id)
+        livepanel.touch(self.bot, inter.guild, "ch_warns")
         await self.bot.log(inter.guild, f"⚪ Снят выговор №{warn_id} с <@{r['user_id']}> ({inter.user.mention})", "warns")
         await inter.response.send_message("✅ Снят.", ephemeral=True)
 

@@ -10,7 +10,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from core import config
+from core import config, livepanel
 from core.botcore import answer_after, guarded, now, now_iso, parse_dt, staff_only
 
 log = logging.getLogger("family-bot.diplo")
@@ -24,6 +24,7 @@ def slug(s):
 
 NEGO_GAP = 10 * 60  # один человек — не чаще раза в 10 минут
 NEGO_MAX = 5        # открытых переговорных на сервер (дипломатов ограничение не касается)
+PANEL = "ch_diplo_archive"  # живая панель дипломатии (cogs/hub.py); об отношениях и новых договорах ей говорит событие семьи
 
 
 class DiploPanel(discord.ui.View):
@@ -206,6 +207,7 @@ class Diplomacy(commands.Cog):
     @staff_only(config.DIPLO)
     async def rel_del(self, inter: discord.Interaction, family: str):
         self.bot.db.q("DELETE FROM relations WHERE guild_id=? AND lower(family)=lower(?)", inter.guild.id, family)
+        livepanel.touch(self.bot, inter.guild, PANEL)
         await inter.response.send_message("🗑 Убрано.", ephemeral=True)
         await self.update_board(inter.guild)
 
@@ -226,6 +228,7 @@ class Diplomacy(commands.Cog):
                                          topic=f"Переговоры с {family} · {who}")
         bot.db.q("INSERT INTO negotiations(channel_id, guild_id, family, requester_id, purpose, created_at) "
                  "VALUES(?,?,?,?,?,?)", ch.id, g.id, family, inter.user.id, purpose, now_iso())
+        livepanel.touch(bot, g, PANEL)
         v = discord.ui.View(timeout=None)
         v.add_item(CloseButton(ch.id))
         dip = bot.role(g, "diplomat")
@@ -258,6 +261,7 @@ class Diplomacy(commands.Cog):
             except Exception as e:
                 log.warning("Резюме переговоров: %s", e)
         bot.db.q("UPDATE negotiations SET status='closed' WHERE channel_id=?", cid)
+        livepanel.touch(bot, g, PANEL)
         arch = bot.ch(g, "diplo_archive")
         if arch:
             e = bot.embed(f"🗄 Переговоры: {row['family']}",
@@ -320,6 +324,7 @@ class Diplomacy(commands.Cog):
         if not t or not t["active"]:
             return await inter.response.send_message("Нет такого действующего договора.", ephemeral=True)
         self.bot.db.q("UPDATE treaties SET active=0 WHERE id=?", tid)
+        livepanel.touch(self.bot, inter.guild, PANEL)
         c = self.bot.ch(inter.guild, "treaties")
         if c:
             await c.send(embed=self.bot.embed(f"✂️ Договор №{tid} расторгнут", f"«{t['title']}» с **{t['family']}**\n"
@@ -384,6 +389,7 @@ class Diplomacy(commands.Cog):
             base = now()
         until = base + dt.timedelta(days=days)
         self.bot.db.q("UPDATE treaties SET until=? WHERE id=?", until.isoformat(), tid)
+        livepanel.touch(self.bot, inter.guild, PANEL)
         self.bot.db.gdel(inter.guild, f"treaty:rem:{tid}")
         await inter.response.edit_message(view=None)
         await inter.followup.send(f"✅ Договор №{tid} продлён до {discord.utils.format_dt(until, 'D')} "

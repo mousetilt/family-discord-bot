@@ -13,7 +13,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from core import config, gameapi as ga, plots
+from core import config, gameapi as ga, livepanel, plots
 from core.botcore import guarded, safe_dm
 from core.parse import parse_amount
 
@@ -123,6 +123,8 @@ class Game(commands.Cog):
                 db.q("INSERT INTO game_sync(guild_id, what, ok_ts, try_ts, err) VALUES(?,?,?,?,?) ON CONFLICT(guild_id, what) "
                      "DO UPDATE SET ok_ts=CASE WHEN excluded.err IS NULL THEN excluded.ok_ts ELSE ok_ts END, "
                      "try_ts=excluded.try_ts, err=excluded.err", g.id, what, 0 if err else t, t, err)
+                if not err and what not in ga.MARKET:  # рейтинг и точки — на живой панели канала
+                    livepanel.touch(self.bot, g, "ch_game")
         finally:
             self.busy.discard(g.id)
 
