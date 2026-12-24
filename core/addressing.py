@@ -131,8 +131,10 @@ def names_of(raw, surnames=(), nick=""):
 def own(bot, guild):
     """Имена бота на этом сервере: свои из настроек и его ник."""
     try:
-        fam, nick = bot.family(guild), getattr(getattr(guild, "me", None), "nick", None)
-        return names_of(bot.db.gget(guild.id, "bot:names") or "", (str(fam["name"]), str(fam["gen"])), nick if isinstance(nick, str) else "")
+        raw, nick = bot.db.gget(guild.id, "bot:names") or "", getattr(getattr(guild, "me", None), "nick", None)
+        fam = bot.family(guild) or {}
+        kin = tuple(str(fam.get(k) or "") for k in ("name", "gen"))  # фамилия семьи — не имя бота
+        return names_of(str(raw), kin, nick if isinstance(nick, str) else "")
     except Exception:  # noqa: BLE001 — нет сервера или базы: остаётся обычное имя
         return Names()
 
