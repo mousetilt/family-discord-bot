@@ -499,13 +499,8 @@ class Daily(commands.Cog):
             drop(folder)
         log.warning("База восстановлена из «%s» (%s)", label, inter.user)
         await inter.followup.send(f"✅ База восстановлена из «{label}». Перезапускаюсь…", ephemeral=True)
-        await asyncio.sleep(1.5)
-        from cogs.maintenance import _restart_in_place
-        try:
-            await self.bot.close()
-        except Exception:  # noqa: BLE001
-            pass
-        _restart_in_place()
+        from cogs.maintenance import restart
+        await restart(self.bot)
 
     @app_commands.command(name="ошибки", description="Последние ошибки бота из журнала (руководство)")
     @app_commands.default_permissions(administrator=True)

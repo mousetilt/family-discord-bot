@@ -38,7 +38,7 @@ from discord.ext import commands, tasks
 import launcher
 from core import config, secret
 from core.ai import SHORT
-from core.botcore import guarded
+from core.botcore import guarded, owner_ids
 from cogs.errorwatch import clean
 
 log = logging.getLogger("family-bot.maintenance")
@@ -138,14 +138,23 @@ def _read(path):
         return None
 
 
+def file_cache(stat, key):
+    """Сколько из «занятого» — кэш файлов, который ядро отдаст само (memory.stat; так же вычитает docker stats)."""
+    m = re.search(rf"^{key} (\d+)$", _read(stat) or "", re.M)
+    return int(m[1]) if m else 0
+
+
 def mem_usage():
-    """(занято байт, лимит байт или None). Сначала cgroup контейнера (так считает хостинг), потом /proc."""
-    for cur, lim in (("/sys/fs/cgroup/memory.current", "/sys/fs/cgroup/memory.max"),
-                     ("/sys/fs/cgroup/memory/memory.usage_in_bytes", "/sys/fs/cgroup/memory/memory.limit_in_bytes")):
+    """(занято байт, лимит байт или None). Сначала cgroup контейнера (так считает хостинг), потом /proc. Кэш файлов не в счёт:
+    он растёт до самого лимита у любого долго работающего бота и ничему не мешает."""
+    v2, v1 = "/sys/fs/cgroup/", "/sys/fs/cgroup/memory/"
+    for cur, lim, stat, key in ((v2 + "memory.current", v2 + "memory.max", v2 + "memory.stat", "inactive_file"),
+                                (v1 + "memory.usage_in_bytes", v1 + "memory.limit_in_bytes", v1 + "memory.stat",
+                                 "total_inactive_file")):
         c, m = _read(cur), _read(lim)
         if c and c.isdigit():
             limit = int(m) if m and m.isdigit() and int(m) < 1 << 50 else None  # «max» / огромное — без лимита
-            return int(c), limit
+            return max(0, int(c) - file_cache(stat, key)), limit
     st = _read("/proc/self/status") or ""
     for ln in st.splitlines():
         if ln.startswith("VmRSS:"):
@@ -274,13 +283,25 @@ def host_view():
     return v
 
 
+async def restart(bot, via_launcher=False):
+    """Закрыться и перезапуститься — единственный путь (перезапуск, обновление, восстановление базы). Что-то не закрылось за
+    20 секунд (открытое прослушивание войса, зависший голос) — ждать не будем."""
+    await asyncio.sleep(1.5)  # дать ответу дойти
+    try:
+        await asyncio.wait_for(bot.close(), timeout=20)
+    except Exception:  # noqa: BLE001 — всё равно перезапускаемся
+        log.info("Перезапуск: закрылось не всё", exc_info=True)
+    _restart_in_place(**({"via_launcher": True} if via_launcher else {}))
+
+
 def _restart_in_place(via_launcher=False):
     """Перезапускает текущий процесс бота на месте (не зависит от авто-рестарта хоста).
     via_launcher=True — через launcher.py, который перед стартом подтянет код из GitHub."""
     pc = bool(os.getenv("SHVEICAR_PC"))
-    if pc or via_launcher:
+    bat = os.name == "nt" and bool(os.getenv("SHVEICAR_BAT"))  # запущены из start.bat: он и поднимет заново
+    if pc or bat or via_launcher:
         launcher.forgive_start()  # старт посчитают заново, а этот прервали мы сами — код ни при чём
-    if pc:  # временный запуск на ПК: процессом управляет run_pc.py — обновит и поднимет сам
+    if pc or bat:  # на Windows процессом управляет тот, кто запустил (run_pc.py, start.bat): обновит и поднимет сам
         logging.shutdown()         # (execv на Windows создаёт новый процесс, и запустились бы два бота)
         os._exit(75)
     script = "launcher.py" if via_launcher and os.path.isfile(os.path.join(ROOT, "launcher.py")) else "bot.py"
@@ -453,13 +474,15 @@ class Maintenance(commands.Cog):
         for k, (t, s, r) in bad.items():
             if now_ - s >= 600 and k not in self._alerted:
                 self._alerted.add(k)
-                await self.alert(f"⚠️ {t} не работает уже **{int((now_ - s) // 60)} мин**.\nПричина: {r or '—'}\n"
+                await self.alert(f"⚠️ {t}: {r} уже **{int((now_ - s) // 60)} мин**. Если дойдёт до предела, хостинг перезапустит "
+                                 "бота сам. Освободить память: `/бот перезапуск`." if k == "mem" else
+                                 f"⚠️ {t} не работает уже **{int((now_ - s) // 60)} мин**.\nПричина: {r or '—'}\n"
                                  "Если не пройдёт само — `/бот перезапуск`, а для ИИ проверь ключ: `/ии статус`.")
         for k in list(self._alerted):
             if k not in bad:
                 self._alerted.discard(k)
-                await self.alert(f"✅ {dict(ai='🤖 ИИ', whisper='🎙 Распознавание речи', voice='🔊 Голосовой модуль', mem='🧠 Память').get(k, k)}"
-                                 " снова работает.")
+                name = dict(ai="🤖 ИИ", whisper="🎙 Распознавание речи", voice="🔊 Голосовой модуль").get(k, k)
+                await self.alert("✅ 🧠 Память снова в норме." if k == "mem" else f"✅ {name} снова работает.")
 
     async def key_refused(self, g, ai):
         """Провайдер отверг ключ семьи или на счёте пусто: отвечает запасной, и сами об этом не узнают — говорим один раз."""
@@ -609,6 +632,13 @@ class Maintenance(commands.Cog):
                     "хостинга и нажми `/бот обновить` — попробую ещё раз. Чем кончилось — в `/бот статус`.")
             if await self.tell_owner(home, "📦 Обновление не поставилось", text):
                 await asyncio.to_thread(launcher.mark_told, "libs")
+        skip = st["skip"]
+        if skip.get("fail") and not skip.get("told"):
+            text = (f"Нажали «Обновить», а новый код `{str(skip.get('sha'))[:7]}` не поставился — работаю на прежнем, все данные на "
+                    f"месте.\nПричина: {crash_reason(skip)}\nПопробуй ещё раз: `/бот обновить`. Повторится — проверь место на диске в "
+                    "панели хостинга.")
+            if await self.tell_owner(home, "⬇️ Обновление не поставилось", text):
+                await asyncio.to_thread(launcher.mark_told, "skip")
         if last.get("result") != "back" or last.get("told"):
             return
         cl = load_changelog()
@@ -752,12 +782,7 @@ class Maintenance(commands.Cog):
         if not self._allowed(inter):
             return await self._deny(inter)
         await inter.response.send_message("♻️ Перезапускаюсь… вернусь через ~15 секунд.", ephemeral=True)
-        await asyncio.sleep(1.5)  # дать сообщению дойти
-        try:
-            await self.bot.close()
-        except Exception:
-            pass
-        _restart_in_place()
+        await restart(self.bot)
 
     # ---------- обновление из GitHub ----------
     @app_commands.command(name="обновить", description="Подтянуть свежий код из GitHub и перезапуститься (руководство)")
@@ -766,10 +791,8 @@ class Maintenance(commands.Cog):
         await self.do_update(inter)
 
     async def do_update(self, inter: discord.Interaction):
-        """/бот обновить и кнопка «Обновить бота» из уведомления (в т.ч. в ЛС владельца домашнего сервера)."""
-        home = self.home()
-        in_owner_dm = inter.guild is None and home is not None and inter.user.id == home.owner_id
-        if not in_owner_dm and not self._allowed(inter):
+        """/бот обновить и кнопка «Обновить бота» из уведомления (в т.ч. в ЛС владельцу бота)."""
+        if inter.user.id not in owner_ids(self.bot) and not self._allowed(inter):
             return await self._deny(inter)
         await inter.response.defer(ephemeral=True)
         ok, text = await self.fetch_update()
@@ -849,12 +872,7 @@ class Maintenance(commands.Cog):
         return ""
 
     async def restart_updated(self):
-        await asyncio.sleep(1.5)  # дать ответу дойти
-        try:
-            await asyncio.wait_for(self.bot.close(), timeout=20)
-        except Exception:  # noqa: BLE001 — что-то не закрылось: всё равно перезапускаемся
-            pass
-        _restart_in_place(via_launcher=True)
+        await restart(self.bot, via_launcher=True)
 
     # ---------- горячая перезагрузка модуля ----------
     @app_commands.command(name="модуль", description="Перезагрузить один модуль без полного рестарта (руководство)")

@@ -73,7 +73,10 @@ class SetupPages:
             return self.html(self.page_of("Настройка", body, sess))
         from cogs.web import csrf_of
         st = request.query.get("st", "")
-        req = self.bot.db.gget(g.id, "family:requested")
+        # заявка нужна не всегда, а старая — уже не заявка: кнопку прячем, только пока владелец бота и правда думает
+        db, req = self.bot.db, str(self.bot.db.gget(g.id, "family:requested") or "")
+        req = (req.isdecimal() and time.time() - int(req) < 86400 and not db.gget(g.id, "family:approved")
+               and (db.get("fam:manual") == "1" or bool(db.gget(g.id, "family:denied"))))
         msg = {"sent": "📨 Заявка ушла владельцу бота. Как только он разрешит — эта страница сама откроет мастер "
                        "(обнови её) и я напишу тебе в ЛС.",
                "pending": "⏳ Заявка уже у владельца бота — ждём ответа.",

@@ -13,6 +13,7 @@ from discord.ext import commands, tasks
 
 from core import config, livepanel, panelart
 from core.botcore import answer_after, guarded, now, now_iso, parse_dt, staff_only
+from core.family import quote
 from core.names import short_names
 
 log = logging.getLogger("family-bot.diplo")
@@ -207,12 +208,12 @@ class Diplomacy(commands.Cog):
         def embed(pic):
             e = bot.embed(None if pic else f"🌐 Отношения семьи {config.FAMILY_GEN}", None, 0x00ACC1, guild)
             for key, (emoji, name, _) in config.RELATIONS.items():
-                lines = [f"**{r['family']}**{' — ' + r['note'] if r['note'] else ''}" for r in by[key] if r["note"] or cut or not pic]
+                lines = [f"**{quote(r['family'])}**{' — ' + quote(r['note']) if r['note'] else ''}" for r in by[key] if r["note"] or cut or not pic]
                 if lines:
                     e.add_field(name=f"{emoji} {name}" + ("" if pic else f" ({len(by[key])})"), value=livepanel.clip(lines, 850), inline=False)
             if treaties:
                 e.add_field(name="📜 Действующие договоры", inline=False, value=livepanel.clip(
-                    [f"`№{t['id']}` {t['title']} — **{t['family']}**"
+                    [f"`№{t['id']}` {quote(t['title'])} — **{quote(t['family'])}**"
                      f"{' до ' + discord.utils.format_dt(parse_dt(t['until']), 'd') if t['until'] else ''}" for t in treaties], 850))
             if pic or not e.fields:
                 e.description = ("" if pic else "Пока ни с кем нет официальных отношений.\n") + \
@@ -308,7 +309,8 @@ class Diplomacy(commands.Cog):
         v = discord.ui.View(timeout=None)
         v.add_item(CloseButton(ch.id))
         dip = bot.role(g, "diplomat")
-        e = bot.embed(f"🤝 Переговоры: {family}", f"**Представитель:** {inter.user.mention} ({who})\n\n**Цель:**\n{purpose}",
+        e = bot.embed(f"🤝 Переговоры: {quote(family)}",
+                      f"**Представитель:** {inter.user.mention} ({quote(who)})\n\n**Цель:**\n{quote(purpose)}",
                       0x00ACC1, g)
         await ch.send(content=f"{dip.mention if dip else ''} {inter.user.mention}", embed=e, view=v,
                       allowed_mentions=discord.AllowedMentions(roles=True, users=True))
@@ -340,9 +342,9 @@ class Diplomacy(commands.Cog):
         livepanel.touch(bot, g, PANEL)
         arch = bot.ch(g, "diplo_archive")
         if arch:
-            e = bot.embed(f"🗄 Переговоры: {row['family']}",
-                          f"**Представитель:** <@{row['requester_id']}>\n**Цель:** {row['purpose'][:500]}\n\n"
-                          f"**Итог** ({inter.user.mention}):\n{outcome}", 0x00ACC1, g)
+            e = bot.embed(f"🗄 Переговоры: {quote(row['family'])}",
+                          f"**Представитель:** <@{row['requester_id']}>\n**Цель:** {quote(row['purpose'][:500])}\n\n"
+                          f"**Итог** ({inter.user.mention}):\n{quote(outcome)}", 0x00ACC1, g)
             if summary:
                 e.add_field(name="🤖 Резюме ИИ", value=summary[:1024], inline=False)
             await arch.send(embed=e, file=discord.File(io.BytesIO(transcript.encode("utf-8")),
@@ -379,9 +381,9 @@ class Diplomacy(commands.Cog):
         cur = bot.db.q("INSERT INTO treaties(guild_id, family, title, terms, until, created_by, created_at) "
                        "VALUES(?,?,?,?,?,?,?)", inter.guild.id, family, title, terms, until, inter.user.id, now_iso())
         tid, note = cur.lastrowid, ""
-        e = bot.embed(f"📜 Договор №{tid}: {title}"[:256],
-                      f"**Стороны:** семья {config.FAMILY} и **{family}**\n**Срок:** "
-                      f"{discord.utils.format_dt(parse_dt(until), 'D') if until else 'бессрочно'}\n\n**Условия:**\n{terms}",
+        e = bot.embed(f"📜 Договор №{tid}: {quote(title)}"[:256],
+                      f"**Стороны:** семья {config.FAMILY} и **{quote(family)}**\n**Срок:** "
+                      f"{discord.utils.format_dt(parse_dt(until), 'D') if until else 'бессрочно'}\n\n**Условия:**\n{quote(terms)}"[:4096],
                       config.GOLD, inter.guild)
         e.set_footer(text=f"Заключил: {inter.user.display_name} · {bot.brand(inter.guild, config.FOOTER)}")
         c = bot.ch(inter.guild, "treaties")
@@ -408,15 +410,15 @@ class Diplomacy(commands.Cog):
         livepanel.touch(self.bot, inter.guild, PANEL)
         c = self.bot.ch(inter.guild, "treaties")
         if c:
-            await c.send(embed=self.bot.embed(f"✂️ Договор №{tid} расторгнут", f"«{t['title']}» с **{t['family']}**\n"
-                                              f"Причина: {reason}", config.RED, inter.guild))
+            await c.send(embed=self.bot.embed(f"✂️ Договор №{tid} расторгнут", f"«{quote(t['title'])}» с **{quote(t['family'])}**\n"
+                                              f"Причина: {quote(reason)}", config.RED, inter.guild))
         await self.update_board(inter.guild)
         await inter.followup.send("✅ Расторгнут.", ephemeral=True)
 
     @treaty.command(name="список", description="Действующие договоры")
     async def treaty_list(self, inter: discord.Interaction):
         rows = self.bot.db.all("SELECT * FROM treaties WHERE guild_id=? AND active=1 ORDER BY id DESC", inter.guild.id)
-        text = "\n".join(f"`№{t['id']}` **{t['title']}** — {t['family']}"
+        text = "\n".join(f"`№{t['id']}` **{quote(t['title'])}** — {quote(t['family'])}"
                          f"{' (до ' + discord.utils.format_dt(parse_dt(t['until']), 'd') + ')' if t['until'] else ''}"
                          for t in rows)
         await inter.response.send_message(embed=self.bot.embed("📜 Действующие договоры", text[:4000] or "Нет",
@@ -449,7 +451,7 @@ class Diplomacy(commands.Cog):
             try:
                 await c.send(content=" ".join(r.mention for r in roles) or None,
                              embed=self.bot.embed(f"⌛ Договор №{t['id']} скоро истекает",
-                                                  f"«{t['title']}» с **{t['family']}** — до "
+                                                  f"«{quote(t['title'])}» с **{quote(t['family'])}** — до "
                                                   f"{discord.utils.format_dt(parse_dt(t['until']), 'f')} "
                                                   f"({discord.utils.format_dt(parse_dt(t['until']), 'R')}).\n"
                                                   "Продлить — кнопкой. Ничего не делать — договор истечёт сам.",
@@ -491,7 +493,7 @@ class Diplomacy(commands.Cog):
                 if c:
                     try:
                         await c.send(embed=self.bot.embed(f"⌛ Истёк договор №{t['id']}",
-                                                          f"«{t['title']}» с **{t['family']}**", 0x757575, g))
+                                                          f"«{quote(t['title'])}» с **{quote(t['family'])}**", 0x757575, g))
                     except discord.HTTPException:
                         pass
                 await self.update_board(g)

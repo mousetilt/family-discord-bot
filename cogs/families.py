@@ -177,9 +177,11 @@ class ImportConfirm(discord.ui.View):
     async def yes(self, inter: discord.Interaction, _):
         self.stop()
         n = portable.apply(self.bot.db, inter.guild, self.data)
-        log.warning("Импорт настроек семьи «%s»: %d ключей (%s)", inter.guild.name, n, inter.user)
+        bad = n.bad
+        log.warning("Импорт настроек семьи «%s»: %d ключей (%s), не взято: %s", inter.guild.name, n, inter.user, bad)
+        skipped = ("\n⚠️ Не взял: " + "; ".join(bad[:12]) + (f" и ещё {len(bad) - 12}" if len(bad) > 12 else "")) if bad else ""
         await inter.response.edit_message(content=f"✅ Применено настроек: **{n}**. Панели обновляю. Проверить, всё ли "
-                                                  "на месте: `/семья проверка`.", view=None)
+                                                  f"на месте: `/семья проверка`.{skipped}"[:1990], view=None)
         try:
             from cogs.control import refresh_after_settings
             await refresh_after_settings(self.bot, inter.guild)
@@ -429,14 +431,15 @@ class Families(commands.Cog):
             except discord.HTTPException:
                 owner = None
         if owner:
-            try:
+            try:  # в ЛС кнопки «Подключить семью» нет — свой текст; ссылка обычная: письмо могут открыть и через неделю
                 ov = discord.ui.View()
-                if site:  # владельцу — личная ссылка: вход на сайт без «Войти через Discord»
-                    from cogs.web import magic_link
-                    ov.add_item(discord.ui.Button(label="Настроить на сайте", emoji="🚀",
-                                                  url=magic_link(web.base_url(), owner, f"/setup/{guild.id}")))
-                await owner.send(content=f"Меня добавили на твой сервер **{guild.name}**. Настроить — на сайте или "
-                                         "командами на сервере:", embed=e, view=ov)
+                if site:
+                    ov.add_item(discord.ui.Button(label="Настроить на сайте", emoji="🚀", url=site))
+                how = ("Проще всего — кнопкой ниже: войдёшь через Discord и пройдёшь по шагам, с подсказками ИИ. Или на самом "
+                       if site else "Напиши на самом ")
+                await owner.send(f"🎩 Меня добавили на твой сервер **{guild.name}**. Пока я там ничего не меняю — сначала подключи "
+                                 f"семью.\n{how}сервере: `/семья подключить`, потом `/настройка` — мастер проведёт дальше.\n"
+                                 "Перетащи роль бота повыше в списке ролей — иначе он не сможет выдавать роли.", view=ov)
             except discord.HTTPException:
                 pass
 
@@ -448,10 +451,9 @@ class Families(commands.Cog):
                 ephemeral=True)
         if inter.user.id != g.owner_id:
             return await inter.response.send_message("⛔ Подключить семью может только владелец сервера.", ephemeral=True)
-        home = bot.get_guild(bot.home_id) if bot.home_id else None
-        if home and home.id != g.id and not self.auto_approve(g):
-            # ручной режим (или семью отключал владелец бота) — сначала одобряет он
-            return await self.request_approval(inter, home)
+        if g.id != bot.home_id and not self.auto_approve(g):
+            # ручной режим (или семью отключал владелец бота) — сначала одобряет он, даже если его сервера бот сейчас не видит
+            return await self.request_approval(inter, bot.get_guild(bot.home_id) if bot.home_id else None)
         await inter.response.defer(ephemeral=True, thinking=True)
         await self.enable_family(g, inter.user)
         sug = suggestions(bot, g)
@@ -482,6 +484,9 @@ class Families(commands.Cog):
             return await inter.response.send_message("⏳ Заявка уже у владельца бота — как только он ответит, я напишу "
                                                      "тебе в ЛС и сюда.", ephemeral=True)
         await inter.response.defer(ephemeral=True, thinking=True)
+        if home is None:  # некуда написать, но заявка видна владельцу бота на сайте
+            bot.db.gset(g, "family:requested", int(time.time()))
+            return await inter.followup.send("⏳ Заявка сохранена и ждёт решения владельца бота — он увидит её на сайте.", ephemeral=True)
         if not await self.send_request(g, inter.user, home):
             bot.db.gdel(g, "family:requested")  # можно повторить, не дожидаясь суток
             return await inter.followup.send("⏳ Не смог достучаться до владельца бота. Напиши ему сам — пусть "
@@ -502,18 +507,20 @@ class Families(commands.Cog):
                           color=config.COLOR)
         if g.icon:
             e.set_thumbnail(url=g.icon.url)
-        sent = False
-        for target in (bot.ch(home, "botcmd"), home.owner):
+        sent, copies = False, []
+        for target in (bot.ch(home, "botcmd"), home.owner) if home else ():
             if not target:
                 continue
             v = discord.ui.View(timeout=None)
             v.add_item(FamilyDecision("ok", g.id))
             v.add_item(FamilyDecision("no", g.id))
             try:
-                await target.send(embed=e, view=v)
+                m = await target.send(embed=e, view=v)
+                copies.append(f"{m.channel.id}:{m.id}")
                 sent = True
             except discord.HTTPException:
                 pass
+        bot.db.gset(g, "family:reqmsg", ",".join(copies))
         if not sent:  # некуда спросить — одобрять сами не будем (иначе одобрение можно обойти), ждём
             log.error("Заявку семьи «%s» (%s) некуда доставить: ни канала бот-команд, ни ЛС владельца домашнего "
                       "сервера", g.name, g.id)
@@ -526,7 +533,7 @@ class Families(commands.Cog):
         if bot.is_family(g):
             return "ok"
         home = bot.get_guild(bot.home_id) if bot.home_id else None
-        if home and home.id != g.id and not self.auto_approve(g):
+        if g.id != bot.home_id and not self.auto_approve(g):
             last = bot.db.gget(g, "family:requested")
             if last and str(last).isdigit() and time.time() - int(last) < 86400:
                 return "pending"
@@ -539,6 +546,8 @@ class Families(commands.Cog):
     async def resolve(self, g, ok, by):
         """Решение по заявке (кнопка в Discord или сайт): включить семью / отказать и сообщить владельцу сервера."""
         bot = self.bot
+        bot.db.gdel(g, "family:requested")  # решено — заявки больше нет: иначе после отключения её «ждали» бы вечно
+        await self.close_requests(g, f"{'✅ Разрешено' if ok else '❌ Отказано'} — {getattr(by, 'mention', by)}")
         owner = g.owner or await self._fetch(g.owner_id)
         if ok:
             bot.db.gset(g, "family:approved", 1)
@@ -547,7 +556,6 @@ class Families(commands.Cog):
             text = (f"🎉 Владелец бота разрешил подключить семью на сервере **{g.name}**! Дальше — сайт бота: "
                     "«Настроить сервер» проведёт по шагам (или `/настройка` в Discord).")
         else:
-            bot.db.gdel(g, "family:requested")
             bot.db.gset(g, "family:denied", 1)  # повторно — снова через заявку
             text = f"😔 Владелец бота не разрешил подключить семью на сервере **{g.name}**."
         log.warning("Заявка семьи «%s»: %s (%s)", g.name, "одобрена" if ok else "отклонена", by)
@@ -563,6 +571,55 @@ class Families(commands.Cog):
             except discord.HTTPException:
                 pass
 
+    async def close_requests(self, g, text):
+        """Заявка ушла двумя сообщениями (бот-команды и ЛС) — после решения гасим обе, чтобы по второй не решили иначе."""
+        bot = self.bot
+        raw = str(bot.db.gget(g, "family:reqmsg") or "")
+        bot.db.gdel(g, "family:reqmsg")
+        for pair in filter(None, raw.split(",")):
+            try:
+                cid, mid = (int(x) for x in pair.split(":"))
+                ch = bot.get_channel(cid) or await bot.fetch_channel(cid)
+                await ch.get_partial_message(mid).edit(content=text, view=None)
+            except (ValueError, discord.HTTPException) as e:
+                log.info("Заявка «%s»: сообщение не поправил — %s", g.name, str(e)[:100])
+
+    async def shut(self, g):
+        """Семья отключена (сама или владельцем бота) — бот на её сервере прекращает всё сразу: события ему больше не приходят, и
+        слушатель войса не узнал бы даже о том, что все вышли. Протокол собрания закрывается с отчётом."""
+        bot = self.bot
+        jv, music, apps, web = (bot.get_cog(n) for n in ("Jarvis", "Music", "Applications", "Web"))
+        if web:
+            ear = web.ears.get(g.id)
+            if ear:
+                ear.on = False
+        try:
+            if jv:
+                await jv.stop(g, "семью отключили от бота")
+            if music:
+                music.hold.pop(g.id, None)
+                p, vc = music.player(g), music.vc(g)
+                p.reset()
+                if vc:
+                    vc.stop()
+                    await vc.disconnect(force=True)
+        except Exception:  # noqa: BLE001 — голос не закрылся: семью всё равно отключаем
+            log.exception("Отключение «%s»: войс", g.name)
+        for key in [k for k in (apps.sessions if apps else {}) if k[0] == g.id]:
+            apps.sessions.pop(key, None)
+        for key in [k for k in bot.voice_sessions if k[0] == g.id]:
+            m = g.get_member(key[1])
+            act = bot.get_cog("Activity")
+            if act and m:
+                act.flush(m)
+            bot.voice_sessions.pop(key, None)
+        bot.set_family(g, False)
+        bot._synced_ids.discard(g.id)
+        try:
+            await self.sync_foreign(g)
+        except discord.HTTPException:
+            pass
+
     async def revoke(self, g, by):
         """Владелец бота отключает семью (сайт, раздел «Бот»): данные сохраняются, повторное подключение — по заявке."""
         bot = self.bot
@@ -571,12 +628,7 @@ class Families(commands.Cog):
         bot.db.gdel(g, "family:approved")
         bot.db.gdel(g, "family:requested")
         bot.db.gset(g, "family:denied", 1)
-        bot.set_family(g, False)
-        bot._synced_ids.discard(g.id)
-        try:
-            await self.sync_foreign(g)
-        except discord.HTTPException:
-            pass
+        await self.shut(g)
         log.warning("Семья «%s» (%s) отключена владельцем бота (%s)", g.name, g.id, by)
         return True
 
@@ -600,8 +652,11 @@ class Families(commands.Cog):
         g = bot.get_guild(gid)
         if not g:
             return await inter.response.edit_message(content="Бота уже убрали с этого сервера.", view=None)
-        if bot.is_family(g) and ok:
-            return await inter.response.edit_message(content=f"✅ Семья «{g.name}» уже подключена.", view=None)
+        if bot.is_family(g):
+            return await inter.response.edit_message(content=f"✅ Семья «{g.name}» уже подключена." + (
+                "" if ok else " Чтобы её отключить: сайт бота → «Бот» → карточка семьи → «🚫 Отключить»."), view=None)
+        if bot.db.gget(g, "family:denied") and not bot.db.gget(g, "family:requested") and not ok:
+            return await inter.response.edit_message(content=f"❌ По семье «{g.name}» уже отказано.", view=None)
         await inter.response.edit_message(content=f"{'✅ Разрешено' if ok else '❌ Отказано'} — {inter.user.mention}",
                                           view=None)
         await self.resolve(g, ok, inter.user)
@@ -614,6 +669,7 @@ class Families(commands.Cog):
 
     async def enable_family(self, g, who):
         bot = self.bot
+        bot.db.gdel(g, "family:requested")
         bot.set_family(g, True)
         if not bot.is_home(g) and not bot.db.gget(g, "family:name"):
             # пока профиль не заполнен, чужая семья не должна везде зваться «Ульяновы» — берём имя сервера
@@ -674,17 +730,19 @@ class Families(commands.Cog):
             f"Дальше сайт помнит тебя неделю.\nАдрес сайта: {web.base_url()}", view=v, ephemeral=True)
 
     @group.command(name="экспорт", description="Настройки семьи файлом: для переезда или чтобы поделиться (без ключей)")
-    async def export_cmd(self, inter: discord.Interaction):
+    @app_commands.rename(people="с_данными_людей")
+    @app_commands.describe(people="Добавить прозвища и личные настройки людей (их ID): только для своего переезда")
+    async def export_cmd(self, inter: discord.Interaction, people: bool = False):
         if not self.bot.is_family(inter.guild):
             return await inter.response.send_message("Сначала подключи семью: `/семья подключить`.", ephemeral=True)
         if not can_manage(self.bot, inter):
             return await inter.response.send_message("⛔ Только для Главы, заместителя или владельца сервера.",
                                                      ephemeral=True)
-        payload = portable.export(self.bot.db, inter.guild.id, self.bot.family(inter.guild)["name"])
+        payload = portable.export(self.bot.db, inter.guild.id, self.bot.family(inter.guild)["name"], people)
         n = len(payload["settings"])
         await inter.response.send_message(
             f"📤 Настройки семьи: **{n}** ({portable.describe(payload['settings']) or 'пусто'}). Ключей ИИ, паролей и "
-            "ID ролей/каналов этого сервера в файле нет. Загрузить на другом сервере: `/семья импорт`.",
+            f"ID ролей/каналов этого сервера в файле нет, {'прозвища и ID людей — ЕСТЬ: файл только для себя' if people else 'данных людей тоже'}. Загрузить на другом сервере: `/семья импорт`.",
             file=discord.File(io.BytesIO(portable.dumps(payload)), filename="настройки-семьи.json"), ephemeral=True)
 
     @group.command(name="импорт", description="Загрузить настройки семьи из файла /семья экспорт")
@@ -728,9 +786,7 @@ class Families(commands.Cog):
         if not bot.is_family(g):
             return await inter.response.send_message("Семья здесь и так не подключена.", ephemeral=True)
         await inter.response.defer(ephemeral=True)
-        bot.set_family(g, False)
-        bot._synced_ids.discard(g.id)
-        await self.sync_foreign(g)
+        await self.shut(g)
         await inter.followup.send("🔌 Семья отключена. Данные сохранены — подключить обратно: `/семья подключить`.",
                                   ephemeral=True)
 

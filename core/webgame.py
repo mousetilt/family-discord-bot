@@ -3,6 +3,7 @@
 
 Ключ вводит и удаляет ТОЛЬКО владелец сервера, и работает он только для этой семьи (условия API запрещают делиться ключом).
 Полный ключ не показываем никому. Подмешивается в Web."""
+import asyncio
 import hmac
 import time
 import urllib.parse
@@ -13,6 +14,7 @@ from . import gameapi as ga, pricechat
 from .family import set_module
 from core.webform import form as read_form
 
+PROBE_SEC = 10  # столько страница ждёт проверки ключа, дольше — проверяем в фоне
 
 class GamePages:
     def game_servers(self, g):
@@ -212,10 +214,30 @@ class GamePages:
         key = ga.clean_key(raw) if raw else ga.key_of(db, g.id)
         if not key:
             return None, "Это не похоже на ключ: скопируй его целиком, без пробелов" if raw else "Вставь ключ"
+        # у ключа пять запросов в минуту, и пока идёт загрузка, проверка ждёт очереди — страница с ней не ждёт
+        probe = asyncio.create_task(self.game_probe(key, srv))
+        done, _ = await asyncio.wait({probe}, timeout=PROBE_SEC)
+        if not done:
+            self.bot.spawn(self.game_key_later(g, raw, key, srv, probe), name="game-key")
+            return "проверяю ключ: сейчас с ним идёт загрузка данных. Итог напишу в канал бот-команд через минуту-две", None
+        sid, err = probe.result()
+        return (None, err) if err else self.game_keep(g, raw, key, srv, sid)
+
+    @staticmethod
+    async def game_probe(key, srv):
         try:
-            sid = await ga.probe(key, srv)
+            return await ga.probe(key, srv), None
         except ga.ApiError as e:
             return None, f"Не сохранил: {e}"
+
+    async def game_key_later(self, g, raw, key, srv, probe):
+        sid, err = await probe
+        text, err = (None, err) if err else self.game_keep(g, raw, key, srv, sid)
+        await self.bot.log(g, f"🎮 Игра: {text or err}", "botcmd")
+
+    def game_keep(self, g, raw, key, srv, sid):
+        """Ключ проверен — сохранить и начать загрузку → (строка журнала, ошибка)."""
+        db = self.bot.db
         if raw:
             from . import secret
             try:

@@ -726,5 +726,539 @@ A(!/href="[^"]*<span/.test(h),h);
         self.assertIn('S.drafts[S.cur.id]=S.edit?S.keep||"":$("txt").value', html)
 
 
+def offline():
+    """Настоящий бот без сети и файлов."""
+    from core.botcore import FamilyBot
+    with patch.object(config, "DB_PATH", ":memory:"), patch.object(config, "GUILD_ID", 1):
+        return FamilyBot(presences=False)
+
+
+class Moving(unittest.TestCase):
+    """Перенос настроек файлом."""
+
+    def test_everything_moves(self):
+        """С-68: все числа, тексты и модули переносятся; порог экзамена не принимаем за секрет."""
+        from core import portable
+        from core.family import MODULES, NUMBERS, TEXTS
+        from cogs.daily import SECRET_GUILD_KEYS
+        for k in [f"set:{x}" for x in NUMBERS] + [f"text:{x}" for x in TEXTS] + [f"mod:{m}:{a}" for m, v in MODULES.items() for a in v[1]]:
+            self.assertTrue(portable.portable(k), k)
+        for k in SECRET_GUILD_KEYS:
+            self.assertFalse(portable.portable(k), k)
+
+    def test_import_is_checked(self):
+        """С-59: файл проходит те же проверки, что формы; чужая лента новостей сама не включается."""
+        from core import portable
+        db = mkdb()
+        bad = {"relay:rss": "https://x/rss", "set:exam_pass": "мусор", "set:warn_limit": "99999", "salary:king": "5", "dues:amount": "-5",
+               "family:color": "red;}", "mod:nope": "1", "mod:hr": "да", "text:situational": "один", "jobs:list": "МВД",
+               "apply:form": json.dumps({"nick": ["Пароль от почты", ""]}), "salary:senior": "5000", "ai:primary": "openai"}
+        with patch("cogs.applications.FORM_FIELDS", {"nick": ("a", "b", 1)}):
+            n = portable.apply(db, 5, bad)
+        from core.family import NUMBERS
+        self.assertEqual({r["key"]: r["value"] for r in db.all("SELECT key, value FROM guild_settings")},
+                         {"set:warn_limit": str(NUMBERS["warn_limit"][3]), "salary:senior": "5000"})
+        self.assertEqual((n, len(n.bad)), (2, 11))
+        self.assertIn("/ретранслятор rss", " ".join(n.bad))
+
+    def test_no_people_by_default(self):
+        """М-8: в файле «чтобы поделиться» нет ID людей и прозвищ."""
+        async def fn(c, bot, cog, g, sess):
+            bot.db.gset(5, "alias:123456789012345678", "Петя")
+            bot.db.gset(5, "set:warn_limit", 4)
+            t = await (await c.get("/g/5/export")).text()
+            self.assertIn("warn_limit", t)
+            self.assertNotIn("123456789012345678", t)
+        Site().run_app(fn)
+
+    def test_other_family_name_stays(self):
+        """С-69: договор с настоящими «Ульяновы» не превращается в договор с самим собой."""
+        from core.family import brand, quote
+        db = mkdb()
+        for k, v in (("name", "Корлеоне"), ("gen", "Корлеоне")):
+            db.gset(5, f"family:{k}", v)
+        t = brand(db, 5, f"Стороны: семья {config.FAMILY} и **{quote(config.FAMILY)}** ({quote('сервер ' + config.GAME_SERVER)})")
+        self.assertTrue(t.startswith("Стороны: семья Корлеоне и"))
+        self.assertIn(config.FAMILY, t.replace("\u2060", ""))
+        self.assertIn(config.GAME_SERVER, t.replace("\u2060", ""))
+
+
+class Rebuild(unittest.TestCase):
+    """С-72, С-185: повторная сборка сервера."""
+
+    def test_personal_rights_stay(self):
+        from cogs import server_setup as ss
+
+        async def go():
+            PO = discord.PermissionOverwrite
+            ours, theirs, man, me = (MagicMock(id=i) for i in (1, 2, 3, 4))
+            ban, tpl = PO(view_channel=False), {ours: PO(view_channel=True), me: PO(connect=True)}
+            ch = MagicMock(overwrites={ours: PO(view_channel=False), theirs: PO(send_messages=True), man: ban})
+            ch.name, ch.edit = "общий", AsyncMock()
+            fixed = []
+            await ss.fix_rights(ch, tpl, {1, 4}, fixed)
+            new = ch.edit.await_args.kwargs["overwrites"]
+            self.assertEqual((new[man], new[theirs], new[ours], fixed), (ban, PO(send_messages=True), PO(view_channel=True), ["общий"]))
+            ch.overwrites = new
+            await ss.fix_rights(ch, tpl, {1, 4}, fixed)
+            self.assertEqual((ch.edit.await_count, fixed), (1, ["общий"]))  # всё уже так — не трогаем и не пишем
+        asyncio.run(go())
+
+    def test_stage_keeps_binding(self):
+        from tests import test_layout as tl
+        from core.db import DB
+        db, stage = DB(":memory:"), MagicMock(spec=discord.StageChannel, id=700)
+        db.gset(5, "ch:meeting", 700)
+        db.gset(5, "chmap:meeting", 1)
+        real = tl.ss.build_server
+
+        async def build(bot, g, progress):
+            bot.ch.side_effect = lambda guild, k: stage if k == "meeting" else None
+            await real(bot, g, progress)
+        with patch.object(tl.ss, "build_server", build):
+            _, chans, _ = tl.Build().run_build(db)
+        self.assertEqual((db.gget(5, "ch:meeting"), db.gget(5, "chmap:meeting")), ("700", "1"))
+        self.assertNotIn("📋 Собрание", [n for n, _ in chans])
+
+
+class Connecting(unittest.TestCase):
+    """Подключение и отключение семей."""
+
+    def make(self):
+        from cogs.families import Families
+        from core.db import DB
+        bot = MagicMock(db=DB(":memory:"), home_id=1, families=set(), voice_sessions={}, _synced_ids=set())
+        bot.is_family.side_effect = lambda g: g.id in bot.families
+        bot.is_home.side_effect = lambda g: g.id == 1
+        bot.set_family.side_effect = lambda g, on: bot.families.add(g.id) if on else bot.families.discard(g.id)
+        bot.sync_commands, bot.log = AsyncMock(), AsyncMock()
+        self.home, self.g = MagicMock(spec=discord.Guild, id=1), MagicMock(spec=discord.Guild, id=5, owner=MagicMock(send=AsyncMock()))
+        self.home.owner.send = AsyncMock(return_value=MagicMock(id=71, channel=MagicMock(id=70)))
+        self.botcmd = MagicMock(send=AsyncMock(return_value=MagicMock(id=81, channel=MagicMock(id=80))))
+        bot.ch.side_effect = lambda g, k: self.botcmd if g.id == 1 else None
+        self.g.name, self.g.icon = "Семья", None
+        self.g.system_channel.permissions_for.return_value.send_messages = False
+        bot.guilds = [self.home, self.g]
+        bot.get_guild.side_effect = lambda i: {1: self.home, 5: self.g}.get(i)
+        bot.get_cog.return_value = None
+        self.edits = []
+
+        def chan(cid):
+            m = MagicMock()
+            m.get_partial_message.side_effect = lambda mid: MagicMock(edit=AsyncMock(side_effect=lambda **k: self.edits.append((cid, mid, k))))
+            return m
+        bot.get_channel.side_effect = chan
+        cog = Families(bot)
+        cog.sync_foreign = AsyncMock()
+        return bot, cog
+
+    def press(self, uid=9):
+        return MagicMock(user=MagicMock(id=uid), response=AsyncMock(), followup=AsyncMock())
+
+    def test_request_closed_everywhere(self):
+        """С-132, С-133: решение гасит обе копии заявки и саму заявку; «Отказать» по подключённой семье ничего не ломает."""
+        async def go():
+            bot, cog = self.make()
+            bot.db.set("fam:manual", "1")
+            self.assertEqual(await cog.site_connect(self.g, MagicMock(id=3)), "sent")
+            self.assertEqual(cog.pending(), [self.g])
+            await cog.decide(self.press(), True, 5)
+            self.assertEqual({(c, m) for c, m, _ in self.edits}, {(70, 71), (80, 81)})
+            self.assertTrue(all(k["view"] is None for *_, k in self.edits))
+            self.assertIsNone(bot.db.gget(5, "family:requested"))
+            late = self.press()
+            await cog.decide(late, False, 5)
+            self.assertIn("уже подключена", late.response.edit_message.await_args.kwargs["content"])
+            self.assertIn(5, bot.families)
+            self.assertIsNone(bot.db.gget(5, "family:denied"))
+            await cog.shut(self.g)
+            self.assertEqual(cog.pending(), [])
+            self.assertEqual(await cog.site_connect(self.g, MagicMock(id=3)), "ok")  # одобренная вернулась сама
+        asyncio.run(go())
+
+    def test_denied_waits_without_home(self):
+        """М-9: бот не видит главный сервер — отключённая семья всё равно сама не подключится."""
+        async def go():
+            bot, cog = self.make()
+            bot.get_guild.side_effect = lambda i: None
+            bot.db.gset(5, "family:denied", 1)
+            i = self.press(uid=3)
+            i.guild, self.g.owner_id = self.g, 3
+            await cog.connect(i)
+            self.assertEqual(bot.families, set())
+            self.assertEqual(cog.pending(), [self.g])
+            self.assertIn("ждёт", i.followup.send.await_args.args[0])
+        asyncio.run(go())
+
+    def test_shut_stops_everything(self):
+        """С-131: отключили семью — войс, запись и музыка остановлены, тесты закрыты."""
+        async def go():
+            bot, cog = self.make()
+            bot.families.add(5)
+            jv, music, vc = MagicMock(stop=AsyncMock()), MagicMock(hold={5: 1}), MagicMock(disconnect=AsyncMock())
+            music.vc.return_value = vc
+            apps, web = MagicMock(sessions={(5, 1): "тест", (6, 1): "чужой"}), MagicMock(ears={5: MagicMock(on=True)})
+            bot.get_cog.side_effect = {"Jarvis": jv, "Music": music, "Applications": apps, "Web": web}.get
+            await cog.revoke(self.g, "я")
+            jv.stop.assert_awaited_once()
+            vc.disconnect.assert_awaited_once()
+            self.assertEqual((music.hold, set(apps.sessions), web.ears[5].on, bot.families), ({}, {(6, 1)}, False, set()))
+        asyncio.run(go())
+
+    def test_old_buttons(self):
+        """С-131: старая кнопка на сервере отключённой семьи отвечает «не подключена», а не ведёт в тупик."""
+        async def go():
+            bot = offline()
+            bot.families = {1}
+            seen, bot._not_connected = [], AsyncMock()
+            parse = seen.append
+
+            def press(gid, cid):
+                bot._pressed(parse, {"type": 3, "guild_id": str(gid), "id": "1", "token": "t", "version": 1, "application_id": "1",
+                                     "channel_id": "2", "data": {"custom_id": cid, "component_type": 2}})
+            with patch("core.botcore.discord.Interaction"):
+                press(77, "app:start")
+                press(77, "fam:connect")
+                press(1, "app:start")
+            await asyncio.sleep(0)
+            self.assertEqual([d["data"]["custom_id"] for d in seen], ["fam:connect", "app:start"])
+            bot._not_connected.assert_awaited_once()
+            with patch.object(bot, "_pressed") as gate:  # и настоящий разборщик библиотеки идёт через эту проверку
+                bot._connection.parsers["INTERACTION_CREATE"]({"type": 3})
+            gate.assert_called_once()
+        asyncio.run(go())
+
+    def test_dm_after_invite(self):
+        """М-78: в личном сообщении владельцу не обещаем кнопку, которой там нет, а ссылка не протухает."""
+        async def go():
+            bot, cog = self.make()
+            web = MagicMock(started=8080)
+            web.base_url.return_value = "https://s.io"
+            bot.get_cog.side_effect = {"Web": web}.get
+            self.g.system_channel = None
+            self.g.text_channels = []
+            await cog.on_guild_join(self.g)
+            a = self.g.owner.send.await_args
+            self.assertNotIn("ниже (или", a.args[0])
+            self.assertEqual([b.url for b in a.kwargs["view"].children], ["https://s.io/setup/5"])
+        asyncio.run(go())
+
+
+class GameKey(unittest.TestCase):
+    def test_page_does_not_wait_for_queue(self):
+        """М-83: идёт загрузка данных — проверка ключа уходит в фон, итог приходит в бот-команды."""
+        from core import gameapi as ga, webgame
+
+        async def go():
+            bot, g = make_bot()
+            ga.ensure(bot.db)
+            bot.log, late = AsyncMock(), []
+            bot.spawn.side_effect = lambda coro, name=None: late.append(asyncio.ensure_future(coro)) if name == "game-key" else coro.close()
+            cog, gate = w.Web(bot), asyncio.Event()
+            cog.game_servers = lambda g: [("ro1", "Арбатский")]
+
+            async def probe(key, srv):
+                await gate.wait()
+                return "RO1"
+            with patch.object(webgame, "PROBE_SEC", 0.05), patch.object(ga, "probe", probe), patch.object(ga, "key_of", lambda *_: "k"), \
+                    patch.object(ga, "project", lambda *_: ("ro", "x")):
+                text, err = await cog.game_key(g, {"server": "ro1"})
+                self.assertIn("проверяю", text)
+                self.assertIsNone(bot.db.gget(5, "game:sid"))
+                gate.set()
+                await late[0]
+            self.assertEqual(bot.db.gget(5, "game:sid"), "RO1")
+            self.assertIn("проверен", bot.log.await_args.args[1])
+        asyncio.run(go())
+
+
+class Upkeep(unittest.TestCase):
+    """Память, перезапуск, обновление, ошибки, заказы."""
+
+    def test_memory_without_cache(self):
+        """С-201: кэш файлов — не занятая память."""
+        from cogs import maintenance as mt
+        files = {"/sys/fs/cgroup/memory.current": "1000", "/sys/fs/cgroup/memory.max": "1100",
+                 "/sys/fs/cgroup/memory.stat": "anon 300\ninactive_file 600\nactive_file 100"}
+        with patch.object(mt, "_read", files.get):
+            self.assertEqual(mt.mem_usage(), (400, 1100))
+        cog = mt.Maintenance.__new__(mt.Maintenance)
+        cog.bot, cog._alerted, cog.alert, cog._probe_ts = MagicMock(home_guilds=[]), set(), AsyncMock(), 0
+        cog.host_check, cog.problems = AsyncMock(), lambda: [("mem", "🧠 Память", 1, "занято 90% лимита хостинга")]
+        cog.bot.ai_for.return_value.on = cog.bot.ai.on = False
+        cog.home = lambda: None
+        asyncio.run(mt.Maintenance.watchdog.coro(cog))
+        self.assertIn("занято 90%", cog.alert.await_args.args[0])
+        self.assertNotIn("не работает", cog.alert.await_args.args[0])
+
+    def test_restart_does_not_hang(self):
+        """М-44: зависшее закрытие не держит перезапуск — ни обычный, ни после восстановления базы."""
+        from cogs import maintenance as mt
+
+        async def go():
+            bot = MagicMock()
+
+            async def close():
+                await asyncio.sleep(600)
+            bot.close = close
+            real = asyncio.wait_for
+            with patch.object(mt.asyncio, "sleep", AsyncMock()), patch.object(mt, "_restart_in_place") as again, \
+                    patch.object(mt.asyncio, "wait_for", lambda c, timeout: real(c, 0.05)):
+                await mt.restart(bot)
+            again.assert_called_once_with()
+        asyncio.run(go())
+        src = open(os.path.join(os.path.dirname(__file__), "..", "cogs", "daily.py"), encoding="utf-8").read()
+        self.assertNotIn("self.bot.close()", src)
+
+    def test_start_bat(self):
+        """С-164: под start.bat бот не запускает второго себя, а просит перезапустить."""
+        from cogs import maintenance as mt
+        with patch.dict(os.environ, {"SHVEICAR_BAT": "1"}), patch.object(mt.os, "name", "nt"), patch.object(mt.launcher, "forgive_start"), \
+                patch.object(mt.logging, "shutdown"), patch.object(mt.os, "execv") as ex, \
+                patch.object(mt.os, "_exit", side_effect=SystemExit) as out, self.assertRaises(SystemExit):
+            mt._restart_in_place()
+        out.assert_called_once_with(75)
+        ex.assert_not_called()
+        bat = open(os.path.join(os.path.dirname(__file__), "..", "start.bat"), encoding="utf-8").read()
+        self.assertIn('set "SHVEICAR_BAT=1"', bat)
+        self.assertLess(bat.index("==75 goto run"), bat.index("if errorlevel 2"))
+
+    def test_forgotten_lock(self):
+        """С-200: забытый .git/index.lock не останавливает обновления; не вышло — владелец узнаёт почему."""
+        import launcher
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, ".git"))
+            lock = os.path.join(d, ".git", "index.lock")
+            open(lock, "w").close()
+            with patch.object(launcher, "ROOT", d), patch.object(launcher, "git") as git, patch.object(launcher, "log"):
+                launcher._git_install("abc")
+                self.assertFalse(os.path.exists(lock))
+                git.assert_called_once()
+                with patch.object(launcher, "current", lambda: "a" * 40), self.assertRaises(OSError):
+                    launcher._sync(lambda: "b" * 40, MagicMock(side_effect=OSError("кончилось место")))
+                skip = launcher.load_state()["skip"]
+                self.assertEqual((skip["sha"], skip["fail"]), ("b" * 40, True))
+                from cogs import maintenance as mt
+                cog = mt.Maintenance.__new__(mt.Maintenance)
+                cog.bot, cog.tell_owner, cog.home = MagicMock(), AsyncMock(return_value=True), lambda: MagicMock()
+                cog.bot.is_closed.return_value = False
+                with patch.object(mt.asyncio, "sleep", AsyncMock()), patch.object(launcher, "mark_alive"):
+                    asyncio.run(cog.still_alive())
+                    asyncio.run(cog.still_alive())
+                self.assertEqual(cog.tell_owner.await_count, 1)
+                self.assertIn("кончилось место", cog.tell_owner.await_args.args[2])
+
+    def test_developer_can_update(self):
+        """М-88: разработчик, принявший заказ, может и обновить бота."""
+        from cogs import maintenance as mt
+        cog = mt.Maintenance.__new__(mt.Maintenance)
+        cog.bot = MagicMock(db=mkdb(), home_id=1, guilds=[])
+        cog.bot.get_guild.return_value = MagicMock(owner_id=10)
+        cog.bot.db.set("dev:user", "77")
+        cog.fetch_update = AsyncMock(return_value=(False, "✅ Уже последняя версия."))
+        for uid, ok in ((77, True), (10, True), (5, False)):
+            i = MagicMock(guild=None, user=MagicMock(id=uid), response=AsyncMock(), followup=AsyncMock())
+            with patch.object(mt.launcher, "load_state", lambda: {"bad": ""}):
+                asyncio.run(cog.do_update(i))
+            self.assertEqual(i.followup.send.await_count == 1, ok, uid)
+
+
+class Errors(unittest.IsolatedAsyncioTestCase):
+    """С-202, С-205: ошибка не теряется и не прячется за «шумом»."""
+
+    async def asyncSetUp(self):
+        from cogs import errorwatch as ew
+        self.ew, self.db = ew, mkdb()
+        bot = MagicMock(db=self.db, error_collector=None)
+        bot.wait_until_ready = asyncio.Event().wait
+        self.dev = MagicMock(send=AsyncMock())
+        bot.get_user.return_value = self.dev
+        self.db.set("dev:user", 1)
+        self.cog = ew.ErrorWatch(bot)
+        self.addCleanup(self.cog.cog_unload)
+
+    def emit(self, exc):
+        import logging
+        self.cog.collector.emit(logging.LogRecord("family-bot.t", logging.ERROR, __file__, 1, "сбой", (), (type(exc), exc, exc.__traceback__)))
+
+    def boom(self, inner, outer=None, cause=False):
+        try:
+            try:
+                raise inner
+            except Exception as e:
+                if outer is None:
+                    raise
+                raise outer from (e if cause else None) if cause else outer
+        except Exception as e:  # noqa: BLE001
+            return e
+
+    async def test_bug_inside_timeout_is_seen(self):
+        self.emit(self.boom(asyncio.TimeoutError(), KeyError("x")))  # опечатка внутри except TimeoutError
+        self.emit(self.boom(asyncio.TimeoutError()))  # сам обрыв — шум
+        self.emit(self.boom(ConnectionResetError(), RuntimeError("сеть"), cause=True))  # подняли явно из-за обрыва — тоже
+        self.cog.flush()
+        rows = self.db.all("SELECT title FROM bot_errors")
+        self.assertEqual(len(rows), 1)
+        self.assertIn("KeyError", rows[0]["title"])
+
+    async def test_closed_dm_is_repeated(self):
+        self.dev.send.side_effect = discord.Forbidden(MagicMock(status=403), "закрыто")
+        self.emit(self.boom(ValueError("a")))
+        await self.cog.report()
+        self.dev.send.side_effect = None
+        await self.cog.report()
+        self.assertIn("ValueError", self.dev.send.await_args.kwargs["embed"].description)
+        self.dev.send.reset_mock()
+        await self.cog.report()
+        self.dev.send.assert_not_awaited()
+
+    async def test_slow_buttons_once_a_day(self):
+        late = discord.NotFound(MagicMock(status=404), {"code": 10062, "message": "Unknown interaction"})
+        for _ in range(4):
+            self.emit(self.boom(late))
+        await self.cog.report()
+        self.assertEqual(self.db.all("SELECT * FROM bot_errors"), [])
+        self.assertIn("4 раз", self.dev.send.await_args.args[0])
+        self.emit(self.boom(late))
+        self.dev.send.reset_mock()
+        await self.cog.report()
+        self.dev.send.assert_not_awaited()
+
+    async def test_broken_module_is_named(self):
+        from discord.ext import commands
+        for name in ("cogs.music", "cogs.hub"):
+            self.emit(self.boom(commands.ExtensionFailed(name, self.boom(ImportError("нет")))))
+        self.cog.flush()
+        titles = {r["title"] for r in self.db.all("SELECT title FROM bot_errors")}
+        self.assertEqual(len(titles), 2)
+        self.assertTrue(any("cogs.music" in t and "ImportError" in t for t in titles))
+
+    async def test_collector_before_modules(self):
+        import logging
+        bot = offline()
+        ready = []
+
+        async def load(name, **_):
+            ready.append(self.ew.ErrorCollector in {type(h) for h in logging.getLogger().handlers} and bot.error_collector is not None)
+            raise asyncio.CancelledError
+        logging.getLogger().removeHandler(self.cog.collector)
+        with patch.object(bot, "load_extension", load), patch("core.appemoji.sync", AsyncMock()), \
+                patch("core.keycare.seal_later", AsyncMock()), patch("core.keycare.tell_lost", AsyncMock()), \
+                self.assertRaises(asyncio.CancelledError):
+            await bot.setup_hook()
+        logging.getLogger().removeHandler(bot.error_collector)
+        self.assertEqual(ready, [True])
+
+
+class Orders(unittest.TestCase):
+    """С-165, М-43: заказы доработок не застревают, и бот не говорит о том, чего не сделал."""
+
+    def make(self, answers, status="ready"):
+        from tests import test_devrequests as td
+        cog, gh, home = td.make(answers)
+        cog.bot.db.q("INSERT INTO dev_requests(guild_id, user_id, text, issue, pr, sha, status, created, updated) "
+                     "VALUES(1,1,'x',12,30,'abc',?,?,0)", status, int(time.time()))
+        return cog, gh
+
+    def row(self, cog):
+        return cog.bot.db.one("SELECT * FROM dev_requests")
+
+    def press(self, cog, ok=True):
+        i = MagicMock(user=MagicMock(id=1), response=AsyncMock(), followup=AsyncMock(), message=MagicMock(edit=AsyncMock()))
+        asyncio.run(cog.decide(i, 1, ok))
+        return i.followup.send.await_args.args[0]
+
+    def test_new_commit_after_check(self):
+        cog, _ = self.make({("PUT", "/repos/o/r/pulls/30/merge"): (409, {})})
+        self.assertIn("пришлю новое", self.press(cog))
+        self.assertEqual(self.row(cog)["status"], "coded")
+
+    def test_conflict(self):
+        ans = {("PUT", "/repos/o/r/pulls/30/merge"): (405, {}), ("GET", "/repos/o/r/pulls/30"): (200, {"mergeable": True}),
+               ("PUT", "/repos/o/r/pulls/30/update-branch"): (202, {})}
+        cog, _ = self.make(ans)
+        self.assertIn("Подтянул", self.press(cog))
+        self.assertEqual(self.row(cog)["status"], "coded")
+        cog, _ = self.make({**ans, ("GET", "/repos/o/r/pulls/30"): (200, {"mergeable": False})})
+        self.assertIn("пересекается", self.press(cog))
+        self.assertEqual(self.row(cog)["status"], "ready")
+
+    def test_closed_dm_retries(self):
+        cog, gh = self.make({("GET", "/repos/o/r/pulls/30"): (200, {"head": {"sha": "abc"}, "state": "open"}), (
+            "GET", "/repos/o/r/commits/abc/check-runs"): (200, {"check_runs": [{"status": "completed", "conclusion": "success"}]})}, "coded")
+        cog.notify = AsyncMock(return_value=False)
+        asyncio.run(cog.step_coded(gh, "t", "o/r", self.row(cog)))
+        self.assertEqual(self.row(cog)["status"], "coded")
+        cog.notify.return_value = True
+        asyncio.run(cog.step_coded(gh, "t", "o/r", self.row(cog)))
+        self.assertEqual((self.row(cog)["status"], self.row(cog)["tests"]), ("ready", 1))
+        self.assertIsNotNone(cog.ready_view()[0])
+
+    def test_refused_decline(self):
+        cog, _ = self.make({("PATCH", "/repos/o/r/pulls/30"): (403, {})})
+        self.assertIn("Не вышло закрыть", self.press(cog, ok=False))
+        self.assertEqual(self.row(cog)["status"], "ready")
+
+    def test_label_later(self):
+        from tests import test_devrequests as td
+        cog, gh, home = td.make({("POST", "/repos/o/r/issues/12/labels"): (502, {}), ("POST", "/repos/o/r/issues"): (201, {"number": 12})})
+        cog.can_order = lambda *_: True
+        said = asyncio.run(cog.order(home, MagicMock(id=1), "сделай кнопку, вот ключ gsk_abcdefghijklmnop123"))
+        self.assertIn("Пробую сам", said)
+        self.assertNotIn("gsk_abc", str(gh.calls))
+        self.assertEqual(self.row(cog)["labeled"], 0)
+        gh.answers = {("POST", "/repos/o/r/issues/12/labels"): (200, {})}
+        asyncio.run(cog.step_queued(gh, "t", "o/r", self.row(cog)))
+        self.assertEqual(self.row(cog)["labeled"], 1)
+
+
+class Drafts(unittest.TestCase):
+    """С-63, М-74: черновики объявлений."""
+
+    def test_edit_while_drawing(self):
+        async def go():
+            bot, g = make_bot()
+            cog = w.Web(bot)
+            cog.api_dm, cog.api_out = AsyncMock(), lambda d: {"id": d["id"]}
+            did = bot.db.q("INSERT INTO api_drafts(guild_id, user_id, channel_id, title, text, image_mode, image_file, created) "
+                           "VALUES(5,?,1,'т','старый','ai','old.png',0)", LEAD).lastrowid
+            gate = asyncio.Event()
+
+            async def draw(*_a, **_k):
+                await gate.wait()
+                return "new.png"
+            cog.api_make_image, cog.api_user = draw, AsyncMock(return_value=LEAD)
+
+            def req(act, body):
+                return MagicMock(method="POST", can_read_body=True, json=AsyncMock(return_value=body),
+                                 match_info={"what": "drafts", "did": str(did), "act": act})
+            with patch("core.webapi.uploads.drop_post") as drop:
+                slow = asyncio.create_task(cog.h_api_inner(req("image", {"image": "ai"})))
+                await asyncio.sleep(0)
+                await cog.h_api_inner(req("edit", {"text": "новый", "redraw": False}))
+                drop.assert_not_called()  # пока рисуем, прежняя картинка на месте
+                gate.set()
+                await slow
+                row = bot.db.one("SELECT * FROM api_drafts")
+                self.assertEqual((row["text"], row["image_file"]), ("новый", "new.png"))
+                drop.assert_called_once_with(5, "old.png")
+        asyncio.run(go())
+
+    def test_buttons_stay_after_failure(self):
+        async def go():
+            bot, g = make_bot()
+            cog = w.Web(bot)
+            cog.owner_ids = lambda: {LEAD}
+            did = bot.db.q("INSERT INTO api_drafts(guild_id, user_id, title, text, created) VALUES(5,?,'т','т',0)", LEAD).lastrowid
+            cog.api_publish = AsyncMock(return_value=(None, "нет прав"))
+            i = MagicMock(user=MagicMock(id=LEAD), response=AsyncMock(), edit_original_response=AsyncMock())
+            await cog.api_button(i, "pub", did)
+            self.assertNotIn("view", i.edit_original_response.await_args.kwargs)
+            cog.api_publish.return_value = ("https://d", None)
+            await cog.api_button(i, "pub", did)
+            self.assertIsNone(i.edit_original_response.await_args.kwargs["view"])
+        asyncio.run(go())
+
+
 if __name__ == "__main__":
     unittest.main()

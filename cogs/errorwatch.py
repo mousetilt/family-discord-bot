@@ -9,7 +9,9 @@
   без текстов: в них бывают ники, названия чужих серверов и то, что написал человек. Полностью — в ЛС разработчику.
   Ошибка повторилась после закрытия задачи — задача открывается снова (удалили — заводится новая). GitHub отказал —
   разработчику одно ЛС с причиной, задачи ждут в базе и уйдут, когда доступ вернётся.
-• Шум сети (переподключения Discord/голоса) — не баги кода, не отчитываемся (NOISE)."""
+• Шум сети (переподключения Discord/голоса) — не баги кода, не отчитываемся (NOISE).
+• «Не успел ответить за 3 секунды» (10062) — не отдельная ошибка, а медленное место: считаем по местам и раз в сутки шлём
+  список самых медленных (slow_report)."""
 import collections
 import io
 import json
@@ -33,22 +35,43 @@ DEFAULT_REPO = "mousetilt/family-discord-bot"
 NOISE = ("Attempting a reconnect", "Disconnected from voice", "Shard ID None", "WebSocket closed",
          "Can't keep up", "heartbeat blocked", "Failed to connect to voice... Retrying",
          "eeu.discord.media", ".discord.media'")  # незакрытое соединение после переезда голосового сервера — безвредно
+SLOW = "dev:slow"         # {место: сколько раз не успели ответить на нажатие} за сутки
+SLOW_MIN, SLOW_TOP = 3, 8  # меньше трёх раз в сутки — случайность; в списке — самые частые
+
+
+def chain(exc):
+    """Само исключение и то, из чего его подняли ЯВНО (raise … from …). Что было в except рядом — не причина: опечатка внутри
+    «except TimeoutError» — это ошибка кода, а не обрыв сети."""
+    out = []
+    while exc is not None and len(out) < 6:
+        out.append(exc)
+        exc = exc.__cause__
+    return out
+
+
+def unwrap(exc_info):
+    """Модуль не загрузился: библиотека прячет настоящую ошибку в ExtensionFailed — достаём её. → (exc_info, «модуль»)."""
+    exc = exc_info[1] if exc_info and len(exc_info) > 1 else None
+    if isinstance(exc, commands.ExtensionFailed):
+        real = exc.original
+        return (type(real), real, real.__traceback__), exc.name
+    return exc_info, ""
+
+
+def late(exc_info):
+    """Discord не дождался ответа за 3 с: это не сбой, но место, где бот думает слишком долго."""
+    return any(isinstance(e, discord.NotFound) and e.code == 10062 for e in chain(exc_info[1] if exc_info else None))
+
+
 def transient(exc_info):
     """Кратковременный обрыв сети хостинга (не достучались, соединение сброшено, 5xx Discord) — не баг кода.
     Долгий простой и так ловит сторож (maintenance.watchdog), отчёт разработчику тут не нужен."""
     import asyncio
 
     import aiohttp
-    exc = exc_info[1] if exc_info and len(exc_info) > 1 else None
-    seen = 0
-    while exc is not None and seen < 6:
-        if isinstance(exc, (aiohttp.ClientConnectorError, aiohttp.ServerDisconnectedError, aiohttp.ClientOSError,
-                            asyncio.TimeoutError, ConnectionResetError, discord.DiscordServerError)):
-            return True
-        if isinstance(exc, discord.NotFound) and exc.code == 10062:
-            return True  # кнопку нажали, а Discord не дождался ответа за 3 с: человек просто нажмёт ещё раз
-        exc, seen = exc.__cause__ or exc.__context__, seen + 1
-    return False
+    return any(isinstance(e, (aiohttp.ClientConnectorError, aiohttp.ServerDisconnectedError, aiohttp.ClientOSError,
+                              asyncio.TimeoutError, ConnectionResetError, discord.DiscordServerError))
+               for e in chain(exc_info[1] if exc_info and len(exc_info) > 1 else None))
 
 
 SCHEMA = """
@@ -58,7 +81,8 @@ CREATE TABLE IF NOT EXISTS bot_errors(
 """
 # gh — 0: задачу ещё надо завести, 1: заведена или была не нужна · checked — когда смотрели, не закрыта ли задача ·
 # rep_ver — на какой версии бота о ней последний раз знали: сообщили или видели задачу открытой
-COLUMNS = (("pub", "TEXT"), ("gh", "INTEGER DEFAULT 1"), ("checked", "INTEGER DEFAULT 0"), ("rep_ver", "TEXT"))
+# dm — 0: разработчику в ЛС ещё не дошло
+COLUMNS = (("dm", "INTEGER DEFAULT 1"), ("pub", "TEXT"), ("gh", "INTEGER DEFAULT 1"), ("checked", "INTEGER DEFAULT 0"), ("rep_ver", "TEXT"))
 CHECK_EVERY = 3600     # повторяющуюся ошибку сверяем с задачей не чаще раза в час
 CLOSED_GRACE = 86400   # задачу закрыли, а бот ещё не обновлён: повторы на старой версии сутки не в счёт
 ISSUES_MAX = 15        # задач за один заход — остальные в следующий
@@ -86,7 +110,7 @@ def clean(text):
 
 def signature(record):
     """(подпись, заголовок, текст) — одна и та же ошибка из одного места даёт одну подпись."""
-    exc = record.exc_info
+    exc, module = unwrap(record.exc_info)
     if exc and exc[0]:
         tb = traceback.extract_tb(exc[2])
         ours = [f for f in tb if f.filename.startswith(ROOT) and "site-packages" not in f.filename] or tb[-1:]
@@ -95,8 +119,8 @@ def signature(record):
         name = exc[0].__name__
         # discord.HTTPException: код ошибки Discord тоже часть подписи (10062 ≠ 50035)
         code = getattr(exc[1], "code", None)
-        sig = f"{name}:{code or ''}@{loc}"
-        title = f"{name}{f' {code}' if code else ''} в {loc}"
+        sig = f"{name}:{code or ''}@{loc}" + (f"#{module}" if module else "")
+        title = (f"Модуль {module} не загрузился: " if module else "") + f"{name}{f' {code}' if code else ''} в {loc}"
         body = "".join(traceback.format_exception(*exc))[-6000:]
         head = record.getMessage()
         return sig, title, clean(f"{head}\n\n{body}")
@@ -120,7 +144,8 @@ def place(filename, lineno, func):
 def public(record):
     """Отчёт, который можно показать всем: первая строка — заголовок, дальше стек. Ни текста исключения, ни сообщения
     журнала — в них попадает то, что написал или как назвал себя человек."""
-    exc = record.exc_info[1] if record.exc_info else None
+    info, module = unwrap(record.exc_info)
+    exc = info[1] if info else None
     if exc is None:
         where = place(record.pathname, record.lineno, record.funcName)
         return f"Ошибка в журнале: {where}\n{record.name}, без исключения"
@@ -133,7 +158,7 @@ def public(record):
         exc = exc.__cause__ or (None if exc.__suppress_context__ else exc.__context__)
     name, frames = parts[0]
     ours = [f for f in frames if f[0].startswith(ROOT) and "site-packages" not in f[0]] or frames[-1:]
-    title = f"{name} в {place(*ours[-1])}" if ours else name
+    title = (f"Модуль {module} не загрузился: " if module else "") + (f"{name} в {place(*ours[-1])}" if ours else name)
     return "\n".join([title] + [f"{'из-за ' if i else ''}{n}\n" + "\n".join("  " + place(*f) for f in fr[-25:])
                                 for i, (n, fr) in enumerate(parts)])
 
@@ -144,9 +169,13 @@ class ErrorCollector(logging.Handler):
     def __init__(self):
         super().__init__(level=logging.ERROR)
         self.queue = collections.deque(maxlen=500)
+        self.slow = collections.Counter()  # место → сколько раз не успели ответить на нажатие
 
     def emit(self, record):
         try:
+            if late(record.exc_info):
+                self.slow[public(record).partition("\n")[0].removeprefix("NotFound 10062 в ")] += 1
+                return
             if transient(record.exc_info):
                 return
             text = record.getMessage()
@@ -205,13 +234,15 @@ class ErrorWatch(commands.Cog):
             bot.db.c.execute("UPDATE bot_errors SET checked=last_ts, rep_ver=version WHERE reported=1")
         bot.db.c.commit()
         self.gh_denied = 0.0  # когда GitHub в последний раз отказал
-        self.collector = ErrorCollector()
+        own = getattr(bot, "error_collector", None)  # подключён ещё до загрузки модулей — поймал и их падения
+        self.collector = own if isinstance(own, ErrorCollector) else ErrorCollector()
         logging.getLogger().addHandler(self.collector)
         self.flush_loop.start()
         self.report_loop.start()
 
     def cog_unload(self):
-        logging.getLogger().removeHandler(self.collector)
+        if self.collector is not getattr(self.bot, "error_collector", None):  # общий остаётся: ловит и пока нас перезагружают
+            logging.getLogger().removeHandler(self.collector)
         self.flush()
         self.flush_loop.cancel()
         self.report_loop.cancel()
@@ -242,8 +273,29 @@ class ErrorWatch(commands.Cog):
             if db.one("SELECT 1 FROM bot_errors WHERE sig=?", sig):
                 db.q("UPDATE bot_errors SET count=count+1, last_ts=?, sample=?, pub=? WHERE sig=?", ts, text, pub, sig)
             else:
-                db.q("INSERT INTO bot_errors(sig, title, sample, first_ts, last_ts, version, pub) VALUES(?,?,?,?,?,?,?)",
+                db.q("INSERT INTO bot_errors(sig, title, sample, first_ts, last_ts, version, pub, dm) VALUES(?,?,?,?,?,?,?,0)",
                      sig, title[:200], text, ts, ts, self.version(), pub)
+        if self.collector.slow:
+            new, self.collector.slow = self.collector.slow, collections.Counter()
+            db.set(SLOW, json.dumps(self.slow_places() + new, ensure_ascii=False))
+
+    def slow_places(self):
+        try:
+            return collections.Counter(json.loads(self.bot.db.get(SLOW) or "{}"))
+        except (ValueError, TypeError):
+            return collections.Counter()
+
+    async def slow_report(self, dev):
+        """Раз в сутки: где бот не успевает ответить на кнопку или команду. Человек видел «приложение не отвечает»."""
+        db, got = self.bot.db, self.slow_places()
+        if time.time() - float(db.get(SLOW + ":ts") or 0) < 86400 or not dev:
+            return
+        db.set(SLOW + ":ts", int(time.time()))
+        db.set(SLOW, "{}")
+        top = [(p, n) for p, n in got.most_common(SLOW_TOP) if n >= SLOW_MIN]
+        if top:
+            await dev.send(("🐌 За сутки бот не успевал ответить за 3 секунды, и люди видели «Приложение не отвечает»:\n"
+                            + "\n".join(f"• `{p[:120]}` — {n} раз" for p, n in top))[:1900])
 
     # ---------- GitHub ----------
     async def gh(self, method, path, token, payload=None):
@@ -383,7 +435,13 @@ class ErrorWatch(commands.Cog):
         dev = self.developer()
         if not dev:
             return len(rows)
-        rows = rows + again
+        try:
+            await self.slow_report(dev)
+        except discord.HTTPException:
+            log.warning("Список медленных мест: не смог написать разработчику в ЛС")
+        # не дошло в прошлый раз (закрыта личка, сбой Discord) — придёт снова вместе с новыми
+        rows = db.all("SELECT * FROM bot_errors WHERE dm=0 ORDER BY first_ts")
+        rows += [r for r in again if r["sig"] not in {x["sig"] for x in rows}]
         if not rows:
             return 0
         repo = db.get("dev:gh_repo") or DEFAULT_REPO
@@ -401,6 +459,8 @@ class ErrorWatch(commands.Cog):
                            for r in rows)
         try:
             await dev.send(embed=e, file=discord.File(io.BytesIO(blob.encode("utf-8")), filename="errors.txt"))
+            for r in rows:
+                db.q("UPDATE bot_errors SET dm=1 WHERE sig=?", r["sig"])
         except discord.HTTPException:
             log.warning("Отчёт об ошибках: не смог написать разработчику в ЛС")
         return len(rows)

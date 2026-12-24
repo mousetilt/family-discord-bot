@@ -172,6 +172,14 @@ async def attach_image(embed, att):
 FOREIGN_COMMANDS = {"семья"}  # единственные команды на серверах, где семья не подключена
 
 
+def owner_ids(bot, home=None):
+    """Владельцы бота: владелец главного сервера и разработчик (/разработчик кому). Один ответ для сайта, заказов и обновления."""
+    home = home or (bot.get_guild(bot.home_id) if bot.home_id else None)
+    ids = {home.owner_id} if home else set()
+    dev = str(bot.db.get("dev:user") or "")
+    return ids | ({int(dev)} if dev.isdecimal() else set())
+
+
 def event_guild_id(args):
     """ID сервера, к которому относится событие (или None для личных сообщений и служебных событий)."""
     for a in args:
@@ -261,11 +269,30 @@ class FamilyBot(commands.Bot):
         self._synced_ids = set()
         billing.ensure(self.db)
         self._ai_cache = {}  # guild_id -> (ключи, AI) для семей со своими ключами
+        parse = self._connection.parsers["INTERACTION_CREATE"]
+        self._connection.parsers["INTERACTION_CREATE"] = lambda data: self._pressed(parse, data)
         self.own_removed = {}  # что удалил или забанил сам бот: id → monotonic (защита от сноса таким не тревожит)
         for name in ("delete_channel", "delete_role", "ban"):
             self._mark_own(name)
         global _BRAND
         _BRAND = self.brand
+
+    def _pressed(self, parse, data):
+        """Кнопка или окно на сервере, где семью отключили: библиотека отдаёт их модулям мимо dispatch, и старая «Подать заявку»
+        вела бы в тупик. Отвечаем здесь. Работают только кнопки самого подключения (fam:…)."""
+        gid = int(data.get("guild_id") or 0)
+        if data.get("type") in (3, 5) and gid and not self.is_family_id(gid) and \
+                not str((data.get("data") or {}).get("custom_id") or "").startswith("fam:"):
+            self.spawn(self._not_connected(discord.Interaction(data=data, state=self._connection)), name="not-connected")
+            return
+        parse(data)
+
+    async def _not_connected(self, inter):
+        try:
+            await inter.response.send_message("Семья на этом сервере сейчас не подключена, поэтому кнопка не работает. Владелец "
+                                              "сервера может вернуть бота: `/семья подключить`.", ephemeral=True)
+        except discord.HTTPException as e:
+            log.info("Кнопка на отключённом сервере: %s", str(e)[:120])
 
     def _mark_own(self, name):
         """Запомнить id канала, роли или человека, которых удаляет сам бот, — откуда бы его ни попросили. Помечаем до запроса:
@@ -485,6 +512,10 @@ class FamilyBot(commands.Bot):
         self.regroup()
 
     async def setup_hook(self):
+        # сборщик ошибок — первым: модуль, который не загрузится раньше errorwatch, тоже должен попасть в отчёт
+        from cogs.errorwatch import ErrorCollector
+        self.error_collector = ErrorCollector()
+        logging.getLogger().addHandler(self.error_collector)
         # свои эмодзи (assets/emoji) — до загрузки модулей, чтобы панели сразу вышли с ними; долго — догрузятся в фоне
         from . import appemoji
         try:

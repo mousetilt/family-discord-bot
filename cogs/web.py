@@ -34,7 +34,7 @@ from discord.ext import commands
 from yarl import URL
 
 from core import layout, livepanel, secret, sitepost, uploads, webform
-from core.botcore import safe_dm
+from core.botcore import owner_ids, safe_dm
 from core.parse import as_id
 from core.webform import form as read_form
 from core.webpub import PublicPages
@@ -603,12 +603,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
 
     # ---------- настройки ----------
     def owner_ids(self):
-        home = self.bot.get_guild(self.bot.home_id) if self.bot.home_id else None
-        ids = {home.owner_id} if home else set()
-        dev = self.bot.db.get("dev:user")
-        if dev and str(dev).isdecimal():
-            ids.add(int(dev))
-        return ids
+        return owner_ids(self.bot)
 
     def client_secret(self):
         env = (os.getenv("DISCORD_CLIENT_SECRET") or "").strip()
@@ -2119,7 +2114,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         from core import portable
         sess = self.need(request)
         g = self.guild_for(request, sess)
-        payload = portable.export(self.bot.db, g.id, self.bot.family(g)["name"])
+        payload = portable.export(self.bot.db, g.id, self.bot.family(g)["name"], people=False)
         return web.Response(body=portable.dumps(payload), content_type="application/json", headers={
             "Content-Disposition": "attachment; filename=family-settings.json"})
 

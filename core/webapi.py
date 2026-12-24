@@ -27,6 +27,8 @@ import discord
 from aiohttp import web
 
 from core import config, uploads
+from core.family import quote
+from core.parse import as_id
 from core.webform import form as read_form
 
 log = logging.getLogger("family-bot.webapi")
@@ -51,7 +53,7 @@ def new_token():
 
 
 def token_hash(token):
-    return hashlib.sha256(str(token).encode()).hexdigest()
+    return hashlib.sha256(str(token).encode("utf-8", "replace")).hexdigest()
 
 
 def jerr(msg, status=400):
@@ -155,9 +157,9 @@ class ApiPages:
                 **({"image_check": d["_info"]} if d.get("_info") else {})}
 
     async def api_make_image(self, g, d, mode, url=None):
-        """Обложка/картинка черновика → имя файла или None."""
+        """Обложка/картинка черновика → имя файла или None. Прежнюю не трогаем: новая рисуется до минуты, а опубликовать
+        могут и сейчас."""
         from core import newsart
-        uploads.drop_post(g.id, d.get("image_file"))
         png = None
         if mode == "url" and url:
             raw = await newsart.fetch_image(url)
@@ -172,7 +174,8 @@ class ApiPages:
         return uploads.save_post(g.id, png)[0] if png else None
 
     def api_embed(self, g, d, author=None, preview=False):
-        e = self.bot.embed(f"📢 {d['title']}"[:256] if d["title"] else None, (d["text"] or "")[:4000], config.GOLD, g)
+        # текст написал сам владелец — чужое название семьи в нём подменять нельзя
+        e = self.bot.embed(f"📢 {quote(d['title'])}"[:256] if d["title"] else None, quote(d["text"])[:4096], config.GOLD, g)
         if author:
             e.set_author(name=author.display_name, icon_url=author.display_avatar.url)
         if preview:
@@ -258,7 +261,12 @@ class ApiPages:
             return await inter.response.edit_message(content=f"✖️ Черновик №{did} отменён.", view=None)
         await inter.response.defer()
         url, err = await self.api_publish(inter.user.id, d)
-        await inter.edit_original_response(content=f"📢 Опубликовано: {url}" if url else f"❌ {err}", view=None)
+        if url:
+            return await inter.edit_original_response(content=f"📢 Опубликовано: {url}", view=None)
+        still = (self.api_draft(inter.user.id, did) or {}).get("status") == "draft"
+        # не вышло, но черновик цел — кнопки остаются: поправил права и нажал ещё раз
+        await inter.edit_original_response(content=f"❌ {err}" + (". Черновик цел — нажми ещё раз." if still else ""),
+                                           **({} if still else {"view": None}))
 
     # ---------- HTTP ----------
     async def h_api(self, request):
@@ -303,7 +311,7 @@ class ApiPages:
                 rows = self.bot.db.all("SELECT * FROM api_drafts WHERE user_id=? ORDER BY id DESC LIMIT 20", uid)
                 return jok(drafts=[self.api_out(dict(r)) for r in rows])
             return await self.api_create(uid, body)
-        d = self.api_draft(uid, int(did))
+        d = self.api_draft(uid, as_id(did) or 0)
         if not d:
             return jerr("Черновик не найден", 404)
         g = self.bot.get_guild(d["guild_id"])
@@ -326,9 +334,13 @@ class ApiPages:
             if err:
                 return jerr(err)
             mode = d["image_mode"]
+            if not self.api_save(d, "channel_id", "title", "text", "ping", "kind"):
+                return jerr("Черновик уже опубликован или отменён", 409)
             if mode in ("ai", "plain") and ("title" in body or "text" in body) and body.get("redraw", mode == "plain"):
-                d["image_file"] = await self.api_make_image(g, d, mode)
-            self.api_save(d)
+                err = self.api_set_image(g, d, mode, d["image_url"], await self.api_make_image(g, d, mode))
+                if err:
+                    return err
+            d = {**self.api_draft(uid, d["id"]), "_info": d.get("_info")}
             await self.api_dm(uid, d)
             return jok(draft=self.api_out(d))
         if act == "image":
@@ -339,10 +351,12 @@ class ApiPages:
                 d["art"] = str(body["art"])
             if mode not in IMAGE_MODES:
                 return jerr(f"image: одно из {', '.join(IMAGE_MODES)}")
-            d["image_mode"], d["image_url"] = mode, str(body.get("image_url") or "")[:500] or None
-            d["image_file"] = await self.api_make_image(g, d, mode, d["image_url"]) if mode != "none" else \
-                uploads.drop_post(g.id, d["image_file"])
-            self.api_save(d)
+            url = str(body.get("image_url") or "")[:500] or None
+            pic = await self.api_make_image(g, d, mode, url) if mode != "none" else None
+            err = self.api_set_image(g, d, mode, url, pic)
+            if err:
+                return err
+            d = {**self.api_draft(uid, d["id"]), "_info": d.get("_info")}  # пока рисовали, текст могли поправить
             await self.api_dm(uid, d)
             return jok(draft=self.api_out(d))
         if act == "publish":
@@ -378,7 +392,7 @@ class ApiPages:
             d["ping"] = p
         if "channel_id" in body:
             cid = str(body.get("channel_id") or "")
-            ch = g.get_channel(int(cid)) if cid.isdecimal() else None
+            ch = g.get_channel(as_id(cid) or 0)
             me = g.get_member(uid)
             if not ch or not isinstance(ch, discord.TextChannel) or not me or not ch.permissions_for(me).send_messages:
                 return "Канал не найден или тебе туда нельзя писать"
@@ -391,14 +405,25 @@ class ApiPages:
             d["kind"] = re.sub(r"[^\wА-Яа-яЁё ]", "", str(body.get("kind") or ""))[:20] or "ОБЪЯВЛЕНИЕ"
         return None
 
-    def api_save(self, d):
-        self.bot.db.q("UPDATE api_drafts SET channel_id=?, title=?, text=?, ping=?, image_mode=?, image_url=?, "
-                      "image_file=?, kind=? WHERE id=?", d["channel_id"], d["title"], d["text"], d["ping"],
-                      d["image_mode"], d["image_url"], d["image_file"], d["kind"], d["id"])
+    def api_save(self, d, *fields):
+        """Записать только эти поля: пока одно меняем, соседний запрос мог поправить другое. False — черновика уже нет."""
+        return self.bot.db.q(f"UPDATE api_drafts SET {', '.join(f'{f}=?' for f in fields)} WHERE id=? AND status='draft'",  # noqa: S608
+                             *(d[f] for f in fields), d["id"]).rowcount == 1
+
+    def api_set_image(self, g, d, mode, url, pic):
+        """Новая картинка готова → в черновик, прежний файл — удалить. Опубликовали, пока рисовали, — убрать новую. → отказ или None."""
+        row = self.bot.db.one("SELECT image_file FROM api_drafts WHERE id=?", d["id"])
+        d.update(image_mode=mode, image_url=url, image_file=pic)
+        if not self.api_save(d, "image_mode", "image_url", "image_file"):
+            uploads.drop_post(g.id, pic)
+            return jerr("Пока рисовалась картинка, черновик опубликовали или отменили", 409)
+        if row and row["image_file"] and row["image_file"] != pic:
+            uploads.drop_post(g.id, row["image_file"])
+        return None
 
     async def api_create(self, uid, body):
         gid = str(body.get("guild_id") or "")
-        g = self.bot.get_guild(int(gid)) if gid.isdecimal() else None
+        g = self.bot.get_guild(as_id(gid) or 0)
         if not g or not self.can_manage(g, uid):
             return jerr("Сервер не найден или ты там не руководишь")
         news = self.bot.ch(g, "news")
@@ -419,7 +444,9 @@ class ApiPages:
                             d["title"], d["text"], d["ping"], mode, d["image_url"], d["kind"], int(time.time()))
         d["id"] = cur.lastrowid
         if mode != "none":
-            d["image_file"] = await self.api_make_image(g, d, mode, d["image_url"])
-            self.api_save(d)
+            err = self.api_set_image(g, d, mode, d["image_url"], await self.api_make_image(g, d, mode, d["image_url"]))
+            if err:
+                return err
+            d = {**self.api_draft(uid, d["id"]), "_info": d.get("_info")}
         await self.api_dm(uid, d)
         return jok(draft=self.api_out(d))
