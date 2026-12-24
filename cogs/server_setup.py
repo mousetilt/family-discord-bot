@@ -2,6 +2,7 @@
 """/настройка — собирает сервер: роли, каналы, права, оформление, панели. Приветствие новичков."""
 import asyncio
 import logging
+from typing import Any
 
 import discord
 from discord import app_commands
@@ -361,12 +362,16 @@ class SelfRoleButton(discord.ui.DynamicItem[discord.ui.Button], template=r"selfr
         return cls(match["key"])
 
     async def callback(self, inter: discord.Interaction):
-        role = inter.client.role(inter.guild, self.key)
+        bot: Any = inter.client
+        role = bot.role(inter.guild, self.key)
         if not role:
             return await inter.response.send_message("Роль не найдена, запусти /настройка.", ephemeral=True)
         if role in inter.user.roles:
             await inter.user.remove_roles(role)
             await inter.response.send_message(f"🔕 {role.name} — выключено", ephemeral=True)
+        elif not bot.auto_role(inter.guild, role):
+            await inter.response.send_message(f"⛔ Роль «{role.name}» даёт власть над сервером или семьёй — по кнопке её "
+                                              "не выдаю. Скажи руководству.", ephemeral=True)
         else:
             await inter.user.add_roles(role)
             await inter.response.send_message(f"🔔 {role.name} — включено", ephemeral=True)
@@ -880,7 +885,7 @@ class ServerSetup(commands.Cog):
         if member.bot:
             return
         guest = bot.role(member.guild, "guest")
-        if guest:
+        if guest and bot.auto_role(member.guild, guest):
             try:
                 await member.add_roles(guest)
             except discord.HTTPException:

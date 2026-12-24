@@ -107,6 +107,8 @@ class Streams(commands.Cog):
             return
         try:
             if on and r not in member.roles:
+                if not self.bot.auto_role(member.guild, r):
+                    return
                 await member.add_roles(r, reason="Начал эфир")
             elif not on and r in member.roles:
                 await member.remove_roles(r, reason="Эфир завершён")

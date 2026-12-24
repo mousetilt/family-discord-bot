@@ -152,6 +152,7 @@ class Role:
     """Роль сервера: id, имя, место в списке."""
     def __init__(self, rid, name, position):
         self.id, self.name, self.position, self.managed, self.mention = rid, name, position, False, f"<@&{rid}>"
+        self.permissions = discord.Permissions.none()
 
     def __ge__(self, other):
         return self.position >= other.position

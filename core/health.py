@@ -5,7 +5,7 @@ fix — что предложить: profile · roles · build · ai · wizard �
 """
 from dataclasses import dataclass
 
-from . import config, secret
+from . import config, layout, secret
 from .ai import KEYED, NAMES
 
 OK, WARN, BAD = "ok", "warn", "bad"
@@ -48,6 +48,12 @@ def check(bot, guild):
                         "roles"))
     else:
         out.append(Item(OK, "Все роли семьи на месте"))
+
+    for k in ("guest", "vacation", "live", "newbie"):
+        r = bot.role(guild, k)
+        if r is not None and layout.gives_power(db, guild, r):
+            out.append(Item(BAD, f"«{config.ROLE_NAMES.get(k, k)}» привязана к роли «{r.name}», а она даёт власть над "
+                                 "сервером или семьёй — сам её не выдаю. Привяжите обычную роль", "roles"))
 
     # 5. каналы
     lost = []

@@ -211,6 +211,8 @@ class RoleMapSelect(discord.ui.RoleSelect):
             role = self.values[0]
             if role.managed or role.is_default():
                 return await inter.response.send_message("❌ Эту роль привязать нельзя (служебная).", ephemeral=True)
+            if why := layout.bind_refusal(db, g, inter.user, role, self.key):
+                return await inter.response.send_message(f"⛔ Не привязал: {why}.", ephemeral=True)
             layout.bind_role(db, g, self.key, role.id)
             msg = f"✅ {config.ROLE_NAMES[self.key]} → {role.mention}"
         else:
@@ -251,6 +253,8 @@ class RoleMapView(discord.ui.View):
         for key, role in suggestions(self.bot, g).items():
             if key == "leader" and not server_owner(inter):
                 continue  # Главу назначает только владелец сервера
+            if layout.bind_refusal(db, g, inter.user, role, key):
+                continue  # у роли больше власти, чем у нажавшего
             layout.bind_role(db, g, key, role.id)
             n += 1
         await inter.response.edit_message(content=render_map(self.bot, g, self.page) + f"\n\n✨ Привязано по подсказкам: {n}",

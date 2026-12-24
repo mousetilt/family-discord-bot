@@ -15,7 +15,7 @@ from .db import DB, gid_of as guild_id_of
 from . import family as family_mod
 from .family import brand as family_brand, feature as family_feature, profile as family_profile
 from .kb import KnowledgeBase
-from . import billing, secret
+from . import billing, layout, secret
 
 log = logging.getLogger("family-bot")
 
@@ -693,6 +693,13 @@ class FamilyBot(commands.Bot):
         if high:
             raise RoleError(f"роль «{high[0]}» боту не подчиняется — подними роль бота выше неё в настройках сервера")
 
+    def auto_role(self, guild, role):
+        """Можно ли боту самому выдать роль (отпуск, гость, эфир, уведомления): роль с властью — никогда."""
+        if layout.gives_power(self.db, guild, role):
+            log.warning("«%s»: роль «%s» даёт власть над сервером или семьёй — сам не выдаю", guild.name, role.name)
+            return False
+        return True
+
     async def set_rank(self, member, key, by, reason=None, silent=False):
         """Сменить ранг: сначала выдаём новую роль, потом снимаем старые — при сбое человек остаётся в семье.
         Не вышло — RoleError (ничего не тронуто) или ошибка Discord; журнала, ЛС и события тогда нет."""
@@ -704,6 +711,9 @@ class FamilyBot(commands.Bot):
         remove = [r for r in self.key_roles(member, [k for k in config.BASE_RANKS if k != key] + ["guest"])
                   if r.id not in keep]
         new = [role] if role not in member.roles else []
+        if new and not layout.may_give(self.db, g, by, role):
+            raise RoleError(f"роль «{role.name}» даёт власть над сервером или семьёй — выдать её может владелец сервера "
+                            "или администратор. Проверь привязку: сайт → «Роли»")
         self.role_check(g, new + remove)
         if new:
             await member.add_roles(role, reason=reason)
@@ -722,7 +732,9 @@ class FamilyBot(commands.Bot):
         if roles:
             await member.remove_roles(*roles, reason=reason)
         guest, note = self.role(g, "guest"), ""
-        if guest:
+        if guest and not self.auto_role(g, guest):
+            note = f"\n⚠️ Роль «{guest.name}» не выдана: она даёт власть над сервером или семьёй"
+        elif guest:
             try:
                 await member.add_roles(guest)
             except discord.HTTPException as e:  # из семьи уже исключён — доводим до журнала и события

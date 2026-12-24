@@ -899,8 +899,8 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         flash = ""
         if request.query.get("saved"):
             flash = f'<div class="flash">✅ {esc(request.query.get("saved"))}</div>'
-        elif request.query.get("err"):
-            flash = f'<div class="flash err">❌ {esc(request.query.get("err"))}</div>'
+        if request.query.get("err"):  # часть сохранили, часть нельзя — показываем оба
+            flash += f'<div class="flash err">❌ {esc(request.query.get("err"))}</div>'
         self.q = request.query  # фильтры вкладок статистики и журнала
         self.wiz_next = None
         content = getattr(self, f"t_{tab}")(g, sess)
@@ -1052,8 +1052,10 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         data = await request.post()
         if not hmac.compare_digest(str(data.get("csrf", "")).encode(), csrf_of(sess).encode()):
             raise web.HTTPFound(f"/g/{g.id}")
-        done = []
+        done, by = [], g.get_member(sess["u"])
         for k, role in self.role_suggestions(g, sess["u"]).items():
+            if layout.bind_refusal(self.bot.db, g, by, role, k):
+                continue
             layout.bind_role(self.bot.db, g, k, role.id)
             done.append(f"{self.role_label(k)} → {role.name}")
         if done:
@@ -2098,13 +2100,11 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
               "chanmap": self.save_chanmap, "persona": self.save_persona}.get(what)
         if not fn:
             raise web.HTTPFound(f"/g/{g.id}")
-        if why := self.leader_block(g, sess["u"], what, data):
-            changes, err = [], why
-        else:
-            res = fn(g, data)
-            if inspect.isawaitable(res):
-                res = await res
-            changes, err = res
+        data, refused = self.role_guard(g, sess["u"], what, data)
+        res = fn(g, data)
+        if inspect.isawaitable(res):
+            res = await res
+        changes, err = res
         tab = {"rolemap": "roles", "chanmap": "channels"}.get(what, what)
         if err:
             raise web.HTTPFound(f"/g/{g.id}?tab={tab}&err=" + urllib.parse.quote(err))
@@ -2115,10 +2115,12 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
                 from cogs.control import refresh_after_settings
                 self.bot.spawn(refresh_after_settings(self.bot, g), name="web-refresh")
         msg = f"Сохранено: {len(changes)} изм." if changes else "Ничего не поменялось"
+        tail = ("" if refused and not changes else "&saved=" + urllib.parse.quote(msg)) + (
+            "&err=" + urllib.parse.quote("Не изменено: " + "; ".join(refused)) if refused else "")
         nxt = str(data.get("next") or "")
         if nxt.startswith(f"/g/{g.id}?tab=setup&step="):
-            raise web.HTTPFound(safe_path(nxt) + "&saved=" + urllib.parse.quote(msg))
-        raise web.HTTPFound(f"/g/{g.id}?tab={tab}&saved=" + urllib.parse.quote(msg))
+            raise web.HTTPFound(safe_path(nxt) + tail)
+        raise web.HTTPFound(f"/g/{g.id}?tab={tab}{tail}")
 
     def save_modules(self, g, data):
         db, out = self.bot.db, []

@@ -109,8 +109,8 @@ def set_roles(g, *roles):
     g.me.top_role.position = 50
 
 
-class Deputy(SiteCase):
-    """К-2: заместитель без прав администратора не становится администратором и не трогает «Главу»."""
+class DeputyCase(SiteCase):
+    """Сервер, на сайт которого вошёл заместитель без прав администратора."""
 
     async def asyncSetUp(self):
         await super().asyncSetUp()
@@ -136,6 +136,10 @@ class Deputy(SiteCase):
     async def post(self, path, **data):
         r = await self.c.post(path, data={"csrf": self.csrf, **data}, allow_redirects=False)
         return urllib.parse.unquote(r.headers.get("Location", ""))
+
+
+class Deputy(DeputyCase):
+    """К-2: заместитель без прав администратора не становится администратором и не трогает «Главу»."""
 
     async def test_build_needs_admin(self):
         self.assertIn("err=", await self.post("/g/5/build"))

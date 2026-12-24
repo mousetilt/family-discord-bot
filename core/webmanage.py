@@ -17,28 +17,14 @@ import discord
 from aiohttp import web
 
 from .botcore import RoleError, role_why
+from .layout import is_admin, no_new_power
 
 ROLE_LIMIT = 60  # ролей сервера в форме
-
-
-def is_admin(g, m):
-    """Владелец сервера или администратор Discord — тот же порог, что у «Собрать сервер» в Discord."""
-    return m is not None and (m.id == g.owner_id or m.guild_permissions.administrator)
-
-
-# права, с которыми роль даёт власть над сервером: такую роль не выдаёт тот, у кого этих прав нет
-POWER = ("administrator", "manage_guild", "manage_roles")
 
 
 def role_fits(g, by, role):
     """Права роли не шире прав выдающего — иначе через роль можно получить больше, чем у тебя есть."""
     return is_admin(g, by) or role.permissions <= by.guild_permissions
-
-
-def no_new_power(g, by, role):
-    """Мягче, чем role_fits, — для ранга и должностей: их роли выбрала семья, и кадры вправе их раздавать, но роль с
-    властью над сервером через них не получить."""
-    return is_admin(g, by) or all(getattr(by.guild_permissions, p) or not getattr(role.permissions, p) for p in POWER)
 
 
 def more_power(role):
