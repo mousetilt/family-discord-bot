@@ -8,7 +8,6 @@ Discord показывает картинку шириной около 550 то
 import datetime as dt
 import hashlib
 import io
-import math
 import statistics
 from functools import lru_cache
 
@@ -605,7 +604,7 @@ def person(look, d):
             text = plain(v, 200) if v else empty or "не заполнено"
             color = AMBER if must or kind == "task" and v != "засчитано" else GREEN if kind == "task" else b.t.text if v else b.t.muted
             if two[i]:
-                for k, s in enumerate(_two_lines(text, medium(24), room)):
+                for k, s in enumerate(_halves(text, medium(24), room)):
                     b.d.text((x + 22, y + h - 62 + 32 * k), s, font=medium(24), fill=color, anchor="lm")
                 continue
             f, s = fitted(text, heavy if kind == "number" and v else bold, (36, 32, 28, 25) if v else (28,), room)
@@ -613,7 +612,7 @@ def person(look, d):
     return b.jpg()
 
 
-def _two_lines(text, f, width):
+def _halves(text, f, width):
     """Разложить текст на две строки по словам; не влез — «…»."""
     words, first = text.split(), ""
     while words and f.getlength(f"{first} {words[0]}".strip()) <= width:
@@ -624,7 +623,7 @@ def _two_lines(text, f, width):
 def whole(text):
     """Ответ виден на картинке person целиком — повторять его текстом под ней незачем."""
     said = " ".join(str(text).split())
-    return plain(said, 200) == said and " ".join(_two_lines(said, medium(24), W - 2 * PAD - 280)) == said
+    return plain(said, 200) == said and " ".join(_halves(said, medium(24), W - 2 * PAD - 280)) == said
 
 
 def who(look, d):
