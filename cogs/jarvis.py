@@ -1088,6 +1088,27 @@ class Radio(Listener):
         return any(m.id == uid and not m.bot for m in getattr(ch, "members", []))
 
 
+class HowToButton(discord.ui.DynamicItem[discord.ui.Button], template=r"jv:howto"):
+    """«Как командовать» под коротким ответом в чате: подсказку видит только нажавший."""
+
+    def __init__(self):
+        super().__init__(discord.ui.Button(label="Как командовать", emoji="🎙", style=discord.ButtonStyle.secondary, custom_id="jv:howto"))
+
+    @classmethod
+    async def from_custom_id(cls, inter, item, match):
+        return cls()
+
+    async def callback(self, inter):
+        jv = inter.client.get_cog("Jarvis")
+        await inter.response.send_message(jv.howto(inter.guild) if jv and inter.guild else "Голосовой режим сейчас не загружен.", ephemeral=True)
+
+
+def howto_view():
+    v = discord.ui.View(timeout=None)
+    v.add_item(HowToButton())
+    return v
+
+
 class Jarvis(commands.Cog):
     closing: "set[int]" = set()  # собрания, у которых дораспознаём конец: их отчёт ещё впереди
     key_fail: "dict[str, tuple]" = {}  # ключ Groq → (с какого времени распознавание не работает, почему)
@@ -1376,7 +1397,8 @@ class Jarvis(commands.Cog):
 
     def left_text(self, guild):
         return (f"Распознаваний сегодня: {self.used_today(guild)}, осталось: {self.left_today(guild)} "
-                f"из {self.daily_cap(self.whisper_key(guild))} (бесплатный предел Groq)")
+                f"из {self.daily_cap(self.whisper_key(guild))} (бесплатный предел Groq)"
+                + ("\nСвой слух работает: команды музыки — без лимита, а кончится Groq — всё остальное тоже слушаю сам." if self.ears.ready else ""))
 
     def back_text(self, key):
         """Когда слух вернётся: счётчик суток обнуляется в три ночи по Москве, а если отказал сам Groq — когда он велел."""
@@ -1386,6 +1408,8 @@ class Jarvis(commands.Cog):
 
     def enough_for(self, guild):
         """Предупреждение перед записью собрания: на сколько минут хватит бесплатного распознавания. Хватит надолго — пусто."""
+        if self.ears.ready:
+            return ""  # кончится Whisper — дослушаем сами
         left = self.left_today(guild)
         mins_ = left * PHRASE_SEC // 60
         if mins_ >= MEET_LOW:
@@ -1407,6 +1431,8 @@ class Jarvis(commands.Cog):
 
     async def limit_say(self, guild, level):
         """Лимит слуха кончился (full) или остался только запас (low) — сказать один раз за сутки: голосом и в чат войса."""
+        if self.ears.ready:
+            return  # слышим и без него — говорить не о чем
         mark = (self.whisper_counter(guild), level)
         if self.limit_told.get(guild.id) in (mark, (mark[0], "full")):
             return
@@ -1428,12 +1454,15 @@ class Jarvis(commands.Cog):
         """low=True — фраза не того, кто позвал: она не тратит запас лимита, оставленный позвавшему.
         wait=True (протокол) — упёрлись в минутный лимит: ждём, а не выкидываем фразу. Тишина → ""."""
         key = self.whisper_key(guild)
-        if not key:
+        if not key and not self.ears.ready:
             return None
         wav, voiced = await asyncio.to_thread(pcm_to_wav16k, pcm)
         if voiced < MIN_VOICED:
             return ""  # тишина или шум — не тратим лимит и не даём распознавателю «додумать» команду
-        return await self._whisper(guild, key, wav, "cmd.wav", "audio/wav", low, wait)
+        text = await self._whisper(guild, key, wav, "cmd.wav", "audio/wav", low, wait) if key else None
+        if text is None and self.ears.ready:  # Whisper кончился на сегодня, сбоит или ключа нет — дослушиваем сами: чуть хуже, зато без лимита
+            text = await asyncio.to_thread(self.ears.hear, pcm)
+        return text
 
     async def transcribe_file(self, guild, data, filename="voice.ogg", ctype="audio/ogg"):
         """Голосовое сообщение Discord (ogg/opus) → текст. Те же лимиты и тот же ключ, что у голосового Швейцара."""
@@ -1672,8 +1701,15 @@ class Jarvis(commands.Cog):
                 self.bot.spawn(self.say(guild, self.MUSIC_HELLO))
         elif hello != "":
             self.bot.spawn(self.say(guild, hello or self.named(guild, random.choice(HELLO))))
-        return self.named(guild, f"🎙 Слушаю команды в {ch.mention}. Говори: «Швейцар, …». Первые 15 минут что услышал и что сделал "
-                                 "покажу здесь (видишь только ты), дальше — только голосом. В чат ничего не пишу.\n"
+        said = f"🎙 Слушаю команды в {ch.mention}."
+        if inter is None:  # позвали словами в общем чате: там хватит строки, подсказка — под кнопкой (HowToButton)
+            return said
+        return (f"{said} Первые 15 минут что услышал и что сделал покажу здесь (видишь только ты), дальше — только голосом.\n"
+                + self.howto(guild))
+
+    def howto(self, guild):
+        return self.named(guild, "Говори: «Швейцар, …». В чат ничего не пишу.\n"
+                                 "Музыка: «Швейцар, пауза», «дальше», «громче», «включи …».\n"
                                  "Меня можно перебить: «стоп» — замолчу, «всё, выйди» — уйду.\n"
                                  "Серьёзное (мут, выговор…) подтверждай голосом: «Швейцар, да» / «Швейцар, нет». "
                                  "Выключить: «Швейцар, выйди» или `/швейцар`.")
@@ -2398,4 +2434,5 @@ class Jarvis(commands.Cog):
 
 
 async def setup(bot):
+    bot.add_dynamic_items(HowToButton)
     await bot.add_cog(Jarvis(bot))

@@ -367,6 +367,30 @@ class Quiet(MusicStand):
         ctx.author = self.g.get_member(AWAY)  # не слушает музыку: «дальше» — не о ней
         self.assertIsNone(await a.song(ctx, "дальше", send))
 
+    async def test_called_into_voice_by_words(self):
+        """«Швейцар, зайди в войс» в общем чате: одна строка, которая исчезнет, а подсказка — под кнопкой, только нажавшему."""
+        from cogs.assistant import VOICE_FADE, Assistant
+        from cogs.jarvis import HowToButton, Jarvis
+        a = Assistant.__new__(Assistant)
+        a.bot, a.talk = self.s.bot, {}
+        a.lost, a.heavy, a.link_group = lambda g, x: [], lambda c, x: False, lambda c, r, p: (p, None)
+        a.run = AsyncMock(return_value=["🎙 Слушаю команды в <#1>."])
+        send, plan = AsyncMock(), [{"type": "listen"}]
+        ctx = NS(author=self.g.get_member(HERE), channel=self.g.get_channel(CHAT), guild=self.g, content="")
+        await a.proceed(ctx, "зайди в войс", a.brief(ctx, send, plan), plan, "Ладно, захожу.")
+        kw = send.await_args.kwargs
+        self.assertEqual((kw["content"], kw["delete_after"]), ("Ладно, захожу.\n-# 🎙 Слушаю команды в <#1>.", VOICE_FADE))
+        self.assertEqual([c.custom_id for c in kw["view"].children], ["jv:howto"])
+        jv = Jarvis.__new__(Jarvis)
+        jv.bot = self.s.bot
+        i = MagicMock(guild=self.g, response=AsyncMock(), client=MagicMock(get_cog=lambda n: jv))
+        await HowToButton().callback(i)
+        self.assertTrue(i.response.send_message.await_args.kwargs["ephemeral"])
+        self.assertIn("Швейцар, выйди", i.response.send_message.await_args.args[0])
+        for types, extra, want in ((["leave"], {}, VOICE_FADE), (["listen", "warn"], {}, None), (["listen"], {"dm": True}, None), (["listen"], {"voice": True}, None)):
+            got = a.brief(NS(**{**vars(ctx), **extra}), send, [{"type": t} for t in types])
+            self.assertEqual(got.keywords["delete_after"] if got is not send else None, want, types)
+
     async def test_chat_orders_go_to_ai_when_in_doubt(self):
         """«Включи антиспам» писали не о песне, а бот отвечал «сначала зайди в голосовой канал». В тишине и не из войса решает ИИ."""
         from cogs.assistant import Assistant
