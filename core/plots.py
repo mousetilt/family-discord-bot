@@ -184,9 +184,10 @@ def chart(kind, title, cols, rows):
 
 
 def to_csv(cols, rows):
+    """Таблица для Excel (кириллица, «;»). ЕДИНСТВЕННЫЙ способ отдать CSV: в ячейках бывает то, что ввёл посторонний."""
     def cell(v):
-        # ячейка, похожая на формулу, в Excel выполнится — обезвреживаем
-        return "" if v is None else "'" + v if isinstance(v, str) and v[:1] in tuple("=+-@\t") else v
+        # ячейка, похожая на формулу, в Excel выполнится — обезвреживаем (пробелы перед знаком Excel пропускает)
+        return "" if v is None else "'" + v if isinstance(v, str) and (v[:1] in ("\t", "\r") or v.strip()[:1] in tuple("=+-@")) else v
     b = io.StringIO()
     w = csv.writer(b, delimiter=";")
     w.writerow(cols)

@@ -1225,7 +1225,7 @@ class Jarvis(commands.Cog):
              int(ended or time.time()), int(skipped or 0), mid)
         row = db.one("SELECT * FROM meetings WHERE id=?", mid)
         try:
-            mins.cleanup(db)
+            mins.cleanup(db, self.closing | {li.meeting_id for li in self.listeners.values()})
         except Exception:  # noqa: BLE001
             pass
         vch = guild.get_channel(row["channel_id"]) if row["channel_id"] else None

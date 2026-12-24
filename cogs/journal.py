@@ -11,14 +11,17 @@ Discord). Всё ещё и в таблицу member_log (по guild_id) — `/ж
 хранится set:journal_days дней (/настройки → «Числа»). Для «кто это сделал» боту нужно право «Просмотр журнала аудита»."""
 import asyncio
 import logging
+import re
+import sqlite3
 import time
 from datetime import timedelta
+from types import SimpleNamespace
 
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from core import config
+from core import config, minutes, stats, voicelog
 from core.botcore import guarded, now, staff_only
 
 log = logging.getLogger("family-bot.journal")
@@ -26,7 +29,7 @@ VIEWERS = config.LEAD + ["hr_head"]
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS member_log(
     id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, user_id INTEGER, actor_id INTEGER,
-    kind TEXT NOT NULL, text TEXT, ts INTEGER NOT NULL);
+    kind TEXT NOT NULL, text TEXT, ts INTEGER NOT NULL, channel_id INTEGER);
 CREATE INDEX IF NOT EXISTS ix_member_log_g ON member_log(guild_id, user_id, ts);
 CREATE TABLE IF NOT EXISTS msg_cache(
     message_id INTEGER PRIMARY KEY, guild_id INTEGER NOT NULL, channel_id INTEGER, author_id INTEGER, text TEXT,
@@ -37,7 +40,9 @@ CACHE_SEC = 24 * 3600  # сообщения помним сутки — чтоб
 KINDS = {"voice": "🎙 Войс", "mic": "🎤 Микро и камера", "members": "👤 Профиль и роли", "messages": "💬 Сообщения",
          "server": "🛠 Сервер"}
 CHANNEL = {"voice": "voice_log", "mic": "voice_log"}   # остальное — в audit
-LINE_MAX, DESC_MAX = 600, 3900
+LINE_MAX, DESC_MAX = 1300, 3900  # строка правки: «было» и «стало» по QUOTE_MAX плюс имя, канал и ссылка
+QUOTE_MAX = 450
+OPEN_DAY = 86400  # запись собрания идёт дольше суток, а её никто не ведёт — закрываем
 AUDIT_WINDOW = 20   # секунд: запись журнала аудита свежее этого — относится к событию
 AUDIT_WAIT = 1.5    # запись в журнале аудита появляется чуть позже события
 # отключения, переносы и удаления Discord копит в одной записи: время у неё старое, растёт только счётчик count
@@ -72,12 +77,40 @@ def who(m):
     """Человек в строке журнала: упоминание (кликабельно, в эмбеде не пингует) + имя (если ушёл с сервера)."""
     if m is None:
         return "кто-то"
-    return f"{m.mention} `{getattr(m, 'display_name', None) or getattr(m, 'name', m.id)}`"
+    return f"{m.mention} `{quote(getattr(m, 'display_name', None) or getattr(m, 'name', m.id), 60)}`"
 
 
 def cut(s, n=300):
     s = str(s or "").replace("`", "'").strip()
     return s if len(s) <= n else s[:n - 1] + "…"
+
+
+def quote(s, n=300):
+    """Чужой текст (сообщение, ник, причина) внутри строки журнала: одной строкой и без разметки Discord — иначе переносом и
+    «<t:…>» можно нарисовать запись, которой не было."""
+    s = re.sub(r"\s*[\r\n\u2028\u2029]+\s*", " ⏎ ", str(s or "").strip())
+    s = re.sub(r"<(?=[@#t:/a])", "<\u200b", s).replace("](", "]\u200b(")
+    return cut(s, n)
+
+
+def sees(guild, viewer, row, boss):
+    """Можно ли показать человеку запись журнала: текст сообщений — только из каналов, которые он видит сам.
+    Канал записи неизвестен (старая запись, канал удалён) — только руководству (boss)."""
+    if row["kind"] != "messages" or viewer.id == guild.owner_id:
+        return True
+    ch = guild.get_channel_or_thread(row["channel_id"]) if row["channel_id"] else None
+    if ch is None:
+        return boss
+    from core.webconsole import can_see
+    return can_see(ch, viewer)
+
+
+class Gone:
+    """Участник, которого уже нет на сервере: в журнале он остаётся по ID."""
+    bot, display_name = False, "ушёл с сервера"
+
+    def __init__(self, uid):
+        self.id, self.mention = uid, f"<@{uid}>"
 
 
 def mins(sec):
@@ -95,6 +128,8 @@ class Journal(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         bot.db.c.executescript(SCHEMA)
+        if "channel_id" not in {r[1] for r in bot.db.c.execute("PRAGMA table_info(member_log)")}:  # база прежней версии
+            bot.db.c.execute("ALTER TABLE member_log ADD COLUMN channel_id INTEGER")
         bot.db.c.commit()
         self.buf = {}       # (guild_id, ключ канала) → [строки]
         self.sus, self.sus_alerted = {}, {}  # (guild_id, actor_id, что) → [monotonic]; когда последний раз тревожили
@@ -114,14 +149,14 @@ class Journal(commands.Cog):
     def on(self, guild, kind):
         return guild is not None and self.bot.is_family(guild) and self.bot.feature(guild, f"journal:{kind}")
 
-    def put(self, guild, kind, text, user=None, actor=None, icon="•"):
-        """Строку — в буфер канала и в базу. text — без времени и иконки."""
+    def put(self, guild, kind, text, user=None, actor=None, icon="•", channel=None):
+        """Строку — в буфер канала и в базу. text — без времени и иконки; channel — ID канала сообщения (кому потом показывать)."""
         ts = int(time.time())
         self.buf.setdefault((guild.id, CHANNEL.get(kind, "audit")), []).append(cut(f"<t:{ts}:T> {icon} {text}", LINE_MAX))
         try:
-            self.bot.db.q("INSERT INTO member_log(guild_id, user_id, actor_id, kind, text, ts) VALUES(?,?,?,?,?,?)",
+            self.bot.db.q("INSERT INTO member_log(guild_id, user_id, actor_id, kind, text, ts, channel_id) VALUES(?,?,?,?,?,?,?)",
                           guild.id, getattr(user, "id", user), getattr(actor, "id", actor), kind,
-                          cut(f"{icon} {text}", LINE_MAX), ts)
+                          cut(f"{icon} {text}", LINE_MAX), ts, channel)
         except Exception:
             log.exception("Журнал: не записал в базу")
 
@@ -152,7 +187,7 @@ class Journal(commands.Cog):
 
     @commands.Cog.listener()
     async def on_message(self, message):
-        """Короткая память сообщений (сутки, 300 знаков) — только для журнала удалений; кэш Discord теряется при
+        """Короткая память сообщений (сутки, QUOTE_MAX знаков) — только для журнала удалений; кэш Discord теряется при
         перезапуске, а удаление «старого» сообщения тогда не попало бы в журнал вовсе."""
         g = message.guild
         if message.author.bot or not self.on(g, "messages") or message.channel.id in self.log_channels(g):
@@ -160,17 +195,26 @@ class Journal(commands.Cog):
         try:
             self.bot.db.q("INSERT OR REPLACE INTO msg_cache(message_id, guild_id, channel_id, author_id, text, files, ts) "
                           "VALUES(?,?,?,?,?,?,?)", message.id, g.id, message.channel.id, message.author.id,
-                          (message.content or "")[:300], len(message.attachments), int(time.time()))
+                          (message.content or "")[:QUOTE_MAX], len(message.attachments), int(time.time()))
         except Exception:  # noqa: BLE001 — журнал не должен ломать приём сообщений
             log.exception("msg_cache")
 
     @tasks.loop(hours=6)
     @guarded
     async def cleanup(self):
-        self.bot.db.q("DELETE FROM msg_cache WHERE ts<?", int(time.time()) - CACHE_SEC)
-        for g in list(self.bot.home_guilds):
-            days = self.bot.num(g, "journal_days")
-            self.bot.db.q("DELETE FROM member_log WHERE guild_id=? AND ts<?", g.id, int(time.time()) - days * 86400)
+        """Сроки хранения: свои таблицы и соседние, у которых своего ежедневного цикла нет."""
+        db = self.bot.db
+        db.q("DELETE FROM msg_cache WHERE ts<?", int(time.time()) - CACHE_SEC)
+        for r in db.all("SELECT DISTINCT guild_id FROM member_log"):  # и отключённые семьи: срок хранения обещан всем
+            days = self.bot.num(discord.Object(r["guild_id"]), "journal_days")
+            db.q("DELETE FROM member_log WHERE guild_id=? AND ts<?", r["guild_id"], int(time.time()) - days * 86400)
+        jarvis = self.bot.get_cog("Jarvis")
+        live = set(getattr(jarvis, "closing", ())) | {li.meeting_id for li in getattr(jarvis, "listeners", {}).values()}
+        for what in (stats.prune, voicelog.prune, lambda d: minutes.cleanup(d, live)):
+            try:
+                what(db)
+            except sqlite3.OperationalError as e:  # модуль ещё не создал свою таблицу
+                log.info("Чистка по сроку: %s", e)
 
     @flush.before_loop
     @cleanup.before_loop
@@ -354,8 +398,8 @@ class Journal(commands.Cog):
             return
         if before.nick != after.nick:
             actor = await self.actor(g, A.member_update, after.id)
-            self.put(g, "members", f"{who(after)}: ник «{cut(before.nick or before.name, 60)}» → "
-                                   f"«{cut(after.nick or after.name, 60)}»{self.by(actor, after)}", after, actor, icon="✏️")
+            self.put(g, "members", f"{who(after)}: ник «{quote(before.nick or before.name, 60)}» → "
+                                   f"«{quote(after.nick or after.name, 60)}»{self.by(actor, after)}", after, actor, icon="✏️")
         added = [r for r in after.roles if r not in before.roles]
         removed = [r for r in before.roles if r not in after.roles]
         if added or removed:
@@ -381,7 +425,7 @@ class Journal(commands.Cog):
         if before.name != after.name:
             changes.append(f"имя аккаунта «{cut(before.name, 40)}» → «{cut(after.name, 40)}»")
         if before.global_name != after.global_name:
-            changes.append(f"отображаемое имя «{cut(before.global_name or '—', 40)}» → «{cut(after.global_name or '—', 40)}»")
+            changes.append(f"отображаемое имя «{quote(before.global_name or '—', 40)}» → «{quote(after.global_name or '—', 40)}»")
         if before.avatar != after.avatar:
             changes.append("сменил аватар")
         if not changes or after.bot:
@@ -413,14 +457,25 @@ class Journal(commands.Cog):
 
     # ---------- сообщения ----------
     @commands.Cog.listener()
-    async def on_message_edit(self, before, after):
+    async def on_raw_message_edit(self, payload):
+        """Правка — и сообщения, отправленного до перезапуска: прежний текст берём из суточной памяти."""
+        after, before = payload.message, payload.cached_message
         g = after.guild
-        if after.author.bot or not self.on(g, "messages") or before.content == after.content \
-                or after.channel.id in self.log_channels(g):
+        if after.author.bot or not self.on(g, "messages") or after.channel.id in self.log_channels(g):
             return
+        old = before.content if before is not None else None
+        if old is None:
+            row = self.bot.db.one("SELECT text FROM msg_cache WHERE message_id=? AND guild_id=?", after.id, g.id)
+            # Discord шлёт то же событие, когда просто развернул ссылку, — тогда времени правки нет или оно давнее
+            if after.edited_at is None or (now() - after.edited_at).total_seconds() > 60 or (row and row["text"] == after.content):
+                return
+            old = row["text"] if row else "неизвестно: сообщение старше памяти бота"
+        if old == after.content:
+            return
+        self.bot.db.q("UPDATE msg_cache SET text=? WHERE message_id=?", (after.content or "")[:QUOTE_MAX], after.id)
         self.put(g, "messages", f"{who(after.author)} изменил сообщение в {after.channel.mention} "
-                                f"([к сообщению]({after.jump_url})):\n> было: {cut(before.content, 300) or '—'}\n"
-                                f"> стало: {cut(after.content, 300) or '—'}", after.author, icon="📝")
+                                f"([к сообщению]({after.jump_url})):\n> было: {quote(old, QUOTE_MAX) or '—'}\n"
+                                f"> стало: {quote(after.content, QUOTE_MAX) or '—'}", after.author, icon="📝", channel=after.channel.id)
 
     @commands.Cog.listener()
     async def on_raw_message_delete(self, payload):
@@ -430,13 +485,11 @@ class Journal(commands.Cog):
             return
         if msg is None:  # нет в кэше Discord (бот перезапускался) — берём из своей суточной памяти
             row = self.bot.db.one("SELECT * FROM msg_cache WHERE message_id=? AND guild_id=?", payload.message_id, g.id)
-            author = g.get_member(row["author_id"]) if row else None
-            ch = g.get_channel(payload.channel_id)
-            if not row or not author or not ch:
+            if not row:
                 self.blind[(g.id, payload.channel_id)] = now()
                 return
-            msg = type("Cached", (), {"author": author, "content": row["text"], "attachments": [None] * (row["files"] or 0),
-                                      "channel": ch})()
+            msg = SimpleNamespace(author=g.get_member(row["author_id"]) or Gone(row["author_id"]), content=row["text"],
+                                  attachments=[None] * (row["files"] or 0), channel=SimpleNamespace(mention=f"<#{payload.channel_id}>"))
         self.bot.db.q("DELETE FROM msg_cache WHERE message_id=?", payload.message_id)
         if msg.author.bot:
             return
@@ -444,8 +497,8 @@ class Journal(commands.Cog):
         by = self.by(actor, msg.author) or (" (сам)" if sure else " — кем, неизвестно")
         files = f" [+ файлов: {len(msg.attachments)}]" if msg.attachments else ""
         self.put(g, "messages", f"удалено сообщение {who(msg.author)} в {msg.channel.mention}"
-                                f"{by}:\n> {cut(msg.content, 400) or '—'}{files}",
-                 msg.author, actor, icon="🗑")
+                                f"{by}:\n> {quote(msg.content, QUOTE_MAX) or '—'}{files}",
+                 msg.author, actor, icon="🗑", channel=payload.channel_id)
         if actor is not None and actor.id != msg.author.id:
             await self.suspect(g, actor, "delete")
 
@@ -454,9 +507,8 @@ class Journal(commands.Cog):
         g = self.bot.get_guild(payload.guild_id) if payload.guild_id else None
         if not self.on(g, "messages") or payload.channel_id in self.log_channels(g):
             return
-        ch = g.get_channel(payload.channel_id)
-        self.put(g, "messages", f"массово удалено сообщений: {len(payload.message_ids)} в "
-                                f"{ch.mention if ch else payload.channel_id}", icon="🧹")
+        self.put(g, "messages", f"массово удалено сообщений: {len(payload.message_ids)} в <#{payload.channel_id}>", icon="🧹",
+                 channel=payload.channel_id)
 
     # ---------- сервер (журнал аудита) ----------
     @commands.Cog.listener()
@@ -473,19 +525,19 @@ class Journal(commands.Cog):
         before, after = self.diff(entry)
         name = getattr(t, "mention", None) if isinstance(t, (discord.abc.GuildChannel, discord.Role, discord.Member,
                                                              discord.User, discord.Thread)) else None
-        name = name or cut(getattr(t, "name", None) or before.get("name") or after.get("name")
+        name = name or quote(getattr(t, "name", None) or before.get("name") or after.get("name")
                            or (f"id {t.id}" if getattr(t, "id", None) else ""), 80)
         tail = []
         if "name" in before and "name" in after and before["name"] != after["name"]:
-            tail.append(f"название «{cut(before['name'], 60)}» → «{cut(after['name'], 60)}»")
+            tail.append(f"название «{quote(before['name'], 60)}» → «{quote(after['name'], 60)}»")
         other = [ATTRS.get(k, k) for k in after if k != "name"]
         if other and entry.action not in (A.channel_create, A.role_create, A.invite_create):
             tail.append("изменено: " + ", ".join(dict.fromkeys(other))[:200])
-        extra = getattr(entry.extra, "channel", None)
-        if extra is not None and entry.action in (A.overwrite_create, A.overwrite_update, A.overwrite_delete):
-            name = f"{getattr(extra, 'mention', '')} для {name}"
+        if entry.extra is not None and entry.action in (A.overwrite_create, A.overwrite_update, A.overwrite_delete):
+            whose = entry.extra  # здесь discord.py кладёт саму роль или участника
+            name += f" для {getattr(whose, 'mention', None) or quote(getattr(whose, 'name', None) or whose.id, 60)}"
         if entry.reason:
-            tail.append(f"причина: {cut(entry.reason, 150)}")
+            tail.append(f"причина: {quote(entry.reason, 150)}")
         user_id = getattr(t, "id", None) if entry.action in (A.kick, A.ban, A.unban) else None
         self.put(g, "server", f"{who(actor)} {what} {name}" + (f" · {'; '.join(tail)}" if tail else ""),
                  user_id, actor, icon="🛠")
@@ -514,21 +566,35 @@ class Journal(commands.Cog):
         if часов:
             q += " AND ts>=?"
             args.append(int(time.time()) - часов * 3600)
-        rows = self.bot.db.all(q + " ORDER BY id DESC LIMIT 40", *args)
-        if not rows:
+        rows, hidden = self.visible(inter, self.bot.db.all(q + " ORDER BY id DESC LIMIT 400", *args), 40)
+        if not rows and not hidden:
             return await inter.response.send_message(f"📜 По {человек.display_name} записей нет"
                                                      f" (хранится {self.bot.num(inter.guild, 'journal_days')} дн.).",
                                                      ephemeral=True)
         lines, size = [], 0
         for r in rows:
-            ln = cut(f"<t:{r['ts']}:f> {r['text']}", 400)
+            ln = cut(f"<t:{r['ts']}:f> {r['text']}", LINE_MAX)
             if size + len(ln) > DESC_MAX:
                 break
             lines.append(ln)
             size += len(ln) + 1
-        e = self.bot.embed(f"📜 Журнал: {человек.display_name}", "\n".join(lines), 0x546E7A, inter.guild)
-        e.set_footer(text=f"Показано {len(lines)} последних · {KINDS.get(раздел, 'все разделы')}")
+        e = self.bot.embed(f"📜 Журнал: {человек.display_name}", "\n".join(lines) or "Все записи — из закрытых для тебя каналов.",
+                           0x546E7A, inter.guild)
+        e.set_footer(text=f"Показано {len(lines)} последних · {KINDS.get(раздел, 'все разделы')}"
+                          + (f" · из закрытых для тебя каналов: {hidden}" if hidden else ""))
         await inter.response.send_message(embed=e, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+
+    def visible(self, inter, rows, limit):
+        """→ (до limit записей, которые человеку можно показать; сколько пропущено — из каналов, которых он не видит)."""
+        boss, out, hidden = self.bot.has(inter.user, config.LEAD), [], 0
+        for r in rows:
+            if len(out) == limit:
+                break
+            if sees(inter.guild, inter.user, r, boss):
+                out.append(r)
+            else:
+                hidden += 1
+        return out, hidden
 
     @group.command(name="последнее", description="Последние действия на сервере")
     @app_commands.describe(раздел="Только этот раздел", сколько="Сколько записей (до 40)")
@@ -539,7 +605,7 @@ class Journal(commands.Cog):
         if раздел:
             q += " AND kind=?"
             args.append(раздел)
-        rows = self.bot.db.all(q + " ORDER BY id DESC LIMIT ?", *args, сколько)
+        rows, _ = self.visible(inter, self.bot.db.all(q + " ORDER BY id DESC LIMIT 400", *args), сколько)
         text = "\n".join(cut(f"<t:{r['ts']}:t> {r['text']}", 300) for r in rows)[:DESC_MAX] or "Пока пусто."
         await inter.response.send_message(embed=self.bot.embed("📜 Последние действия", text, 0x546E7A, inter.guild),
                                           ephemeral=True, allowed_mentions=discord.AllowedMentions.none())

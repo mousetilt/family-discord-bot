@@ -368,7 +368,7 @@ class Diplomacy(commands.Cog):
     @app_commands.rename(family="семья", title="название", days="срок_дней")
     @app_commands.describe(days="0 — бессрочно")
     @staff_only(config.DIPLO)
-    async def treaty_new(self, inter: discord.Interaction, family: str, title: str,
+    async def treaty_new(self, inter: discord.Interaction, family: app_commands.Range[str, 1, 100], title: app_commands.Range[str, 1, 200],
                          days: app_commands.Range[int, 0, 365] = 0):
         await inter.response.send_modal(TreatyModal(family, title, days))
 
@@ -378,19 +378,23 @@ class Diplomacy(commands.Cog):
         until = (now() + dt.timedelta(days=days)).isoformat() if days else None
         cur = bot.db.q("INSERT INTO treaties(guild_id, family, title, terms, until, created_by, created_at) "
                        "VALUES(?,?,?,?,?,?,?)", inter.guild.id, family, title, terms, until, inter.user.id, now_iso())
-        tid = cur.lastrowid
-        e = bot.embed(f"📜 Договор №{tid}: {title}",
+        tid, note = cur.lastrowid, ""
+        e = bot.embed(f"📜 Договор №{tid}: {title}"[:256],
                       f"**Стороны:** семья {config.FAMILY} и **{family}**\n**Срок:** "
                       f"{discord.utils.format_dt(parse_dt(until), 'D') if until else 'бессрочно'}\n\n**Условия:**\n{terms}",
                       config.GOLD, inter.guild)
         e.set_footer(text=f"Заключил: {inter.user.display_name} · {bot.brand(inter.guild, config.FOOTER)}")
         c = bot.ch(inter.guild, "treaties")
         if c:
-            m = await c.send(embed=e)
-            bot.db.q("UPDATE treaties SET message_id=? WHERE id=?", m.id, tid)
+            try:
+                m = await c.send(embed=e)
+                bot.db.q("UPDATE treaties SET message_id=? WHERE id=?", m.id, tid)
+            except livepanel.NET as ex:
+                log.warning("Договор №%s: пост не вышел — %s", tid, ex)
+                note = f" ⚠️ Но в {c.mention} написать не смог — проверь права бота."
         bot.emit(inter.guild, "treaty", family=family, title=title, by=inter.user)
         await self.update_board(inter.guild)
-        await inter.followup.send(f"✅ Договор №{tid} заключён.", ephemeral=True)
+        await inter.followup.send(f"✅ Договор №{tid} заключён.{note}", ephemeral=True)
 
     @treaty.command(name="расторгнуть", description="Расторгнуть договор")
     @app_commands.rename(tid="номер", reason="причина")

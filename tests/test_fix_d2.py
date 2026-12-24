@@ -536,7 +536,7 @@ class Report(unittest.TestCase):
         from cogs.context_menus import ReportModal
         from cogs.moderation import FlagAction, Moderation
         db, queue = DB(":memory:"), MagicMock(send=AsyncMock())
-        bot = MagicMock(db=db, give_warn=AsyncMock())
+        bot = MagicMock(db=db, give_warn=AsyncMock(return_value=1))
         bot.has.return_value = False
         bot.ch.side_effect = lambda g, k: queue if k == "modqueue" else None
         mod = object.__new__(Moderation)
@@ -557,7 +557,8 @@ class Report(unittest.TestCase):
         # выговор по жалобе уходит нарушителю в ЛС — и там жалобщика быть не должно
         press = MagicMock(client=bot, guild=msg.guild, response=AsyncMock())
         bot.has.return_value = True
-        msg.guild.get_channel.return_value = None
+        msg.guild.get_channel_or_thread.return_value.get_partial_message.return_value.delete = AsyncMock()
+        press.edit_original_response = AsyncMock()
         asyncio.run(FlagAction("warn", 1).callback(press))
         self.assertNotIn("<@2>", bot.give_warn.await_args.args[3])
         self.assertNotIn("обзывается", bot.give_warn.await_args.args[3])
@@ -955,7 +956,7 @@ class VoiceTime(unittest.TestCase):
         bot.is_family.return_value = True
         bot.get_guild.return_value = self.g
         cog = object.__new__(Activity)
-        cog.bot, cog.chan, cog.backfilled, cog.recovered = bot, {}, set(), set()
+        cog.bot, cog.chan, cog.backfilled, cog.recovered, cog.lost = bot, {}, set(), set(), None
         cog.weekly = cog.snapshots = cog.alive = MagicMock()
         return cog
 

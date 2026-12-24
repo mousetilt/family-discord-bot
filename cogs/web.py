@@ -17,7 +17,6 @@ import hashlib
 import hmac
 import html
 import inspect
-import io
 import json
 import logging
 import os
@@ -1527,17 +1526,15 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
                 f'{trs}</table></div></div>')
 
     async def h_stats_csv(self, request):
-        import csv
+        from core.plots import to_csv
         sess = self.need(request)
         g = self.guild_for(request, sess)
         self.q = request.query
         rows, label = self.stats_rows(g)
-        buf = io.StringIO()
-        wr = csv.writer(buf, delimiter=";")
-        wr.writerow(["ID", "Ник", "Ранг", "Войс (часы)", "Сообщения", "Активных дней", "Период"])
-        for uid, name, d in rows:
-            wr.writerow([uid, name, self.rank_of(g, uid), round(d["voice"] / 3600, 2), d["msgs"], d["days"], label])
-        return web.Response(body=("\ufeff" + buf.getvalue()).encode("utf-8"), content_type="text/csv", headers={
+        body = to_csv(["ID", "Ник", "Ранг", "Войс (часы)", "Сообщения", "Активных дней", "Период"],
+                      [[uid, name, self.rank_of(g, uid), round(d["voice"] / 3600, 2), d["msgs"], d["days"], label]
+                       for uid, name, d in rows])
+        return web.Response(body=body, content_type="text/csv", headers={
             "Content-Disposition": "attachment; filename=stats.csv"})
 
     # ---------- сообщения: конструктор и отложенные ----------

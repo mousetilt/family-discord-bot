@@ -7,12 +7,13 @@ import json
 import logging
 import random
 import re
+from typing import Any
 
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from core import backfill, config, stats, voicelog
+from core import backfill, config, livepanel, stats, voicelog
 from core.botcore import fmt_hours, guarded, now, parse_dt, staff_only
 
 log = logging.getLogger("family-bot.activity")
@@ -39,7 +40,8 @@ class PaperButton(discord.ui.DynamicItem[discord.ui.Button], template=r"paper:pu
         return cls()
 
     async def callback(self, inter: discord.Interaction):
-        bot, g = inter.client, inter.guild
+        bot: Any = inter.client
+        g = inter.guild
         if not bot.has(inter.user, PAPER_BY):
             return await inter.response.send_message("⛔ Публикуют руководство и организаторы.", ephemeral=True)
         text = bot.db.gget(g, "paper:draft")
@@ -47,13 +49,14 @@ class PaperButton(discord.ui.DynamicItem[discord.ui.Button], template=r"paper:pu
         if not text or not c:
             return await inter.response.send_message("Черновика нет или нет канала объявлений.", ephemeral=True)
         news = bot.role(g, "n_news")
+        bot.db.gdel(g, "paper:draft")  # до отправки: второй нажавший черновика уже не увидит
         try:
             await c.send(content=news.mention if news else None,
                          embed=bot.embed("🗞 Газета недели", text[:4000], config.GOLD, g),
                          allowed_mentions=discord.AllowedMentions(roles=True))
-        except discord.HTTPException:
+        except livepanel.NET:
+            bot.db.gset(g, "paper:draft", text)
             return await inter.response.send_message("❌ Не смог написать в объявления.", ephemeral=True)
-        bot.db.gdel(g, "paper:draft")
         await inter.response.edit_message(content=f"📢 Опубликовано ({inter.user.mention}).", view=None)
 
 
@@ -71,6 +74,7 @@ class Activity(commands.Cog):
             except Exception:  # noqa: BLE001
                 log.exception("Статистика: таблицы")
         self.recovered = set()  # семьи, где уже проверили незаписанное с прошлого запуска
+        self.lost: dt.datetime | None = None  # когда пропала связь с Discord: что было в войсе после — не видели
         self.weekly.start()
         self.snapshots.start()
         self.alive.start()
@@ -173,11 +177,11 @@ class Activity(commands.Cog):
     def flush(self, member):
         self.save(member.guild.id, member.id, member)
 
-    def save(self, gid, uid, member=None):
-        """Записать идущую сессию войса и забыть её (member — чтобы узнать канал, если он не запомнен)."""
+    def save(self, gid, uid, member=None, end=None):
+        """Записать идущую сессию войса и забыть её (member — чтобы узнать канал, если он не запомнен; end — когда закончилась)."""
         start, ch = self.bot.voice_sessions.pop((gid, uid), None), self.chan.pop((gid, uid), None)
         if start:
-            end = now()
+            end = end or now()
             sec = int((end - start).total_seconds())
             if sec > 0:
                 self.bot.db.touch(gid, uid, voice=sec)
@@ -201,8 +205,26 @@ class Activity(commands.Cog):
                     self.begin(m, m.voice.channel)
 
     @commands.Cog.listener()
+    async def on_disconnect(self):
+        self.lost = self.lost or now()
+
+    @commands.Cog.listener()
+    async def on_resumed(self):
+        self.lost = None  # пропущенные события Discord прислал — ничего не потеряли
+
+    def close_gone(self, g):
+        """Связь поднялась заново: кто за это время вышел или перешёл — их сессии кончились, когда связь пропала."""
+        where = {m.id: vc.id for vc in g.voice_channels if self.counted(g, vc) for m in vc.members}
+        for gid, uid in list(self.bot.voice_sessions):
+            if gid == g.id and (uid not in where or self.chan.get((gid, uid), where[uid]) != where[uid]):
+                self.save(gid, uid, end=self.lost)
+
+    @commands.Cog.listener()
     async def on_ready(self):
         for g in self.bot.home_guilds:
+            if g.unavailable is True:  # людей в войсе ещё не видно — не «все вышли»
+                continue
+            self.close_gone(g)
             if g.id not in self.recovered:
                 self.recovered.add(g.id)
                 try:
@@ -214,6 +236,7 @@ class Activity(commands.Cog):
                     for m in vc.members:
                         if not m.bot and (g.id, m.id) not in self.bot.voice_sessions:
                             self.begin(m, vc)
+        self.lost = None
 
     @commands.Cog.listener()
     async def on_voice_state_update(self, member, before, after):

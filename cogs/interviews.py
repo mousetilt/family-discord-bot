@@ -12,11 +12,12 @@
 import asyncio
 import logging
 import time
+from collections import defaultdict
 
 import discord
 from discord.ext import commands
 
-from core import config
+from core import config, livepanel
 
 log = logging.getLogger("family-bot.interviews")
 OPEN = ("new", "taken", "interview")
@@ -29,7 +30,7 @@ class Interviews(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.greeted = {}
-        self.lock = asyncio.Lock()
+        self.locks = defaultdict(asyncio.Lock)  # guild_id → своя очередь: заминка в одной семье не держит остальные
         self.flying = {}  # (guild_id, user_id) → (комната, когда): перенос отправлен, а Discord его ещё не показал
         self.queued = {}  # (guild_id, user_id) → когда кандидат зашёл в ожидание (для номера в очереди)
 
@@ -98,13 +99,16 @@ class Interviews(commands.Cog):
             db.q("UPDATE applications SET status='interview' WHERE id=?", app["id"])
         hr = self.bot.ch(cand.guild, "hr_chat") or self.bot.ch(cand.guild, "review")
         num = f" · заявка №{app['id']}" if app else ""
-        if hr:
-            try:
-                await hr.send(f"🔀 {cand.mention} перенесён на собеседование к {recruiter.mention} в {room.mention}{num}.",
-                              allowed_mentions=discord.AllowedMentions.none())
-            except discord.HTTPException:
-                pass
+        if hr:  # вдогонку: сообщение кадрам не должно держать очередь
+            self.bot.spawn(self.tell(hr, f"🔀 {cand.mention} перенесён на собеседование к {recruiter.mention} в {room.mention}{num}."))
         return True
+
+    @staticmethod
+    async def tell(ch, text):
+        try:
+            await ch.send(text, allowed_mentions=discord.AllowedMentions.none())
+        except livepanel.NET as e:
+            log.info("Собеседования: кадрам не написал — %s", e)
 
     async def greet(self, member, app, reviewer):
         key = (member.guild.id, member.id)
@@ -184,7 +188,7 @@ class Interviews(commands.Cog):
         """Пересмотреть очередь сервера: к каждому свободному рекрутёру в комнате — следующего из ожидания."""
         if delay:
             await asyncio.sleep(delay)
-        async with self.lock:
+        async with self.locks[guild.id]:
             for room in self.rooms(guild):
                 for s in [m for m in room.members if self.staff(m)]:
                     if await self.on_staff_room(s, room):
@@ -216,11 +220,15 @@ class Interviews(commands.Cog):
             self.next_soon(g)
         if not after.channel:
             return
-        async with self.lock:
-            if waiting and after.channel.id == waiting.id and self.candidate(member):
-                self.queued.setdefault((g.id, member.id), time.monotonic())
+        came = bool(waiting) and after.channel.id == waiting.id and self.candidate(member)
+        if came:
+            self.queued.setdefault((g.id, member.id), time.monotonic())
+        elif after.channel not in self.rooms(g) or not self.staff(member):
+            return  # к собеседованиям отношения не имеет — и очереди не ждёт
+        async with self.locks[g.id]:
+            if came:
                 await self.on_candidate_waiting(member)
-            elif after.channel in self.rooms(g) and self.staff(member):
+            else:
                 await self.on_staff_room(member, after.channel)
 
 

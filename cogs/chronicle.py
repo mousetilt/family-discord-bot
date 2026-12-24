@@ -12,6 +12,7 @@ from core.botcore import guarded, MONTHS_NOM, now, now_iso, parse_dt, ru_date, s
 
 log = logging.getLogger("family-bot.chronicle")
 MILESTONES = [5, 10, 15, 25, 50, 75, 100, 150, 200, 300]
+CHAPTER_DAYS, ANNIV_LATE = 7, 3  # до какого числа догоняем главу прошлого месяца; на сколько дней может опоздать годовщина
 ANNIVERSARIES = {30: "месяц", 182: "полгода", 365: "год", 730: "два года", 1095: "три года"}
 
 
@@ -64,11 +65,15 @@ class Chronicle(commands.Cog):
             await self.check_milestone(guild)
 
     async def check_milestone(self, guild):
-        n = len(self.bot.family_members(guild))
-        for t in MILESTONES:
-            if n >= t and not self.bot.db.gget(guild, f"milestone:{t}"):
-                self.bot.db.gset(guild, f"milestone:{t}", 1)
-                await self.record(guild, "milestone", f"🎉 Нас уже **{t}**! Семья {config.FAMILY_GEN} растёт.")
+        """Веха численности — одна, самая большая из новых. Пройденные до знакомства с ботом отмечаем молча."""
+        n, db = len(self.bot.family_members(guild)), self.bot.db
+        first = not db.gget(guild, "milestone:init") and not any(db.gget(guild, f"milestone:{t}") for t in MILESTONES)
+        db.gset(guild, "milestone:init", 1)
+        new = [t for t in MILESTONES if n >= t and not db.gget(guild, f"milestone:{t}")]
+        for t in new:
+            db.gset(guild, f"milestone:{t}", 1)
+        if new and (not first or n == max(new)):
+            await self.record(guild, "milestone", f"🎉 Нас уже **{max(new)}**! Семья {config.FAMILY_GEN} растёт.")
 
     # ---------- ежедневное ----------
     @tasks.loop(hours=6)
@@ -76,13 +81,23 @@ class Chronicle(commands.Cog):
     async def daily(self):
         t = now()
         for guild in self.bot.home_guilds:
-            await self.anniversaries(guild, t)
-            if t.day == 1 and t.hour >= 8:
-                prev = (t.replace(day=1) - dt.timedelta(days=1))
-                key = f"chapter:{prev.year}-{prev.month:02d}"
-                if not self.bot.db.gget(guild, key):
-                    self.bot.db.gset(guild, key, 1)
-                    await self.post_chapter(guild, prev.year, prev.month)
+            try:
+                await self.anniversaries(guild, t)
+                await self.chapter_due(guild, t)
+            except Exception:  # noqa: BLE001 — сбой одной семьи не лишает летописи остальных
+                log.exception("Летопись «%s»", guild.name)
+
+    async def chapter_due(self, guild, t):
+        """Глава прошлого месяца — 1-го числа; не вышло или бот лежал — догоняем до 7-го."""
+        if t.day > CHAPTER_DAYS or (t.day == 1 and t.hour < 8):
+            return
+        prev = t.replace(day=1) - dt.timedelta(days=1)
+        key = f"chapter:{prev.year}-{prev.month:02d}"
+        if t.day > 1 and not self.bot.db.one("SELECT 1 FROM chronicle WHERE guild_id=?", guild.id):
+            return  # семья подключилась на днях — писать ещё не о чем
+        if not self.bot.db.gget(guild, key) and self.bot.ch(guild, "chronicle"):
+            await self.post_chapter(guild, prev.year, prev.month)
+            self.bot.db.gset(guild, key, 1)
 
     @daily.before_loop
     async def _before(self):
@@ -97,9 +112,9 @@ class Chronicle(commands.Cog):
             if not m or not self.bot.in_family(m):
                 continue
             days = (t.date() - parse_dt(r["d"]).date()).days
-            label = ANNIVERSARIES.get(days)
-            if label and not db.gget(guild, f"anniv:{m.id}:{days}"):
-                db.gset(guild, f"anniv:{m.id}:{days}", 1)
+            day, label = next(((d, x) for d, x in ANNIVERSARIES.items() if d <= days <= d + ANNIV_LATE), (None, None))
+            if label and not db.gget(guild, f"anniv:{m.id}:{day}"):
+                db.gset(guild, f"anniv:{m.id}:{day}", 1)
                 await self.record(guild, "anniversary", f"🎂 {m.mention} — уже **{label}** в семье {config.FAMILY_GEN}!",
                                   m.id)
 

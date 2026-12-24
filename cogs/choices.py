@@ -6,7 +6,6 @@
 и кто ещё не выбрал; к ней файл «распределение.csv». «📊 Итоги» под объявлением — таблица руководству в любой момент.
 Кнопки постоянные (переживают перезапуск), всё — по guild_id."""
 import asyncio
-import csv
 import io
 import json
 import logging
@@ -19,6 +18,7 @@ from discord.ext import commands
 
 from core import config
 from core.botcore import attach_image, image_error, staff_only
+from core.plots import to_csv
 
 log = logging.getLogger("family-bot.choices")
 
@@ -91,11 +91,7 @@ def table(bot, guild, post):
     for m in missing:
         rows.append([m.display_name, " ".join(x for x in ids.get(m.id, ("", "")) if x), bot.rank_name(m),
                      "не выбрал", ""])
-    buf = io.StringIO()
-    w = csv.writer(buf, delimiter=";")
-    w.writerow(["Ник в Discord", "Игровой ник и статик", "Ранг", "Выбор", "Когда (МСК)"])
-    w.writerows(rows)
-    return opts, by, missing, "﻿" + buf.getvalue()  # BOM — чтобы Excel открыл кириллицу
+    return opts, by, missing, to_csv(["Ник в Discord", "Игровой ник и статик", "Ранг", "Выбор", "Когда (МСК)"], rows).decode("utf-8")
 
 
 def table_embed(bot, guild, post):
