@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import re
 import time
 import types
 import unittest
@@ -12,13 +13,16 @@ os.environ.setdefault("DISCORD_TOKEN", "test-token")
 
 import discord  # noqa: E402
 from aiohttp.test_utils import TestClient, TestServer  # noqa: E402
+from PIL import ImageDraw  # noqa: E402
 
-from cogs import web as w  # noqa: E402
-from core import family as fam, quest  # noqa: E402
+from cogs import quests as Q, web as w  # noqa: E402
+from core import family as fam, livepanel, panelart, quest  # noqa: E402
 from core.db import DB  # noqa: E402
 from tests.test_web import LEAD, OWNER, make_bot  # noqa: E402
 
 NEW = types.SimpleNamespace(id=1, name="Новичок", members=[], mention="@new")
+REST = types.SimpleNamespace(id=2, name="В отпуске", members=[], mention="@rest")
+NO = discord.Forbidden(MagicMock(status=403, reason="Forbidden"), "Missing Permissions")
 
 
 class Rules(unittest.TestCase):
@@ -54,6 +58,46 @@ class Rules(unittest.TestCase):
         quest.forget(self.db, 5, 7)
         self.assertFalse(quest.answers(self.db, 5, 7))
 
+    def test_kind_changed(self):
+        """С-78: вопрос превратили в дело или наоборот — старый ответ не в счёт, в том числе из базы без колонки kind."""
+        def form(kind):
+            quest.save_tasks(self.db, 5, [{"id": "a", "q": "Вопрос", "kind": kind, "need": True}])
+        form("long")
+        quest.put(self.db, 5, 7, "a", "Б" * 900, kind="long")
+        form("text")
+        self.assertFalse(quest.missing(self.db, 5, 7))  # тот же род — ответ остаётся
+        form("task")
+        self.assertTrue(quest.missing(self.db, 5, 7))   # дело само собой не засчиталось
+        self.db.q("UPDATE quest_answers SET kind=NULL, value=?", quest.DONE)  # старая запись о деле
+        self.assertFalse(quest.missing(self.db, 5, 7))
+        form("text")
+        self.assertTrue(quest.missing(self.db, 5, 7))
+
+    def test_old_base_gets_columns(self):
+        db = DB(":memory:")
+        db.q("CREATE TABLE quest_answers(guild_id INTEGER, user_id INTEGER, task TEXT, value TEXT, ok INTEGER, by_id INTEGER, ts INTEGER, "
+             "PRIMARY KEY(guild_id, user_id, task))")
+        db.q("INSERT INTO quest_answers VALUES(5,7,'bank','777',1,NULL,1)")
+        for _ in range(2):
+            quest.ensure(db)
+        self.assertEqual([t["id"] for t in quest.missing(db, 5, 7)], ["phone"])
+        quest.put(db, 5, 7, "phone", "1", kind="number")
+        self.assertFalse(quest.missing(db, 5, 7))
+
+    def test_strangers(self):
+        """С-80: кого в семье нет дольше трёх дней — тех данные пора стереть; вернулся — срок сначала."""
+        for uid in (7, 8):
+            quest.put(self.db, 5, uid, "bank", "1")
+        quest.put(self.db, 6, 9, "bank", "1")  # чужая семья
+        self.assertEqual(quest.strangers(self.db, 5, {7}), [])
+        days = lambda n: self.db.q("UPDATE quest_state SET gone=gone-? WHERE gone>0", n * 86400)  # noqa: E731
+        days(2)
+        self.assertEqual(quest.strangers(self.db, 5, {7}), [])
+        days(2)
+        self.assertEqual(quest.strangers(self.db, 5, {7}), [8])
+        self.assertEqual(quest.strangers(self.db, 5, {7, 8}), [])
+        self.assertEqual(quest.strangers(self.db, 5, {7}), [])
+
     def test_clean_tasks(self):
         out = quest.clean_tasks([{"q": "А", "id": "x"}, {"q": "Б", "id": "x"}, {"q": "  "}, "мусор", {"q": "В", "kind": "взлом"}] * 9)
         self.assertEqual(len(out), quest.MAX_TASKS)
@@ -80,15 +124,53 @@ class Rules(unittest.TestCase):
         self.assertEqual([t["q"] for t in asyncio.run(quest.generate(ai, "x"))], ["Побывать на 2 сборах"])
 
 
-class Flow(unittest.IsolatedAsyncioTestCase):
+def person(uid, name, g, *roles, in_family=True):
+    m = MagicMock(id=uid, bot=False, mention=f"<@{uid}>", display_name=name, guild=g, roles=list(roles), send=AsyncMock(), fam=in_family)
+    m.display_avatar.url = "https://cdn.discordapp.com/a.png"
+    m.display_avatar.replace.return_value.read = AsyncMock(return_value=None)
+    return m
+
+
+class RealData(unittest.TestCase):
+    """С-33: настоящие личные данные не спрашиваем — ни с сайта, ни через перенос настроек."""
+    BAD = ("ФИО полностью", "СНИЛС", "ИНН", "Номер банковской карты", "Логин и код от аккаунта", "Пароль от аккаунта", "Код из СМС", "Дата рождения",
+           "Адрес проживания", "Твой настоящий номер телефона", "Реальная фамилия", "Почта", "e-mail", "CVC", "Доступ к твоему аккаунту", "Код подтверждения")
+    GOOD = ("Игровой банковский счёт", "Игровой номер телефона", "Номер телефона персонажа", "Статики других персонажей", "Доп. информация", "ФИО персонажа",
+            "Дата рождения персонажа", "Номер банковской карты в игре", "Логин Discord", "Возраст (реальный) и сколько играешь", "Код региона в игре",
+            "Почему именно мы? Где состоял раньше?", "Чем ты будешь полезен семье?", "Любимая карта на сборах")
+
+    def test_words(self):
+        for q in self.BAD:
+            self.assertTrue(quest.asks_real(q), q)
+        for q in self.GOOD:
+            self.assertFalse(quest.asks_real(q), q)
+        for t in quest.DEFAULT:
+            self.assertFalse(quest.asks_real(t["q"] + " " + t["hint"]))
+
+    def test_import(self):
+        from core import portable
+        db = DB(":memory:")
+        quest.ensure(db)
+        form = [{"id": "a", "q": "Пароль от аккаунта", "need": True}, {"id": "b", "q": "Счёт в игре"}, {"id": "c", "q": "ФИО"}]
+        portable.apply(db, 5, {"quest:form": json.dumps(form, ensure_ascii=False)})
+        self.assertEqual([t["id"] for t in quest.tasks(db, 5)], ["b", "c"])  # пароль не спросим; «ФИО» уже спрашивали — не прячем
+
+
+class Base(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        from cogs.quests import Quests
         bot = self.bot = MagicMock(db=DB(":memory:"))
         quest.ensure(bot.db)
-        bot.feature.return_value = bot.is_family.return_value = bot.in_family.return_value = bot.has.return_value = True
-        bot.role.side_effect = lambda g, k: NEW if k == "newbie" else None
+        self.boards, self.staff = False, {50}
+        bot.feature.side_effect = lambda g, k: k != livepanel.FEATURE or self.boards
+        bot.is_family.return_value = True
+        bot.in_family.side_effect = lambda m: bool(m.fam)
+        bot.has.side_effect = lambda m, keys: m.id in self.staff
+        bot.role.side_effect = lambda g, k: {"newbie": NEW, "vacation": REST}.get(k)
+        bot.role_ids.side_effect = lambda g, keys: {2} if "vacation" in keys else set()
         bot.embed.side_effect = lambda t=None, d=None, c=None, g=None: discord.Embed(title=t, description=d)
-        bot.rank_name.return_value = "Новичок"
+        bot.rank_name.return_value = "🆕 Новичок"
+        bot.is_home.return_value = True
+        bot.family.return_value = {"name": "Ульяновы"}
         bot.log, bot.panel_once = AsyncMock(), AsyncMock()
         self.jobs = []
         bot.spawn.side_effect = lambda c, name=None: self.jobs.append(c)
@@ -96,29 +178,43 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         for c in (self.ch, self.hr):
             c.send = AsyncMock(return_value=MagicMock(id=500))
             c.get_partial_message.return_value = MagicMock(edit=AsyncMock(), delete=AsyncMock())
+        self.edit = self.ch.get_partial_message.return_value.edit
         bot.ch.side_effect = lambda g, k: {"quest": self.ch, "hrlog": self.hr}.get(k)
-        self.g = MagicMock(spec=discord.Guild, id=5)
-        self.m = MagicMock(id=7, bot=False, mention="<@7>", display_name="Петя", guild=self.g, roles=[NEW], send=AsyncMock())
-        self.m.display_avatar.url = "https://cdn.discordapp.com/a.png"
-        self.g.get_member.side_effect = lambda u: self.m if u == 7 else MagicMock(id=u, mention=f"<@{u}>")
-        bot.get_guild.return_value = self.g
-        NEW.members = [self.m]
-        bot.family_members.side_effect = lambda g: self.all
+        self.g = MagicMock(spec=discord.Guild, id=5, icon=None, roles=[NEW, REST])
+        self.g.name = "Семья"
+        self.m, self.boss = person(7, "Петя", self.g, NEW), person(50, "Начальник", self.g)
         self.all = [self.m]
-        self.cog = Quests.__new__(Quests)
-        self.cog.bot, self.cog.locks = bot, {}
+        self.g.get_member.side_effect = lambda u: next((x for x in [*self.all, self.boss] if x.id == u), None)
+        bot.get_guild.return_value = self.g
+        NEW.members, REST.members = [self.m], []
+        bot.family_members.side_effect = lambda g: self.all
+        self.cog = Q.Quests.__new__(Q.Quests)
+        self.cog.bot, self.cog.locks, self.cog.notes = bot, {}, {}
+        livepanel._seen.clear()
 
     def inter(self, uid=7):
-        i = MagicMock(guild=self.g)
+        i = MagicMock(guild=self.g, edit_original_response=AsyncMock())
         i.user.id = uid
-        for k in ("send_message", "send_modal", "edit_message"):
-            setattr(i.response, k, AsyncMock())
+        i.response = MagicMock(**{k: AsyncMock() for k in ("send_message", "send_modal", "edit_message", "defer")})
+        i.response.is_done.return_value = False
+        i.followup.send = AsyncMock()
         return i
+
+    @staticmethod
+    def ids(kw):
+        """custom_id кнопок и списков ответа."""
+        return [c.custom_id for c in kw["view"].children]
+
+    def by(self, uid=7):
+        return {k: r["by_id"] for k, r in quest.answers(self.bot.db, 5, uid).items()}
 
     async def drain(self):
         while self.jobs:
             await self.jobs.pop(0)
 
+
+
+class Flow(Base):
     async def test_fill_by_steps(self):
         i = self.inter()
         await self.cog.press(i, "fill", 5, "0")
@@ -127,12 +223,13 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([c.required for c in modal.children], [True, True, False, False])
         i = self.inter()
         await self.cog.save(i, 5, 0, {"t:bank": " ", "t:phone": "555111", "t:alts": "", "t:extra": "Люблю гонки"})
-        self.assertIn("обязательное", i.response.send_message.await_args.kwargs["embed"].description)
+        i.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
+        self.assertIn("обязательное", i.followup.send.await_args.kwargs["embed"].description)
         self.assertEqual([t["id"] for t in quest.missing(self.bot.db, 5, 7)], ["bank"])  # остальное сохранилось
         await self.drain()
         self.bot.log.assert_not_awaited()
         self.ch.send.assert_not_awaited()  # данные в канал не выкладываем
-        self.assertTrue(i.response.send_message.await_args.kwargs["ephemeral"])
+        self.assertTrue(i.followup.send.await_args.kwargs["ephemeral"])
         self.bot.db.q("INSERT INTO mentorships(guild_id, newbie_id, status, asked) VALUES(5,7,'active',1)")
         await self.cog.save(self.inter(), 5, 0, {"t:bank": "777", "t:phone": "555111"})
         await self.drain()
@@ -160,7 +257,7 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         me = self.inter(7)
         await self.cog.judge(me, True, 7, "two")  # себе — нельзя
         self.assertTrue(quest.missing(self.bot.db, 5, 7))
-        boss = self.inter(1)
+        boss = self.inter(50)
         boss.message.embeds = []
         await self.cog.judge(boss, False, 7, "two")
         self.assertFalse(quest.answers(self.bot.db, 5, 7))  # не засчитали — можно отметить снова
@@ -178,9 +275,7 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         self.assertIn("quest:fill:5", str([c.item.custom_id for c in self.m.send.await_args.kwargs["view"].children]))
 
     async def test_whole_family_fills(self):
-        old = MagicMock(id=8, bot=False, mention="<@8>", display_name="Старый", guild=self.g, roles=[], send=AsyncMock())
-        ready = MagicMock(id=9, bot=False, mention="<@9>", display_name="Готов", guild=self.g, roles=[], send=AsyncMock())
-        self.all = [self.m, old, ready]
+        self.all = [self.m, person(8, "Старый", self.g), person(9, "Готов", self.g)]
         for t in ("bank", "phone"):
             quest.put(self.bot.db, 5, 9, t, "1")
         self.bot.db.gset(5, "quest:told", 1)  # новичкам уже писали в прошлой версии
@@ -201,18 +296,16 @@ class Flow(unittest.IsolatedAsyncioTestCase):
                                           {"id": "b", "q": "Тайное", "kind": "text", "open": False}])
         quest.put(self.bot.db, 5, 7, "a", "777")
         quest.put(self.bot.db, 5, 7, "b", "СЕКРЕТ")
-        see = lambda uid, staff: (self.bot.has.configure_mock(return_value=staff),  # noqa: E731
-                                  str(self.cog.person(self.g, self.m, MagicMock(id=uid)).to_dict()))[1]
-        self.assertIn("777", see(50, False))
-        self.assertNotIn("СЕКРЕТ", see(50, False))
-        self.assertIn("видит только руководство: 1", see(50, False))
-        self.assertIn("СЕКРЕТ", see(50, True))
-        self.assertIn("СЕКРЕТ", see(7, False))  # свои данные человек видит целиком
+        see = lambda uid: str(self.cog.person(self.g, self.m, person(uid, "Кто-то", self.g)).to_dict())  # noqa: E731
+        self.assertIn("777", see(51))
+        self.assertNotIn("СЕКРЕТ", see(51))
+        self.assertIn("видит только руководство: 1", see(51))
+        self.assertIn("СЕКРЕТ", see(50))
+        self.assertIn("СЕКРЕТ", see(7))  # свои данные человек видит целиком
 
     async def test_rename_only_our_old_name(self):
-        from cogs import quests
         self.ch.edit = AsyncMock()
-        for name, n in (("наша-база", 0), (quests.NAME, 0), (quests.OLD_NAME, 1)):
+        for name, n in (("наша-база", 0), (Q.NAME, 0), (Q.OLD_NAME, 1)):
             self.ch.name = name
             await self.cog.rename(self.g)
             self.assertEqual(self.ch.edit.await_count, n)
@@ -224,6 +317,409 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         await self.cog.on_family_event(self.g, "expelled", {"member": self.m})
         self.assertFalse(quest.answers(self.bot.db, 5, 7))
         self.ch.get_partial_message.return_value.delete.assert_awaited_once()
+
+    async def test_sweep(self):
+        """С-80: ушёл, пока бот не работал, — данные всё равно стираются; по неполному списку людей никого не трогаем."""
+        for uid in (7, 8):
+            quest.put(self.bot.db, 5, uid, "bank", "777")
+            quest.state(self.bot.db, 5, uid)
+        self.bot.db.q("UPDATE quest_state SET gone=1 WHERE user_id=8")
+        for chunked, people in ((False, self.all), (True, [])):
+            self.g.chunked, self.all = chunked, people
+            await self.cog.sweep(self.g)
+            self.assertTrue(quest.answers(self.bot.db, 5, 8), (chunked, len(people)))
+        self.g.chunked, self.all = True, [self.m]
+        await self.cog.sweep(self.g)
+        self.assertFalse(quest.answers(self.bot.db, 5, 8))
+        self.assertTrue(quest.answers(self.bot.db, 5, 7))
+
+    async def test_window_after_kind_change(self):
+        """С-78: «развёрнутый» стал «коротким» — окно открывается (Discord не берёт заготовку длиннее поля), нетронутый ответ не портится."""
+        quest.save_tasks(self.bot.db, 5, [{"id": "a", "q": "О себе", "kind": "text", "need": True}])
+        quest.put(self.bot.db, 5, 7, "a", "Б" * 900, kind="long")
+        i = self.inter()
+        await self.cog.press(i, "fill", 5, "")
+        field = i.response.send_modal.await_args.args[0].children[0]
+        self.assertEqual((len(field.default), field.max_length), (300, 300))
+        await self.cog.save(self.inter(), 5, 0, {"t:a": field.default})
+        self.assertEqual(len(quest.answers(self.bot.db, 5, 7)["a"]["value"]), 900)
+
+    async def test_claim_lost_card(self):
+        """С-156: кадрам не ушло — отметки нет, и нажать можно снова; карточка потерялась — напомнить можно через сутки."""
+        quest.save_tasks(self.bot.db, 5, [{"id": "two", "q": "Два сбора", "kind": "task", "need": True}])
+        self.hr.send.side_effect = NO
+        i = self.inter()
+        await self.cog.press(i, "do", 5, "two")
+        self.assertIn("Не получилось", i.followup.send.await_args.args[0])
+        self.assertFalse(quest.answers(self.bot.db, 5, 7))
+        self.hr.send.side_effect = None
+        await self.cog.press(self.inter(), "do", 5, "two")
+        await self.cog.press(i := self.inter(), "do", 5, "two")
+        self.assertIn("ждём зачёта", i.response.send_message.await_args.args[0])
+        self.assertNotIn("quest:do:5:two", self.ids({"view": self.cog.next_view(self.g, self.m, 0)}))
+        self.bot.db.q("UPDATE quest_answers SET ts=ts-90000")
+        self.assertIn("quest:do:5:two", self.ids({"view": self.cog.next_view(self.g, self.m, 0)}))
+        n = self.hr.send.await_count
+        await self.cog.press(self.inter(), "do", 5, "two")
+        self.assertEqual(self.hr.send.await_count, n + 1)
+        await self.drain()
+
+    async def test_many_long_answers_fit(self):
+        """М-55: двадцать развёрнутых ответов — карточка не больше 6000 знаков, иначе Discord её не примет."""
+        quest.save_tasks(self.bot.db, 5, [{"id": f"q{n}", "q": f"{n} вопрос " * 30, "kind": "long", "open": True} for n in range(20)])
+        for n in range(20):
+            quest.put(self.bot.db, 5, 7, f"q{n}", "Длинный ответ " * 60, kind="long")
+        for viewer in (self.m, self.boss):
+            for drawn in (False, True):
+                e = self.cog.person(self.g, self.m, viewer, "⚠️ ошибка " * 200, drawn)
+                self.assertLessEqual(len(e), 6000)
+                self.assertLessEqual(len(e.fields), 25)
+
+
+class FillForOther(Base):
+    """Заполнить за другого: кому можно, что записывается и кому об этом говорим."""
+
+    async def test_button(self):
+        await self.cog.press(i := self.inter(7), "other", 5, "")
+        self.assertIn("⛔", i.response.send_message.await_args.args[0])
+        self.assertNotIn("view", i.response.send_message.await_args.kwargs)
+        await self.cog.press(i := self.inter(50), "other", 5, "")
+        kw = i.response.send_message.await_args.kwargs
+        self.assertEqual((self.ids(kw), kw["ephemeral"]), (["questp:other:5"], True))
+
+    async def test_pick_opens_window(self):
+        self.all += [person(8, "Гость", self.g, in_family=False), MagicMock(id=9, bot=True, fam=True)]
+        for uid in (8, 9, 404):  # не из семьи · бот · уже ушёл
+            await self.cog.picked(i := self.inter(50), "other", 5, uid)
+            self.assertIn("нет в семье", i.response.send_message.await_args.args[0])
+            i.response.send_modal.assert_not_awaited()
+        await self.cog.picked(i := self.inter(7), "other", 5, 50)
+        self.assertIn("⛔", i.response.send_message.await_args.args[0])
+        await self.cog.picked(i := self.inter(50), "other", 5, 7)
+        modal = i.response.send_modal.await_args.args[0]
+        self.assertEqual(modal.custom_id, "questf:5:0:7")
+        self.assertIn("Петя", modal.title)
+        self.assertFalse(any(c.required for c in modal.children))  # пишет, что знает
+        await self.cog.picked(i := self.inter(50), "other", 5, 50)  # выбрал себя — обычное окно
+        self.assertEqual(i.response.send_modal.await_args.args[0].custom_id, "questf:5:0")
+
+    async def test_save(self):
+        quest.put(self.bot.db, 5, 7, "alts", "111", kind="text")
+        i = self.inter(50)
+        await self.cog.save(i, 5, 0, {"t:bank": "777", "t:phone": "", "t:alts": "111", "t:extra": ""}, 7)
+        await self.drain()
+        self.assertEqual(self.by(), {"bank": 50, "alts": None})  # нетронутый ответ остался за самим человеком
+        self.assertNotIn("обязательное поле", i.followup.send.await_args.kwargs["embed"].description)
+        self.assertIn("quest:fill:5:0:7", self.ids(i.followup.send.await_args.kwargs))
+        said = self.bot.log.await_args_list
+        self.assertEqual(len(said), 1)  # кадрам — кто за кого, без самих данных
+        self.assertIn("<@50> заполнил данные за <@7>", said[0].args[1])
+        self.assertEqual(said[0].args[2], "hrlog")
+        self.assertNotIn("777", str([c.args[1:] for c in said]))  # без самого сервера: в номере заглушки бывает любое число
+        dm = self.m.send.await_args.kwargs
+        self.assertIn("<@50>", dm["embed"].description)
+        self.assertNotIn("777", str(dm["embed"].to_dict()))
+        self.assertEqual(self.ids(dm), ["quest:mine:5"])
+        await self.cog.save(self.inter(50), 5, 0, {"t:phone": "555"}, 7)
+        await self.drain()
+        self.m.send.assert_awaited_once()  # второй шаг — без второго письма
+        self.assertFalse(quest.missing(self.bot.db, 5, 7))
+        await self.cog.save(self.inter(7), 5, 0, {"t:bank": "778", "t:phone": "555"})  # поправил сам
+        self.assertEqual(self.by(), {"bank": None, "phone": 50, "alts": None})
+        await self.drain()
+
+    async def test_nothing_changed(self):
+        for t in ("bank", "phone"):
+            quest.put(self.bot.db, 5, 7, t, "1", kind="number")
+        await self.cog.save(i := self.inter(50), 5, 0, {"t:bank": "1", "t:phone": "1", "t:alts": "", "t:extra": ""}, 7)
+        await self.drain()
+        self.assertIn("Ничего не изменилось", i.followup.send.await_args.kwargs["embed"].description)
+        self.m.send.assert_not_awaited()
+        self.assertEqual(self.by(), {"bank": None, "phone": None})
+
+    async def test_checked_on_submit(self):
+        """Права сняли или человек ушёл, пока окно было открыто, — ничего не пишем."""
+        self.staff = set()
+        await self.cog.save(i := self.inter(50), 5, 0, {"t:bank": "777"}, 7)
+        self.assertIn("⛔", i.response.send_message.await_args.args[0])
+        self.staff = {50}
+        self.m.fam = False
+        await self.cog.save(i := self.inter(50), 5, 0, {"t:bank": "777"}, 7)
+        self.assertIn("нет в семье", i.response.send_message.await_args.args[0])
+        self.assertFalse(self.bot.db.all("SELECT * FROM quest_answers"))
+        self.assertFalse(self.jobs)
+
+    async def test_warns_when_filled(self):
+        for own, by in (("сам", None), ("за него", 50)):
+            for t in ("bank", "phone"):
+                quest.put(self.bot.db, 5, 7, t, "1", by=by, kind="number")
+            await self.cog.picked(i := self.inter(50), "other", 5, 7)
+            i.response.send_modal.assert_not_awaited()
+            self.assertIn(own, i.response.send_message.await_args.args[0])
+            self.assertEqual(self.ids(i.response.send_message.await_args.kwargs), ["quest:fill:5:0:7"])
+        self.bot.db.q("DELETE FROM quest_answers")
+        quest.state(self.bot.db, 5, 7)
+        self.bot.db.q("UPDATE quest_state SET waived_by=50")  # зачли без заполнения — менять ещё нечего
+        await self.cog.picked(i := self.inter(50), "other", 5, 7)
+        i.response.send_modal.assert_awaited_once()
+
+    async def test_command(self):
+        await Q.Quests.fill_cmd.callback(self.cog, i := MagicMock(guild=self.g, user=self.boss, response=self.inter().response), self.m)
+        self.assertEqual(i.response.send_modal.await_args.args[0].custom_id, "questf:5:0:7")
+        await Q.Quests.fill_cmd.callback(self.cog, i := MagicMock(guild=self.g, user=self.m, response=self.inter().response), self.boss)
+        self.assertIn("⛔", i.response.send_message.await_args.args[0])
+
+    async def test_custom_ids(self):
+        """Кнопки и окна старых сообщений работают, новые переживают перезапуск."""
+        self.cog.press, self.cog.save, self.cog.picked = AsyncMock(), AsyncMock(), AsyncMock()
+        client = MagicMock()
+        client.get_cog.return_value = self.cog
+        for cid, want in (("quest:fill:5", ("fill", 5, "", None)), ("quest:fill:5:1", ("fill", 5, "1", None)), ("quest:do:5:two", ("do", 5, "two", None)),
+                          ("quest:fill:5:1:77", ("fill", 5, "1", 77)), ("quest:other:5", ("other", 5, "", None))):
+            match = Q.QuestButton.__discord_ui_compiled_template__.fullmatch(cid)
+            b = await Q.QuestButton.from_custom_id(None, None, match)
+            self.assertEqual(b.custom_id, cid)
+            await b.callback(i := MagicMock(client=client))
+            self.cog.press.assert_awaited_with(i, *want)
+        p = await Q.QuestPick.from_custom_id(None, None, Q.QuestPick.__discord_ui_compiled_template__.fullmatch("questp:find:5"))
+        p.item._values = [MagicMock(id=77)]
+        await p.callback(i := MagicMock(client=client))
+        self.cog.picked.assert_awaited_with(i, "find", 5, 77)
+        for cid, want in (("questf:5:0", (5, 0, {"t:a": "1"}, None)), ("questf:5:2:77", (5, 2, {"t:a": "1"}, 77)), ("questf:5", None), ("questf:5:0:x", None)):
+            self.cog.save.reset_mock()
+            i = MagicMock(type=discord.InteractionType.modal_submit, data={"custom_id": cid, "components": [{"custom_id": "t:a", "value": "1"}]})
+            await self.cog.on_interaction(i)
+            self.cog.save.assert_awaited_once_with(i, *want) if want else self.cog.save.assert_not_awaited()
+
+
+class Vacation(Base):
+    """Кто в отпуске, того не ждём и не зовём; вернулся — снова в общем списке."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.role, self.row, self.old, self.ready = (person(u, n, self.g) for u, n in ((8, "По роли"), (9, "По сроку"), (10, "Срок вышел"), (11, "Готов")))
+        self.all = [self.m, self.role, self.row, self.old, self.ready]
+        REST.members = [self.role, self.ready]
+        for uid, until in ((9, "2999-01-01T00:00:00+00:00"), (10, "2020-01-01T00:00:00+00:00")):
+            self.bot.db.q("INSERT INTO vacations(guild_id, user_id, until) VALUES(5,?,?)", uid, until)
+        self.bot.db.q("INSERT INTO vacations(guild_id, user_id, until) VALUES(6,7,'2999-01-01T00:00:00+00:00')")  # отпуск в другой семье
+        for t in ("bank", "phone"):
+            quest.put(self.bot.db, 5, 11, t, "1")
+
+    async def test_lists(self):
+        yes, no, vac = self.cog.split(self.g)
+        self.assertEqual(([m.id for m in yes], [(m.id, n) for m, n in no], [m.id for m in vac]), ([11], [(7, 2), (10, 2)], [8, 9]))
+        d = self.cog.board(self.g, (yes, no, vac))
+        self.assertEqual((d["done"], d["total"], d["vacation"], d["left"]), (1, 3, 2, ["Петя", "Срок вышел"]))
+        text = str(self.cog.panel(self.g).to_dict())
+        self.assertIn("в отпуске: 2", text)
+        self.assertNotIn("<@8>", text)
+        await self.cog.press(i := self.inter(), "who", 5, "")
+        fields = {f.name: f.value for f in i.followup.send.await_args.kwargs["embed"].fields}
+        self.assertEqual(fields["🌙 В отпуске (2)"], "<@8>, <@9>")
+        self.assertNotIn("<@8>", fields["⏳ Ещё не закончили (2)"])
+        REST.members = []  # вернулся
+        self.assertIn(8, [m.id for m, _ in self.cog.split(self.g)[1]])
+
+    async def test_not_bothered(self):
+        with patch("cogs.quests.asyncio.sleep", AsyncMock()):
+            await self.cog.launch(self.g)
+            for m in self.all:
+                await self.cog.invite(self.g, m)
+        self.assertEqual([bool(m.send.await_count) for m in self.all], [True, False, False, True, False])
+        self.assertIn("В отпуске: 2", self.hr.send.await_args.kwargs["embed"].description)
+        self.assertFalse(quest.state(self.bot.db, 5, 8)["told"])  # вернётся — приглашение ещё впереди
+
+    async def test_loop_reminders(self):
+        self.bot.db.gset(5, "quest:init", 1)
+        self.bot.db.gset(5, "quest:told_all", 1)
+        self.bot.db.gset(5, "role:leader", 1)
+        self.bot.home_guilds, self.ch.name = [self.g], Q.NAME
+        with patch("cogs.quests.asyncio.sleep", AsyncMock()):
+            await Q.Quests.loop.coro(self.cog)
+        self.assertEqual([m.send.await_count for m in self.all], [1, 0, 0, 1, 0])
+
+    async def test_role_change_touches_panel(self):
+        self.boards = True
+        with patch.object(livepanel, "touch") as touch:
+            for before, after, want in (([], [REST], 1), ([REST], [], 1), ([], [types.SimpleNamespace(id=99)], 0), ([REST], [REST], 0)):
+                touch.reset_mock()
+                await self.cog.on_member_update(MagicMock(roles=before), MagicMock(guild=self.g, roles=after))
+                self.assertEqual(touch.call_count, want)
+
+
+class Pictures(Base):
+    """Картинки: на панели — без данных людей, скрытые пункты не доходят до того, кому их видеть нельзя."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.boards = True
+        self.bot.db.gset(5, "panel:quest", 500)
+        quest.save_tasks(self.bot.db, 5, [{"id": "bank", "q": "Счёт", "kind": "number", "need": True, "open": True},
+                                          {"id": "home", "q": "Тайный адрес", "kind": "text", "open": False},
+                                          {"id": "extra", "q": "О себе", "kind": "long", "open": True}])
+        for t, v, k in (("bank", "4081777", "number"), ("home", "СЕКРЕТ", "text"), ("extra", "Очень длинно. " * 40, "long")):
+            quest.put(self.bot.db, 5, 7, t, v, kind=k)
+
+    def spy(self, name):
+        """Подменить функцию рисования: запоминает, что ей дали."""
+        got, real = [], getattr(panelart, name)
+
+        def draw(look, d):
+            got.append(d)
+            return real(look, d)
+        self.enterContext(patch.object(panelart, name, draw))
+        return got
+
+    async def test_hidden_never_drawn(self):
+        """🔒 «видит руководство»: ни вопрос, ни ответ не попадают ни на картинку, ни в текст под ней — при всех трёх входах."""
+        self.all.append(other := person(8, "Чужой", self.g))
+        drawn = self.spy("person")
+
+        async def button(who):
+            await self.cog.picked(i := self.inter(who.id), "find", 5, 7)
+            i.response.defer.assert_awaited_once()
+            return i.edit_original_response.await_args.kwargs
+
+        async def command(who):
+            i = self.inter(who.id)
+            i.user = who
+            await Q.Quests.look.callback(self.cog, i, self.m)
+            i.response.defer.assert_awaited_once_with(ephemeral=True)
+            self.assertTrue(i.followup.send.await_args.kwargs["ephemeral"])
+            return i.followup.send.await_args.kwargs
+        for way in (button, command):
+            drawn.clear()
+            kw = await way(other)
+            seen = str(drawn) + str(kw["embed"].to_dict())
+            self.assertEqual(len(drawn), 1)
+            self.assertIn("4081777", seen)
+            for secret in ("СЕКРЕТ", "Тайный адрес"):
+                self.assertNotIn(secret, seen, way.__name__)
+            self.assertIn("только руководство: 1", seen)
+            drawn.clear()
+            self.assertIn("СЕКРЕТ", str((await way(self.boss), drawn)[1]))  # кадрам — видно
+        drawn.clear()
+        await self.cog.press(i := self.inter(7), "mine", 5, "")
+        self.assertIn("СЕКРЕТ", str(drawn))  # свои — целиком
+        i.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
+        self.assertTrue(i.followup.send.await_args.kwargs["ephemeral"])
+
+    async def test_numbers_under_picture(self):
+        """Счёт с картинки не скопировать — под ней он текстом; что на картинке и так целиком, не повторяем."""
+        await self.cog.press(i := self.inter(7), "mine", 5, "")
+        kw = i.followup.send.await_args.kwargs
+        self.assertEqual(kw["file"].filename, "person.jpg")
+        fields = {f.name: f.value for f in kw["embed"].fields}
+        self.assertEqual(fields["Счёт"], "`4081777`")
+        self.assertEqual(set(fields), {"Счёт", "О себе"})  # короткий адрес виден на картинке, длинный рассказ на неё не влез
+        self.boards = False
+        await self.cog.press(i := self.inter(7), "mine", 5, "")
+        self.assertNotIn("file", i.followup.send.await_args.kwargs)
+        self.assertIn("СЕКРЕТ", str(i.followup.send.await_args.kwargs["embed"].to_dict()))
+
+    async def test_panel(self):
+        drawn = self.spy("quest")
+        await self.cog.refresh(self.g)
+        await self.cog.refresh(self.g)
+        self.edit.assert_awaited_once()  # те же данные второй раз не рисуем и не шлём
+        kw = self.edit.await_args.kwargs
+        self.assertEqual(kw["attachments"][0].filename, "database.jpg")
+        self.assertEqual((drawn[0]["done"], drawn[0]["total"]), (1, 1))
+        self.assertEqual([n for n, _ in drawn[0]["fresh"]], ["Петя"])
+        both = str(drawn) + str(kw["embed"].to_dict())
+        for secret in ("4081777", "СЕКРЕТ", "Очень длинно"):
+            self.assertNotIn(secret, both)  # канал видит вся семья — данных на панели нет
+        self.all.append(person(8, "Новенький [555]", self.g))
+        await self.cog.refresh(self.g)
+        self.assertEqual(drawn[-1]["left"], ["Новенький"])
+        self.assertNotIn("<@8>", str(self.edit.await_args.kwargs["embed"].to_dict()))  # список уже на картинке
+        self.boards = False  # картинки выключили — старую убрать, текст полный
+        await self.cog.refresh(self.g)
+        kw = self.edit.await_args.kwargs
+        self.assertEqual(kw["attachments"], [])
+        self.assertIn("<@8>", str(kw["embed"].to_dict()))
+
+    async def test_failed_edit_is_repeated(self):
+        self.edit.side_effect = discord.HTTPException(MagicMock(status=500, reason="x"), "сбой")
+        await self.cog.refresh(self.g)
+        self.edit.side_effect = None
+        await self.cog.refresh(self.g)
+        self.assertEqual(self.edit.await_count, 2)
+
+    async def test_deleted_panel_comes_back(self):
+        self.edit.side_effect = discord.NotFound(MagicMock(status=404, reason="x"), "нет")
+        await self.cog.refresh(self.g)
+        self.bot.panel_once.assert_awaited_once()
+        kw = await self.bot.panel_once.await_args.args[4]()
+        self.assertEqual(self.ids(kw), [f"quest:{a}:5" for a in ("fill", "other", "find", "mine", "who")])
+        self.assertEqual(kw["file"].filename, "database.jpg")
+        self.assertEqual(self.bot.panel_once.await_args.kwargs["version"], Q.VERSION)
+
+    async def test_who(self):
+        drawn = self.spy("who")
+        await self.cog.press(i := self.inter(7), "who", 5, "")
+        kw = i.followup.send.await_args.kwargs
+        self.assertEqual((drawn[0]["yes"], drawn[0]["no"], kw["embed"].fields), (["Петя"], [], []))
+        self.assertNotIn("view", kw)
+        self.all += [person(100 + n, f"Человек {n}", self.g) for n in range(20)]
+        await self.cog.press(i := self.inter(50), "who", 5, "")
+        self.assertIn("<@119>", str(i.followup.send.await_args.kwargs["embed"].to_dict()))  # на картинку все не влезли
+        self.assertEqual(self.ids(i.followup.send.await_args.kwargs), ["quest:other:5"])
+
+    async def test_changes_are_glued(self):
+        with patch.object(livepanel, "touch") as touch:
+            await self.cog.save(self.inter(), 5, 0, {"t:bank": "1", "t:home": "x", "t:extra": "y"})
+            await self.drain()
+        touch.assert_called_once_with(self.bot, self.g, "quest")
+        self.edit.assert_not_awaited()
+
+
+class Drawing(unittest.TestCase):
+    """Картинки базы данных на неудобных данных (общая проверка на «плохих» данных — tests/test_livepanel)."""
+
+    def texts(self, draw, data):
+        """Всё, что функция написала на картинке."""
+        out, real = [], ImageDraw.ImageDraw.text
+
+        def text(d, xy, s, *a, **k):
+            out.append(str(s))
+            return real(d, xy, s, *a, **k)
+        with patch.object(ImageDraw.ImageDraw, "text", text):
+            self.assertEqual(draw({"home": True}, data)[:2], b"\xff\xd8")
+        return out
+
+    def test_no_boxes_instead_of_emoji(self):
+        fire = "Артём 🔥 Ульянов"
+        for draw, d in ((panelart.quest, {"done": 1, "total": 3, "left": [fire], "fresh": [(fire, "24.12 07:02")]}),
+                        (panelart.who, {"yes": [fire], "no": [(fire, 1)], "vacation": [fire]}),
+                        (panelart.person, {"name": fire, "rank": "🛡 Старший состав", "fields": [("Счёт 🏦", "1 🔥", "number")]})):
+            said = "".join(self.texts(draw, d))
+            self.assertIn("Артём Ульянов", said, draw.__name__)
+            self.assertFalse([ch for ch in said if ord(ch) > 0x2190 and ch != "№"], draw.__name__)
+
+    def test_names_are_whole(self):
+        """Имя либо целиком, либо в «и ещё N»: обрубков нет, и людей ровно столько, сколько было."""
+        names = [f"Анна-Мария Рождественская{chr(1072 + n % 32)}{chr(1072 + n // 32)}" for n in range(120)]
+        for n in (1, 2, 5, 6, 7, 40, 120):
+            lines = self.texts(panelart.quest, {"done": 0, "total": n, "left": names[:n]})
+            shown = " ".join(s for s in lines if "Анна-Мария" in s)
+            self.assertNotIn("…", shown)
+            more = re.search(r"и ещё (\d+)", shown)
+            self.assertEqual(shown.count("Анна-Мария") + (int(more[1]) if more else 0), n)
+
+    def test_everybody_done_and_nobody(self):
+        self.assertIn("Заполнили все до одного!", self.texts(panelart.quest, {"done": 4, "total": 4, "left": [], "vacation": 1}))
+        self.assertIn("Пока некому заполнять", self.texts(panelart.quest, {"done": 0, "total": 0, "left": []}))
+
+    def test_long_answer(self):
+        """Длинный ответ — в две строки; whole() знает, что на картинке он не целиком."""
+        long = "Работаю в МВД старшим лейтенантом и по вечерам на фарме. " * 5
+        said = self.texts(panelart.person, {"name": "Лев", "fields": [("О себе", long, "long"), ("Счёт", "77", "number")]})
+        self.assertEqual(sum("лейтенантом" in s or "фарме" in s for s in said), 2)
+        for text, want in ((long, False), ("Работаю в МВД, по вечерам на фарме, в выходные катаю сборы, машину дам", True), ("137700, 104589", True),
+                           ("Привет 🙂", False), ("Ы" * 150, False), ("", True)):
+            self.assertIs(panelart.whole(text), want, text[:30])
 
 
 class Site(unittest.TestCase):

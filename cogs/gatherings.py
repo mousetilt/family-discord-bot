@@ -18,7 +18,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from core import config
+from core import config, livepanel
 from core.botcore import ONLY_USERS, guarded, mail_out, now, now_iso, safe_dm, staff_only
 from core.parse import parse_when as _parse_when
 
@@ -284,6 +284,7 @@ class Gatherings(commands.Cog):
         fresh = ts + CHECK_AFTER > t if ts else row["created_at"] > (now() - dt.timedelta(seconds=keep)).isoformat()
         d["checked"], d["was"], d["ts"] = "cancelled", ts, None
         db.q("UPDATE events SET data=? WHERE message_id=?", json.dumps(d), mid)  # до первого await — второй раз не отменят
+        livepanel.touch(self.bot, g, "hub_member", "hub_lead")
         if d.get("reminder"):
             db.q("UPDATE reminders SET status='cancelled' WHERE id=? AND guild_id=? AND status='wait'", d["reminder"], g.id)
         if d.get("event_id"):
@@ -546,6 +547,7 @@ class Gatherings(commands.Cog):
                            allowed_mentions=discord.AllowedMentions(roles=True))
         self.bot.db.q("INSERT INTO events(message_id, guild_id, data, created_at) VALUES(?,?,?,?)", msg.id, guild.id,
                       json.dumps(d), now_iso())
+        livepanel.touch(self.bot, guild, "hub_member", "hub_lead")  # ближайший сбор на панелях
         music = self.bot.get_cog("Music")
         if music:
             place = f" Место: {where}." if where else ""

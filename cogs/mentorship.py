@@ -14,7 +14,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from core import config, quest
+from core import config, livepanel, quest
 from core.botcore import (ONLY_USERS, RoleError, fmt_hours, guarded, now, now_iso, parse_dt, role_why, safe_dm,
                           staff_only)
 from core.people import INACTIVE_DAYS, is_inactive  # noqa: F401 — одна мерка «неактива» (отчёт, people, перевод)
@@ -592,6 +592,7 @@ class Mentorship(commands.Cog):
             # от «сейчас», если срок уже прошёл (бот был выключен); напоминания по продлению — заново
             due = max(parse_dt(row["due_at"]), now()) + dt.timedelta(days=3)
             db.q("UPDATE mentorships SET due_at=?, asked=0, reminded=0 WHERE id=?", due.isoformat(), mid)
+            livepanel.touch(bot, inter.guild, "hub_lead")
             await inter.response.edit_message(view=None)
             return await inter.followup.send(f"⏳ Испытательный срок продлён до {discord.utils.format_dt(due, 'D')} "
                                              f"({inter.user.mention}).")
@@ -728,6 +729,7 @@ class Mentorship(commands.Cog):
         except discord.HTTPException:
             return
         db.q("UPDATE mentorships SET asked=1 WHERE id=?", row["id"])
+        livepanel.touch(bot, guild, "hub_lead")  # решение ждёт руководство — оно видно на панели
 
     async def promote(self, guild, row, newbie, by, auto=False):
         """Перевод в Члены семьи по итогам срока (кнопкой или автоматически)."""

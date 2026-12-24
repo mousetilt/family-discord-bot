@@ -1,18 +1,28 @@
 # -*- coding: utf-8 -*-
-"""Чёрный список семьи: по Discord, Static ID или нику. Проверяется при заявке и при входе на сервер."""
+"""Чёрный список семьи: по Discord, Static ID или нику. Проверяется при заявке и при входе на сервер.
+• Закреплённая панель в канале «⛔・чёрный-список» (cogs/hub.CHANNEL_PANELS): Добавить · Убрать · Проверить · Список.
+• Внести и убрать — только `enter` и `take_out`: ими пользуются команда, кнопки, речь и карточка человека. Запись на одного
+  человека одна: внесли ещё раз — обновляются причина и срок."""
 import datetime as dt
+import logging
+import re
 
+import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from core import config
+from core import boards, config
 from core.botcore import RoleError, guarded, norm_nick, now, now_iso, parse_dt, role_why, staff_only
 
+log = logging.getLogger("family-bot.blacklist")
 BL_STAFF = config.LEAD + ["hr_head"]
+REASON_MAX = 400
+PAGE, PAGE_CHARS = 15, 3500  # записей и знаков на странице списка
+NET = (discord.DiscordException, aiohttp.ClientError, OSError)
 
 
-def bl_text(r):
+def bl_text(r, size=REASON_MAX):
     who = []
     if r["discord_id"]:
         who.append(f"<@{r['discord_id']}>")
@@ -21,7 +31,73 @@ def bl_text(r):
     if r["static_id"]:
         who.append(f"ID `{r['static_id']}`")
     until = f"до {discord.utils.format_dt(parse_dt(r['until']), 'D')}" if r["until"] else "навсегда"
-    return f"`№{r['id']}` {' · '.join(who) or '—'} — {r['reason']} ({until})"
+    why = str(r["reason"] or "без причины")
+    return f"`№{r['id']}` {' · '.join(who) or '—'} — {why if len(why) <= size else why[:size - 1] + '…'} ({until})"
+
+
+def pages(rows):
+    """Записи по страницам: не больше PAGE строк и PAGE_CHARS знаков (предел эмбеда — 4096)."""
+    out, size = [[]], 0
+    for r in rows:
+        n = len(bl_text(r)) + 1
+        if out[-1] and (len(out[-1]) >= PAGE or size + n > PAGE_CHARS):
+            out.append([])
+            size = 0
+        out[-1].append(r)
+        size += n
+    return out
+
+
+class BookView(discord.ui.View):
+    """Окно со списком (видит только нажавший). remove=True — под списком меню «кого убрать»: номер помнить не нужно."""
+
+    def __init__(self, cog, guild, member, remove=False):
+        super().__init__(timeout=600)
+        self.cog, self.guild, self.member, self.remove, self.page = cog, guild, member, remove, 0
+        self.build()
+
+    def build(self, note=""):
+        self.clear_items()
+        rows = boards.listed(self.cog.bot.db, self.guild.id)
+        book = pages(rows)
+        self.page = min(max(self.page, 0), len(book) - 1)
+        part = book[self.page]
+        if self.remove and part:
+            sel = discord.ui.Select(placeholder="Кого убрать из списка?", options=[
+                discord.SelectOption(label=boards.black_who(self.guild, r)[:100], value=str(r["id"]),
+                                     description=str(r["reason"] or "без причины")[:100]) for r in part])
+
+            async def pick(inter):
+                await self.take(inter, int(sel.values[0]))
+            sel.callback = pick
+            self.add_item(sel)
+        if len(book) > 1:
+            for label, step in (("◀", -1), ("▶", 1)):
+                self.add_item(self.arrow(label, step, not 0 <= self.page + step < len(book)))
+        text = "\n".join(bl_text(r) for r in part) or "Пусто. Пусть так и останется."
+        tail = f"\n\nСтраница {self.page + 1} из {len(book)}" if len(book) > 1 else ""
+        self.embed = self.cog.bot.embed(f"⛔ Чёрный список: {len(rows)}", (f"{note}\n\n" if note else "") + text + tail, 0x212121, self.guild)
+
+    def arrow(self, label, step, off):
+        async def turn(inter):
+            self.page += step
+            self.build()
+            await inter.response.edit_message(embed=self.embed, view=self)
+        b = discord.ui.Button(label=label, disabled=off)
+        b.callback = turn
+        return b
+
+    async def take(self, inter, bl_id):
+        await inter.response.defer()
+        r = await self.cog.take_out(self.guild, inter.user, bl_id)
+        self.build(f"✅ Убран: {boards.black_who(self.guild, r)}." if r else "Этой записи уже нет.")
+        await inter.edit_original_response(embed=self.embed, view=self)
+
+    async def interaction_check(self, inter):
+        if inter.user.id == self.member.id and self.cog.bot.has(inter.user, BL_STAFF if self.remove else config.FAMILY_RANKS):
+            return True
+        await inter.response.send_message("⛔ Недостаточно прав.", ephemeral=True)
+        return False
 
 
 class Blacklist(commands.Cog):
@@ -34,95 +110,166 @@ class Blacklist(commands.Cog):
     def cog_unload(self):
         self.expire_loop.cancel()
 
+    # ---------- данные ----------
+    def summary(self, guild, limit=10):
+        """Сводка для панели без картинки."""
+        rows = boards.listed(self.bot.db, guild.id)
+        if not rows:
+            return "Список пуст. Пусть так и останется."
+        temp = sum(bool(r["until"]) for r in rows)
+        out = [f"В списке: **{len(rows)}** · навсегда **{len(rows) - temp}** · на срок **{temp}**"] + [bl_text(r, 120) for r in rows[:limit]]
+        return "\n".join(out + ([f"…и ещё {len(rows) - limit}: кнопка «Список»"] if len(rows) > limit else []))
+
+    def known(self, guild, member):
+        """(Static ID, ник) человека из его последней заявки: в списке он может стоять только по ним."""
+        a = self.bot.db.one("SELECT static_id, nick FROM applications WHERE guild_id=? AND user_id=? ORDER BY static_id IS NULL, id DESC "
+                            "LIMIT 1", guild.id, member.id)
+        return (a["static_id"], a["nick"]) if a else (None, None)
+
+    def find(self, guild, member=None, query=None):
+        """Запись о человеке или None. Участника сверяем по Discord, а ещё по Static ID и нику из его заявки; в запросе может быть
+        Static ID, ID Discord, упоминание, ник или его часть."""
+        bot, q = self.bot, str(query or "").strip()
+        if member is not None:
+            static, nick = self.known(guild, member)
+            hit = bot.blacklist_find(guild, discord_id=member.id, static=static, nick=nick)
+            if hit or not q:
+                return hit
+        num = re.fullmatch(r"<@!?(\d+)>|(\d+)", q)
+        if num:
+            n = num[1] or num[2]
+            m = guild.get_member(int(n)) if len(n) >= 15 else None
+            return bot.blacklist_find(guild, discord_id=n if len(n) >= 15 else None, static=num[2]) or (self.find(guild, m) if m else None)
+        part = norm_nick(q)
+        return (bot.blacklist_find(guild, nick=q) or next((r for r in boards.listed(bot.db, guild.id) if part and r["nick"]
+                                                           and part in norm_nick(r["nick"])), None)) if q else None
+
+    def same_person(self, guild, member, static, nick):
+        """Действующая запись на этого же человека: по Discord, по Static ID или по нику (если Static не спорят)."""
+        for r in boards.listed(self.bot.db, guild.id):
+            if (member is not None and r["discord_id"] == member.id) or (static and str(r["static_id"] or "").strip() == static):
+                return r
+            other = (static and r["static_id"]) or (member is not None and r["discord_id"])  # Static или Discord есть у обоих и разные
+            if nick and r["nick"] and norm_nick(r["nick"]) == norm_nick(nick) and not other:
+                return r
+        return None
+
+    def changed(self, guild):
+        """Список изменился — обновить панель канала."""
+        hub = self.bot.get_cog("Hub")
+        if hub:
+            self.bot.spawn(hub.refresh_channel(guild, "blacklist_ch"), name="blacklist-panel")
+
+    async def publish(self, guild, title, r, by, color):
+        """Карточка в канал чёрного списка. → False, если Discord её не принял (нет канала — нечего и отправлять)."""
+        c = self.bot.ch(guild, "blacklist_ch")
+        if not c:
+            return True
+        try:
+            await c.send(embed=self.bot.embed(title, f"{bl_text(r)}\n\n{by}", color, guild))
+            return True
+        except NET as e:
+            log.warning("ЧС на «%s»: карточка не ушла — %s", guild.name, str(e)[:150])
+            return False
+
+    async def enter(self, guild, by, reason, member=None, static=None, nick=None, days=0, expel=True):
+        """Внести в ЧС (команда, кнопка, речь, карточка человека). Запись делаем первой: что бы ни случилось с Discord дальше,
+        человек уже в списке. → (запись, [приписки к ответу])."""
+        db, reason = self.bot.db, " ".join(str(reason or "").split())[:REASON_MAX] or "без причины"
+        if member is not None:
+            was = self.known(guild, member)
+            static, nick = static or was[0], nick or was[1]
+        static, nick = str(static or "").strip() or None, " ".join(str(nick or "").split())[:40] or None
+        until = (now() + dt.timedelta(days=int(days))).isoformat() if days else None
+        old, uid, notes = self.same_person(guild, member, static, nick), member.id if member is not None else None, []
+        if old:
+            db.q("UPDATE blacklist SET discord_id=COALESCE(?, discord_id), static_id=COALESCE(?, static_id), nick=COALESCE(?, nick), "
+                 "reason=?, until=?, added_by=? WHERE id=?", uid, static, nick, reason, until, by.id, old["id"])
+            notes.append("Человек уже был в списке, обновил причину и срок.")
+        bid = old["id"] if old else db.q("INSERT INTO blacklist(guild_id, discord_id, static_id, nick, reason, added_by, created_at, until) "
+                                         "VALUES(?,?,?,?,?,?,?,?)", guild.id, uid, static, nick, reason, by.id, now_iso(), until).lastrowid
+        r = db.one("SELECT * FROM blacklist WHERE id=?", bid)
+        if member is not None and expel and self.bot.in_family(member):
+            try:
+                await self.bot.expel(member, by, f"Чёрный список: {reason}")
+            except (RoleError, *NET) as e:  # запись уже есть — карточка и журнал всё равно нужны
+                notes.append(f"⚠️ Но из семьи не исключён: {role_why(e)}")
+        title = "⛔ Обновлена запись чёрного списка" if old else "⛔ Внесён в чёрный список"
+        if not await self.publish(guild, title, r, f"Внёс: {by.mention}", 0x212121):
+            notes.append("⚠️ Карточка в канал чёрного списка не ушла: проверь там права бота.")
+        await self.bot.log(guild, f"⛔ ЧС №{bid}: {bl_text(r)} — {by.mention}", "hrlog", 0x212121)
+        self.changed(guild)
+        return r, notes
+
+    async def take_out(self, guild, by, bl_id):
+        """Убрать из ЧС. → запись или None, если такой действующей нет."""
+        r = self.bot.db.one("SELECT * FROM blacklist WHERE guild_id=? AND id=? AND active=1", guild.id, int(bl_id))
+        if not r:
+            return None
+        # до 2026.12.24.2 повторное внесение делало вторую запись — снимаем все, иначе «убранный» останется в списке
+        self.bot.db.q("UPDATE blacklist SET active=0 WHERE guild_id=? AND active=1 AND (id=? OR discord_id=? OR static_id=?)",
+                      guild.id, r["id"], r["discord_id"], r["static_id"] or None)
+        self.changed(guild)
+        await self.publish(guild, "✅ Убран из чёрного списка", r, f"Убрал: {by.mention}", config.GREEN)
+        await self.bot.log(guild, f"✅ Убран из ЧС №{r['id']}: {bl_text(r)} — {by.mention}", "hrlog", config.GREEN)
+        return r
+
+    # ---------- команды ----------
     @group.command(name="добавить", description="Внести в чёрный список (нужен хотя бы один признак: участник, ID или ник)")
     @app_commands.rename(reason="причина", member="участник", static="static_id", nick="ник", days="дней",
                          expel="исключить_из_семьи")
     @app_commands.describe(days="0 — навсегда", expel="Если человек в семье — снять все семейные роли")
     @staff_only(BL_STAFF)
-    async def add(self, inter: discord.Interaction, reason: str, member: discord.Member = None, static: str = None,
-                  nick: str = None, days: app_commands.Range[int, 0, 3650] = 0, expel: bool = True):
+    async def add(self, inter: discord.Interaction, reason: app_commands.Range[str, 1, REASON_MAX], member: discord.Member | None = None,
+                  static: str | None = None, nick: str | None = None, days: app_commands.Range[int, 0, 3650] = 0, expel: bool = True):
         if not (member or static or nick):
             return await inter.response.send_message("Укажи участника, Static ID или ник.", ephemeral=True)
         if static and not static.strip().isdigit():
             return await inter.response.send_message("Static ID — только цифры.", ephemeral=True)
-        bot = self.bot
-        if member and expel and bot.in_family(member) and not bot.outranks(inter.user, member):
+        if member and self.bot.in_family(member) and not self.bot.outranks(inter.user, member):
             return await inter.response.send_message("⛔ Нельзя внести в ЧС того, кто не ниже тебя по иерархии.",
                                                      ephemeral=True)
         await inter.response.defer(ephemeral=True)
-        if member and not static:
-            app = bot.db.one("SELECT static_id, nick FROM applications WHERE guild_id=? AND user_id=? AND static_id IS "
-                             "NOT NULL ORDER BY id DESC LIMIT 1", inter.guild.id, member.id)
-            if app:
-                static = static or app["static_id"]
-                nick = nick or app["nick"]
-        until = (now() + dt.timedelta(days=days)).isoformat() if days else None
-        cur = bot.db.q("INSERT INTO blacklist(guild_id, discord_id, static_id, nick, reason, added_by, created_at, until) "
-                       "VALUES(?,?,?,?,?,?,?,?)", inter.guild.id, member.id if member else None, static.strip() if static else None,
-                       nick, reason, inter.user.id, now_iso(), until)
-        r = bot.db.one("SELECT * FROM blacklist WHERE id=?", cur.lastrowid)
-        note = ""
-        if member and expel and bot.in_family(member):
-            try:
-                await bot.expel(member, inter.user, f"Чёрный список: {reason}")
-            except (RoleError, discord.HTTPException) as err:  # запись уже есть — карточка и журнал всё равно нужны
-                note = f"\n⚠️ В ЧС внесён, но из семьи не исключён: {role_why(err)}"
-        c = bot.ch(inter.guild, "blacklist_ch")
-        if c:
-            e = bot.embed("⛔ Внесён в чёрный список", bl_text(r) + f"\n\nВнёс: {inter.user.mention}", 0x212121,
-                          inter.guild)
-            await c.send(embed=e)
-        await bot.log(inter.guild, f"⛔ ЧС №{r['id']}: {bl_text(r)} — {inter.user.mention}", "hrlog", 0x212121)
-        await inter.followup.send(f"✅ Внесено в ЧС под №{r['id']}.{note}", ephemeral=True)
+        r, notes = await self.enter(inter.guild, inter.user, reason, member, static, nick, days, expel)
+        await inter.followup.send("\n".join([f"✅ В чёрном списке, запись №{r['id']}.", *notes]), ephemeral=True)
 
-    @group.command(name="убрать", description="Убрать из чёрного списка")
+    @group.command(name="убрать", description="Убрать из чёрного списка: выбери человека, номер помнить не нужно")
     @app_commands.rename(bl_id="номер")
+    @app_commands.describe(bl_id="Номер записи. Пусто — покажу список, выберешь сам")
     @staff_only(BL_STAFF)
-    async def remove(self, inter: discord.Interaction, bl_id: int):
-        r = self.bot.db.one("SELECT * FROM blacklist WHERE guild_id=? AND id=?", inter.guild.id, bl_id)
-        if not r:
-            return await inter.response.send_message("Нет такой записи.", ephemeral=True)
-        self.bot.db.q("UPDATE blacklist SET active=0 WHERE id=?", bl_id)
-        c = self.bot.ch(inter.guild, "blacklist_ch")
-        if c:
-            await c.send(embed=self.bot.embed("✅ Убран из чёрного списка", bl_text(r) + f"\n\nУбрал: {inter.user.mention}",
-                                              config.GREEN, inter.guild))
-        await inter.response.send_message("✅ Убрано.", ephemeral=True)
+    async def remove(self, inter: discord.Interaction, bl_id: int | None = None):
+        if bl_id is None:
+            return await self.window(inter, True)
+        await inter.response.defer(ephemeral=True)
+        r = await self.take_out(inter.guild, inter.user, bl_id)
+        await inter.followup.send(f"✅ Убран: {boards.black_who(inter.guild, r)}." if r else "Нет такой действующей записи.", ephemeral=True)
 
     @group.command(name="проверить", description="Проверить человека по нику, Static ID или Discord")
     @app_commands.rename(query="ник_или_id", member="участник")
     @staff_only(config.FAMILY_RANKS)
-    async def check(self, inter: discord.Interaction, query: str = None, member: discord.Member = None):
+    async def check(self, inter: discord.Interaction, query: str | None = None, member: discord.Member | None = None):
         if not (query or member):
             return await inter.response.send_message("Укажи ник/Static ID или участника.", ephemeral=True)
-        bot = self.bot
-        hit = bot.blacklist_find(inter.guild, discord_id=member.id if member else None,
-                                 static=query if query and query.strip().isdigit() else None,
-                                 nick=query if query and not query.strip().isdigit() else None)
-        if not hit and query:
-            q = norm_nick(query)
-            for r in bot.db.all("SELECT * FROM blacklist WHERE guild_id=? AND active=1", inter.guild.id):
-                if q and r["nick"] and q in norm_nick(r["nick"]):
-                    hit = r
-                    break
+        hit = self.find(inter.guild, member, query)
         if hit:
-            await inter.response.send_message(embed=bot.embed("⛔ Найден в чёрном списке", bl_text(hit), 0x212121,
-                                                              inter.guild), ephemeral=True)
+            await inter.response.send_message(embed=self.bot.embed("⛔ Найден в чёрном списке", bl_text(hit), 0x212121, inter.guild),
+                                              ephemeral=True)
         else:
             await inter.response.send_message("✅ В чёрном списке не найден.", ephemeral=True)
 
     @group.command(name="список", description="Весь чёрный список")
     @staff_only(config.FAMILY_RANKS)
     async def list_cmd(self, inter: discord.Interaction):
-        rows = self.bot.db.all("SELECT * FROM blacklist WHERE guild_id=? AND active=1 ORDER BY id DESC LIMIT 40",
-                               inter.guild.id)
-        await inter.response.send_message(embed=self.bot.embed(f"⛔ Чёрный список ({len(rows)})",
-                                                               "\n".join(bl_text(r) for r in rows)[:4000] or "Пусто",
-                                                               0x212121, inter.guild), ephemeral=True)
+        await self.window(inter)
 
+    async def window(self, inter, remove=False):
+        v = BookView(self, inter.guild, inter.user, remove)
+        await inter.response.send_message(embed=v.embed, view=v if v.children else discord.utils.MISSING, ephemeral=True)
+
+    # ---------- события ----------
     @commands.Cog.listener()
     async def on_member_join(self, member):
-        r = self.bot.blacklist_find(member.guild, discord_id=member.id)
+        r = self.find(member.guild, member)
         if r:
             hr = self.bot.role(member.guild, "hr_head")
             c = self.bot.ch(member.guild, "hrlog")
@@ -134,7 +281,12 @@ class Blacklist(commands.Cog):
     @tasks.loop(hours=6)
     @guarded
     async def expire_loop(self):
-        self.bot.db.q("UPDATE blacklist SET active=0 WHERE active=1 AND until IS NOT NULL AND until<?", now_iso())
+        """Срок записи вышел — она больше не действует, панель обновляем."""
+        t = now_iso()
+        gone = self.bot.db.all("SELECT DISTINCT guild_id FROM blacklist WHERE active=1 AND until IS NOT NULL AND until<?", t)
+        self.bot.db.q("UPDATE blacklist SET active=0 WHERE active=1 AND until IS NOT NULL AND until<?", t)
+        for g in filter(None, (self.bot.get_guild(r["guild_id"]) for r in gone)):
+            self.changed(g)
 
     @expire_loop.before_loop
     async def _before(self):

@@ -100,6 +100,8 @@ class ProfileModal(discord.ui.Modal, title="Профиль семьи"):
             f"✅ Профиль сохранён: семья **{vals['name']}** (семья {vals['gen']}), проект **{p['name']}**, сервер "
             f"**{vals['server']}**, титул «{vals['title']}».{forum}\nДальше: `/семья роли` (если роли уже есть) → "
             "`/настройка`.", ephemeral=True)
+        from cogs.control import refresh_brand
+        self.bot.spawn(refresh_brand(self.bot, self.guild), name="profile-refresh")
 
 
 # ─────────────── проверка («здоровье» семьи) ───────────────

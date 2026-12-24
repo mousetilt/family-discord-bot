@@ -21,7 +21,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from core import config, net, sitepost, uploads
+from core import config, livepanel, net, sitepost, uploads
 from core.botcore import guarded, staff_only
 from core.parse import parse_when as _parse_when
 
@@ -333,6 +333,7 @@ class CancelSelect(discord.ui.Select):
         if r["author_id"] != inter.user.id and not inter.client.has(inter.user, config.LEAD):
             return await inter.response.send_message("⛔ Отменить может автор или руководство.", ephemeral=True)
         self.cog.bot.db.q("UPDATE scheduled SET status='cancel' WHERE id=?", rid)
+        livepanel.touch(self.cog.bot, inter.guild, "hub_lead")
         uploads.drop_post(r["guild_id"], r["image"] if "image" in r.keys() else None)
         await inter.response.edit_message(content=f"🗑 Объявление №{rid} отменено.", view=None)
 
@@ -539,6 +540,7 @@ class Automation(commands.Cog):
         cur = self.bot.db.q("INSERT INTO scheduled(guild_id, author_id, title, text, ping_all, voice, run_at, created, "
                             "image) VALUES(?,?,?,?,?,?,?,?,?)", guild.id, author.id, str(title_)[:200], str(text)[:4000],
                             int(bool(ping_all)), int(bool(voice)), ts, int(time.time()), pic)
+        livepanel.touch(self.bot, guild, "hub_lead")  # «Ближайшее» на панели руководства
         return f"⏰ Объявление №{cur.lastrowid} «{str(title_)[:60]}» выйдет <t:{ts}:f> (<t:{ts}:R>). Список: `/запланированные`."
 
     # ---------- напоминания и голосовые призывы (переживают перезапуск) ----------
@@ -592,6 +594,7 @@ class Automation(commands.Cog):
             g = self.bot.get_guild(r["guild_id"])
             if not g or not self.bot.is_family(g):
                 continue
+            livepanel.touch(self.bot, g, "hub_lead")
             author = g.get_member(r["author_id"] or 0)
             image = uploads.take_post(g.id, r["image"], keep=True)
             try:

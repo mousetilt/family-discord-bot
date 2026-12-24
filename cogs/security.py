@@ -10,8 +10,8 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from core import config
-from core.botcore import now, safe_dm
+from core import config, livepanel
+from core.botcore import now, safe_dm, staff_only
 
 log = logging.getLogger("family-bot.security")
 
@@ -63,6 +63,7 @@ class Security(commands.Cog):
                 await guild.edit(verification_level=level, reason=reason)
         except discord.HTTPException:
             pass
+        livepanel.touch(self.bot, guild, "ch_modqueue", delay=3)  # режим рейда виден на панели модерации
 
     async def _raid_timer(self, guild, seconds):
         await asyncio.sleep(seconds)
@@ -259,6 +260,7 @@ class Security(commands.Cog):
                                default_permissions=discord.Permissions(administrator=True))
 
     @group.command(name="статус", description="Состояние защиты")
+    @staff_only(config.MOD_EXEMPT)
     async def status(self, inter: discord.Interaction):
         raid = self.raid_active(inter.guild)
         e = self.bot.embed("🛡 Защита сервера",
@@ -275,6 +277,7 @@ class Security(commands.Cog):
 
     @group.command(name="рейд", description="Вручную включить или выключить режим рейда")
     @app_commands.rename(on="включить")
+    @staff_only(config.LEAD)
     async def raid(self, inter: discord.Interaction, on: bool):
         await inter.response.defer(ephemeral=True)
         await self.set_raid(inter.guild, on, 3600, reason=f"Режим рейда: {inter.user}")

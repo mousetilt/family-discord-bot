@@ -1,6 +1,9 @@
 # -*- coding: utf-8 -*-
 """Обращения к руководству: кнопка в 📬・руководству → приватная ветка «автор + руководство».
-Анонимно: текст уходит в совет без имени, руководство отвечает через бота — автор получает ответ в ЛС."""
+Анонимно: текст уходит в совет без имени, руководство отвечает через бота — автор получает ответ в ЛС.
+На панели — живая картинка: сколько открыто, сколько отвечено, как быстро. Её видят все, поэтому там только числа."""
+import datetime as dt
+import functools
 import logging
 import time
 from typing import Any
@@ -9,7 +12,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from core import addressing, config
+from core import addressing, config, livepanel, panelart
 from core.botcore import now, now_iso, parse_dt, safe_dm
 
 KINDS = {
@@ -19,7 +22,11 @@ KINDS = {
     "idea": ("💡", "Предложение", discord.ButtonStyle.success, "Что предлагаешь изменить или добавить в семье?"),
     "anon": ("🕶", "Анонимно", discord.ButtonStyle.secondary, "Руководство не увидит, кто ты. Ответ придёт в ЛС от бота"),
 }
+ABOUT = {"complaint": "на участника, ситуацию, нарушение", "question": "что угодно к Главе и совету",
+         "request": "отпуск, перевод, помощь, повышение", "idea": "как сделать семью лучше",
+         "anon": "руководство не узнает, кто написал. Ответ придёт в ЛС от бота"}  # подписи к кнопкам на панели
 COOLDOWN = 600
+TOO_SOON = "⏳ Новое обращение можно отправить через 10 минут после предыдущего. Дополнить старое — напиши в его ветку."
 log = logging.getLogger("family-bot.appeals")
 ANSWER_SEC = 24 * 3600  # столько после ответа руководства ЛС автора не считаем ответом «от имени» кому-то другому
 ANSWERS_MAX = 3         # сколько раз можно ответить анонимно на один ответ руководства
@@ -71,12 +78,8 @@ class AppealButton(discord.ui.DynamicItem[discord.ui.Button], template=r"appeal:
         return cls(match["kind"]) if match["kind"] in KINDS else None
 
     async def callback(self, inter: discord.Interaction):
-        last = inter.client.db.one("SELECT created_at FROM appeals WHERE guild_id=? AND user_id=? ORDER BY id DESC",
-                                   inter.guild.id, inter.user.id)
-        if last and (now() - parse_dt(last["created_at"])).total_seconds() < COOLDOWN:
-            return await inter.response.send_message("⏳ Новое обращение можно отправить через 10 минут после "
-                                                     "предыдущего. Дополнить старое — напиши в его ветку.",
-                                                     ephemeral=True)
+        if inter.client.get_cog("Appeals").too_soon(inter.guild.id, inter.user.id):
+            return await inter.response.send_message(TOO_SOON, ephemeral=True)
         await inter.response.send_modal(AppealModal(self.kind))
 
 
@@ -104,18 +107,7 @@ class AppealAction(discord.ui.DynamicItem[discord.ui.Button], template=r"appeal:
         cog = bot.get_cog("Appeals")
         if self.a == "reply":
             return await inter.response.send_modal(ReplyModal(self.aid))
-        if self.a == "close":
-            await cog.close(inter, row)
-        else:
-            bot.db.q("UPDATE appeals SET status='open', closed_by=NULL, closed_at=NULL WHERE id=?", self.aid)
-            await inter.response.edit_message(view=cog.controls(row, closed=False))
-            if row["thread_id"]:
-                th = inter.guild.get_thread(row["thread_id"])
-                if th:
-                    try:
-                        await th.edit(archived=False, locked=False)
-                    except discord.HTTPException:
-                        pass
+        await (cog.close if self.a == "close" else cog.reopen)(inter, row)
 
 
 class AnonAnswer(discord.ui.DynamicItem[discord.ui.Button], template=r"appealans:(?P<id>\d+)"):
@@ -163,9 +155,11 @@ class ReplyModal(discord.ui.Modal, title="✉️ Ответ на анонимн�
 
     async def on_submit(self, inter: discord.Interaction):
         bot: Any = inter.client
-        row = bot.db.one("SELECT * FROM appeals WHERE id=?", self.aid)
-        if not row:
-            return await inter.response.send_message("Обращение не найдено.", ephemeral=True)
+        row = bot.db.one("SELECT * FROM appeals WHERE id=? AND guild_id=?", self.aid, inter.guild.id)
+        if not bot.has(inter.user, config.LEAD) or not row:
+            return await inter.response.send_message("Обращение не найдено, или отвечать на него может только руководство.",
+                                                     ephemeral=True)
+        await inter.response.defer(thinking=True)  # ЛС уходит не сразу — сначала ответить на окно
         user = bot.get_user(row["user_id"])
         if not user:
             try:
@@ -187,7 +181,8 @@ class ReplyModal(discord.ui.Modal, title="✉️ Ответ на анонимн�
                          sent.id, row["guild_id"], self.aid, int(time.time()))
         except discord.HTTPException as err:
             log.info("Ответ на анонимное обращение №%s не доставлен: %s", self.aid, err)
-        await inter.response.send_message(
+        livepanel.touch(bot, inter.guild, "appeals")
+        await inter.followup.send(
             embed=bot.embed(None, f"✉️ **Ответ отправлен** ({inter.user.mention}):\n>>> {self.text}", config.GREEN)
             if ok else bot.embed(None, "⚠️ Не удалось доставить: у автора закрыты ЛС.", 0xFB8C00))
 
@@ -196,6 +191,12 @@ class Appeals(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         bot.db.c.executescript(SCHEMA)
+        livepanel.register("appeals", self.refresh)
+
+    def too_soon(self, gid, uid):
+        """С прошлого обращения человека не прошло 10 минут."""
+        last = self.bot.db.one("SELECT created_at FROM appeals WHERE guild_id=? AND user_id=? ORDER BY id DESC", gid, uid)
+        return bool(last) and (now() - parse_dt(last["created_at"])).total_seconds() < COOLDOWN
 
     async def pass_on(self, aid, user_id, text):
         """Анонимный ответ автора — в совет, без имени. → что сказать автору."""
@@ -261,77 +262,137 @@ class Appeals(commands.Cog):
         bot, g, user = self.bot, inter.guild, inter.user
         anon = kind == "anon"
         await inter.response.defer(ephemeral=True, thinking=True)
+        base = bot.ch(g, "council_chat") if anon else bot.ch(g, "appeals") or inter.channel
+        why = TOO_SOON if self.too_soon(g.id, user.id) else "" if base else \
+            "❌ Обращение не ушло: канал совета не найден — пусть руководство запустит `/настройка`."
+        if why:
+            return await self.give_back(inter, why, topic, text)
         cur = bot.db.q("INSERT INTO appeals(guild_id, user_id, kind, anon, topic, text, created_at) VALUES(?,?,?,?,?,?,?)",
                        g.id, user.id, kind, int(anon), topic[:80], text[:1800], now_iso())
-        row = bot.db.one("SELECT * FROM appeals WHERE id=?", cur.lastrowid)
-        if anon:
-            desk = bot.ch(g, "council_chat")
-            if not desk:
-                return await inter.followup.send("❌ Канал совета не найден — пусть руководство запустит /настройка.",
-                                                 ephemeral=True)
-            msg = await desk.send(content=lead_mentions(bot, g), embed=self.card(g, row),
-                                  view=self.controls(row, False), allowed_mentions=discord.AllowedMentions(roles=True))
-            bot.db.q("UPDATE appeals SET message_id=? WHERE id=?", msg.id, row["id"])
+        row, th = bot.db.one("SELECT * FROM appeals WHERE id=?", cur.lastrowid), None
+        try:
+            if not anon:
+                th = await base.create_thread(name=f"{KINDS[kind][0]} №{row['id']} · {topic}"[:100],
+                                              type=discord.ChannelType.private_thread, invitable=False,
+                                              auto_archive_duration=10080)
+                await th.add_user(user)
+            msg = await (th or base).send(content=lead_mentions(bot, g) if anon else f"{user.mention} {lead_mentions(bot, g)}",
+                                          embed=self.card(g, row, None if anon else user), view=self.controls(row, False),
+                                          allowed_mentions=discord.AllowedMentions(roles=True, users=not anon))
+        except livepanel.NET as e:  # не дошло — значит, обращения нет: ни в счётчиках, ни в паузе на 10 минут
+            log.warning("Обращение №%s на «%s» не отправлено: %s", row["id"], g.name, str(e)[:150])
+            bot.db.q("DELETE FROM appeals WHERE id=?", row["id"])
+            if th is not None:  # ветка создалась, а писать в неё нельзя — пустую не оставляем
+                try:
+                    await th.delete()
+                except discord.HTTPException as err:
+                    log.info("Пустая ветка обращения осталась: %s", err)
+            return await self.give_back(inter, "❌ Обращение не ушло: боту не хватает прав или Discord ответил ошибкой. Скажи "
+                                               "руководству и попробуй ещё раз.", topic, text)
+        bot.db.q("UPDATE appeals SET thread_id=?, message_id=? WHERE id=?", th.id if th else None, msg.id, row["id"])
+        livepanel.touch(bot, g, "appeals")
+        if th is None:
             return await inter.followup.send(f"🕶 Обращение №{row['id']} отправлено анонимно. Руководство не видит, кто "
                                              "ты. Если ответят — ответ придёт в ЛС от бота.", ephemeral=True)
-        base = bot.ch(g, "appeals") or inter.channel
-        try:
-            th = await base.create_thread(name=f"{KINDS[kind][0]} №{row['id']} · {topic}"[:100],
-                                          type=discord.ChannelType.private_thread, invitable=False,
-                                          auto_archive_duration=10080)
-            await th.add_user(user)
-        except discord.HTTPException:
-            return await inter.followup.send("❌ Не получилось создать ветку. Попроси руководство проверить права бота.",
-                                             ephemeral=True)
-        msg = await th.send(content=f"{user.mention} {lead_mentions(bot, g)}", embed=self.card(g, row, user),
-                            view=self.controls(row, False),
-                            allowed_mentions=discord.AllowedMentions(roles=True, users=True))
-        await th.send("Эту ветку видишь только ты и руководство. Можно дописать подробности и приложить скриншоты.")
-        bot.db.q("UPDATE appeals SET thread_id=?, message_id=? WHERE id=?", th.id, msg.id, row["id"])
-        await bot.log(g, f"📬 Обращение №{row['id']} ({KINDS[kind][1].lower()}) от {user.mention}: {th.mention}")
         await inter.followup.send(f"✅ Обращение №{row['id']} создано: {th.mention}", ephemeral=True)
+        try:
+            await th.send("Эту ветку видишь только ты и руководство. Можно дописать подробности и приложить скриншоты.")
+        except discord.HTTPException as e:
+            log.info("Обращение №%s: подсказка не отправлена — %s", row["id"], e)
+        await bot.log(g, f"📬 Обращение №{row['id']} ({KINDS[kind][1].lower()}) от {user.mention}: {th.mention}")
+
+    async def give_back(self, inter, why, topic, text):
+        """Обращение не принято — вернуть человеку его текст, чтобы не писать заново."""
+        await inter.followup.send(why, embed=discord.Embed(title=f"Твой текст · {topic}"[:256], description=text[:4000]), ephemeral=True)
+
+    async def thread_of(self, inter, row):
+        """Ветка обращения. Закрытую guild.get_thread не находит: из архива — только запросом к Discord."""
+        if isinstance(inter.channel, discord.Thread) and inter.channel.id == row["thread_id"]:
+            return inter.channel
+        return inter.guild.get_thread(row["thread_id"]) or await inter.guild.fetch_channel(row["thread_id"])
+
+    async def reopen(self, inter, row):
+        """«Открыть снова»: сначала вернуть ветку из архива, и только потом менять статус и кнопки."""
+        await inter.response.defer()
+        if row["thread_id"]:
+            try:
+                await (await self.thread_of(inter, row)).edit(archived=False, locked=False)
+            except discord.HTTPException as e:
+                log.warning("Обращение №%s: ветка не вернулась из архива — %s", row["id"], str(e)[:150])
+                return await inter.followup.send("❌ Ветку вернуть не вышло: она удалена, или боту не хватает права «Управлять "
+                                                 "ветками». Обращение осталось закрытым.", ephemeral=True)
+        self.bot.db.q("UPDATE appeals SET status='open', closed_by=NULL, closed_at=NULL WHERE id=?", row["id"])
+        livepanel.touch(self.bot, inter.guild, "appeals")
+        await inter.edit_original_response(view=self.controls(row, closed=False))
 
     async def close(self, inter, row):
         bot = self.bot
         bot.db.q("UPDATE appeals SET status='closed', closed_by=?, closed_at=? WHERE id=?",
                  inter.user.id, now_iso(), row["id"])
+        livepanel.touch(bot, inter.guild, "appeals")
         await inter.response.edit_message(view=self.controls(row, closed=True))
         note = f"✅ Обращение закрыл(а) {inter.user.mention}."
         if row["anon"]:
             await inter.followup.send(note)
             return
-        th = inter.guild.get_thread(row["thread_id"]) if row["thread_id"] else None
-        if th:
+        if row["thread_id"]:
             try:
+                th = await self.thread_of(inter, row)
                 await th.send(note + " Если вопрос не решён — создай новое обращение.")
                 await th.edit(archived=True, locked=True)
-            except discord.HTTPException:
-                pass
+            except discord.HTTPException as e:
+                log.info("Обращение №%s закрыто, ветка — нет: %s", row["id"], str(e)[:150])
         author = inter.guild.get_member(row["user_id"])
         if author:
             await safe_dm(author, f"✅ Твоё обращение №{row['id']} «{row['topic']}» рассмотрено и закрыто руководством "
                                   f"семьи {config.FAMILY}.")
 
+    # ---------- панель ----------
+    def numbers(self, gid):
+        """Для картинки: (открыто, отвечено за 30 дней, обычное время ответа). Только числа — её видит весь сервер."""
+        db, border = self.bot.db, (now() - dt.timedelta(days=30)).timestamp()
+        opened = db.one("SELECT COUNT(*) n FROM appeals WHERE guild_id=? AND status='open' AND (message_id IS NOT NULL OR "
+                        "thread_id IS NOT NULL)", gid)["n"]  # без номера сообщения — не дошло до руководства
+        spans, fresh = [], 0
+        for r in db.all("SELECT a.created_at, a.closed_at, MIN(r.ts) ts FROM appeals a LEFT JOIN appeal_replies r ON r.appeal_id=a.id "
+                        "WHERE a.guild_id=? GROUP BY a.id ORDER BY a.id DESC LIMIT 200", gid):
+            ends = ([parse_dt(r["closed_at"]).timestamp()] if r["closed_at"] else []) + ([r["ts"]] if r["ts"] else [])
+            if ends and r["created_at"]:  # ответ — первое из двух: написали анониму или закрыли обращение
+                fresh += min(ends) >= border
+                spans.append(min(ends) - parse_dt(r["created_at"]).timestamp())
+        return opened, fresh, panelart.usual(spans[:20])
+
+    async def panel(self, guild, edit=False):
+        opened, fresh, wait = self.numbers(guild.id)
+        data = {"title": "Написать руководству", "icon": "scroll", "sub": "Каждое обращение под номером: ничего не потеряется",
+                "key": "appeals", "h": 590, "hint": "Читает только руководство семьи",
+                "tiles": [("Сейчас открыто", str(opened), panelart.AMBER if opened else panelart.GREEN),
+                          ("Ответили за 30 дней", str(fresh), panelart.GREEN) if fresh else ("Кто увидит", "руководство"),
+                          ("Обычно отвечаем", wait) if wait else ("Без имени", "можно")],
+                "blocks": [{"title": "Как это работает", "items": [
+                    ("1. Нажми кнопку под картинкой", "жалоба, вопрос, просьба, идея"),
+                    ("2. Опиши всё своими словами", "бот откроет закрытую ветку"),
+                    ("3. Получи ответ", "ветку видят только ты и руководство"),
+                    ("Не хочешь называть себя — «Анонимно»", "ответ придёт в личку")]}]}
+        view = discord.ui.View(timeout=None)
+        for k in KINDS:
+            view.add_item(AppealButton(k))
+
+        def embed(pic):
+            rows = "\n".join(f"{KINDS[k][0]} **{KINDS[k][1]}** — {ABOUT[k]}" for k in KINDS)
+            if pic:
+                return self.bot.embed(None, rows, config.COLOR, guild)
+            return self.bot.embed("📬 Написать руководству", f"Есть жалоба, вопрос, просьба или идея — нажми кнопку и опиши.\n\n{rows}\n\n"
+                                  "Бот создаст **приватную ветку**: её видишь только ты и руководство. "
+                                  "Ничего не потеряется в личках — каждое обращение под номером.", config.COLOR, guild)
+        return await livepanel.build(self.bot, guild, "appeals", "appeals", panelart.summary, data, embed, view, edit)
+
+    async def refresh(self, guild):
+        await livepanel.update(self.bot, guild, "appeals", "appeals", functools.partial(self.panel, guild))
+
     async def post_panels(self, guild, repost):
-        bot = self.bot
-
-        async def panel():
-            v = discord.ui.View(timeout=None)
-            for k in KINDS:
-                v.add_item(AppealButton(k))
-            e = bot.embed("📬 Написать руководству",
-                          "Есть жалоба, вопрос, просьба или идея — нажми кнопку и опиши.\n\n"
-                          "⚠️ **Жалоба** — на участника, ситуацию, нарушение\n"
-                          "❓ **Вопрос** — что угодно к Главе и совету\n"
-                          "🙏 **Просьба** — отпуск, перевод, помощь, повышение\n"
-                          "💡 **Предложение** — как сделать семью лучше\n"
-                          "🕶 **Анонимно** — руководство не узнает, кто написал. Ответ придёт в ЛС от бота\n\n"
-                          "Бот создаст **приватную ветку**: её видишь только ты и руководство. "
-                          "Ничего не потеряется в личках — каждое обращение под номером.",
-                          config.COLOR, guild)
-            return {"embed": e, "view": v}
-
-        await bot.panel_once(guild, "appeals", "appeals", repost, panel, version=1)
+        await self.bot.panel_once(guild, "appeals", "appeals", repost, functools.partial(self.panel, guild), version=1)
+        await self.refresh(guild)
 
     @app_commands.command(name="обращения", description="Открытые обращения к руководству")
     @app_commands.default_permissions(moderate_members=True)
@@ -343,7 +404,7 @@ class Appeals(commands.Cog):
         lines = []
         for r in rows:
             emoji, name, *_ = KINDS[r["kind"]]
-            where = f"<#{r['thread_id']}>" if r["thread_id"] else "в совете (анонимно)"
+            where = "в совете (анонимно)" if r["anon"] else f"<#{r['thread_id']}>" if r["thread_id"] else "не отправлено"
             lines.append(f"{emoji} **№{r['id']}** {r['topic']} — {where} · <t:{int(parse_dt(r['created_at']).timestamp())}:R>")
         total = self.bot.db.one("SELECT COUNT(*) n FROM appeals WHERE guild_id=?", inter.guild.id)["n"]
         await inter.response.send_message(embed=self.bot.embed(

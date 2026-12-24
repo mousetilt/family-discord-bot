@@ -172,7 +172,8 @@ class NoPowerFromBot(unittest.TestCase):
             cogs.append(c)
         boss = f.member(1, "senior")
         app = {"id": 1, "nick": None, "static_id": None, "manual": 0}
-        inter = MagicMock(user=m, client=f.bot, guild=f.g, response=AsyncMock())
+        inter = MagicMock(user=m, client=f.bot, guild=f.g, followup=AsyncMock(),
+                          response=AsyncMock(is_done=MagicMock(return_value=False)))
 
         async def go():
             out = await cogs[0].start_vacation(f.g, m, 5, "отдых")

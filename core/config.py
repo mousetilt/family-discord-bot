@@ -169,7 +169,8 @@ STRUCTURE = [
         ("text", "gather", "📣・сборы", {"send": ORGANIZERS, "topic": "Сборы создаются командой /сбор"}),
         ("text", "ideas", "💡・предложения", {"topic": "Идеи для семьи. Ставьте 👍/👎"}),
         ("text", "achievements", "🏆・достижения", {"topic": "Хвастаемся: повышения, покупки, победы"}),
-        ("text", "blacklist_ch", "⛔・чёрный-список", {"send": LEAD + ["hr_head"], "topic": "Люди, которых мы не принимаем. Ведётся командой /чс"}),
+        ("text", "blacklist_ch", "⛔・чёрный-список", {"send": LEAD + ["hr_head"], "topic": "Люди, которых мы не принимаем. Проверить, "
+                                                      "внести и убрать — кнопками на закреплённой панели"}),
     ]},
     {"name": "🛒 РЫНОК", "view": FAMILY_PLUS, "send": LEAD, "channels": [
         ("text", "market", "🛒・объявления", {"topic": "Объявления создаются командой /продать. Торг — в ветке под объявлением"}),
@@ -287,7 +288,7 @@ WELCOME_TEXT = f"""Добро пожаловать на сервер семьи 
 🏛 Совет · ⭐ Заместитель · 👑 Глава
 
 **Полезное**
-🔊 «➕ Создать комнату» — своя голосовая комната (`/комната ...`)
+🔊 «➕ Создать комнату» — своя голосовая комната, кнопки управления — в её чате
 ⚖️ #юрист — ИИ ответит по законам сервера и правилам проекта
 🛒 `/продать` — объявление на семейном рынке
 🎶 `/играть` и `/радио` — музыка в голосовом канале
@@ -371,4 +372,5 @@ EXTENSIONS = [
     "cogs.treasury", "cogs.recruit", "cogs.nickcheck",
     "cogs.automation", "cogs.garage", "cogs.errorwatch", "cogs.journal", "cogs.export",
     "cogs.forumwatch", "cogs.quiz", "cogs.choices", "cogs.devrequests", "cogs.jobs", "cogs.asks", "cogs.web", "cogs.billing", "cogs.pictures", "cogs.quests", "cogs.game", "cogs.onlinewatch",
+    "cogs.livepanels",
 ]

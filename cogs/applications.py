@@ -2,10 +2,12 @@
 """Заявки в семью: анкета → тест по правилам → ситуационные вопросы → карточка в отдел кадров (+ ИИ-оценка)."""
 import asyncio
 import datetime as dt
+import functools
 import json
 import logging
 import math
 import random
+import re
 import time
 import types
 
@@ -13,7 +15,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from core import config, images, layout, sensor, uploads
+from core import config, images, layout, livepanel, panelart, sensor, surname, uploads
 from core.botcore import RoleError, guarded, now, now_iso, parse_dt, role_why, safe_dm, staff_only
 
 log = logging.getLogger("family-bot.apps")
@@ -81,6 +83,7 @@ class ExamSession:
         self.conf = conf or {"n": config.EXAM_QUESTIONS, "pass": config.EXAM_PASS, "time": config.EXAM_TIME_MIN,
                              "retry": config.EXAM_RETRY_MIN}
         self.idx, self.answers, self.started = 0, [], now()
+        self.begun = False  # «Начать тест» уже нажимали: время идёт с первого нажатия, сколько бы окон ни открыли
 
     @property
     def time_min(self):
@@ -170,12 +173,21 @@ def app_view(app_id, closed=False, probe=False):
 
 # ─────────────────────────────── UI ───────────────────────────────
 class ApplyPanel(discord.ui.View):
-    def __init__(self):
+    def __init__(self, exam=True):
         super().__init__(timeout=None)
+        if not exam:  # теста у семьи нет — и тренироваться не к чему
+            self.remove_item(self.practice)
 
     @discord.ui.button(label="Подать заявку", emoji="📨", style=discord.ButtonStyle.success, custom_id="apply:open")
     async def open(self, inter: discord.Interaction, _):
         await inter.client.get_cog("Applications").start_apply(inter)
+
+    @discord.ui.button(label="Потренироваться", emoji="🎓", style=discord.ButtonStyle.secondary, custom_id="apply:train")
+    async def practice(self, inter: discord.Interaction, _):
+        cog = inter.client.get_cog("Applications")
+        if not cog.bot.feature(inter.guild, "hr:exam"):  # тест выключили, а старая панель ещё висит
+            return await inter.response.send_message("Тест семье сейчас не нужен: заявка обходится без него.", ephemeral=True)
+        await cog.training(inter)
 
     @discord.ui.button(label="Где моя заявка?", emoji="📄", style=discord.ButtonStyle.secondary, custom_id="apply:status")
     async def status(self, inter: discord.Interaction, _):
@@ -229,29 +241,14 @@ def modal_values(data):
     return out
 
 
-MALE_A = {"никита", "илья", "данила", "кузьма", "фома", "савва", "лука", "саша", "миша", "женя", "ваня", "дима",
-          "паша", "коля", "серёжа", "сережа", "лёша", "леша", "вова", "петя", "гоша", "гриша", "юра", "слава", "толя",
-          "костя", "стёпа", "степа", "жора", "алёша", "алеша", "лёва", "лева", "яша", "федя", "витя", "боря", "тёма", "тема"}
-
-
 def card_name(fam, game_nick, server_nick=None, display=None):
     """Имя нового члена семьи: имя + фамилия СЕМЬИ («Андрей_Егоров» в семье «Легасовы» → «Андрей Легасов», женское имя —
     «Легасова»). Фамилию из названия семьи не вывести — ник на сервере без [ID], иначе как в анкете."""
-    import re as _re
-    words = [w for w in _re.split(r"[ _]+", str(game_nick or "").strip()) if w]
-    first = words[0] if words else ""
-    fname = str((fam or {}).get("name") or "").strip()
-    sur = ""
-    m = _re.fullmatch(r"([А-ЯЁA-Z][а-яёa-z\-]+?)(ы|и)", fname)
-    if m and len(fname.split()) == 1:
-        sur = m.group(1)
-        low = first.lower()
-        if low.endswith(("а", "я")) and low not in MALE_A:  # женское имя — Легасова, Ульянова
-            sur += "а" if sur.endswith(("ов", "ев", "ёв", "ин", "ын")) else ""
-    if first and sur:
-        return f"{first} {sur}"
+    words = [w for w in re.split(r"[ _]+", str(game_nick or "").strip()) if w]
+    if new := surname.change(" ".join(words), (fam or {}).get("name"), "Имя Фамилия"):
+        return new
     if server_nick:
-        return _re.sub(r"\s*[\[(][^\])]*[\])]\s*$", "", str(server_nick)).strip() or str(server_nick)
+        return re.sub(r"\s*[\[(][^\])]*[\])]\s*$", "", str(server_nick)).strip() or str(server_nick)
     return " ".join(words) or str(display or "")
 
 
@@ -261,6 +258,16 @@ def col(row, key, default=None):
         return row[key] if key in row.keys() else default
     except (AttributeError, IndexError, KeyError):
         return default
+
+
+async def safe_followup(inter, text):
+    """Личный ответ после defer; нажатие уже протухло — False, без ошибки."""
+    try:
+        await inter.followup.send(text, ephemeral=True)
+        return True
+    except discord.HTTPException as e:
+        log.info("Ответ на нажатие не дошёл — %s", e)
+        return False
 
 
 def step3_pending(a, exam_on):
@@ -299,7 +306,12 @@ class StartExamView(discord.ui.View):
     async def go(self, inter: discord.Interaction, _):
         if getattr(self.s, "skipped", False):
             return await self.cog.show_skipped(inter, self.s)
-        self.s.started = now()
+        if not self.s.begun:
+            self.s.begun, self.s.started = True, now()
+        if self.s.idx >= len(self.s.questions):
+            return await inter.response.edit_message(content="Этот тест уже закончен.", embed=None, view=None)
+        if self.s.expired:
+            return await self.cog.time_up(inter, self.s)
         await inter.response.edit_message(embed=self.cog.question_embed(self.s, inter.guild),
                                           view=QuestionView(self.cog, self.s))
 
@@ -451,6 +463,7 @@ class Applications(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.sessions = {}
+        livepanel.register("apply", self.refresh_apply)
         self.watch_loop.start()
 
     def cog_unload(self):
@@ -481,7 +494,7 @@ class Applications(commands.Cog):
         if st == "exam_failed":
             retry = self.conf(g)["retry"]
             return head + (f"Тест не сдан {when(a['created_at'])}. Пересдать можно через {retry} мин после попытки — "
-                           "снова «📨 Подать заявку». Потренируйся: `/экзамен тренировка`.")
+                           "снова «📨 Подать заявку». А пока — «🎓 Потренироваться».")
         if st == "new":
             return head + (f"Подана {when(a['created_at'])} и ждёт рекрутёра. Обычно берут за пару часов. "
                            "Личку от участников сервера не закрывай — ответ придёт туда.")
@@ -509,6 +522,7 @@ class Applications(commands.Cog):
         db = self.bot.db
         sensor.prune(db)
         for g in list(self.bot.home_guilds):
+            self.surname_init(g)
             hours = self.bot.num(g, "app_ping_hours")
             if hours:
                 border = (now() - dt.timedelta(hours=hours)).isoformat()
@@ -537,6 +551,19 @@ class Applications(commands.Cog):
                     elif m:
                         await safe_dm(m, f"📨 Ты начал заявку в семью {config.FAMILY}, но не прошёл тест до конца. "
                                          "Вернись на сервер и нажми «📨 Подать заявку» — начнёшь заново, это быстро.")
+
+    def surname_init(self, g):
+        """Один раз на семью: главному серверу фамилия семьи в нике включается сразу (заказ владельца). Остальным — только если бот и
+        раньше ставил её при приёме (ник без шаблона, «Легасовы» → «Андрей Легасов»): тумблер показывает то, что уже есть."""
+        db = self.bot.db
+        if db.gget(g, "surname:init"):
+            return
+        db.gset(g, "surname:init", 1)
+        name = str(self.bot.family(g)["name"] or "").strip()
+        was = not db.gget(g, "nick:template") and re.fullmatch(r"[А-ЯЁ][а-яё-]+[ыи]", name) and surname.forms(name) and \
+            db.one("SELECT 1 FROM applications WHERE guild_id=? AND status='accepted' LIMIT 1", g.id)
+        if db.gget(g, "mod:hr:surname") is None and (self.bot.home_id and self.bot.is_home(g) or was):
+            db.gset(g, "mod:hr:surname", 1)
 
     async def ping_hr(self, g, a, hours):
         c = self.bot.ch(g, "hr_chat") or self.bot.ch(g, "review")
@@ -571,36 +598,65 @@ class Applications(commands.Cog):
         return (f"**Последний шаг.** Ответь на вопросы о себе ({n}) — честно и развёрнуто, ответы прочитает отдел кадров." if n else
                 "**Последний шаг.** Нажми кнопку — и заявка уйдёт к нам.")
 
-    def steps_text(self, guild):
-        """Шаги заявки этой семьи — для панели (выключенных этапов в ней нет)."""
+    def steps(self, guild):
+        """Шаги заявки этой семьи, выключенных этапов нет: (значок, название, коротко — на картинку, целиком — в текст)."""
         c, n = self.conf(guild), int(self.bot.num(guild, "about_questions"))
-        steps = ["Анкета: ник, Static ID и несколько вопросов"]
+        need, form = min(c["pass"], c["n"]), 2 + len(form_fields(self.bot.db, guild.id))  # 2 — ник и Static ID
+        ask = ("вопрос", "вопроса", "вопросов")
+        out = [("apps", "Анкета", f"{form} {panelart.plural(form, *ask)}", "Анкета: ник, Static ID и несколько вопросов")]
         if self.bot.feature(guild, "hr:exam"):
-            steps.append(f"Тест по правилам семьи и проекта: {c['n']} вопросов, нужно {min(c['pass'], c['n'])} верных, {c['time']} минут")
+            out.append(("learn", "Тест", f"нужно {need} из {c['n']}",
+                        f"Тест по правилам семьи и проекта: {c['n']} вопросов, нужно {need} верных, {c['time']} минут"))
         if n:
-            steps.append(f"Вопросы о тебе: {n}")
-        steps.append("Собеседование с рекрутёром")
-        return "\n".join(f"**Шаг {i}.** {s}" for i, s in enumerate(steps, 1))
+            out.append(("me", "О себе", f"{n} {panelart.plural(n, *ask)}", f"Вопросы о тебе: {n}"))
+        return out + [("voice", "Собеседование", "с рекрутёром", "Собеседование с рекрутёром")]
+
+    def steps_text(self, guild):
+        return "\n".join(f"**Шаг {i}.** {s[3]}" for i, s in enumerate(self.steps(guild), 1))
+
+    def apply_data(self, guild):
+        """Для картинки. Канал видят гости: только шаги, сколько людей в семье и как быстро отвечают."""
+        db, border = self.bot.db, (now() - dt.timedelta(days=30)).isoformat()
+        month = db.one("SELECT COUNT(DISTINCT user_id) n FROM applications WHERE guild_id=? AND status='accepted' AND decided_at>=?",
+                       guild.id, border)["n"]
+        spans = [(parse_dt(r["decided_at"]) - parse_dt(r["created_at"])).total_seconds() for r in db.all(
+            "SELECT created_at, decided_at FROM applications WHERE guild_id=? AND status IN ('accepted','denied') AND COALESCE(manual,0)=0 "
+            "AND decided_at IS NOT NULL AND created_at IS NOT NULL ORDER BY decided_at DESC LIMIT 20", guild.id)]
+        return {"steps": [s[:3] for s in self.steps(guild)], "members": len(self.bot.family_members(guild)), "month": month,
+                "wait": panelart.usual(spans)}
+
+    async def apply_panel(self, guild, edit=False):
+        """Своя картинка семьи (сайт → «Тексты») главнее; не загружали — живая: шаги, сколько вас, как быстро отвечаете."""
+        bot, exam = self.bot, bool(self.bot.feature(guild, "hr:exam"))
+        own, pic = uploads.path(bot.db, guild.id, "apply"), uploads.resolve(bot.db, guild.id, "apply")
+        text = (bot.db.gget(guild, "rt:apply") or "").strip()  # свой текст — сайт → «Набор»
+        dm = "Ответ придёт в ЛС, так что **не закрывай личку от участников сервера**."
+
+        def embed(live):
+            if live:
+                train = "**«🎓 Потренироваться»** — пробный тест, ни на что не влияет.\n" if exam else ""
+                return bot.embed(None, text or "Жми **«📨 Подать заявку»** — бот проведёт по шагам.\n" + train
+                                 + f"**«📄 Где моя заявка?»** — что с ней сейчас.\n\n{dm}", config.COLOR, guild)
+            train = "Потренироваться можно кнопкой «🎓 Потренироваться».\n" if exam else ""
+            e = bot.embed("📨 Заявка в семью", text or f"Хочешь стать частью семьи **{config.FAMILY}**?\n\n{self.steps_text(guild)}\n\n"
+                          f"{train}{dm}", config.COLOR, guild)
+            if pic:  # своя с сайта; стандартная — только у домашней
+                (e.set_image if pic[2] == "image" else e.set_thumbnail)(url=f"attachment://{pic[1]}")
+            return e
+        kw = await livepanel.build(bot, guild, "apply", "apply", panelart.apply if own is None else None, self.apply_data(guild), embed,
+                                   ApplyPanel(exam), edit)
+        if kw and pic and not kw.get("file") and not kw.get("attachments"):
+            f = discord.File(pic[0], filename=pic[1])
+            kw.update({"attachments": [f]} if edit else {"file": f})
+        return kw
+
+    async def refresh_apply(self, guild):
+        await livepanel.update(self.bot, guild, "apply", "apply", functools.partial(self.apply_panel, guild))
 
     async def post_panels(self, guild, repost):
-        bot = self.bot
-
-        async def make():
-            own = (bot.db.gget(guild, "rt:apply") or "").strip()  # свой текст — сайт → «Набор»
-            train = "Потренироваться можно командой `/экзамен тренировка`.\n" if bot.feature(guild, "hr:exam") else ""
-            e = bot.embed("📨 Заявка в семью", own or
-                          f"Хочешь стать частью семьи **{config.FAMILY}**?\n\n{self.steps_text(guild)}\n\n{train}"
-                          "Ответ придёт в ЛС, так что **не закрывай личку от участников сервера**.",
-                          config.COLOR, guild)
-            out = {"embed": e, "view": ApplyPanel()}
-            pic = uploads.resolve(bot.db, guild.id, "apply")  # своя с сайта; стандартная — только у домашней
-            if pic:
-                path, name, mode = pic
-                (e.set_image if mode == "image" else e.set_thumbnail)(url=f"attachment://{name}")
-                out["file"] = discord.File(path, filename=name)
-            return out
-        # 4: кнопка «Где моя заявка?», 5: картинка — своя с сайта (чужим семьям баннер Ульяновых не ставим)
-        await bot.panel_once(guild, "apply", "apply", repost, make, version=5)
+        # 4: кнопка «Где моя заявка?», 5: картинка — своя с сайта (чужим семьям баннер Ульяновых не ставим), 6: «Потренироваться»
+        await self.bot.panel_once(guild, "apply", "apply", repost, functools.partial(self.apply_panel, guild), version=6)
+        await self.refresh_apply(guild)
 
     # ---------- шаги заявки ----------
     async def start_apply(self, inter: discord.Interaction):
@@ -612,9 +668,10 @@ class Applications(commands.Cog):
             await bot.log(inter.guild, f"⛔ {u.mention} из чёрного списка (№{bl['id']}) пытался подать заявку", "hrlog")
             return await inter.response.send_message("К сожалению, мы не можем принять твою заявку.", ephemeral=True)
         s = self.sessions.get((inter.guild.id, u.id))
-        if s and not s.expired and not s.training:
-            return await inter.response.send_message("⏳ У тебя уже идёт тест — продолжи в открытом окне.",
-                                                     ephemeral=True)
+        if s and not s.expired and not s.training:  # окно с тестом закрыли или Discord перезапустился — показываем его снова
+            going = s.begun or s.answers
+            e = self.question_embed(s, inter.guild) if going else self.exam_intro(s, inter.guild)
+            return await inter.response.send_message(embed=e, view=(QuestionView if going else StartExamView)(self, s), ephemeral=True)
         gid = inter.guild.id
         half = db.one("SELECT * FROM applications WHERE guild_id=? AND user_id=? AND status='exam' "
                       "ORDER BY id DESC LIMIT 1", gid, u.id)
@@ -642,7 +699,7 @@ class Applications(commands.Cog):
             if left.total_seconds() > 0:
                 return await inter.response.send_message(
                     f"📕 Повторно пройти тест можно через **{int(left.total_seconds() // 60) + 1} мин**. "
-                    "Пока потренируйся: `/экзамен тренировка`", ephemeral=True)
+                    "А пока — кнопка «🎓 Потренироваться».", ephemeral=True)
         last_deny = db.one("SELECT decided_at, created_at FROM applications WHERE guild_id=? AND user_id=? AND "
                            "status='denied' ORDER BY id DESC LIMIT 1", gid, u.id)
         if last_deny and now() - parse_dt(last_deny["decided_at"] or last_deny["created_at"]) < dt.timedelta(hours=24):
@@ -719,11 +776,13 @@ class Applications(commands.Cog):
                 view=step3_view(app_id), ephemeral=True)
         s = ExamSession(u.id, app_id, questions, attempt, conf=conf)
         self.sessions[(inter.guild.id if inter.guild else 0, u.id)] = s
-        e = bot.embed("✅ Анкета сохранена · дальше тест",
-                      f"Сейчас будет **{len(questions)} вопросов** по правилам семьи и проекта «Россия Онлайн».\n"
-                      f"Нужно ответить правильно минимум на **{s.need()}**. На всё — **{s.time_min} минут**.\n\n"
-                      "Не закрывай это окно. Готов?", config.COLOR, inter.guild)
-        await inter.response.send_message(embed=e, view=StartExamView(self, s), ephemeral=True)
+        await inter.response.send_message(embed=self.exam_intro(s, inter.guild), view=StartExamView(self, s), ephemeral=True)
+
+    def exam_intro(self, s, guild):
+        return self.bot.embed("✅ Анкета сохранена · дальше тест",
+                              f"Сейчас будет **{len(s.questions)} вопросов** по правилам семьи и проекта «Россия Онлайн».\n"
+                              f"Нужно ответить правильно минимум на **{s.need()}**. На всё — **{s.time_min} минут**.\n\n"
+                              "Закрылось окно — нажми «📨 Подать заявку», тест откроется снова. Готов?", config.COLOR, guild)
 
     def question_embed(self, s, guild):
         q = s.questions[s.idx]
@@ -736,20 +795,24 @@ class Applications(commands.Cog):
         e.set_footer(text=f"Тема: {q['topic']} · осталось ~{left} мин · нужно {s.need()} из {total}")
         return e
 
+    async def time_up(self, inter, s):
+        """Время теста вышло: заявка брошена, начинать заново."""
+        key = (inter.guild.id if inter.guild else 0, s.user_id)
+        if self.sessions.get(key) is s:
+            self.sessions.pop(key, None)
+        if s.app_id:
+            self.bot.db.q("UPDATE applications SET status='abandoned' WHERE id=? AND status='exam'", s.app_id)
+        return await inter.response.edit_message(
+            embed=self.bot.embed("⌛ Время вышло", "Тест не завершён вовремя. Подай заявку заново.", config.RED),
+            view=None)
+
     async def answer(self, inter: discord.Interaction, s: ExamSession, i: int):
         if inter.user.id != s.user_id:
             return await inter.response.send_message("Это не твой тест.", ephemeral=True)
         if getattr(s, "skipped", False):
             return await self.show_skipped(inter, s)
         if s.expired:
-            key = (inter.guild.id if inter.guild else 0, s.user_id)
-            if self.sessions.get(key) is s:
-                self.sessions.pop(key, None)
-            if s.app_id:
-                self.bot.db.q("UPDATE applications SET status='abandoned' WHERE id=?", s.app_id)
-            return await inter.response.edit_message(
-                embed=self.bot.embed("⌛ Время вышло", "Тест не завершён вовремя. Подай заявку заново.", config.RED),
-                view=None)
+            return await self.time_up(inter, s)
         s.answers.append(i)
         s.idx += 1
         if s.idx < len(s.questions):
@@ -798,6 +861,10 @@ class Applications(commands.Cog):
                              if passed else f"**Где ошибся:**\n{wrong_text}\n\nПопробуй снова через "
                                             f"{s.conf['retry']} мин: `/экзамен сдать`"),
                           config.GREEN if passed else config.RED, inter.guild)
+            return await inter.response.edit_message(embed=e, view=None)
+        row = db.one("SELECT status FROM applications WHERE id=?", s.app_id)
+        if row and row["status"] != "exam":  # пока шёл тест, заявку уже решили (приняли вручную) — итог теста её не меняет
+            e = bot.embed("Тест больше не нужен", "По твоей заявке уже есть решение: кнопка «Где моя заявка?».", config.COLOR, inter.guild)
             return await inter.response.edit_message(embed=e, view=None)
         db.q("UPDATE applications SET exam_score=?, exam_total=?, exam_attempt=?, exam_wrong=? WHERE id=?",
              score, total, s.attempt, json.dumps([q["q"] for q in wrong], ensure_ascii=False), s.app_id)
@@ -1170,19 +1237,28 @@ class Applications(commands.Cog):
         # статус — ДО первого await: второй рекрутёр, нажавший одновременно, увидит «закрыта»
         db.q("UPDATE applications SET status='accepted', reviewer_id=?, decided_at=? WHERE id=?",
              inter.user.id, now_iso(), app_id)
-        if card is None:
-            await inter.response.defer()
-        else:
-            await inter.response.edit_message(content=f"Принимаю {member.display_name}…", view=None)
+        try:
+            if card is None:
+                await inter.response.defer()
+            else:
+                await inter.response.edit_message(content=f"Принимаю {member.display_name}…", view=None)
+        except discord.HTTPException as e:  # опоздали с ответом на нажатие — заявка уже наша, принимаем до конца
+            log.info("Заявка №%s: Discord не принял ответ на нажатие — %s", app_id, e)
         if why := await self.accept(inter.guild, inter.user, a, member):
             db.q("UPDATE applications SET status=?, reviewer_id=?, decided_at=? WHERE id=?",
                  a["status"], a["reviewer_id"], a["decided_at"], app_id)  # не приняли — заявка снова открыта
-            await inter.followup.send(why, ephemeral=True)
+            if not await safe_followup(inter, why):  # нажатие протухло — причину всё равно должны увидеть
+                await bot.log(inter.guild, f"{why} (заявка №{app_id}, {inter.user.mention})", "hrlog", config.RED)
             return False
         self.stat(inter.guild, app_id, inter.user.id, "accepted")
         a = db.one("SELECT * FROM applications WHERE id=?", app_id)
-        await (card.edit if card is not None else inter.edit_original_response)(
-            embed=app_embed(bot, a, member, inter.guild), view=app_view(app_id, True))
+        ways = [card.edit] if card is not None else [inter.edit_original_response, getattr(inter.message, "edit", None)]
+        for close in filter(None, ways):  # нажатие протухло — правим само сообщение карточки
+            try:
+                await close(embed=app_embed(bot, a, member, inter.guild), view=app_view(app_id, True))
+                break
+            except discord.HTTPException as e:
+                log.info("Заявка №%s: карточка не закрылась — %s", app_id, e)
         self.to_archive(inter.guild, app_id)
         return True
 
@@ -1196,37 +1272,59 @@ class Applications(commands.Cog):
         except (RoleError, discord.HTTPException) as e:
             log.warning("Заявка №%s: роль «%s» не выдана — %s", a["id"], rank, e)
             return f"❌ {member.display_name} не принят — роль {'члена семьи' if rank == 'member' else 'новичка'} не выдалась: {role_why(e)}. Исправь и прими ещё раз."
-        if a["nick"]:
-            # своя форма ника у семьи (/ник шаблон) — ник собираем по ней, чтобы новичку не прилетело «поправь ник»
-            nick = None
-            if bot.db.gget(g, "nick:template"):
-                from cogs.nickcheck import build_nick
-                nick = build_nick(bot.db.gget(g, "nick:template"), a["nick"], a["static_id"])
-            if not nick and a["static_id"]:  # без шаблона: имя + фамилия семьи + Static («Андрей Легасов [137700]»)
-                nick = f"{card_name(bot.family(g), a['nick'])} [{a['static_id']}]"
-            if nick:
-                try:
-                    await member.edit(nick=nick[:32])
-                except discord.HTTPException:
-                    pass
+        nick = await self.put_nick(g, a, member)
         await safe_dm(member, (bot.db.gget(g, "rt:accept") or "").strip() or ACCEPT_DM)
-        chat = bot.ch(g, "chat")
-        if chat:
-            try:
-                avatar = await member.display_avatar.replace(size=256, static_format="png").read()
-            except discord.HTTPException:
-                avatar = None
-            bgsrc = uploads.card_bg(bot.db, g.id)  # свой фон с сайта; чужим семьям — без Ульяновых
-            card = await asyncio.to_thread(images.welcome_card, avatar, "Новый член семьи",
-                                           card_name(bot.family(g), a["nick"], None, member.display_name),
-                                           f"Добро пожаловать в семью {bot.family(g)['gen']}!", bgsrc)
-            await chat.send(content=f"🎉 Встречайте нового члена семьи — {member.mention}! Принял: {by.mention}",
-                            file=discord.File(card, filename="new_member.png"))
         manual = " **вручную, минуя экзамен**" if a["manual"] else ""
         await bot.log(g, f"✅ {member.mention} принят в семью{manual} (заявка №{a['id']}) — {by.mention}", "hrlog",
                       config.GREEN)
         bot.emit(g, "accepted", member=member, by=by, nick=a["nick"], app_id=a["id"])
         self.refresh_panel(g)
+        # поздравление в чате — последним и отдельно: не вышло нарисовать или написать — человек всё равно принят
+        bot.spawn(self.welcome(g, by, member, card_name(bot.family(g), a["nick"] or nick, None, member.display_name)), name="app-welcome")
+
+    async def put_nick(self, g, a, member):
+        """Ник принятого: имя и Static из заявки, фамилия семьи (hr:surname), вид — по шаблону. → новый ник или None.
+        Не вышло — приём идёт дальше, а в кадровом журнале строка, что поменять вручную. Ник в самой заявке не меняем."""
+        from cogs.nickcheck import family_nick
+        try:
+            nick, why = family_nick(self.bot, g, a["nick"], a["static_id"], member.display_name)
+        except Exception:  # noqa: BLE001 — в анкете и нике может быть что угодно, а роль уже выдана
+            log.exception("Заявка №%s: ник не собрался", a["id"])
+            nick, why = None, "ник не собрался, ошибка уже у разработчика"
+        if why:
+            why = f"✏️ {member.mention}: фамилию семьи в ник не поставил — {why}. Поменяйте вручную."
+        if nick and nick != member.display_name:
+            try:
+                await member.edit(nick=nick)
+            except discord.HTTPException as e:
+                log.info("Заявка №%s: ник не поставил — %s", a["id"], e)
+                why = (f"✏️ {member.mention}: ник поставить не смог — роль бота ниже или нет права «Управлять никами». "
+                       f"Поменяйте вручную на `{nick}`.")
+                nick = None
+        if why:
+            await self.bot.log(g, why, "hrlog", 0xFB8C00)
+        return nick
+
+    async def welcome(self, g, by, member, name):
+        """Карточка «Новый член семьи» в общий чат; картинка не вышла — поздравляем словами."""
+        bot, chat, kw = self.bot, self.bot.ch(g, "chat"), {}
+        if not chat:
+            return
+        try:
+            avatar = await member.display_avatar.replace(size=256, static_format="png").read()
+        except (discord.DiscordException, OSError, asyncio.TimeoutError):
+            avatar = None
+        try:
+            bgsrc = uploads.card_bg(bot.db, g.id)  # свой фон с сайта; чужим семьям — без Ульяновых
+            card = await asyncio.to_thread(images.welcome_card, avatar, "Новый член семьи", name,
+                                           f"Добро пожаловать в семью {bot.family(g)['gen']}!", bgsrc)
+            kw["file"] = discord.File(card, filename="new_member.png")
+        except Exception:  # noqa: BLE001 — рисование не должно лишать человека поздравления
+            log.exception("Карточка нового члена семьи")
+        try:
+            await chat.send(content=f"🎉 Встречайте нового члена семьи — {member.mention}! Принял: {by.mention}", **kw)
+        except discord.HTTPException as e:
+            log.warning("Новый член семьи: в общий чат не написал — %s", str(e)[:150])
 
     # ---------- архив: в «заявках» — только актуальные ----------
     ARCHIVE_DELAY = 20  # сек: нажавший успевает увидеть итог на карточке
@@ -1294,6 +1392,9 @@ class Applications(commands.Cog):
             return False, "Ботов в семью не принимаем."
         if bot.in_family(member):
             return False, f"{member.display_name} уже в семье."
+        just = (now() - dt.timedelta(minutes=2)).isoformat()
+        if db.one("SELECT 1 FROM applications WHERE guild_id=? AND user_id=? AND status='accepted' AND decided_at>?", g.id, member.id, just):
+            return False, f"{member.display_name}: его уже принимают прямо сейчас."  # два нажатия — одна заявка и одна оплата
         static = "".join(ch for ch in str(static or "") if ch.isdigit())[:10] or None
         nick = str(nick or "").strip()[:32] or None
         # незакрытую заявку (в т.ч. «тест не сдан») закрываем приёмом, иначе заводим новую запись
@@ -1304,6 +1405,10 @@ class Applications(commands.Cog):
         if bl:
             return False, (f"⛔ {member.display_name} в чёрном списке (№{bl['id']}: {bl['reason']}). "
                            "Сначала убери из ЧС.")
+        if bot.feature(g, "hr:exam") and not bot.has(by, config.EXAM_SKIP) and not self.exam_passed(g, member.id) and \
+                not (a and col(a, "exam_skipped")):  # пропускать тест рекрутёрам нельзя — и в обход, ручным приёмом, тоже
+            return False, (f"⛔ {member.display_name} не сдавал тест. Принять без теста могут совет семьи, начальник отдела кадров и старший "
+                           "состав — попроси их, или пусть он сдаст тест.")
         if a:
             db.q("UPDATE applications SET status='accepted', manual=1, reviewer_id=?, decided_at=?, "
                  "nick=COALESCE(?, nick), static_id=COALESCE(?, static_id) WHERE id=?",
@@ -1362,8 +1467,9 @@ class Applications(commands.Cog):
             await inter.response.defer()
         except discord.HTTPException:
             pass
-        db.q("UPDATE applications SET status='denied', reviewer_id=?, deny_reason=?, decided_at=? WHERE id=?",
-             inter.user.id, reason, now_iso(), app_id)
+        if not db.q("UPDATE applications SET status='denied', reviewer_id=?, deny_reason=?, decided_at=? WHERE id=? AND status IN "
+                    "('new','taken','interview')", inter.user.id, reason, now_iso(), app_id).rowcount:
+            return await safe_followup(inter, "Заявка уже закрыта.")  # решил другой, пока Discord принимал наш ответ
         self.stat(inter.guild, app_id, inter.user.id, "denied")
         a = db.one("SELECT * FROM applications WHERE id=?", app_id)
         member = inter.guild.get_member(a["user_id"])
@@ -1451,6 +1557,13 @@ class Applications(commands.Cog):
 
     @exam.command(name="тренировка", description="Пройти пробный тест по правилам (ни на что не влияет)")
     async def exam_train(self, inter: discord.Interaction):
+        await self.training(inter)
+
+    async def training(self, inter):
+        """Пробный тест: кнопка под заявкой — кандидатам (команда им не видна), `/экзамен тренировка` — семье."""
+        s = self.sessions.get((inter.guild.id, inter.user.id))
+        if s and not s.expired and not s.training:  # в тренировке видны верные ответы
+            return await inter.response.send_message("У тебя идёт настоящий тест — сначала закончи его: «📨 Подать заявку».", ephemeral=True)
         conf = self.conf(inter.guild)
         qs = pick_questions(self.bot.db, inter.guild.id, conf["n"])
         if not qs:

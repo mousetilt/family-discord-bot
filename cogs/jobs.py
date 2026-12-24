@@ -6,8 +6,10 @@
 руководство), по умолчанию — государственные структуры. Руководство может отметить человека само
 (`/работа отметить`). Отметиться может любой на сервере; показывать ли в таблице людей не из семьи — `jobs:guests`
 (`/работа показывать`, `/настройки`, сайт → «Модули»): скрытые отметки не удаляются.
+Таблица — картинка (core/panelart.jobs), под ней только имена, на которые можно нажать; картинки выключены — всё текстом.
 Речью: «Швейцар, кто у нас в МВД?» — справка `jobs`. Всё по guild_id."""
 import asyncio
+import functools
 import logging
 import re
 import time
@@ -16,9 +18,10 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from core import config
+from core import config, livepanel, panelart
 from core.botcore import staff_only
 from core.family import set_action
+from core.names import short_names
 
 log = logging.getLogger("family-bot.jobs")
 
@@ -120,8 +123,27 @@ def roster(bot, guild):
     return jobs, by, missing, other
 
 
-def board_embed(bot, guild):
-    jobs, by, missing, other = roster(bot, guild)
+def contacts(jobs, by, other, room=3700):
+    """По строке на место, где кто-то есть: только упоминания с пометками — на картинке на имя не нажмёшь."""
+    rows = [(j, [line for _, line in by[j]]) for j in jobs if by[j]] + ([("📌 Другие места", [line for _, line in other])] if other else [])
+    n = max((len(people) for _, people in rows), default=0)
+    while True:
+        text = "\n".join(f"**{j}:** {', '.join(people[:n])}" + (f" и ещё {len(people) - n} (`/работа кто`)" if len(people) > n else "")
+                         for j, people in rows)
+        if len(text) <= room or n < 2:
+            return text
+        n -= 1
+
+
+def board_embed(bot, guild, pic=False, table=None):
+    """pic — над текстом стоит картинка: цифр, пустых мест и «не отметились» в тексте уже не надо."""
+    jobs, by, missing, other = table or roster(bot, guild)
+    if pic:
+        who = "Отметиться может любой на сервере." if guests_on(bot, guild) else "В таблице — только семья."
+        people = contacts(jobs, by, other)
+        return bot.embed(None, f"**Нажми кнопку со своим местом.** Сменил работу — нажми другую. {who}"
+                         + (f"\nНужна помощь? Нажми на имя: откроется профиль, и можно сразу написать.\n\n{people}" if people else ""),
+                         config.GOLD, guild)
     total = sum(len(v) for v in by.values()) + len(other)
     how = "**Отметь себя кнопкой ниже** — может любой на сервере." if guests_on(bot, guild) else \
         "**Отметь себя кнопкой ниже.** В таблице — только семья."
@@ -151,7 +173,6 @@ def board_embed(bot, guild):
             val = val[:min(1000, budget - 20)].rsplit(",", 1)[0] + "…"
         e.add_field(name=f"❔ Ещё не отметились ({len(missing)})", value=val, inline=False)
     e.set_footer(text="Обновляется сразу · нажми на имя — откроется профиль")
-    e.timestamp = discord.utils.utcnow()
     return e
 
 
@@ -222,6 +243,8 @@ class PlacesModal(discord.ui.Modal, title="Места работы"):
         self.places.default = ", ".join(current)
 
     async def on_submit(self, inter: discord.Interaction):
+        if not self.cog.bot.has(inter.user, config.LEAD):  # окно могло провисеть, пока человека сняли с должности
+            return await inter.response.send_message("⛔ Список мест меняет руководство.", ephemeral=True)
         jobs = parse_jobs(self.places.value)
         if len(jobs) < 2:
             return await inter.response.send_message("❌ Нужно хотя бы 2 места через запятую.", ephemeral=True)
@@ -238,6 +261,7 @@ class Jobs(commands.Cog):
         bot.db.c.executescript(SCHEMA)
         self.locks = {}
         self.dirty = set()
+        livepanel.register("jobs", self.refresh)
         self.loop.start()
 
     def cog_unload(self):
@@ -251,13 +275,23 @@ class Jobs(commands.Cog):
         if not self.on(guild) or not self.bot.ch(guild, "jobs"):
             return
 
-        async def make():
-            return {"embed": board_embed(self.bot, guild), "view": board_view(jobs_of(self.bot, guild))}
-        await self.bot.panel_once(guild, "jobs", "jobs", repost, make, version=PANEL_VERSION)
+        await self.bot.panel_once(guild, "jobs", "jobs", repost, functools.partial(self.panel, guild), version=PANEL_VERSION)
         await self.refresh(guild)
+
+    async def panel(self, guild, edit=False):
+        table = jobs, by, missing, other = roster(self.bot, guild)  # чужих, если их решили не показывать, здесь уже нет
+        names = short_names([m for rows in (*by.values(), other) for m, _ in rows] + missing, self.bot.family(guild)["name"])
+        places = [(j, [names[m.id] for m, _ in by[j]]) for j in jobs]
+        if other:
+            places.append(("Другие места", [names[m.id] for m, _ in other]))
+        data = {"places": places, "left": [names[m.id] for m in missing], "total": sum(len(p) for _, p in places)}
+        return await livepanel.build(self.bot, guild, "jobs", "jobs", panelart.jobs, data,
+                                     lambda pic: board_embed(self.bot, guild, pic, table), board_view(jobs), edit)
 
     async def refresh(self, guild):
         """Правим таблицу; несколько нажатий подряд — одна правка."""
+        if not self.on(guild):
+            return
         self.dirty.add(guild.id)
         lock = self.locks.setdefault(guild.id, asyncio.Lock())
         if lock.locked():
@@ -269,17 +303,9 @@ class Jobs(commands.Cog):
                 await self._refresh(guild)
 
     async def _refresh(self, guild):
-        c, mid = self.bot.ch(guild, "jobs"), self.bot.db.gget(guild, "panel:jobs")
-        if not c or not mid:
-            return
-        try:
-            await c.get_partial_message(int(mid)).edit(embed=board_embed(self.bot, guild),
-                                                       view=board_view(jobs_of(self.bot, guild)))
-        except discord.NotFound:
+        if not await livepanel.update(self.bot, guild, "jobs", "jobs", functools.partial(self.panel, guild)):
             self.bot.db.gdel(guild, "panel:jobs")  # панель удалили руками — поставим заново
             await self.post_panels(guild, False)
-        except discord.HTTPException as e:
-            log.warning("Кто где работает: не обновил таблицу — %s", e)
 
     @tasks.loop(hours=1)
     async def loop(self):
@@ -323,13 +349,16 @@ class Jobs(commands.Cog):
         m = g.get_member(inter.user.id) if g else None
         return m if m and not m.bot else None  # отмечаться может любой человек на сервере
 
+    def refuse(self, inter):
+        """Почему кнопка или окно сейчас не сработает — проверяем на каждое нажатие. Всё в порядке — None."""
+        if not self.on(inter.guild):
+            return "Таблица сейчас выключена."
+        return None if self.member_of(inter) else "Отмечаться может только тот, кто есть на сервере."
+
     async def pick(self, inter, i):
-        g = inter.guild
-        if not self.on(g):
-            return await inter.response.send_message("Модуль выключен.", ephemeral=True)
-        m = self.member_of(inter)
-        if not m:
-            return await inter.response.send_message("Отмечаться может только семья.", ephemeral=True)
+        g, m = inter.guild, self.member_of(inter)
+        if why := self.refuse(inter):
+            return await inter.response.send_message(why, ephemeral=True)
         jobs = jobs_of(self.bot, g)
         if not 0 <= i < len(jobs):
             return await inter.response.send_message("Такого места уже нет — таблица сейчас обновится.",
@@ -351,22 +380,22 @@ class Jobs(commands.Cog):
         return row["job"] if row else None
 
     async def clear(self, inter):
-        m = self.member_of(inter)
-        if not m:
-            return await inter.response.send_message("Отмечаться может только семья.", ephemeral=True)
-        self.bot.db.q("DELETE FROM member_jobs WHERE guild_id=? AND user_id=?", inter.guild.id, m.id)
+        if why := self.refuse(inter):
+            return await inter.response.send_message(why, ephemeral=True)
+        self.bot.db.q("DELETE FROM member_jobs WHERE guild_id=? AND user_id=?", inter.guild.id, inter.user.id)
         await inter.response.send_message("🚫 Отметку убрал.", ephemeral=True)
         self.bot.spawn(self.refresh(inter.guild))
 
     async def ask_post(self, inter):
-        m = self.member_of(inter)
-        if not m:
-            return await inter.response.send_message("Отмечаться может только семья.", ephemeral=True)
-        if not self.bot.db.one("SELECT 1 FROM member_jobs WHERE guild_id=? AND user_id=?", inter.guild.id, m.id):
+        if why := self.refuse(inter):
+            return await inter.response.send_message(why, ephemeral=True)
+        if not self.bot.db.one("SELECT 1 FROM member_jobs WHERE guild_id=? AND user_id=?", inter.guild.id, inter.user.id):
             return await inter.response.send_message("Сначала нажми кнопку места, где работаешь.", ephemeral=True)
         await inter.response.send_modal(PostModal(self))
 
     async def set_post(self, inter, text):
+        if why := self.refuse(inter):
+            return await inter.response.send_message(why, ephemeral=True)
         post = " ".join((text or "").split())[:40] or None
         self.bot.db.q("UPDATE member_jobs SET post=?, updated=? WHERE guild_id=? AND user_id=?",
                       post, int(time.time()), inter.guild.id, inter.user.id)

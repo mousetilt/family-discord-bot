@@ -16,7 +16,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from core import config
+from core import config, surname
 from core.botcore import answer_after, guarded, staff_only
 
 log = logging.getLogger("family-bot.nick")
@@ -71,6 +71,26 @@ def build_nick(template, game_nick, static=None):
         return None
     nick = "".join(vals[p] if p in vals else p for p in parts).strip()[:32]
     return nick if rx.match(nick) else None
+
+
+def family_nick(bot, guild, game_nick, static, server_nick=None):
+    """Ник члена семьи из анкеты → (ник или None, что поставить не вышло или ""). Вид — по шаблону семьи, нет его — «Имя Фамилия [ID]».
+    Включено `hr:surname` — фамилия семьи вместо своей (core/surname); server_nick — ник на сервере, если в анкете ника нет."""
+    own = bot.db.gget(guild, "nick:template")
+    template = own if own and compile_template(own) else None
+    plain = build_nick(template, game_nick, static) if template else None
+    if not plain and game_nick and static:
+        tail = f" [{static}]"
+        plain = " ".join(re.split(r"[ _]+", str(game_nick).strip()))[:32 - len(tail)].rstrip() + tail
+    if not bot.feature(guild, "hr:surname") or template and "Фамилия" not in template:
+        return plain, ""
+    family, view = bot.family(guild)["name"], template or (DEFAULT if static else None)
+    nick = surname.change(game_nick, family, view, static) or surname.change(server_nick, family, view, static, sure=True)
+    if nick:
+        return nick, ""
+    if surname.forms(family) is None:
+        return plain, f"из названия «{family}» фамилию не вывести"
+    return plain, f"не понял, где имя и фамилия в «{game_nick or server_nick}»"
 
 
 def example(t):
@@ -244,10 +264,11 @@ class NickCheck(commands.Cog):
         return m.bot or m.id == m.guild.owner_id or m.guild_permissions.administrator or not self.bot.in_family(m)
 
     def suggest(self, m):
-        """Готовый ник по шаблону из последней принятой анкеты (ник в игре + Static) или None."""
+        """Готовый ник по шаблону из последней принятой анкеты (ник в игре + Static, фамилия — как при приёме) или None."""
         a = self.bot.db.one("SELECT nick, static_id FROM applications WHERE guild_id=? AND user_id=? AND "
                             "status='accepted' ORDER BY id DESC LIMIT 1", m.guild.id, m.id)
-        return build_nick(self.template(m.guild), a["nick"], a["static_id"]) if a else None
+        nick = family_nick(self.bot, m.guild, a["nick"], a["static_id"], m.display_name)[0] if a else None
+        return nick if nick and self.ok(m.guild, nick) else None
 
     def wrong(self, guild):
         return [m for m in self.bot.family_members(guild) if not self.exempt(m) and not self.ok(guild, m.display_name)]

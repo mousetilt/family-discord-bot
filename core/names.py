@@ -3,9 +3,13 @@
 • similarity(a, b) — 0..1. Есть rapidfuzz (C, быстрый) — через него, иначе difflib (как раньше).
 • forms(word) — слово и его начальные формы: «Пете» → {«пете», «петя»}, «Димону» → {«димону», «димон»}.
   Есть pymorphy3 — по словарю русского языка; нет — простые окончания падежей (лучше, чем ничего).
-Обе библиотеки необязательные: не встали на хосте — бот работает как раньше."""
+Обе библиотеки необязательные: не встали на хосте — бот работает как раньше.
+• short_names(люди, семья) — короткие имена для картинок панелей."""
+import collections
 import difflib
 import functools
+import re
+import unicodedata
 
 try:  # pragma: no cover — зависит от окружения
     from rapidfuzz import fuzz as _fuzz
@@ -51,6 +55,29 @@ def forms(word):
         if w.endswith(end) and len(w) - len(end) >= 2:
             out.add(w[: len(w) - len(end)] + repl)
     return frozenset(out)
+
+
+def _readable(s):
+    """Только то, что есть в шрифте картинок: латиница, кириллица, цифры, знаки. «𝓝𝓲𝓴𝓪» → «Nika»."""
+    s = unicodedata.normalize("NFKC", str(s or ""))
+    return " ".join("".join(c if " " <= c <= "\u024f" or "\u0400" <= c <= "\u04ff" else " " for c in s).split())
+
+
+def short_names(people, family="", unique=True):
+    """{id: имя для картинки} — без ID, скобок и фамилии семьи (она у всех одна): «Андрей Легасов [137700]» → «Андрей».
+    Вышло одинаково у двоих — им оставляем ник целиком, иначе их не различить (unique=False — не надо: рядом аватарка)."""
+    root = re.sub(r"[ыи]$", "", str(family or "").strip().lower())
+    sur = re.compile(re.escape(root) + r"(а|ы|у|ой|ых|ым)?") if len(root) > 2 else None
+    out = {}
+    for m in people:
+        full = _readable(m.display_name)
+        if not re.search(r"[^\W\d_]", full):  # ник из одних значков — берём имя аккаунта
+            full = _readable(getattr(m, "name", "")) or "без имени"
+        parts = re.split(r"[|/]", re.sub(r"[\[({][^\])}]*[\])}]|#?\d{3,}", " ", full))
+        words = next((p.replace("_", " ").split() for p in parts if re.search(r"[^\W\d_]", p)), []) or [full]
+        out[m.id] = (" ".join(w for w in words if not (sur and sur.fullmatch(w.lower()))) or " ".join(words), full)
+    many = collections.Counter(short.lower() for short, _ in out.values())
+    return {uid: short if not unique or many[short.lower()] == 1 else full for uid, (short, full) in out.items()}
 
 
 def available():

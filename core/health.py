@@ -111,6 +111,11 @@ def check(bot, guild):
             out.append(Item(WARN, "Контроль ника включён, но шаблон не задан: /ник шаблон"))
         elif compile_template(tpl) is None:
             out.append(Item(WARN, "Шаблон ника негодный, проверка стоит — задайте заново: /ник шаблон"))
+    if feat("hr:surname"):
+        from .surname import forms
+        name = bot.family(guild)["name"]
+        if forms(name) is None:
+            out.append(Item(WARN, f"Фамилия семьи в нике включена, но из названия «{name}» фамилию не вывести — ники придётся менять руками", "profile"))
     return out
 
 
