@@ -1190,7 +1190,7 @@ class Orders(unittest.TestCase):
         asyncio.run(cog.step_coded(gh, "t", "o/r", self.row(cog)))
         self.assertEqual(self.row(cog)["status"], "coded")
         cog.notify.return_value = True
-        with patch("cogs.devrequests.RETRY_SEC", 0):  # повтор — не чаще раза в час: час прошёл
+        with patch.dict(cog.step_coded.__globals__, RETRY_SEC=0):  # повтор — не чаще раза в час: час прошёл
             asyncio.run(cog.step_coded(gh, "t", "o/r", self.row(cog)))
         self.assertEqual((self.row(cog)["status"], self.row(cog)["tests"]), ("ready", 1))
         self.assertIsNotNone(cog.ready_view()[0])

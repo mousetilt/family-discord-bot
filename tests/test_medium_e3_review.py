@@ -152,7 +152,7 @@ class Orders(unittest.TestCase):
 
         def step():
             asyncio.run(cog.step_coded(gh, "t", "o/r", db.one("SELECT * FROM dev_requests")))
-        with patch("cogs.devrequests.log"):
+        with patch.dict(cog.step_coded.__globals__, log=MagicMock()):
             for _ in range(4):
                 step()
             self.assertEqual((customer.send.await_count, owner.send.await_count), (1, 1))
