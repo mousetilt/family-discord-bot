@@ -1,21 +1,56 @@
 # -*- coding: utf-8 -*-
 """Бот семьи Ульяновы — Россия Онлайн (сервер Арбатский). Запуск: python bot.py (или start.bat на Windows)."""
+import errno
 import logging
+import socket
+import sqlite3
 import sys
-from logging.handlers import RotatingFileHandler
-
-import aiohttp
-import discord
 
 import launcher
-from core import config
-from core.botcore import FamilyBot
+
+# нет места на диске или нет сети — новый код ни при чём
+OS_TROUBLE = (errno.ENOSPC, errno.EDQUOT, errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ENETDOWN)
+DB_TROUBLE = ("disk is full", "disk i/o error", "database is locked")
 
 
 def not_code(e):
-    """Не поднялись из-за связи или самого Discord, а не из-за нового кода — launcher не должен его за это откатывать."""
-    return isinstance(e, (aiohttp.ClientConnectionError, discord.GatewayNotFound, discord.DiscordServerError)) \
-        or (isinstance(e, discord.HTTPException) and e.status == 429)
+    """Не поднялись из-за связи, самого Discord, места на диске или нас остановили руками, а не из-за нового кода —
+    launcher не должен его за это откатывать. Библиотеки берём из загруженных: упасть мог и сам их импорт."""
+    if isinstance(e, (KeyboardInterrupt, ConnectionError, TimeoutError, socket.gaierror)):
+        return True
+    if isinstance(e, OSError) and e.errno in OS_TROUBLE:
+        return True
+    if isinstance(e, sqlite3.OperationalError) and any(x in str(e).lower() for x in DB_TROUBLE):
+        return True
+    http, ds = sys.modules.get("aiohttp"), sys.modules.get("discord")
+    if http and isinstance(e, http.ClientError):
+        return True
+    return bool(ds) and (isinstance(e, (ds.GatewayNotFound, ds.DiscordServerError, ds.ConnectionClosed))
+                         or (isinstance(e, ds.HTTPException) and e.status == 429))
+
+
+def fell(e):
+    """Бот упал: записать для launcher, чья это вина, и, если кода, — сразу передать ему управление. Вернулась — выходим."""
+    if isinstance(e, SystemExit):
+        return
+    logging.critical("Бот упал", exc_info=e)
+    if not_code(e):
+        return launcher.forgive_start()
+    launcher.mark_crash(f"{type(e).__name__}: {e}")
+    launcher.relaunch()
+
+
+try:  # всё, что может не загрузиться в новой версии, — под тем же присмотром, что и сам запуск
+    from logging.handlers import RotatingFileHandler
+
+    import discord
+
+    from core import config
+    from core.botcore import FamilyBot
+except BaseException as err:
+    if __name__ == "__main__":
+        fell(err)
+    raise
 
 
 def main():
@@ -61,10 +96,6 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except SystemExit:
-        raise
-    except BaseException as e:
-        logging.exception("Бот упал")
-        if not_code(e):
-            launcher.forgive_start()
+    except BaseException as err:
+        fell(err)
         raise
