@@ -626,5 +626,141 @@ class SiteSchedule(unittest.TestCase):
         self.bot.log.assert_awaited_once()
 
 
+class ErrorIssues(unittest.IsolatedAsyncioTestCase):
+    """В-58: ошибка с живого бота доходит до задачи GitHub — и в первый раз, и после закрытия, и после отказа."""
+
+    async def asyncSetUp(self):
+        import importlib
+        self.E = importlib.import_module("cogs.errorwatch")
+        self.db = DB(":memory:")
+        self.db.set("dev:user", 1)
+        self.db.set("dev:gh_token", "t")
+        self.dev = MagicMock(send=AsyncMock())
+        self.issues, self.calls, self.refuse = {}, [], None
+        self.cog = self.make()
+        self.ver = "1"
+
+    def make(self):
+        bot = MagicMock(db=self.db, wait_until_ready=asyncio.Event().wait)
+        bot.get_user.return_value = self.dev
+        cog = self.E.ErrorWatch(bot)
+        self.addCleanup(cog.cog_unload)
+        cog.gh, cog.version = self.gh, lambda: self.ver
+        return cog
+
+    async def gh(self, method, path, token, payload=None):
+        """Маленький GitHub: задачи в памяти."""
+        self.calls.append((method, path))
+        if self.refuse:
+            return self.refuse, {}
+        num = int(path.split("/issues/")[1].split("/")[0]) if "/issues/" in path else None
+        if method == "POST" and num is None:
+            self.issues[len(self.issues) + 5] = {"state": "open", "closed_at": None}
+            return 201, {"number": len(self.issues) + 4}
+        if num not in self.issues:
+            return 404, {}
+        if method == "PATCH":
+            self.issues[num].update(payload)
+        return 201 if method == "POST" else 200, self.issues[num]
+
+    async def boom(self, ago=0):
+        """Та самая ошибка ночи: кнопка панели → /продать → 400 (50035)."""
+        try:
+            raise discord.HTTPException(MagicMock(status=400, reason="Bad Request"), {"code": 50035, "message": "type"})
+        except discord.HTTPException:
+            import sys
+            r = logging.LogRecord("family-bot.hub", logging.ERROR, H.__file__, 5, "Панель: /%s упала", ("продать",),
+                                  sys.exc_info())
+        r.created -= ago
+        self.cog.collector.emit(r)
+        await self.cog.report()
+
+    def later(self, sec=7200):
+        """Прошло время: сдвигаем в прошлое всё, что записано."""
+        self.db.q("UPDATE bot_errors SET last_ts=last_ts-?, checked=checked-?", sec, sec)
+
+    def close(self, num, ago):
+        at = dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=ago)
+        self.issues[num] = {"state": "closed", "closed_at": at.strftime("%Y-%m-%dT%H:%M:%SZ")}
+
+    async def test_first_time(self):
+        await self.boom()
+        self.assertEqual(list(self.issues), [5])
+
+    async def test_back_after_close(self):
+        await self.boom()
+        self.later()
+        self.close(5, 3600)
+        self.ver = "2"  # бот обновили — а ошибка вернулась
+        await self.boom()
+        self.assertEqual(self.issues[5]["state"], "open")
+        self.assertIn(("POST", "/repos/mousetilt/family-discord-bot/issues/5/comments"), self.calls)
+        self.assertIn("повторилась после закрытия", self.dev.send.await_args.kwargs["embed"].description)
+        n = len(self.calls)
+        await self.boom()  # тут же ещё раз — задача открыта, GitHub не дёргаем
+        self.assertEqual(len(self.calls), n)
+
+    async def test_fix_not_delivered_yet(self):
+        """Задачу закрыл коммит, а бот ещё на старой версии — это не возврат ошибки."""
+        await self.boom()
+        self.later()
+        self.close(5, 3600)
+        await self.boom()
+        self.assertEqual(self.issues[5]["state"], "closed")
+        self.later()
+        self.close(5, 2 * 86400)
+        await self.boom()
+        self.assertEqual(self.issues[5]["state"], "open")
+
+    async def test_deleted_issue(self):
+        await self.boom()
+        self.later()
+        self.issues = {9: {}}
+        await self.boom()
+        self.assertEqual(self.db.one("SELECT issue FROM bot_errors")["issue"], 6)
+
+    async def test_refused_token(self):
+        self.refuse = 401
+        await self.boom()
+        await self.boom()
+        await self.cog.report()
+        told = [c.args[0] for c in self.dev.send.await_args_list if c.args]
+        self.assertEqual(len(told), 1)  # один раз
+        self.assertIn("токен просрочен", told[0])
+        self.refuse = None  # токен обновили — ошибка не потерялась
+        await self.cog.report()
+        self.assertEqual(self.db.one("SELECT issue FROM bot_errors")["issue"], 5)
+        self.assertFalse(self.db.get("dev:gh_fail"))
+
+    async def test_no_github(self):
+        """Без GitHub задачи не копятся: подключили позже — старое не сыплется, повтор — заводится."""
+        self.db.set("dev:gh_token", "")
+        await self.boom()
+        self.db.set("dev:gh_token", "t")
+        await self.cog.report()
+        self.assertEqual(self.issues, {})
+        self.later()
+        await self.boom()
+        self.assertEqual(list(self.issues), [5])
+
+    async def test_old_base_is_quiet(self):
+        """База прежней версии: давно исправленные ошибки после обновления не открываются заново."""
+        self.cog.cog_unload()
+        self.db.c.executescript("DROP TABLE bot_errors; CREATE TABLE bot_errors(sig TEXT PRIMARY KEY, title TEXT, sample "
+                                "TEXT, count INTEGER DEFAULT 1, first_ts INTEGER, last_ts INTEGER, reported INTEGER "
+                                "DEFAULT 0, issue INTEGER, version TEXT, pub TEXT);"
+                                "INSERT INTO bot_errors VALUES('a','A','',1,1,500,1,7,'0','A');"
+                                "INSERT INTO bot_errors VALUES('b','B','',1,1,500,1,NULL,'0','B');")
+        self.cog = self.make()
+        await self.cog.report()
+        self.assertEqual(self.calls, [])
+
+    async def test_restart_keeps_error(self):
+        """Перезапуск раньше отчёта: ошибка уже в базе."""
+        self.cog.collector.queue.append((("s", "Заголовок", "текст"), 100, "Заголовок"))
+        await self.cog.flush_loop.coro(self.cog)
+        self.assertEqual(self.db.one("SELECT title FROM bot_errors")["title"], "Заголовок")
+
+
 if __name__ == "__main__":
     unittest.main()

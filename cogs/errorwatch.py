@@ -7,6 +7,8 @@
 • Если задан токен GitHub (/разработчик github) — на каждую новую ошибку заводится issue с меткой bot-error
   в репозитории (dev:gh_repo). Репозиторий публичный, поэтому в задаче только тип ошибки, место и стек (public()),
   без текстов: в них бывают ники, названия чужих серверов и то, что написал человек. Полностью — в ЛС разработчику.
+  Ошибка повторилась после закрытия задачи — задача открывается снова (удалили — заводится новая). GitHub отказал —
+  разработчику одно ЛС с причиной, задачи ждут в базе и уйдут, когда доступ вернётся.
 • Шум сети (переподключения Discord/голоса) — не баги кода, не отчитываемся (NOISE)."""
 import collections
 import io
@@ -54,6 +56,12 @@ CREATE TABLE IF NOT EXISTS bot_errors(
     sig TEXT PRIMARY KEY, title TEXT, sample TEXT, count INTEGER DEFAULT 1, first_ts INTEGER, last_ts INTEGER,
     reported INTEGER DEFAULT 0, issue INTEGER, version TEXT, pub TEXT);
 """
+# gh — 0: задачу ещё надо завести, 1: заведена или была не нужна · checked — когда смотрели, не закрыта ли задача ·
+# rep_ver — при какой версии бота о ней сообщили
+COLUMNS = (("pub", "TEXT"), ("gh", "INTEGER DEFAULT 1"), ("checked", "INTEGER DEFAULT 0"), ("rep_ver", "TEXT"))
+CHECK_EVERY = 3600     # повторяющуюся ошибку сверяем с задачей не чаще раза в час
+CLOSED_GRACE = 86400   # задачу закрыли, а бот ещё не обновлён: повторы на старой версии сутки не в счёт
+ISSUES_MAX = 15        # задач за один заход — остальные в следующий
 SECRETS = [
     (re.compile(r"[MNO][A-Za-z\d_-]{20,}\.[\w-]{5,7}\.[\w-]{20,}"), "<discord-token>"),
     (re.compile(r"\bgsk_[A-Za-z0-9]{10,}"), "<groq-key>"),
@@ -174,6 +182,7 @@ class TokenModal(discord.ui.Modal, title="GitHub: задачи об ошибка
             return await inter.followup.send(f"❌ Токен не подошёл: {info}", ephemeral=True)
         secret.write(db, "dev:gh_token", tok)
         db.set("dev:gh_repo", repo)
+        db.set("dev:gh_fail", "")  # о следующем отказе — снова сказать
         log.warning("Отчёты об ошибках: подключён GitHub %s", repo)
         await inter.followup.send(
             f"✅ Подключено: новые ошибки будут задачами в **{repo}** с меткой `bot-error`."
@@ -188,15 +197,22 @@ class ErrorWatch(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         bot.db.c.executescript(SCHEMA)
-        if "pub" not in {r[1] for r in bot.db.c.execute("PRAGMA table_info(bot_errors)")}:
-            bot.db.c.execute("ALTER TABLE bot_errors ADD COLUMN pub TEXT")  # база прежней версии
+        have = {r[1] for r in bot.db.c.execute("PRAGMA table_info(bot_errors)")}
+        for col, kind in COLUMNS:
+            if col not in have:
+                bot.db.c.execute(f"ALTER TABLE bot_errors ADD COLUMN {col} {kind}")  # база прежней версии
+        if "checked" not in have:  # о старом уже сообщали: сверяем только то, что повторится с этого момента
+            bot.db.c.execute("UPDATE bot_errors SET checked=last_ts, rep_ver=version WHERE reported=1")
         bot.db.c.commit()
         self.collector = ErrorCollector()
         logging.getLogger().addHandler(self.collector)
+        self.flush_loop.start()
         self.report_loop.start()
 
     def cog_unload(self):
         logging.getLogger().removeHandler(self.collector)
+        self.flush()
+        self.flush_loop.cancel()
         self.report_loop.cancel()
 
     def version(self):
@@ -248,26 +264,96 @@ class ErrorWatch(commands.Cog):
         return True, "private" if data.get("private") else "public"
 
     async def gh_issue(self, row):
-        token, repo = secret.read(self.bot.db, "dev:gh_token"), self.bot.db.get("dev:gh_repo") or DEFAULT_REPO
-        if not token:
-            return None
+        """Завести задачу → её номер или None (не вышло)."""
         title, _, stack = (row["pub"] or "Ошибка бота").partition("\n")
         body = (f"Автоотчёт бота. Версия **{row['version']}**, повторов: {row['count']}, впервые "
                 f"{time.strftime('%Y-%m-%d %H:%M', time.gmtime(row['first_ts']))} UTC.\n\n"
                 + (f"```\n{stack[:6000]}\n```\n\n" if stack else "")
                 + "_Текста ошибки здесь нет намеренно: он — в файле `errors.txt` в ЛС разработчику._")
+        st, data = await self.gh_call("POST", "/issues", {"title": f"🐞 {title}"[:250], "body": body,
+                                                          "labels": ["bot-error"]})
+        return data.get("number") if st == 201 else None
+
+    async def gh_refused(self, why):
+        """GitHub не принимает задачи — разработчику в ЛС, один раз (пока доступ не вернётся)."""
+        db = self.bot.db
+        log.warning("GitHub issue: %s", why)
+        dev = self.developer()
+        if db.get("dev:gh_fail") or not dev:
+            return
         try:
-            st, data = await self.gh("POST", f"/repos/{repo}/issues", token,
-                                     {"title": f"🐞 {title}"[:250], "body": body, "labels": ["bot-error"]})
-        except Exception as e:
+            await dev.send(f"⚠️ GitHub не принимает задачи об ошибках бота: {why}. Ошибки я не теряю — их файл приходит "
+                           "сюда, а задачи заведу, когда доступ вернётся. Обновить токен: `/разработчик github`.")
+            db.set("dev:gh_fail", why)
+        except discord.HTTPException:
+            log.warning("Об отказе GitHub: не смог написать разработчику в ЛС")
+
+    async def gh_call(self, method, path, payload=None):
+        """Запрос к репозиторию → (код, ответ); код None — GitHub не ответил, попробуем в следующий раз. Отказ в доступе
+        уходит разработчику (gh_refused)."""
+        db = self.bot.db
+        token, repo = secret.read(db, "dev:gh_token"), db.get("dev:gh_repo") or DEFAULT_REPO
+        if not token:
+            if secret.lost(db, "dev:gh_token"):
+                await self.gh_refused("токен в базе не читается — у бота сменился токен Discord")
+            return None, {}
+        try:
+            st, data = await self.gh(method, f"/repos/{repo}{path}", token, payload)
+        except Exception as e:  # noqa: BLE001 — сеть: ошибки остаются в базе
             log.warning("GitHub issue: %s", type(e).__name__)
-            return None
-        if st == 201:
-            return data.get("number")
-        log.warning("GitHub issue: ответ %s", st)
-        return None
+            return None, {}
+        if st >= 500 or st == 429:
+            log.warning("GitHub issue: ответ %s", st)
+            return None, {}
+        if st < 300:
+            db.set("dev:gh_fail", "")
+        elif not (method == "GET" and st in (404, 410)):  # задачу удалили — это не отказ
+            await self.gh_refused(f"ответ {st}" + {
+                401: " — токен просрочен или отозван", 403: " — у токена нет прав на задачи (Issues: Read and write)",
+                404: f" — нет доступа к {repo}", 410: " — в репозитории выключены задачи (Issues)"}.get(st, ""))
+        return st, data
+
+    async def recurred(self):
+        """Ошибки, которые повторились после отчёта: задача закрыта — открыть снова, удалена — завести новую, ещё не
+        заведена — завести. → строки, о которых стоит сказать снова."""
+        db, now, ver, out = self.bot.db, int(time.time()), self.version(), []
+        if not secret.read(db, "dev:gh_token"):
+            return out
+        for r in db.all("SELECT * FROM bot_errors WHERE reported=1 AND gh=1 AND last_ts>checked AND checked<? "
+                        "ORDER BY last_ts LIMIT ?", now - CHECK_EVERY, ISSUES_MAX):
+            if not r["issue"]:
+                db.q("UPDATE bot_errors SET gh=0, checked=? WHERE sig=?", now, r["sig"])
+                continue
+            st, data = await self.gh_call("GET", f"/issues/{r['issue']}")
+            if st in (404, 410):
+                db.q("UPDATE bot_errors SET gh=0, issue=NULL, checked=? WHERE sig=?", now, r["sig"])
+                out.append(r)
+                continue
+            if st != 200:
+                continue  # GitHub не ответил или отказал — сверим в следующий раз
+            if data.get("state") == "closed":
+                closed = discord.utils.parse_time(data.get("closed_at"))
+                shut = int(closed.timestamp()) if closed else 0
+                if r["last_ts"] <= shut or (ver == r["rep_ver"] and now - shut < CLOSED_GRACE):
+                    # повтор был ещё до закрытия или исправление до бота не дошло — это не возврат ошибки
+                    db.q("UPDATE bot_errors SET checked=? WHERE sig=?", now, r["sig"])
+                    continue
+                st, _ = await self.gh_call("PATCH", f"/issues/{r['issue']}", {"state": "open"})
+                if st != 200:
+                    continue
+                await self.gh_call("POST", f"/issues/{r['issue']}/comments", {"body": (
+                    f"Ошибка повторилась после закрытия задачи. Версия **{ver}**, всего повторов: {r['count']}.")})
+                db.q("UPDATE bot_errors SET rep_ver=? WHERE sig=?", ver, r["sig"])
+                out.append(r)
+            db.q("UPDATE bot_errors SET checked=? WHERE sig=?", now, r["sig"])
+        return out
 
     # ---------- отчёт ----------
+    @tasks.loop(seconds=30)
+    @guarded
+    async def flush_loop(self):
+        self.flush()  # в базу — сразу, а не раз в 10 минут: перезапуск бота ошибку не потеряет
+
     @tasks.loop(minutes=10)
     @guarded
     async def report_loop(self):
@@ -277,14 +363,22 @@ class ErrorWatch(commands.Cog):
         self.flush()
         db = self.bot.db
         rows = db.all("SELECT * FROM bot_errors WHERE reported=0 ORDER BY first_ts")
-        if not rows and not force:
-            return 0
+        again = await self.recurred()
+        # без GitHub задачи не копим: подключат его позже — старые ошибки не посыплются разом
+        gh = int(not db.get("dev:gh_token"))
         for r in rows:
+            db.q("UPDATE bot_errors SET reported=1, gh=?, checked=?, rep_ver=? WHERE sig=?", gh, int(time.time()),
+                 self.version(), r["sig"])
+        for r in db.all("SELECT * FROM bot_errors WHERE gh=0 ORDER BY checked, first_ts LIMIT ?", ISSUES_MAX):
             num = await self.gh_issue(r)
-            db.q("UPDATE bot_errors SET reported=1, issue=? WHERE sig=?", num, r["sig"])
+            if num is None:
+                db.q("UPDATE bot_errors SET checked=? WHERE sig=?", int(time.time()), r["sig"])  # следующей — другая
+                break  # GitHub не принимает — подождут до следующего захода
+            db.q("UPDATE bot_errors SET gh=1, issue=?, rep_ver=? WHERE sig=?", num, self.version(), r["sig"])
         dev = self.developer()
         if not dev:
             return len(rows)
+        rows = rows + again
         if not rows:
             return 0
         repo = db.get("dev:gh_repo") or DEFAULT_REPO
@@ -292,7 +386,8 @@ class ErrorWatch(commands.Cog):
         for r in rows[:15]:
             r2 = db.one("SELECT issue FROM bot_errors WHERE sig=?", r["sig"])
             link = f" · [задача #{r2['issue']}](https://github.com/{repo}/issues/{r2['issue']})" if r2["issue"] else ""
-            lines.append(f"• **{r['title'][:120]}** — {r['count']}×{link}")
+            back = " · 🔁 повторилась после закрытия задачи" if r in again else ""
+            lines.append(f"• **{r['title'][:120]}** — {r['count']}×{link}{back}")
         e = discord.Embed(title=f"🐞 Новые ошибки бота: {len(rows)}", color=0xE53935,
                           description="\n".join(lines)[:3800])
         e.set_footer(text=f"Версия {self.version()} · подробности — в файле. Перешли его Claude, или подключи "
@@ -333,9 +428,10 @@ class ErrorWatch(commands.Cog):
         db = self.bot.db
         top = db.all("SELECT * FROM bot_errors ORDER BY last_ts DESC LIMIT 10")
         dev = self.developer()
-        gh = secret.read(db, "dev:gh_token")
+        gh, fail = secret.read(db, "dev:gh_token"), db.get("dev:gh_fail")
         lines = [f"🐞 Отчёты: {getattr(dev, 'mention', 'никому')} в ЛС"
-                 + (f" + задачи GitHub ({db.get('dev:gh_repo') or DEFAULT_REPO})" if gh else " (GitHub не подключён)"),
+                 + (f" + задачи GitHub ({db.get('dev:gh_repo') or DEFAULT_REPO})" if gh else " (GitHub не подключён)")
+                 + (f"\n⚠️ GitHub не принимает задачи: {fail}" if fail else ""),
                  f"Новых только что отправлено: {sent}", ""]
         lines += [f"• <t:{r['last_ts']}:R> **{r['title'][:90]}** — {r['count']}×"
                   + (f" · #{r['issue']}" if r["issue"] else "") for r in top]
