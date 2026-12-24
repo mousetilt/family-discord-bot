@@ -196,6 +196,30 @@ def _previous():
     return _rev("ORIG_HEAD") if _has_repo() else ""
 
 
+def _own():
+    """Загрузчик, который лежит на диске сейчас, или None."""
+    try:
+        with open(os.path.join(ROOT, "launcher.py"), "rb") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def _go_back(install, sha, own):
+    """Вернуть прежний код, но загрузчик оставить нынешний (own): прежний может не знать ни про запрет на плохой код,
+    ни про проверку на GitHub — и на следующем же старте поставил бы плохой код снова."""
+    install(sha)
+    if own is None or own == _own():
+        return
+    path = os.path.join(ROOT, "launcher.py")
+    try:
+        with open(path + ".tmp", "wb") as f:
+            f.write(own)
+        os.replace(path + ".tmp", path)
+    except OSError as e:  # код уже вернули — это главное
+        log(f"⚠️ новый загрузчик на диске не остался: {e}")
+
+
 def _sync(latest, install):
     """latest() → свежий коммит на main; install(коммит) — поставить его код."""
     cur, new = current(), ""
@@ -232,7 +256,8 @@ def _sync(latest, install):
     back = st["good"] or _previous()
     if not back or back == cur:
         return log("возвращаться некуда: рабочего кода не запомнено")
-    install(back)
+    _go_back(install, back, _own())
+    st["good"] = back  # сразу: прежний код может быть старым и отметку «жив» сам не поставит
     st["last"] = {"result": "back", "sha": cur, "to": back, "ts": int(time.time()), "told": False}
     save_state(st)
     log(f"вернул рабочий код: {cur[:7]} → {back[:7]}")
