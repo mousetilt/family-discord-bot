@@ -12,7 +12,7 @@ os.environ.setdefault("DISCORD_TOKEN", "test-token-for-web")
 import discord  # noqa: E402
 
 from core import layout  # noqa: E402
-from tests.test_fix_d1 import LEAD, OWNER, DeputyCase, discord_inter, said  # noqa: E402
+from tests.test_fix_d1 import LEAD, OWNER, DeputyCase, discord_inter, make_role, said  # noqa: E402
 
 AUTO = ("vacation", "guest", "newbie", "live")  # эти роли бот выдаёт сам
 
@@ -276,6 +276,49 @@ class AcceptWithoutNewbie(unittest.TestCase):
         ok, text, roles = self.accept(newbie=1, member=1)
         self.assertEqual((ok, roles), (False, ["guest"]))
         self.assertIn("члена семьи не выдалась", text)
+
+
+class BuildAndOffRoles(unittest.TestCase):
+    """Р-10: сборка не берёт роль, отмеченную «не нужна», а взятую — действительно видит."""
+
+    def build(self, db, own):
+        from cogs import server_setup as ss
+        from tests.test_layout import Build
+        said, real = [], ss.build_server
+
+        async def spy(bot, guild, progress):
+            guild.roles = list(own.values())
+
+            async def tell(text):
+                said.append(text)
+            return await real(bot, guild, tell)
+        with patch.object(ss, "build_server", spy):
+            made = Build().run_build(db, own=own)[0]
+        return made, "\n".join(said)
+
+    def test_off_role_not_taken_by_name(self):
+        from core import config
+        from core.db import DB
+        db, name = DB(":memory:"), config.ROLE_NAMES["newbie"]
+        db.gset(5, "roleoff:newbie", 1)  # роль удалили на сервере, потом создали руками с тем же названием
+        own = {7777: make_role(7777, name, 1)}
+        made, said = self.build(db, own)
+        self.assertNotIn(name, made)
+        self.assertEqual((db.gget(5, "role:newbie"), db.gget(5, "roleoff:newbie")), (None, "1"))
+        own[7777].edit.assert_not_called()
+        self.assertIn("не использую: " + name, said)
+        self.assertIn("Роли (20)", said)
+
+    def test_taken_role_is_seen(self):
+        from core import config
+        from core.db import DB
+        db = DB(":memory:")
+        db.gset(5, "role:newbie", 7777)  # след прежней сборки: привязана, но «не нужна»
+        db.gset(5, "roleoff:newbie", 1)
+        own = {7777: make_role(7777, config.ROLE_NAMES["newbie"], 1)}
+        self.build(db, own)
+        self.assertEqual((db.gget(5, "role:newbie"), db.gget(5, "roleoff:newbie")), ("7777", None))
+        self.assertIsNone(db.gget(5, "rolemap:newbie"))
 
 
 if __name__ == "__main__":

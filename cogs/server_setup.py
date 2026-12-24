@@ -209,13 +209,18 @@ def _needs(bot, guild, key):
 
 async def build_server(bot, guild, progress):
     db = bot.db
-    R, skipped = {}, []
+    R, skipped, lost = {}, [], []
     for key, name, color, perms, hoist in config.ROLES:
         # сначала по сохранённому ID: если роль переименовали вручную, дубль не создаём
         rid = db.gget(guild, f"role:{key}")
-        role = (guild.get_role(int(rid)) if rid else None) or discord.utils.get(guild.roles, name=name)
-        if not role and (layout.role_off(db, guild, key) or layout.bind_only(db, guild)):
-            skipped.append(name)  # семье такая роль не нужна (сайт → Роли) — не создаём
+        role, same = guild.get_role(int(rid)) if rid else None, discord.utils.get(guild.roles, name=name)
+        off = layout.role_off(db, guild, key)
+        if not role and not off:
+            role = same
+        if not role and (off or layout.bind_only(db, guild)):
+            skipped.append(name)  # семье такая роль не нужна (сайт → Роли) — не создаём и по названию не привязываем
+            if same is not None:
+                lost.append(name)
             continue
         if not role:
             role = await guild.create_role(
@@ -230,8 +235,11 @@ async def build_server(bot, guild, progress):
             except discord.HTTPException:
                 pass
         R[key] = role
-        db.gset(guild, f"role:{key}", role.id)
+        layout.bind_role(db, guild, key, role.id, own=False)  # и снять «не нужна»: иначе бот своей роли не увидит
     await progress(f"✅ Роли ({len(R)})" + (f" · не создаю ненужные: {len(skipped)}" if skipped else ""))
+    if lost:
+        await progress("⚠️ Есть на сервере, но отмечены «не нужны», поэтому не использую: " + ", ".join(lost[:5])
+                       + ". Нужны — выбери их: сайт → «Роли» или /семья роли")
     RR = family_roles(bot, guild, R)  # + свои роли семьи того же уровня — им те же права в каналах
 
     # Бережно к готовому серверу: порядок ролей, @everyone, AFK и системные уведомления меняем только на домашнем.
@@ -644,6 +652,9 @@ class ServerSetup(commands.Cog):
                 healed = layout.heal_bound(self.bot.db, g)
                 if healed:
                     log.warning("«%s»: привязанные роли снова видны боту: %s", g.name, ", ".join(healed))
+                    await self.bot.log(g, "🎭 Снова учитываю роли, которые были привязаны, но помечены «не нужны»: **"
+                                       + "**, **".join(config.ROLE_NAMES[k] for k in healed)
+                                       + "**. Какая-то и правда не нужна — сними её: сайт → «Роли».")
                 made = await ensure_new_channels(self.bot, g)
                 if made:
                     log.info("«%s»: созданы каналы %s", g.name, ", ".join(made))

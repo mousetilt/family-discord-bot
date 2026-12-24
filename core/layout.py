@@ -90,9 +90,10 @@ def unbind_role(db, g, key):
 
 
 def heal_bound(db, g):
-    """Старые записи: семья привязала роль, а «не нужна» осталась — бот эту роль не видел. → исправленные ключи."""
-    bad = [k for k, *_ in config.ROLES if role_off(db, g, k) and db.gget(gid(g), f"rolemap:{k}")
-           and any(g.get_role(x) for x in _ids(db.gget(gid(g), f"role:{k}")))]
+    """Старые записи: роль привязана (семьёй или сборкой сервера) и есть на сервере, а «не нужна» осталась — бот её не
+    видел. Когда роль и правда снимают, привязки уже нет. → исправленные ключи."""
+    bad = [k for k, *_ in config.ROLES if role_off(db, g, k) and any(
+        g.get_role(x) for x in _ids(db.gget(gid(g), f"role:{k}")))]
     for k in bad:
         db.gdel(gid(g), f"roleoff:{k}")
     return bad

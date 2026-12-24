@@ -330,10 +330,12 @@ class HealBound(unittest.TestCase):
         bot, g = make_bot()
         set_roles(g, make_role(800, "Новичок"))
         for k, v in (("role:newbie", 800), ("rolemap:newbie", 1), ("roleoff:newbie", 1), ("roleoff:member", 1),
-                     ("role:guest", 800), ("roleoff:guest", 1)):
+                     ("role:guest", 800), ("roleoff:guest", 1),  # привязала сборка (Р-10): rolemap нет, роль живая
+                     ("role:live", 801), ("roleoff:live", 1)):  # роли на сервере уже нет
             bot.db.gset(5, k, v)
-        self.assertEqual(layout.heal_bound(bot.db, g), ["newbie"])
-        self.assertEqual([bot.db.gget(5, f"roleoff:{k}") for k in ("newbie", "member", "guest")], [None, "1", "1"])
+        self.assertEqual(layout.heal_bound(bot.db, g), ["newbie", "guest"])
+        self.assertEqual([bot.db.gget(5, f"roleoff:{k}") for k in ("newbie", "member", "guest", "live")],
+                         [None, "1", None, "1"])
 
 
 class BuildLock(SiteCase):
