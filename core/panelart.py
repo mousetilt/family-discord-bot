@@ -365,9 +365,6 @@ def plural(n, one, few, many):
 
 
 # ---------- панели ----------
-PERSON_MAX, WHO_MAX = 10, 14  # база данных: сколько ответов и строк помещается на картинку, остальное — текстом под ней
-
-
 def room(look, d):
     """Личная комната. d: name, owner, owner_avatar, people [(имя, аватар, подпись)], limit, locked, hidden, private, bitrate, updated."""
     b = Board(look, d["name"], "live" if d.get("private") else "room", f"Хозяин: {plain(d['owner'], 40)} · управляй кнопками ниже", "room", 540,
@@ -430,6 +427,9 @@ def black(look, d):
     b.rows(PAD, b.top + 140, W - PAD, b.bottom, "Последние записи", [(f"{plain(w, 30)} — {plain(r, 60)}", u, RED if u == "навсегда" else AMBER) for w, r, u in d["rows"]],
            "Список пуст. Пусть так и останется", more=max(0, d["total"] - len(d["rows"])))
     return b.jpg()
+
+
+PERSON_MAX, WHO_MAX = 10, 14  # база данных: сколько ответов и строк помещается на картинку, остальное — текстом под ней
 
 
 def quest(look, d):
