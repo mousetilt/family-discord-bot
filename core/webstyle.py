@@ -92,7 +92,11 @@ var K=[38,38,40,40,37,39,37,39,66,65],kp=0;document.addEventListener('keydown',f
 var bar=document.createElement('div');bar.id='loadbar';document.body.appendChild(bar);
 function go(){bar.style.opacity=1;bar.style.width='35%';setTimeout(function(){bar.style.width='75%'},350)}
 document.addEventListener('click',function(e){var a=e.target.closest&&e.target.closest('a');if(a&&a.href&&!a.target&&a.origin===location.origin&&!e.ctrlKey&&!e.metaKey&&a.getAttribute('href').charAt(0)!=='#')go()});
-document.addEventListener('submit',function(e){if(!e.defaultPrevented)go()});
-window.addEventListener('pageshow',function(){bar.style.width='0';bar.style.opacity=0});
+// отправили форму — кнопки гаснут: второй клик, пока сервер думает, отправил бы её ещё раз
+var held=[];function free(){held.forEach(function(b){b.disabled=false});held=[]}
+document.addEventListener('submit',function(e){if(e.defaultPrevented)return;go();var f=e.target;
+ if((f.method||'').toLowerCase()!=='post')return;setTimeout(function(){
+ f.querySelectorAll('button:not([type=button])').forEach(function(b){if(!b.disabled){b.disabled=true;held.push(b)}})},0);setTimeout(free,15000)});
+window.addEventListener('pageshow',function(){free();bar.style.width='0';bar.style.opacity=0});
 })();
 """

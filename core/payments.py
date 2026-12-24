@@ -8,7 +8,12 @@
   cryptopay — счета @CryptoBot (Crypto Pay API): крипта, платит кто угодно, в т.ч. из России; цена в ₽ или €.
   polar     — Polar.sh (продавец от своего имени, сам платит налоги ЕС): карты; покупатели из России не могут.
 Новый провайдер — класс с name/title/currencies, `create(order, ctx)` → (ext_id, url), `check(ext_id)` →
-{"status": paid|open|expired|failed, "amount": float|None, "currency": str|None} и `probe()` → None или ошибка."""
+{"status": paid|open|expired|failed, "amount": float|None, "currency": str|None} и `probe()` → None или ошибка.
+Ключ больше не подходит — `KeyRefused`. По желанию — `check_many([ext_id…])` → {ext_id: ответ check}.
+
+Тестовый режим (`conf["test"]`, `pay_orders.test`) — ненастоящие деньги: способ виден только владельцу бота на главном
+сервере, другой семье такая оплата тариф не даст и в выручку не попадёт."""
+import asyncio
 import json
 import time
 
@@ -18,6 +23,7 @@ from core import billing as B
 from core import secret
 
 ORDER_TTL = 24 * 3600  # открытый заказ проверяем сутки
+REUSE_SEC, MAX_OPEN = 50 * 60, 3  # счёт у сервиса живёт час: тот же заказ — та же ссылка; неоплаченных на семью — не больше
 SCHEMA = """CREATE TABLE IF NOT EXISTS pay_orders(
     id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, user_id INTEGER, tier TEXT, months INTEGER,
     days INTEGER, currency TEXT, amount REAL, promo TEXT, provider TEXT, ext_id TEXT, url TEXT,
@@ -26,6 +32,10 @@ SCHEMA = """CREATE TABLE IF NOT EXISTS pay_orders(
 
 def ensure(db):
     db.c.executescript(SCHEMA)
+    have = {r["name"] for r in db.c.execute("PRAGMA table_info(pay_orders)")}
+    for col, typ in (("test", "INTEGER"), ("got", "REAL"), ("got_cur", "TEXT"), ("told", "INTEGER")):
+        if col not in have:
+            db.c.execute(f"ALTER TABLE pay_orders ADD COLUMN {col} {typ}")
     db.c.commit()
 
 
@@ -51,12 +61,31 @@ def enabled(db, name):
     return db.get(f"bill:{name}:on") == "1" and bool(conf(db, name))
 
 
+def is_test(db, name):
+    return bool(conf(db, name).get("test"))
+
+
 # ---------- заказы ----------
 def create_order(db, gid, uid, quote, provider):
     cur = db.q("INSERT INTO pay_orders(guild_id, user_id, tier, months, days, currency, amount, promo, provider, "
-               "status, created) VALUES(?,?,?,?,?,?,?,?,?,'new',?)", int(gid), uid, quote["tier"], quote["months"],
-               quote["days"], quote["currency"], quote["total"], quote["promo"], provider, int(time.time()))
+               "status, created, test) VALUES(?,?,?,?,?,?,?,?,?,'new',?,?)", int(gid), uid, quote["tier"], quote["months"],
+               quote["days"], quote["currency"], quote["total"], quote["promo"], provider, int(time.time()),
+               1 if is_test(db, provider) else 0)
     return db.one("SELECT * FROM pay_orders WHERE id=?", cur.lastrowid)
+
+
+def same_order(db, gid, quote, provider):
+    """Уже выставленный и ещё живой счёт на то же самое — чтобы не плодить новые на каждое нажатие."""
+    return db.one("SELECT * FROM pay_orders WHERE guild_id=? AND status='open' AND url IS NOT NULL AND created>? AND tier=? "
+                  "AND months=? AND days=? AND currency=? AND amount=? AND promo IS ? AND provider=? AND test=? "
+                  "ORDER BY id DESC", int(gid), int(time.time()) - REUSE_SEC, quote["tier"], quote["months"],
+                  quote["days"], quote["currency"], quote["total"], quote["promo"], provider,
+                  1 if is_test(db, provider) else 0)
+
+
+def too_many(db, gid):
+    return db.one("SELECT COUNT(*) n FROM pay_orders WHERE guild_id=? AND status IN ('new','open') AND created>?",
+                  int(gid), int(time.time()) - REUSE_SEC)["n"] >= MAX_OPEN
 
 
 def order(db, oid):
@@ -68,8 +97,9 @@ def open_orders(db, at=None):
     return db.all("SELECT * FROM pay_orders WHERE status='open' AND created>?", at - ORDER_TTL)
 
 
-def settle(db, o, res):
-    """Итог проверки у провайдера → заказ. Вернёт дату конца подписки, если оплата зачислена сейчас."""
+def settle(db, o, res, home=None):
+    """Итог проверки у провайдера → заказ. Вернёт дату конца подписки, если оплата зачислена сейчас.
+    home — ID главного сервера: оплата тестовыми деньгами даёт тариф только ему."""
     st = res.get("status")
     db.q("UPDATE pay_orders SET checked=? WHERE id=?", int(time.time()), o["id"])
     if st in ("expired", "failed"):
@@ -80,12 +110,23 @@ def settle(db, o, res):
     amount = res.get("amount")
     cur = (res.get("currency") or o["currency"] or "").upper()
     if cur != o["currency"] or (amount is not None and float(amount) + 0.009 < float(o["amount"])):
-        db.q("UPDATE pay_orders SET status='mismatch' WHERE id=?", o["id"])  # заплатили не ту сумму — разберёт владелец
+        # заплатили не ту сумму — владельцу уйдёт ЛС (Billing.pay_loop), зачесть можно на /admin/billing
+        db.q("UPDATE pay_orders SET status='mismatch', got=?, got_cur=? WHERE id=? AND status='open'", amount, cur, o["id"])
         return None
-    db.q("UPDATE pay_orders SET status='paid' WHERE id=?", o["id"])
-    return B.apply_payment(db, o["provider"], o["ext_id"], o["guild_id"], o["tier"], o["months"],
-                           float(amount if amount is not None else o["amount"]), o["currency"], o["user_id"],
-                           o["promo"], o["days"])
+    test = is_test(db, o["provider"]) if o["test"] is None else bool(o["test"])
+    if test and int(o["guild_id"]) != int(home or 0):
+        db.q("UPDATE pay_orders SET status='test' WHERE id=?", o["id"])
+        return None
+    return credit(db, o, float(amount if amount is not None else o["amount"]), o["currency"], test)
+
+
+def credit(db, o, amount, cur, test=False):
+    """Заказ оплачен → тариф. Отметка заказа, платёж, промокод и подписка — одной записью: либо всё, либо ничего
+    (тогда заказ остался открытым и проверится снова)."""
+    with db.tx():
+        db.q("UPDATE pay_orders SET status='paid' WHERE id=?", o["id"])
+        return B.apply_payment(db, o["provider"], o["ext_id"], o["guild_id"], o["tier"], o["months"], amount, cur,
+                               o["user_id"], o["promo"], o["days"], test=test)
 
 
 # ---------- провайдеры ----------
@@ -104,6 +145,10 @@ class PayError(Exception):
     pass
 
 
+class KeyRefused(PayError):
+    """Сервис больше не принимает наш ключ — оплаты не проверяются, владельцу надо сказать."""
+
+
 class CryptoPay:
     name, title, icon = "cryptopay", "Криптой (@CryptoBot)", "🪙"
     currencies = ("RUB", "EUR")
@@ -117,7 +162,7 @@ class CryptoPay:
         st, data = await _req("POST", self.base + method, {"Crypto-Pay-API-Token": self.token}, json=payload or {})
         if not data.get("ok"):
             err = data.get("error") or data.get("raw") or st
-            raise PayError(f"Crypto Pay {method}: {str(err)[:150]}")
+            raise (KeyRefused if st in (401, 403) else PayError)(f"Crypto Pay {method}: {str(err)[:150]}")
         return data.get("result")
 
     async def probe(self):
@@ -138,11 +183,14 @@ class CryptoPay:
         return str(res["invoice_id"]), url
 
     async def check(self, ext_id):
-        res = await self.call("getInvoices", {"invoice_ids": str(ext_id)})
-        items = (res or {}).get("items") or []
-        if not items:
-            return {"status": "open"}
-        inv = items[0]
+        return (await self.check_many([ext_id])).get(str(ext_id), {"status": "open"})
+
+    async def check_many(self, ids):
+        res = await self.call("getInvoices", {"invoice_ids": ",".join(map(str, ids)), "count": len(ids)})
+        return {str(i.get("invoice_id") or ids[0]): self.parse(i) for i in (res or {}).get("items") or []}
+
+    @staticmethod
+    def parse(inv):
         st = {"paid": "paid", "expired": "expired", "active": "open"}.get(inv.get("status"), "open")
         amount = inv.get("amount") if inv.get("currency_type") == "fiat" else None
         return {"status": st, "amount": float(amount) if amount else None, "currency": inv.get("fiat")}
@@ -168,16 +216,22 @@ class Polar:
         return None
 
     async def create(self, o, ctx):
-        st, data = await _req("POST", self.base + "checkouts/", self.headers(), json={
-            "products": [self.product], "amount": int(round(float(o["amount"]) * 100)),
-            "metadata": {"order": str(o["id"]), "guild": str(o["guild_id"])},
-            "success_url": ctx["return_url"]})
+        cents = int(round(float(o["amount"]) * 100))
+        body = {"products": [self.product], "metadata": {"order": str(o["id"]), "guild": str(o["guild_id"])},
+                "success_url": ctx["return_url"]}
+        # разовая твёрдая цена: сумму на странице оплаты не поменять. Не примет — как раньше, «сколько хочешь»
+        st, data = await _req("POST", self.base + "checkouts/", self.headers(), json={**body, "prices": {
+            self.product: [{"amount_type": "fixed", "price_amount": cents, "price_currency": o["currency"].lower()}]}})
+        if st in (400, 422):
+            st, data = await _req("POST", self.base + "checkouts/", self.headers(), json={**body, "amount": cents})
         if st not in (200, 201) or not data.get("url"):
             raise PayError(f"Polar: {st} {str(data.get('detail') or data)[:150]}")
         return str(data["id"]), data["url"]
 
     async def check(self, ext_id):
         st, data = await _req("GET", self.base + f"checkouts/{ext_id}", self.headers())
+        if st in (401, 403):
+            raise KeyRefused(f"Polar: {st} — ключ не подходит")
         if st != 200:
             return {"status": "open"}
         s = data.get("status")
@@ -195,13 +249,48 @@ def provider(db, name):
     return cls(conf(db, name)) if cls and enabled(db, name) else None
 
 
-def available(db, currency=None):
-    """Включённые провайдеры (для кнопок «Оплатить»)."""
-    return [p for n, p in PROVIDERS.items() if enabled(db, n) and (currency is None or currency in p.currencies)]
+def available(db, currency=None, test=False):
+    """Включённые провайдеры (для кнопок «Оплатить»). test — нужны те, что в тестовом режиме (иначе их не показываем)."""
+    return [p for n, p in PROVIDERS.items() if enabled(db, n) and (currency is None or currency in p.currencies)
+            and is_test(db, n) == test]
 
 
-async def check_order(db, o):
+def _askable(db, o):
+    """Спрашивать сервис об этом заказе есть смысл: способ включён и в том же режиме, в каком выставляли счёт."""
+    return o["ext_id"] and enabled(db, o["provider"]) and (o["test"] is None or bool(o["test"]) == is_test(db, o["provider"]))
+
+
+async def check_order(db, o, home=None):
     p = provider(db, o["provider"])
-    if not p or not o["ext_id"]:
+    if not p or not _askable(db, o):
         return None
-    return settle(db, o, await p.check(o["ext_id"]))
+    return settle(db, o, await p.check(o["ext_id"]), home)
+
+
+async def check_all(db, orders):
+    """Ответы сервисов по всем открытым заказам: [(заказ, ответ или исключение)]. Списком, если сервис умеет, иначе по 5 сразу."""
+    out, gate = [], asyncio.Semaphore(5)
+
+    async def one(p, o):
+        async with gate:
+            try:
+                return o, await p.check(o["ext_id"])
+            except Exception as e:  # noqa: BLE001 — разберёт цикл
+                return o, e
+    for name in {o["provider"] for o in orders}:
+        p = provider(db, name)
+        mine = [o for o in orders if o["provider"] == name and _askable(db, o)]
+        if not p or not mine:
+            continue
+        if not hasattr(p, "check_many"):
+            out += await asyncio.gather(*(one(p, o) for o in mine))
+            continue
+        for i in range(0, len(mine), 100):
+            part = mine[i:i + 100]
+            try:
+                res = await p.check_many([o["ext_id"] for o in part])
+            except Exception as e:  # noqa: BLE001
+                out += [(o, e) for o in part]
+            else:
+                out += [(o, res.get(str(o["ext_id"]), {"status": "open"})) for o in part]
+    return out
