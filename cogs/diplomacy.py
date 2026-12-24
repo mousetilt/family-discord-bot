@@ -13,6 +13,7 @@ from discord.ext import commands, tasks
 
 from core import config, livepanel, panelart
 from core.botcore import answer_after, guarded, now, now_iso, parse_dt, staff_only
+from core.names import short_names
 
 log = logging.getLogger("family-bot.diplo")
 STATUS_CHOICES = [app_commands.Choice(name=f"{e} {n}", value=k) for k, (e, n, _) in config.RELATIONS.items()]
@@ -40,13 +41,14 @@ class DiploPanel(discord.ui.View):
                        custom_id="diplo:request")
     async def request(self, inter: discord.Interaction, _):
         db = inter.client.db
-        for r in db.all("SELECT channel_id FROM negotiations WHERE guild_id=? AND requester_id=? AND status='open'",
-                        inter.guild.id, inter.user.id):
-            if inter.guild.get_channel(r["channel_id"]):
-                return await inter.response.send_message(f"У тебя уже открыты переговоры: <#{r['channel_id']}>",
-                                                         ephemeral=True)
-            # канал удалили вручную — запись больше не должна мешать
-            db.q("UPDATE negotiations SET status='closed' WHERE channel_id=?", r["channel_id"])
+        mine = None
+        for r in db.all("SELECT channel_id, requester_id FROM negotiations WHERE guild_id=? AND status='open'", inter.guild.id):
+            if not inter.guild.get_channel(r["channel_id"]):  # канал удалили вручную — запись больше никому не мешает
+                db.q("UPDATE negotiations SET status='closed' WHERE channel_id=?", r["channel_id"])
+            elif r["requester_id"] == inter.user.id:
+                mine = r["channel_id"]
+        if mine:
+            return await inter.response.send_message(f"У тебя уже открыты переговоры: <#{mine}>", ephemeral=True)
         # защита от спама переговорными: не чаще раза в NEGO_GAP на человека и не больше NEGO_MAX открытых на сервер
         last = db.one("SELECT created_at FROM negotiations WHERE guild_id=? AND requester_id=? ORDER BY rowid DESC LIMIT 1",
                       inter.guild.id, inter.user.id)
@@ -149,6 +151,7 @@ class Diplomacy(commands.Cog):
         self.bot = bot
         self.merge_twins()
         livepanel.register("relations_board", self.update_board)
+        livepanel.register("diplo", self.update_desk)
         self.expire.start()
 
     def cog_unload(self):
@@ -156,17 +159,40 @@ class Diplomacy(commands.Cog):
 
     async def post_panels(self, guild, repost):
         bot = self.bot
-
-        async def make():
-            e = bot.embed("🕊 Переговоры с семьёй " + config.FAMILY,
-                          "Представляете другую семью или организацию и хотите договориться — о союзе, перемирии, "
-                          "сделке или спорной ситуации?\n\nНажмите кнопку ниже: бот создаст закрытый канал, где вас "
-                          "встретят наши дипломаты. Всё, что обсуждается там, остаётся между сторонами.",
-                          0x00ACC1, guild)
-            return {"embed": e, "view": DiploPanel()}
-        await bot.panel_once(guild, "diplo", "diplo_request", repost, make, version=1)
+        await bot.panel_once(guild, "diplo", "diplo_request", repost, functools.partial(self.desk, guild), version=1)
+        await self.update_desk(guild)
         await bot.panel_once(guild, "relations_board", "relations", repost, functools.partial(self.board, guild), version=1)
         await self.update_board(guild)
+
+    # ---------- «Запросить переговоры» ----------
+    async def desk(self, guild, edit=False):
+        """Панель для чужих семей: как всё пройдёт и кто встретит. О наших отношениях здесь ни слова."""
+        bot, hosts = self.bot, []
+        for key, label in (("diplomat", "Дипломат"), ("leader", "Глава"), ("deputy", "Зам")):
+            ids, known = bot.role_ids(guild, [key]), {m.id for m, _ in hosts}
+            hosts += [(m, label) for m in guild.members if not m.bot and m.id not in known and any(r.id in ids for r in m.roles)]
+        faces = await livepanel.avatars([m for m, _ in hosts[:3]]) if livepanel.on(bot, guild) else {}
+        names = short_names([m for m, _ in hosts], bot.family(guild)["name"], unique=False)
+        steps = ("1. Нажмите кнопку под картинкой", "2. Напишите, кто вы и о чём разговор", "3. Бот откроет закрытый канал",
+                 "4. Договорились — закрепим договором")
+        data = {"title": "Переговоры", "icon": "diplo", "sub": "Союз, перемирие, сделка или спорная ситуация", "key": "diplo", "h": 466,
+                "hint": "Всё, что обсуждается, остаётся между сторонами", "blocks": [{"title": "Как это проходит", "items": [(s,) for s in steps], "k": 1.3}]}
+        if hosts:
+            data["blocks"].append({"kind": "people", "title": "Кто вас встретит", "r": 55,
+                                   "items": [(panelart.under_face(names[m.id]), faces.get(m.id), label) for m, label in hosts[:3]]})
+
+        def embed(pic):
+            if pic:
+                return bot.embed(None, "Представляете другую семью или организацию? Нажмите **«🕊 Запросить переговоры»** — бот создаст закрытый "
+                                 "канал для вас и наших дипломатов.", 0x00ACC1, guild)
+            return bot.embed("🕊 Переговоры с семьёй " + config.FAMILY,
+                             "Представляете другую семью или организацию и хотите договориться — о союзе, перемирии, "
+                             "сделке или спорной ситуации?\n\nНажмите кнопку ниже: бот создаст закрытый канал, где вас "
+                             "встретят наши дипломаты. Всё, что обсуждается там, остаётся между сторонами.", 0x00ACC1, guild)
+        return await livepanel.build(bot, guild, "diplo", "diplo_request", panelart.summary, data, embed, DiploPanel(), edit)
+
+    async def update_desk(self, guild):
+        await livepanel.update(self.bot, guild, "diplo", "diplo_request", functools.partial(self.desk, guild))
 
     # ---------- доска отношений ----------
     async def board(self, guild, edit=False):

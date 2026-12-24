@@ -70,8 +70,7 @@ def roster_data(ranks, away, faces, family=""):
     """Состав для panelart.summary. ranks — [(ключ, название, [люди])], away — кто в отпуске, faces — {id: аватарка}."""
     p, base, posts = panelart, [r for r in ranks if r[0] in config.BASE_RANKS], [r for r in ranks if r[0] not in config.BASE_RANKS]
     names = short_names([m for _, _, people in posts for m in people], family, unique=False)
-    names = {uid: s if p.medium(21).getlength(s) <= 136 else s.replace("-", " ").split()[0] for uid, s in names.items()}
-    heads = [(names[m.id], faces.get(m.id), post_label(k, name)) for k, name, people in posts for m in people]
+    heads = [(p.under_face(names[m.id]), faces.get(m.id), post_label(k, name)) for k, name, people in posts for m in people]
     fresh = [m for k, _, people in base if k == "newbie" for m in people]
     bars = ([("Руководство", len(heads))] if heads else []) + [
         (MANY.get(name) or p.plain(name, 24), len(people), p.GREEN if k == "newbie" else None) for k, name, people in base]

@@ -581,6 +581,11 @@ def wrap_names(names, f, width, room=99):
     return []
 
 
+def under_face(name, r=55):
+    """Имя под аватаркой (Board.people радиуса r): не влезает — первая часть, «Анна-Мария» → «Анна», а не «Анна-Мар…»."""
+    return name if medium(21).getlength(name) <= r * 2 + 26 else (name.replace("-", " ").split() or [name])[0]
+
+
 def jobs(look, d):
     """Кто где работает. d: places [(место, [имена])], left — имена тех, кто не отметился, total — сколько отметились, updated.
     Высота ряда — по числу людей в нём, вся картинка — до 760 точек (выше Discord её уменьшает), остальные — «и ещё N»."""

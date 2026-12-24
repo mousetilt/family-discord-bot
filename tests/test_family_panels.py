@@ -700,6 +700,7 @@ class Apply(Case):
 class Relations(Case):
     """Доска отношений: картинка — кто друг и враг, в тексте — заметки и договоры; одна семья — одна запись."""
     CHANNELS = ("relations", "treaties")
+    ROLES = {"diplomat": "🕊 Дипломат"}
 
     def setUp(self):
         super().setUp()
@@ -785,6 +786,39 @@ class Relations(Case):
         self.make()
         self.assertEqual(self.rows(), [("Ивановы", "pact"), ("петровы", "war")])
         self.assertEqual(self.rows(77), [("ПЕТРОВЫ", "neutral")])  # у чужой семьи — своя доска
+
+    async def test_desk_for_outsiders(self):
+        """Панель «Переговоры» видят чужие: кто встретит и порядок — но не с кем мы воюем."""
+        await self.put("Ивановы", "war")
+        self.chans["diplo_request"] = desk = Channel(80)
+        self.db.gset(GID, "ch:diplo_request", 80)
+        for i in range(5):
+            self.person(f"Дипломат {i} Легасов", "diplomat")
+        seen = self.drawn()
+        await self.cog.post_panels(self.g, False)
+        kw, d = desk.sent[0], seen[0]
+        self.assertEqual(d["blocks"][1]["items"], [(f"Дипломат {i}", None, "Дипломат") for i in range(3)])
+        self.assertNotIn("Ивановы", repr(d) + words(kw))
+        self.assertEqual(buttons(kw), ["diplo:request"])
+        self.assertEqual(desk.edits, [])
+        self.boards(False)
+        await self.cog.update_desk(self.g)
+        self.assertIn("Переговоры с семьёй Легасовы", words(desk.edits[0]))
+
+    async def test_deleted_rooms_do_not_block(self):
+        """С-169: переговорные удалили руками — место для новых гостей освободилось."""
+        from cogs.diplomacy import NEGO_MAX, DiploPanel
+        guest = self.person("Гость")
+        for i in range(NEGO_MAX):
+            self.db.q("INSERT INTO negotiations(channel_id, guild_id, requester_id, status) VALUES(?,?,?,'open')", 900 + i, GID, 70 + i)
+        inter = self.click(guest)
+        await DiploPanel().request.callback(inter)
+        inter.response.send_modal.assert_awaited_once()
+        self.chans["room"] = Channel(950)
+        self.db.q("INSERT INTO negotiations(channel_id, guild_id, requester_id, status) VALUES(950,?,?,'open')", GID, guest.id)
+        inter = self.click(guest)
+        await DiploPanel().request.callback(inter)
+        self.assertIn("<#950>", self.said(inter))
 
     async def test_answer_before_board(self):
         """С картинкой доска обновляется дольше: расторжение договора сначала отвечает."""
