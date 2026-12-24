@@ -6,6 +6,7 @@
 Доступно руководству, отделу кадров, рекрутерам, организаторам и старшему составу."""
 import asyncio
 import datetime as dt
+import functools
 import io
 import logging
 import random
@@ -19,7 +20,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from core import addressing, agent, alive, analyst, anything, character, config, family, imagine, listed, plots, pricechat, quest, vision, warnlist
+from core import addressing, agent, alive, analyst, anything, character, config, family, imagine, listed, musicwords, plots, pricechat, quest, vision, warnlist
 from core.forum import forum_intent
 
 # «дай ссылку на сайт», «скинь мой кабинет» — без ИИ: личная ссылка в ЛС (форум — не сюда). «Дай / скинь … сайт» — наш с любым
@@ -73,6 +74,8 @@ GARAGE_BY = config.LEAD + ["senior", "treasurer"]  # ведут автопарк
 CHANNEL_ONLY = {"purge", "slowmode", "poll"}  # работают с текущим каналом — в ЛС их не выполняем
 # болтать со Швейцаром может вся семья и друзья; им доступны только безобидные вещи
 EVERYONE = config.FAMILY_PLUS
+MUSIC = frozenset(musicwords.RIGHTS.values())  # о музыке: ответы на такие просьбы в канале музыки не копятся
+MUSIC_FADE = 15    # через столько секунд они исчезают
 # (только для семьи, без друзей, — forum_check, paid_claim, vacation, vacation_end, data: их права целиком в PERMS)
 FOR_ALL = {*GAME_ACTS, "image", "image_edit", "chat_find", "jobs", "events", "law_doc", "room", "car_list", "web_search", "missed", "law",
            "roll", "queue", "top", "profile", "remind", "market", "music_play", "music_skip", "music_stop", "music_pause", "music_resume",
@@ -857,6 +860,32 @@ class Assistant(commands.Cog):
         return list({m.id: m for m in [m for c in g.voice_channels for m in c.members if not m.bot]
                      + self.bot.family_members(g)}.values())
 
+    def is_person(self, g, what):
+        """«включи Вову» — это про человека, а не песня: одно слово, и так зовут кого-то из своих."""
+        return len(what.split()) == 1 and max(self.name_scores(g, what, self.pool(g)).values(), default=0) >= 0.9
+
+    def fading(self, ctx, send):
+        """В канале музыки ответы о музыке сами исчезают: там стоит одна панель. В других каналах — как обычно."""
+        room = self.bot.ch(ctx.author.guild, "music_text")
+        if getattr(ctx, "voice", False) or not room or getattr(ctx.channel, "id", None) != room.id:
+            return send
+        return functools.partial(send, delete_after=MUSIC_FADE)
+
+    async def song(self, ctx, request, send):
+        """Просьба о музыке — сразу, без ИИ («пауза», «другую песню», «включи Кино»). → итог или None — это не о музыке."""
+        g, music = ctx.author.guild, self.bot.get_cog("Music")
+        if music is None or getattr(ctx, "voice", False) or getattr(ctx, "attachments", None):  # голос разбирает cogs/jarvis
+            return None
+        # короткое «дальше» в чате — о музыке, только если человек её слушает и бот ни о чём его не спрашивал
+        live = music.sounding(g) and music.may_steer(g, ctx.author) and not self.awaiting(ctx.channel.id, ctx.author.id)
+        order = musicwords.parse(request, bool(live))
+        if order is None or not self.may(ctx.author, musicwords.RIGHTS[order[0]]) or (order[0] == "play" and self.is_person(g, order[1])):
+            return None
+        ok, said = await music.perform(g, ctx.author, *order, channel=ctx.channel)
+        self.remember(ctx, request, said)
+        await self.fading(ctx, send)(content=said if ok else f"❌ {said}")
+        return said
+
     def lost(self, g, a):
         """Кого назвали, но не нашли: молча сделать только для остальных нельзя."""
         names = [n for n in as_list(a.get("names")) if isinstance(n, str)]
@@ -1297,6 +1326,8 @@ class Assistant(commands.Cog):
     async def answer(self, ctx, request, send):
         if site_intent(request):  # ссылка на сайт нужна и тем, у кого ИИ ещё нет: ключ вводят там
             return await self.site_link(ctx, send)
+        if (said := await self.song(ctx, request, send)) is not None:
+            return said
         ai = self.bot.ai_for(ctx.author.guild)
         fi = forum_intent(request)  # «проверь меня по форуму» понятно и без ИИ — и не уйдёт к юристу
         if fi is not None and ai.is_claude and agent.multi_step(request):
@@ -1386,6 +1417,8 @@ class Assistant(commands.Cog):
                 what = ", ".join(dict.fromkeys(LABEL[a["type"]] for a in here))
                 await send(content=f"🙅 {what} — это делается в канале сервера, а не в личке. Напиши там.")
                 return "Это только в канале сервера"
+        if all(a["type"] in MUSIC for a in plan):
+            send = self.fading(ctx, send)
         denied = [a for a in plan if not self.may(ctx.author, a["type"])]
         if denied:
             what = ", ".join(dict.fromkeys(LABEL[a["type"]] for a in denied))
@@ -2563,8 +2596,10 @@ class Assistant(commands.Cog):
                         self.bot.spawn(self.ask_voice(message, g, target, question, report_to))
                         out.append(f"🎤 Иду к {target.display_name} в {target.voice.channel.mention}, спрошу — "
                                    f"ответ пришлю в ЛС {'тебе' if report_to.id == me.id else report_to.display_name}.")
-                elif t == "music_play" and music:
-                    out.append("🎵 " + await music.enqueue(g, me, str(a.get("query", ""))[:200], message.channel))
+                elif t == "music_play" and music:  # «включи X» — сразу; «добавь в очередь» — в конец
+                    later = re.search(r"очеред|добав|следующ|потом", str(message.content or ""), re.I)
+                    ok, said = await music.enqueue(g, me, str(a.get("query", ""))[:200], message.channel, now=not later)
+                    out.append(said if ok else f"❌ {said}")
                 elif t == "gather":
                     gc = bot.get_cog("Gatherings")
                     msg = await gc.create(g, me, str(a.get("what", "Сбор"))[:200], str(a.get("when", "сейчас"))[:100],
