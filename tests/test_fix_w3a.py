@@ -338,5 +338,31 @@ class BuildAndOffRoles(unittest.TestCase):
         self.assertIsNone(db.gget(5, "rolemap:newbie"))
 
 
+class ProjectAsked(unittest.TestCase):
+    """Р-12, Р-17: проект перестал считаться «Россией Онлайн» — семье один раз говорим, что проверить."""
+
+    def test_once(self):
+        from cogs.families import Families
+        from core.db import DB
+        db, ch = DB(":memory:"), MagicMock(send=AsyncMock())
+        bot = MagicMock(db=db)
+        bot.is_family.return_value = True
+        bot.guilds = [MagicMock(id=i, guild=None, guild_id=i) for i in (5, 6, 7, 8)]
+        for g, p in zip(bot.guilds, ("Россия", "GTA Россия Онлайн", "Radmir", "Black Russia"), strict=True):
+            db.gset(g.id, "family:project", p)
+        where = {5: None, 8: ch}
+        bot.ch.side_effect = lambda g, k: where.get(g.id) if k == "botcmd" else None
+        cog = object.__new__(Families)
+        cog.bot = bot
+        asyncio.run(cog.on_ready())
+        self.assertEqual(ch.send.await_count, 1)
+        self.assertIn("Black Russia", ch.send.await_args.args[0])
+        where[5] = ch  # канала бот-команд не было — спросили при следующем запуске
+        for _ in range(2):
+            asyncio.run(cog.on_ready())
+        self.assertEqual(ch.send.await_count, 2)
+        self.assertIn("/семья профиль", ch.send.await_args.args[0])
+
+
 if __name__ == "__main__":
     unittest.main()

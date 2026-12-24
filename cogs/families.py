@@ -19,7 +19,7 @@ from discord.ext import commands
 
 import io
 
-from core import config, health, layout, portable
+from core import config, health, layout, portable, projects
 from core.family import FIELDS
 
 log = logging.getLogger("family-bot.families")
@@ -364,6 +364,29 @@ class Families(commands.Cog):
         for g in self.bot.guilds:
             if not self.bot.is_family(g):
                 await self.sync_foreign(g)
+            else:
+                await self.ask_project(g)
+
+    async def ask_project(self, g):
+        """Один раз: проект в профиле больше не считается «Россией Онлайн» — семья должна знать, куда делись законы."""
+        db = self.bot.db
+        if db.gget(g, "project:asked"):
+            return
+        raw = projects.lost_ro(db, g.id)
+        if raw:
+            ch = self.bot.ch(g, "botcmd") or self.bot.ch(g, "logs")
+            text = (f"🎮 В профиле семьи записан проект «{discord.utils.escape_markdown(raw[:40])}». Я понимаю его как "
+                    "другой проект, а не «Россия Онлайн»: общие правила и законы «России Онлайн» юристу не видны, "
+                    "проверка форума выключена.\nЕсли вы играете на «Россия Онлайн» — впишите это название целиком: "
+                    "`/семья профиль`. Если проект другой — всё верно, ничего делать не нужно.")
+            try:
+                if ch is None:
+                    raise LookupError("нет канала бот-команд")
+                await ch.send(text, allowed_mentions=discord.AllowedMentions.none())
+            except (discord.HTTPException, LookupError) as e:
+                log.warning("«%s»: не спросил про проект «%s» — %s", g.name, raw, e)
+                return  # спросим при следующем запуске
+        db.gset(g, "project:asked", 1)
 
     @commands.Cog.listener()
     async def on_guild_join(self, guild):

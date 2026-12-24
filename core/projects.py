@@ -41,11 +41,15 @@ PROJECTS = {
         "money": "",
     },
 }
-# по словам без знаков и лишних пробелов. «Россия» сама по себе — не «Россия Онлайн»: это и Black Russia, и Россия RP
+# по словам без знаков и лишних пробелов. «Россия» сама по себе — не «Россия Онлайн»: это и Black Russia, и Россия RP.
+# Полное название — в любом месте строки («GTA Россия Онлайн»), но не хвостом чужого («Amazing Russia Online»)
 ALIASES = {
-    "ro": re.compile(r"(игра |проект )?((россия|russia|rus) ?(онлайн|online)( .*)?|р ?о|r ?o)"),
+    "ro": re.compile(r"(?!.*\b(?:amazing|black|grand|next|эмейзинг|амазинг|блэк|блек|гранд)\b)"
+                     r"(.* )?((россия|russia|rus) ?(онлайн|online)|р о|r o)( .*)?"),
     "majestic": re.compile(r"(.* )?(maj|мадж|маж|majest\w*|(ма|ме|мэ)д?жест\w*)( .*)?"),
 }
+_RO = re.compile(r"(?<![\w-])(?:ро|ro)(?![\w-])", re.I)  # «РО» — отдельное слово, но не часть «РО-ДИНА»
+_WAS_RO = re.compile(r"росси|^ро$|russia|rus\s*online", re.I)  # как «Россию Онлайн» узнавали до версии 2026.12.24
 DEFAULT = os.getenv("PROJECT", "ro").strip().lower() or "ro"
 
 
@@ -58,7 +62,13 @@ def detect(text):
     for key, rx in ALIASES.items():
         if rx.fullmatch(words):
             return key
-    return "other"
+    return "ro" if _RO.search(t) else "other"
+
+
+def lost_ro(db, gid):
+    """Проект семьи раньше считался «Россией Онлайн», а теперь нет («Россия», «Black Russia») → что записано, или None."""
+    raw = str(db.gget(gid, "family:project") or "").strip()
+    return raw if raw and _WAS_RO.search(raw) and detect(raw) == "other" else None
 
 
 def key_of(db, gid):
