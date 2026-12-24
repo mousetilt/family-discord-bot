@@ -808,17 +808,26 @@ class Meeting(VoiceBase):
         li = self.listen(meeting=True)
         mid = li.meeting_id
         await self.jv.stop(self.g, "потерял связь", lost=True)
-        await asyncio.sleep(0.05)
-        self.assertEqual(self.status(mid)["status"], "open")
-        await self.jv.meet_tick(self.g)
+        self.jv.closing.add(mid)  # конец ещё дораспознаётся, а кто-то уже зашёл
+        await self.jv._meeting_check(self.g)
+        self.assertEqual(self.db.one("SELECT COUNT(*) n FROM meetings")["n"], 1)
         self.assertEqual(self.jv.listeners[5].meeting_id, mid)
         self.assertEqual(self.boss.sent, [])
+        self.assertIn(mid, self.jv.broken)
         await self.jv.stop(self.g, "потерял связь", lost=True)
         await asyncio.sleep(0.05)
         self.a.members.clear()
         await self.jv.meet_tick(self.g)
         self.assertEqual(self.status(mid)["status"], "done")
         self.assertTrue(self.boss.sent)
+
+    async def test_ended_is_not_resumed(self):
+        """С-146: закончили руками после обрыва и возврата — запись не «оживает»."""
+        self.jv.say = AsyncMock(return_value=True)
+        li = self.listen(meeting=True)
+        self.jv.broken[li.meeting_id] = [None, 1]
+        self.jv.close_minutes(self.g, li, "Глава")
+        self.assertEqual(self.jv.orphans(self.g), [])
 
     async def test_starts_when_people_already_sit(self):
         """С-146: все уже сидят (бот перезапустился, модуль поднимался) — запись включается по таймеру, сбой повторяется."""

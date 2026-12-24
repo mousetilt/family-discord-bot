@@ -973,7 +973,8 @@ class Jarvis(commands.Cog):
             self.key_fail.pop(key, None)
         else:
             self.key_fail[key] = (self.key_fail.get(key, (time.time(),))[0], reason)
-        if self.is_host_key(key):
+        home = getattr(self.bot, "home_id", None)
+        if self.is_host_key(key) or isinstance(home, int) and home and self.bot.ai_for(home).keys.get("groq") == key:
             self.whisper_fail_since, self.whisper_fail_reason = self.key_fail.get(key, (None, ""))
 
     async def limit_say(self, guild, level):
@@ -1268,6 +1269,7 @@ class Jarvis(commands.Cog):
         """Закончить запись у слушателя li → задача: дораспознать то, что уже сказано, и разослать отчёт."""
         mid, tail, skipped = li.cut()
         self.closing.add(mid)
+        self.broken.pop(mid, None)  # закрываем насовсем — продолжать нечего
         ended = int(time.time())
 
         async def close():
@@ -1506,6 +1508,8 @@ class Jarvis(commands.Cog):
             self.meet_paused.discard(guild.id)
         if len(humans) < 2 or not council or guild.id in self.asking or guild.id in self.meet_paused:
             return
+        if self.orphans(guild):
+            return await self.meet_tick(guild)  # прерванная запись продолжается, а не начинается вторая
         failed, n = self.meet_fail.get(guild.id, (0, 0))
         if time.time() - failed < min(600, 60 * n):  # не вышло — повторяем через минуту, дальше реже
             return
@@ -1536,22 +1540,27 @@ class Jarvis(commands.Cog):
         await self.bot.wait_until_ready()
         await asyncio.sleep(30)  # голосовой модуль поднимается не сразу
 
+    def orphans(self, guild):
+        """Записи, которые не закончены, но никто их сейчас не ведёт (те, что закрываем сами, — не в счёт)."""
+        li = self.listeners.get(guild.id)
+        live = li.meeting_id if li and li.minutes is not None else None
+        return [r for r in self.bot.db.all("SELECT * FROM meetings WHERE guild_id=? AND status='open' ORDER BY id", guild.id)
+                if r["id"] != live and (r["id"] not in self.closing or r["id"] in self.broken)]
+
     async def meet_tick(self, guild):
         """Продолжить прерванные записи (или закрыть с отчётом, если люди разошлись) и включить запись, если собрание есть."""
         def recording():
             li = self.listeners.get(guild.id)
             return li if li and li.minutes is not None else None
-        live = recording()
-        for row in self.bot.db.all("SELECT * FROM meetings WHERE guild_id=? AND status='open' ORDER BY id", guild.id):
+        for row in self.orphans(guild):
             mid = row["id"]
-            if mid in self.closing or live and live.meeting_id == mid:
-                continue
             state = self.broken.setdefault(mid, [None, 0])  # нет отметки — запись осталась от прошлого запуска бота
             state[0] = state[0] or time.time()
             ch = guild.get_channel(row["channel_id"]) if row["channel_id"] else None
             humans = [m for m in getattr(ch, "members", []) if not m.bot]
             council = [m for m in humans if self.bot.has(m, config.LEAD)]
-            if humans and (council or not row["auto"]) and not recording() and guild.id not in self.meet_paused \
+            wanted = council and self.bot.feature(guild, "voice:minutes") if row["auto"] else humans
+            if wanted and not recording() and guild.id not in self.meet_paused \
                     and state[1] < RETURN_MAX and time.time() - state[0] < RESUME_SEC:
                 if guild.id in self.asking:
                     continue
@@ -1563,6 +1572,8 @@ class Jarvis(commands.Cog):
                 else:
                     log.warning("Собрание: запись пока не продолжил — %s", res)
                 continue
+            if mid in self.closing:
+                continue  # конец ещё дораспознаётся — отчёт в следующий раз
             self.broken.pop(mid, None)
             await self.finish(guild, mid, "запись прервалась", diag=self.diagnose(guild))
         st = None if recording() else self.meeting_state(guild)
