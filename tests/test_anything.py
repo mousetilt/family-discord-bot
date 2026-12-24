@@ -22,7 +22,8 @@ class Research(unittest.IsolatedAsyncioTestCase):
     async def test_search_and_sources(self):
         x = claude()
         x._post = AsyncMock(side_effect=[
-            {"content": [{"type": "server_tool_use", "id": "1", "name": "web_search", "input": {}}], "stop_reason": "pause_turn"},
+            {"content": [{"type": "text", "text": "Сейчас посмотрю."}, {"type": "server_tool_use", "id": "1", "name": "web_search", "input": {}}],
+             "stop_reason": "pause_turn", "usage": {"server_tool_use": {"web_search_requests": 2}}, "container": {"id": "c1"}},
             says("Доллар — 90 ₽.", urls=[("ЦБ РФ", "https://cbr.ru/"), ("ЦБ РФ", "https://cbr.ru/")])])
         text, src = await x.research("Ты бот", "курс доллара", images=[("image/png", b"x")])
         self.assertEqual((text, src), ("Доллар — 90 ₽.", [("ЦБ РФ", "https://cbr.ru/")]))
@@ -30,7 +31,22 @@ class Research(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((first["tools"][0]["name"], first["tools"][0]["max_uses"]), ("web_search", 3))
         self.assertEqual([b["type"] for b in first["messages"][0]["content"]], ["image", "text"])
         self.assertEqual(second["messages"][-1]["role"], "assistant")  # поиск затянулся — продолжаем с того же места
-        self.assertEqual((x.used_today(), x.claude_used()), (1, 1))  # это один вопрос, а не два
+        self.assertEqual((second["tools"][0]["max_uses"], second["container"]), (1, "c1"))  # поиски — на весь вопрос, а не на каждый запрос
+        self.assertEqual((x.used_today(), x.claude_used()), (1, 2))  # вопрос один, но оплачены два запроса
+
+    async def test_endless_search_is_cut(self):
+        x = claude()
+        x._post = AsyncMock(return_value={"content": [{"type": "text", "text": "Ищу…"}, {"type": "server_tool_use", "id": "1"}], "stop_reason": "pause_turn"})
+        with self.assertRaises(A._Paid):  # «Ищу…» — не ответ: пусть отвечает бесплатный
+            await x.research("s", "q")
+        self.assertEqual(x._post.await_count, 3)
+
+    async def test_timeout_is_counted(self):
+        x = claude()
+        x._post = AsyncMock(side_effect=TimeoutError())
+        with self.assertRaises(A._Paid):
+            await x.research("s", "q")
+        self.assertEqual(x.claude_used(), 1)
 
     async def test_old_search_then_none(self):
         """Новый поиск не приняли — прежний; выключен в кабинете — отвечаем без него и больше не пробуем."""
@@ -108,6 +124,9 @@ class Answer(unittest.IsolatedAsyncioTestCase):
         self.ai.research.side_effect = A.AIUnavailable("нет средств")
         self.assertEqual(await self.cog.search_answer(self.g, 2, "вопрос", self.msg("вопрос")), "Бесплатный.")
         self.assertEqual(anything.used(self.db, 5, 2), 0)
+        self.ai.research.side_effect = A._Paid("не дождались")  # запрос мог быть оплачен — из лимита вычитаем
+        await self.cog.search_answer(self.g, 2, "вопрос", self.msg("вопрос"))
+        self.assertEqual(anything.used(self.db, 5, 2), 1)
 
     async def test_voice_is_short(self):
         text = await self.cog.search_answer(self.g, 2, "сколько лет Пушкину", self.msg("Швейцар сколько лет Пушкину", voice=True))

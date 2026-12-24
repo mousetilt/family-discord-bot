@@ -121,6 +121,8 @@ def outdated(docs):
         if not m:
             continue
         key, n = law_key(d["title"]), int(m[1])
+        if len(key) < 4:  # «Конституционный закон РО» без названия — не с чем сравнивать
+            continue
         if key in last and last[key][0] != n:
             old.add(d["id"] if n < last[key][0] else last[key][1])
         if key not in last or n > last[key][0]:

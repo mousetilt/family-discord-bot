@@ -21,6 +21,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
+from core.ai import _Paid
 from core import anything, character, config, family, livepanel, net, sitepost, uploads, vision
 from core.botcore import guarded, staff_only
 from core.parse import parse_when as _parse_when
@@ -474,6 +475,8 @@ class Automation(commands.Cog):
             text, src = await ai.research(system, prompt, max_tokens=500 if voice else 2500, images=images)
         except Exception as e:  # noqa: BLE001 — лимит, сеть, отказ: дальше ответит бесплатный ИИ
             log.warning("Вопрос обо всём: Claude — %s", str(e)[:200])
+            if isinstance(e, _Paid):
+                anything.spend(db, guild.id, user_id)
             return None
         anything.spend(db, guild.id, user_id)
         return text if voice else f"{text}\n\n{anything.links(src)}".strip()

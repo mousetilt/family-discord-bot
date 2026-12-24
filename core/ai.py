@@ -46,7 +46,7 @@ CLAUDE_URL = "https://api.anthropic.com/v1/messages"
 CLAUDE_VERSION = "2023-06-01"
 # веб-поиск: новая версия сама отсеивает лишнее из найденного (меньше токенов), прежняя — запасная
 WEB_TOOLS = ({"type": "web_search_20260318", "response_inclusion": "excluded",
-              "user_location": {"type": "approximate", "country": "RU", "timezone": "Europe/Moscow"}}, {"type": "web_search_20250305"})
+              "user_location": {"type": "approximate", "timezone": "Europe/Moscow"}}, {"type": "web_search_20250305"})
 # модели, где включаем серверный запасной вариант при отказе (refusal) — без него запрос просто останавливается
 CLAUDE_FALLBACK_BETA = "server-side-fallback-2026-07-01"
 CLAUDE_FALLBACK_MODELS = ("claude-sonnet-5-5", "claude-opus-5-5", "claude-opus-5", "claude-fable-5-1",
@@ -505,20 +505,27 @@ class AI:
                    for mime, raw in images or []] + [{"type": "text", "text": prompt}]
         payload = {"model": model, "max_tokens": max_tokens + 4000, "system": [{"type": "text", "text": system}],
                    "messages": [{"role": "user", "content": content}], "output_config": {"effort": "medium"}}
-        text, found, turns = "", {}, 0
+        parts, found, left, data = [], {}, searches, {}
         try:
-            while turns < 5:
-                data = await self._web_post(payload, searches)
-                turns += 1
+            for _ in range(3):  # поиск затянулся (pause_turn) — просим продолжить, не больше двух раз
+                data = await self._web_post(payload, max(1, left))
+                self._bump(self._claude_key())
+                left -= int(((data.get("usage") or {}).get("server_tool_use") or {}).get("web_search_requests") or 0)
                 for b in data.get("content") or []:
-                    if b.get("type") == "text":
-                        text += b.get("text") or ""
+                    if b.get("type") == "server_tool_use":
+                        parts.append("")  # сказанное до поиска («сейчас посмотрю») — не ответ
+                        found.clear()
+                    elif b.get("type") == "text":
+                        parts[-1:] = [(parts[-1] if parts else "") + (b.get("text") or "")]
                         for c in b.get("citations") or []:
                             if c.get("url"):
                                 found.setdefault(c["url"], c.get("title") or "")
                 if data.get("stop_reason") != "pause_turn":
                     break
-                payload["messages"].append({"role": "assistant", "content": data["content"]})  # поиск затянулся — просим продолжить
+                payload["messages"].append({"role": "assistant", "content": data["content"]})
+                if (data.get("container") or {}).get("id"):
+                    payload["container"] = data["container"]["id"]
+            text = parts[-1] if parts else ""
         except _RateLimited as e:
             self.cool[("claude", model)] = now_ + retry_after(str(e))
             raise AIUnavailable("Claude: лимит исчерпан, попробуй через несколько минут") from e
@@ -526,13 +533,13 @@ class AI:
             self.rest["claude"], self.refused["claude"] = (now_ + REFUSED_SEC, str(e)), str(e)
             raise
         except (aiohttp.ClientError, asyncio.TimeoutError, json.JSONDecodeError, KeyError) as e:
-            raise AIUnavailable(f"Claude не ответил ({type(e).__name__})") from e
+            self._bump(self._claude_key())  # ответа не дождались, но запрос могли посчитать — учитываем и мы
+            raise _Paid(f"Claude не ответил ({type(e).__name__})") from e
         if data.get("stop_reason") == "refusal":
             raise AIUnavailable("Claude отказался отвечать на этот запрос")
-        if not text.strip():
-            raise AIUnavailable(f"Claude не дал текста (stop_reason={data.get('stop_reason')})")
+        if not text.strip():  # искал и не закончил: «сейчас посмотрю» — не ответ
+            raise _Paid(f"Claude не дал текста (stop_reason={data.get('stop_reason')})")
         self._bump(self._day_key())
-        self._bump(self._claude_key())
         self.refused.pop("claude", None)
         self.good.add("claude")
         u = data.get("usage") or {}
@@ -605,6 +612,10 @@ class _Refused(AIUnavailable):
 
 class _Down(AIUnavailable):
     """Сбой на стороне провайдера (5xx)."""
+
+
+class _Paid(AIUnavailable):
+    """Ответа нет, но запрос мог быть оплачен: из дневного лимита человека его вычитаем."""
 
 
 class _TooLarge(AIUnavailable):

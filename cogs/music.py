@@ -113,7 +113,8 @@ else:
 class Speech:
     """Что бот говорит прямо сейчас: hush() обрывает, hold_on() и carry_on() — пауза и продолжение."""
 
-    def __init__(self):
+    def __init__(self, firm=False):
+        self.firm = firm  # предупреждение о записи собрания: договариваем в любом случае
         self.off = self.live = self.paused = False  # оборвана · звучит · на паузе
         self.over = None  # фраза идёт поверх музыки — источник, который её смешивает
 
@@ -1037,7 +1038,7 @@ class Music(commands.Cog):
     def hush(self, guild):
         """Замолчать: оборвать то, что бот говорит; музыку не трогаем. → было ли что обрывать."""
         s, vc = self.speech.get(guild.id), self.vc(guild)
-        if s is None or s.off:
+        if s is None or s.off or s.firm:
             return False
         s.off = True
         if s.over is not None:
@@ -1052,7 +1053,7 @@ class Music(commands.Cog):
     def hold_on(self, guild):
         """Перебили — замолкаем на полуслове; дальше carry_on() или hush(). → встали ли на паузу."""
         s, vc = self.speech.get(guild.id), self.vc(guild)
-        if s is None or s.off or s.paused or not (s.live or s.over) or not vc or not vc.is_playing():
+        if s is None or s.off or s.firm or s.paused or not (s.live or s.over) or not vc or not vc.is_playing():
             return False
         vc.pause()
         s.paused = True
@@ -1087,19 +1088,24 @@ class Music(commands.Cog):
                 following.cancel()
         return said
 
-    async def announce(self, guild, channel_ids, text=None, siren=False, priority=False):
+    async def announce(self, guild, channel_ids, text=None, siren=False, priority=False, firm=False):
         """Заходит в каналы по очереди и проигрывает сирену и/или озвученный текст. Музыку не ломает:
-        если играет музыка — объявление пропускается (кроме тревоги, она важнее)."""
+        если играет музыка — объявление пропускается (кроме тревоги, она важнее). firm — перебить нельзя."""
         if not self.dn or not self.dn.is_ready() or not channel_ids:
             return False
         lock = self.locks.setdefault(guild.id, asyncio.Lock())
         async with lock:
-            talk = Speech()
+            talk = Speech(firm)
             if not siren and not priority:  # тревогу перебить нельзя
                 self.speech = {**self.speech, guild.id: talk}
             try:
                 return await self._announce(guild, channel_ids, text, siren, priority, talk)
             finally:
+                vc = self.vc(guild)
+                if talk.over is not None:  # отменили посреди фразы поверх музыки
+                    talk.over._finish()
+                if talk.paused and vc:  # перебили, и тут же слушателя выключили — музыка не должна остаться на паузе
+                    vc.resume()
                 if self.speech.get(guild.id) is talk:
                     self.speech = {k: v for k, v in self.speech.items() if k != guild.id}
 
@@ -1114,8 +1120,12 @@ class Music(commands.Cog):
             done = src.say(path, asyncio.get_running_loop())
             try:
                 await asyncio.wait_for(done.wait(), timeout=60)
-            finally:
-                talk.over = None
+            except asyncio.CancelledError:
+                raise  # фразу снимет announce
+            except BaseException:
+                src._finish()
+                raise
+            talk.over = None
         try:
             return await self._speak(guild, speech_parts(text), play, talk)
         except Exception as e:  # noqa: BLE001
@@ -1158,6 +1168,10 @@ class Music(commands.Cog):
                 talk.live = True
                 try:
                     await self._play_file(self.vc(guild), path)
+                except asyncio.CancelledError:  # слушателя выключили — не договариваем в пустоту
+                    if vc := self.vc(guild):
+                        vc.stop()
+                    raise
                 finally:
                     talk.live = False
             for cid in channel_ids:

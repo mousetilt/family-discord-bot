@@ -2092,9 +2092,9 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
                 f'обычное имя)</label><input type="text" name="nick" maxlength="32" value="{esc(nick)}" '
                 f'placeholder="{esc(self.bot_name())}"><label class="f">Как ещё его звать (через запятую)</label>'
                 f'<input type="text" name="names" maxlength="120" value="{esc(names)}" placeholder="Барон, Кеша">'
-                f'<div class="muted small">Ник — тоже имя: «Валерий Алексеевич, включи музыку» бот поймёт и в чате, и голосом в войсе, в падежах и с '
-                f'одной опечаткой. Сейчас отзывается на: <b>{esc(", ".join([*(w.capitalize() for w in called[:8]), "Швейцар"]))}</b>. Фамилию семьи '
-                'отдельно именем не считаю: она у вас у всех.</div></div>')
+                f'<div class="muted small">Понимает и в чате, и голосом в войсе, в падежах и с '
+                f'одной опечаткой. Сейчас отзывается на: <b>{esc(", ".join([*(w.capitalize() for w in called[:8]), "Швейцар"]))}</b>. На ник отзывается, когда к нему '
+                'обращаются: «Валерий Алексеевич, включи музыку». Фамилию семьи отдельно именем не считает: она у вас у всех.</div></div>')
         fc = self.bot.db.gget(g.id, "family:color") or ""
         cval = f"#{fc}" if len(fc) == 6 else "#7a1022"
         foot = self.bot.db.gget(g.id, "family:footer") or ""

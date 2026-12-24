@@ -279,8 +279,8 @@ def udp_reader(sock, cb, stop):
 class Talk:
     """Что бот говорит вслух: кому отвечает, когда договорил, на паузе ли (перебили)."""
 
-    def __init__(self, to=None, firm=False):
-        self.to, self.firm = to, firm  # firm — предупреждение о записи: договариваем в любом случае
+    def __init__(self, to=None):
+        self.to = to
         self.end = self.paused = None
         self.cut = False    # сказали «стоп», пока ответ ждал очереди: не говорим
         self.tried = False  # уже замолкали: второй раз за один ответ чужая болтовня нас не собьёт
@@ -710,7 +710,7 @@ class Listener:
             if uid is None or t.to in (None, uid):
                 t.cut, t.paused = True, None
         m = self.music
-        if not self.live() or m is None or (self.talk and self.talk.end is None and self.talk.firm):
+        if not self.live() or m is None:
             return False
         if self.talk:
             self.talk.paused = None
@@ -719,7 +719,7 @@ class Listener:
     def barge(self):
         """Собеседник заговорил поверх бота — замолкаем на полуслове и слушаем; окажется, что не нам, — договорим (go_on)."""
         t, now = self.talk, time.monotonic()
-        if t is None or t.end is not None or t.firm:
+        if t is None or t.end is not None:
             return
         if t.paused is not None:
             if now - t.paused > PAUSE_MAX:
@@ -958,17 +958,17 @@ class Listener:
             return await self.leave(uid, uid == self.owner or self.bot.has(member, self.cog.users_roles), True)
         if not asst:
             return None
+        said, job = [], {"uid": uid, "mute": False}
         ctx = types.SimpleNamespace(guild=self.guild, author=member, channel=ch, content=text, mentions=[],
-                                    voice=True, pending=None)
+                                    voice=True, pending=None, cancelled=lambda: job["mute"], ran=False)
 
         async def send(**kw):
             kw.pop("view", None)  # подтверждение — голосом
             return await self.private(member, **kw)
-        said, job = [], {"uid": uid, "mute": False}
 
         async def filler():  # ИИ думает дольше пары секунд — не молчим
             await asyncio.sleep(2.2)
-            if not job["mute"]:
+            if not job["mute"] and self.guild.id not in self.cog.meet_starting:  # включаем запись — предупреждение и есть ответ
                 said.append(1)
                 await self.say(random.choice(THINK), uid)
         self.job, fill = job, asyncio.create_task(filler())
@@ -983,7 +983,7 @@ class Listener:
         if ctx.pending:
             self.pending = (ctx.pending, ctx, time.monotonic())
         if job["mute"] and not ctx.pending:  # сказали «не надо», пока думали
-            return None
+            return "Поздно, уже сделал. Скажи «отмени» — верну." if ctx.ran else None
         return aloud(summary or random.choice(DONE), 700 if LONG.search(cmd) else 320)
 
 
@@ -1327,10 +1327,12 @@ class Jarvis(commands.Cog):
             return False
         own = li.talk is None or li.talk.end is not None  # сказали мимо Listener.say: встретить вошедшего, предупредить о записи
         if own:
-            li.talk = Talk(firm=text.startswith(self.REC_HELLO))
+            li.talk = Talk()
         talk = li.talk
         try:
-            return await music.announce(guild, [li.channel_id], text=text)
+            # о записи люди должны узнать целиком — это не перебить ни словом, ни голосом
+            firm = {"firm": True} if text.startswith((self.REC_HELLO, self.REC_AGAIN)) else {}
+            return await music.announce(guild, [li.channel_id], text=text, **firm)
         finally:
             if own:
                 talk.end = time.monotonic()
@@ -1399,6 +1401,7 @@ class Jarvis(commands.Cog):
 
     # ---------- протокол собрания ----------
     REC_HELLO = "Веду протокол собрания. Всё, что здесь говорят, записывается."
+    REC_AGAIN = "Напоминаю: идёт запись протокола."
 
     async def minutes_start(self, guild, member, auto=False, resume=None):
         """Зайти в войс автора и записывать всё сказанное. Вслух и текстом предупреждаем, что идёт запись.
@@ -1487,7 +1490,7 @@ class Jarvis(commands.Cog):
             return
         if time.monotonic() - self.late_said.get(guild.id, float("-inf")) > 60:
             self.late_said[guild.id] = time.monotonic()
-            await self.say(guild, "Напоминаю: идёт запись протокола.")
+            await self.say(guild, self.REC_AGAIN)
 
     async def minutes_stop(self, guild, by):
         li = self.listeners.get(guild.id)

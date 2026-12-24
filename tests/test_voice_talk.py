@@ -23,6 +23,7 @@ class Names(unittest.TestCase):
     def test_full_name(self):
         """Имя из нескольких слов раньше молча выбрасывалось: ни в чате, ни голосом бот на него не отзывался."""
         for n in (ad.names_of("Валерий Алексеевич Легасов", FAM), ad.names_of("", FAM, "Валерий Алексеевич Легасов")):
+            self.assertTrue(ad.called("Ну что, Валерий Алексеич, как жизнь?", n))
             for t in ("Валерий Алексеевич Легасов, включи музыку", "Валера, включи музыку", "Алексеич, включи музыку", "валерий алексеевич включи музыку"):
                 self.assertTrue(ad.called(t, n), t)
                 self.assertEqual(ad.strip_call(t, n), "включи музыку", t)
@@ -33,7 +34,18 @@ class Names(unittest.TestCase):
     def test_nick_without_name(self):
         for nick in ("Швейцар", "Бот семьи Легасовых", "Швейцар | Легасовы", "Легасов", "", "🎩"):
             self.assertEqual(list(ad.names_of("", FAM, nick)), [], nick)
-        self.assertFalse(ad.called("я дома", ad.names_of("", FAM, "Дворецкий дома Легасовых")))
+
+    def test_nick_is_not_a_trap(self):
+        """Ник никто не вводил как имя: бот не должен влезать в чужой разговор из-за слов, которые в нём оказались."""
+        for nick, text in (("Ульяновский Швейцар", "у кого ульяновский номер?"), ("Легасовский Швейцар", "легасовские опять победили"), ("Legasov Bot", "Legasov топ"),
+                           ("Хранитель Порядка", "всё в порядке"), ("Личный Секретарь", "пиши в личные"), ("Умный Помощник", "ну ты умный"), ("Вячеслав", "слава богу"),
+                           ("Дворецкий дома Легасовых", "я дома"), ("Барон", "барон приехал вчера"), ("Администратор", "администратор забанил меня"),
+                           ("Валерий Алексеевич Легасов", "видел сегодня Валерия?")):
+            self.assertFalse(ad.called(text, ad.names_of("", FAM, nick)), (nick, text))
+        for nick, text in (("Барон", "Барон, привет"), ("Хранитель Порядка", "Хранитель, кто в войсе?"), ("Дима", "Дима включи музыку"), ("Дима", "слушай Дима, где все")):
+            self.assertTrue(ad.called(text, ad.names_of("", FAM, nick)), (nick, text))
+        self.assertTrue(ad.called("ну что скажет Барон", ad.names_of("Барон", FAM)))  # введено в поле — ловим где угодно, как раньше
+        self.assertEqual(list(ad.names_of("Личный Секретарь", FAM)), ["секретарь"])
 
     def test_saved_as_typed(self):
         self.assertEqual(ad.full_names("барон, Валерий Алексеевич Легасов; Барон"), ["Барон", "Валерий Алексеевич Легасов"])
@@ -258,6 +270,55 @@ class Talk(JarvisCase):
         await self.say("хватит")
         self.assertTrue(self.li.live())
         self.assertTrue(await task)
+
+
+    async def test_warning_survives_filler(self):
+        """«Веди протокол»: пока звучит предупреждение о записи, бот не вставляет «секунду», а заговоривший поверх его не обрывает."""
+        self.length = 0.8
+        task = asyncio.create_task(self.jv.say(self.g, self.jv.REC_HELLO))
+        await self.until(lambda: self.on is not None)
+        queued = asyncio.create_task(self.li.say("Секунду.", 1))
+        await asyncio.sleep(0.05)
+        self.li.buf[1] = bytearray(loud(0.9))
+        await asyncio.sleep(0.3)
+        await self.say("хватит")
+        self.assertFalse(self.vc.pause.called)
+        self.assertIsNotNone(self.on, "предупреждение о записи оборвано")
+        self.assertTrue(await task)
+        await queued
+
+    async def test_stopped_while_paused(self):
+        """Перебили и тут же вышли из войса — музыка не остаётся на паузе."""
+        self.length = 5
+        task = asyncio.create_task(self.music.announce(self.g, [10], text="Ответ."))
+        await self.until(lambda: self.on is not None)
+        self.assertTrue(self.music.hold_on(self.g))
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        self.assertTrue(self.vc.resume.called)
+        self.assertEqual(dict(self.music.speech), {})
+
+    async def test_cancel_reaches_action(self):
+        """«Отмена», пока ИИ думал: действие не выполняется; уже выполнено — бот так и говорит."""
+        gate, seen = asyncio.Event(), []
+
+        async def think(ctx, cmd, send):
+            await gate.wait()
+            seen.append(ctx.cancelled())
+            ctx.ran = not ctx.cancelled() or late
+            return "Отключил."
+        self.asst.handle = AsyncMock(side_effect=think)
+        for late, words in ((False, None), (True, "Поздно")):
+            gate.clear()
+            await self.say("Швейцар, отключи Вову от войса")
+            await self.until(lambda: self.li.job)
+            await self.say("Отмена, не надо")
+            gate.set()
+            await self.until(lambda: self.li.job is None)
+            await asyncio.sleep(0.05)
+            self.assertTrue(seen[-1])
+            self.assertEqual(any("Поздно" in x for x in self.spoken), bool(words))
+        self.assertNotIn("Отключил.", self.spoken)
 
 
 class Cache(unittest.IsolatedAsyncioTestCase):

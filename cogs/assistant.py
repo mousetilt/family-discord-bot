@@ -1533,6 +1533,10 @@ class Assistant(commands.Cog):
                 return text
         if all(a["type"] in SAFE for a in plan) and not any(self.heavy(ctx, a) for a in plan):
             extra = []
+            if getattr(ctx, "voice", False) is True and hasattr(ctx, "cancelled"):  # голосом сказали «не надо», пока ИИ думал
+                if ctx.cancelled():
+                    return "Отменил."
+                ctx.ran = any(a["type"] not in ASK for a in plan)
             res = await self.run(ctx, plan, extra)
             facts = [r[1:] for r in res if r.startswith(INFO)]
             acts = [r for r in res if not r.startswith(INFO)] + missed

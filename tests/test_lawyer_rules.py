@@ -50,6 +50,8 @@ class Editions(unittest.TestCase):
                 {"id": 2, "title": "Трудовой Кодекс РО", "url": F + "2109/", "category": "laws"},
                 {"id": 3, "title": "Трудовой Кодекс РО", "url": F + "2109/", "category": "forms"}]
         self.assertEqual(kb.outdated(docs), set())
+        blank = [{"id": i, "title": t, "url": F + f"{i}/", "category": "laws"} for i, t in enumerate(("Конституционный закон РО", "Федеральный закон РО"), 1)]
+        self.assertEqual(kb.outdated(blank), set())  # без названия сравнивать нечего
 
 
 class RulesFirst(unittest.TestCase):
@@ -79,7 +81,10 @@ class RulesFirst(unittest.TestCase):
     def test_topic(self):
         for q in (Q, "можно ли перевестись из МВД в ФСБ?", "перейти из больницы в правительство", "есть трансфер между фракциями?"):
             self.assertTrue(legal.topic_hints(q), q)
-        for q in ("как сделать перевод денег другу", "переход дороги на красный", "сколько стоит трансфер машины"):
+        for q in ("как сделать перевод денег другу", "переход дороги на красный", "сколько стоит трансфер машины",
+                  "Не пропустил пешехода на переходе, ГИБДД выписал штраф, законно?", "перешёл на красный, полиция оштрафовала",
+                  "пришёл перевод денег от лидера фракции, это взятка?", "перевёл 500к судье, что будет", "перевел взятку сотруднику ДПС",
+                  "дело перейдёт в суд, если не оплачу?"):
             self.assertFalse(legal.topic_hints(q), q)
 
     def test_correction_reaches_lawyer(self):
