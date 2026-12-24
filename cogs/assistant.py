@@ -861,8 +861,13 @@ class Assistant(commands.Cog):
                      + self.bot.family_members(g)}.values())
 
     def is_person(self, g, what):
-        """«включи Вову» — это про человека, а не песня: одно слово, и так зовут кого-то из своих."""
-        return len(what.split()) == 1 and max(self.name_scores(g, what, self.pool(g)).values(), default=0) >= 0.9
+        """«включи Вову», «включи Никиту Иванова» — это про человека, а не песня: каждое слово подходит одному из своих.
+        «Макса Коржа» — песня, даже если в семье есть Макс."""
+        words, pool, fits = what.split(), self.pool(g), None
+        for w in words if len(words) <= 3 else ():
+            hit = {uid for uid, score in self.name_scores(g, w, pool).items() if score >= 0.9}
+            fits = hit if fits is None else fits & hit
+        return bool(fits)
 
     def fading(self, ctx, send):
         """В канале музыки ответы о музыке сами исчезают: там стоит одна панель. В других каналах — как обычно."""
@@ -878,7 +883,9 @@ class Assistant(commands.Cog):
             return None
         # короткое «дальше» в чате — о музыке, только если человек её слушает и бот ни о чём его не спрашивал
         live = music.sounding(g) and music.may_steer(g, ctx.author) and not self.awaiting(ctx.channel.id, ctx.author.id)
-        order = musicwords.parse(request, bool(live))
+        order = musicwords.parse(request, bool(live), strict=True)
+        if order and order[0] in ("play", "queue", "radio") and not ctx.author.voice:
+            return None  # не в войсе — включать негде: что человек имел в виду, разберёт ИИ
         if order is None or not self.may(ctx.author, musicwords.RIGHTS[order[0]]) or (order[0] in ("play", "queue") and self.is_person(g, order[1])):
             return None
         ok, said = await music.perform(g, ctx.author, *order, channel=ctx.channel)

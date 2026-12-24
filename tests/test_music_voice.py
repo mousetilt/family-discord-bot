@@ -3,11 +3,12 @@
 import asyncio
 import json
 import pathlib
+import re
 import tempfile
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from core import localears, musicwords
+from core import family, localears, musicwords
 from core.musicwords import parse
 from tests.test_fix_d4 import NS, JarvisCase, Man
 
@@ -44,6 +45,13 @@ class Words(unittest.TestCase):
                   "поставь Ивану зарплату 50к", "поставь ставку 30к", "поставь щит", "радио молчит", "радио не работает"):
             for live in (True, False):
                 self.assertIsNone(parse(p, live), (p, live))
+        for p in ("включи антиспам", "включи приветствие новичков", "включи список должников", "включи дело Петрова", "включи юриста", "включи набор",
+                  "включи рассылку", "включи правила", "поставь Васе условку", "поставь неактив Петрову", "поставь Диме неуд", "добавь музыку"):
+            self.assertIsNone(parse(p, True), p)
+        for title in (re.sub(r"[^\w\s]", " ", v[0]).strip().lower() for k, v in family.MODULES.items() if k != "music"):
+            self.assertIsNone(parse(f"включи {title}", True), f"новый модуль — допиши его название в musicwords._OTHER: {title}")
+        self.assertIsNone(parse("включи Сплин", False, strict=True))  # в чате и в тишине решает ИИ
+        self.assertEqual(parse("включи песню Сплин", False, strict=True), ("play", "Сплин"))
         self.assertEqual(parse("поставь Сплин", True), ("play", "Сплин"))
         self.assertIsNone(parse("поставь Сплин", False))  # в тишине «поставь …» слишком многозначно
         self.assertEqual(parse("поставь песню Сплин", False), ("play", "Сплин"))
@@ -331,6 +339,11 @@ class Local(Base):
         await asyncio.sleep(0.02)
         self.jv.say.assert_awaited_once()
         self.assertIn("Слушаю команды. Скажите: «Швейцар, пауза»", self.jv.say.await_args.args[1])
+        self.jv.meet_starting[5] = 1  # как раз включается запись собрания — кнопка её не сорвёт
+        await self.jv.switch(i, button=True)
+        self.assertIn("запись собрания", i.response.send_message.await_args.args[0])
+        self.assertIn(5, self.jv.listeners)
+        self.jv.meet_starting.clear()
         self.jv.listeners[5].owner = 1
         await self.jv.switch(i, button=True)
         self.assertIn("занят", i.response.send_message.await_args.args[0])

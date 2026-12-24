@@ -215,6 +215,7 @@ class Sets(unittest.IsolatedAsyncioTestCase):
 
     def setUp(self):
         self.mod, self.m = music_cog()
+        self.m.bot.spawn = lambda c, name=None: asyncio.get_running_loop().create_task(c)  # как настоящий: возвращает задачу
         self.m.show_panel = AsyncMock()
         self.vc = MagicMock(is_playing=lambda: True, is_paused=lambda: False)
         self.m.join = AsyncMock(return_value=self.vc)

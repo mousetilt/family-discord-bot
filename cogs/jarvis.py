@@ -2264,6 +2264,8 @@ class Jarvis(commands.Cog):
             return await inter.response.send_message("⛔ Швейцар разговаривает только с семьёй и друзьями семьи.",
                                                       ephemeral=True)
         li, music = self.listeners.get(inter.guild.id), self.bot.get_cog("Music")
+        if button and self.meet_starting.get(inter.guild.id):
+            return await inter.response.send_message("🔴 Я как раз включаю запись собрания — команды музыки подождут.", ephemeral=True)
         if li and li.minutes is not None and button:
             return await inter.response.send_message("🔴 Сейчас я записываю собрание — закончить запись можно командой `/собрание запись`.", ephemeral=True)
         free = li and li.auto and music and music.may_steer(inter.guild, inter.user)  # включился сам — распоряжаются те, кто слушает музыку

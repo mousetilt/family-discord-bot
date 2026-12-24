@@ -367,6 +367,30 @@ class Quiet(MusicStand):
         ctx.author = self.g.get_member(AWAY)  # не слушает музыку: «дальше» — не о ней
         self.assertIsNone(await a.song(ctx, "дальше", send))
 
+    async def test_chat_orders_go_to_ai_when_in_doubt(self):
+        """«Включи антиспам» писали не о песне, а бот отвечал «сначала зайди в голосовой канал». В тишине и не из войса решает ИИ."""
+        from cogs.assistant import Assistant
+        a = Assistant.__new__(Assistant)
+        a.bot, a.talk = self.s.bot, {}
+        a.may, a.is_person = lambda *x: True, lambda *x: False
+        send, ctx = AsyncMock(), NS(author=self.g.get_member(HERE), channel=self.g.get_channel(CHAT), guild=self.g, content="")
+        self.assertIsNone(await a.song(ctx, "включи Кино", send))  # тишина, что это песня — не сказано
+        self.assertIn("Кино", await a.song(ctx, "включи песню Кино", send))
+        self.assertTrue(await self.wait(self.vc.is_playing))
+        self.assertIn("Сплин", await a.song(ctx, "включи Сплин", send))  # музыка играет — понятно и так
+        ctx.author = self.g.get_member(AWAY)  # не в войсе
+        self.assertIsNone(await a.song(ctx, "включи песню Кино", send))
+
+    async def test_person_or_song(self):
+        """«Включи Никиту Иванова» — про человека; «включи Макса Коржа» — песня, хотя Макс в семье есть."""
+        from cogs.assistant import Assistant
+        a = Assistant.__new__(Assistant)
+        a.bot = MagicMock()
+        a.bot.db.gget.return_value = ""
+        a.pool = lambda g: [NS(id=i, display_name=n, name=f"user{i}") for i, n in enumerate(("Никита Иванов [1]", "Макс Ульянов [2]", "Пётр Ульянов [3]"))]
+        for what, want in (("Никиту Иванова", True), ("Макса", True), ("Макса Коржа", False), ("Кино", False), ("Группа крови на рукаве", False)):
+            self.assertEqual(a.is_person(self.g, what), want, what)
+
 
 class Player(MusicStand):
     async def test_play_now(self):
@@ -472,6 +496,125 @@ class Player(MusicStand):
             self.assertEqual((seen, vc.is_paused(), src.still, vc.source is src), ([("x.mp3", False, True)], True, False, True))
             ok, _ = await self.m.steer(self.g, self.g.get_member(HERE), "resume")
         self.assertEqual((ok, vc.is_playing(), p.current.title), (True, True, "Группа крови"))
+
+    async def test_new_song_goes_first_after_leftovers(self):
+        """С прошлого раза в очереди осталась «Старая»: просили «Кино» — играет «Кино», а не «Старая» с ответом «включаю Кино»."""
+        p, me = self.m.player(self.g), self.g.get_member(HERE)
+        p.queue.extend((self.track("Старая"), self.mod.Track("Кино", "https://s.example/Кино", me)))
+        ok, said = await self.m.perform(self.g, me, "play", "Кино")
+        self.assertEqual((ok, "Кино" in said, p.current.title, [t.title for t in p.queue]), (True, True, "Кино", ["Старая"]))
+
+    async def test_broken_playlist(self):
+        """Четыре трека подряд не включились: остальные не копятся и следующей песне не мешают, а бот не сидит в войсе вечно."""
+        p, me, good = self.m.player(self.g), self.g.get_member(HERE), self.m.source.side_effect
+        self.m.source.side_effect = OSError("нет")
+        p.queue.extend(self.track(f"Битый {i}", auto=False) for i in range(8))
+        p.text = self.g.get_channel(ROOM)
+        with self.assertLogs("family-bot.music", "WARNING"):
+            await self.m.play_next(self.g)
+        self.assertEqual((p.current, len(p.queue), p.leave_task is not None), (None, 0, True))
+        self.assertIn("остальные (4) из очереди убрал", json.dumps(list(self.s.messages.values()), ensure_ascii=False))
+        self.m.source.side_effect = good
+        self.assertTrue((await self.m.perform(self.g, me, "play", "Кино"))[0])
+        self.assertEqual(p.current.title, "Кино")
+
+    async def test_radio_while_speaking(self):
+        """Радио выбрали, пока бот говорит: он договаривает, и радио включается, а не остаётся молча в очереди."""
+        me, talk = self.g.get_member(HERE), NS()
+        self.vc.play(talk)
+        self.m.speech = {GID: self.mod.Speech()}
+        await self.m.tune(self.g, me, self.vc, "Радио Рекорд", "https://r.example/1")
+        await asyncio.sleep(0.05)
+        self.assertIs(self.vc.source, talk)
+        self.assertTrue(self.vc.is_playing())
+        self.m.speech = {}
+        self.vc.stop()
+        self.assertTrue(await self.wait(lambda: self.vc.source is not talk and self.vc.is_playing()))
+        self.assertEqual(self.m.player(self.g).current.title, "Радио Рекорд")
+
+    async def test_warning_is_not_cut_by_buttons(self):
+        """Звучит «веду запись» или «слушаю команды» — ⏭ и ⏹ сработают сразу после, а не посреди предупреждения."""
+        p, me = self.playing("Вторая"), self.g.get_member(HERE)
+        src, self.m.speech = self.vc.source, {GID: self.mod.Speech(True)}
+        self.assertTrue((await self.m.steer(self.g, me, "skip"))[0])
+        await asyncio.sleep(0.25)
+        self.assertIs(self.vc.source, src)
+        self.assertTrue(self.vc.is_playing())
+        self.m.speech = {}
+        self.assertTrue(await self.wait(lambda: p.current.title == "Вторая" and self.vc.source is not src and self.vc.is_playing()))
+
+    async def slow(self):
+        """Песня «Кино», которую попросили и которая ещё грузится. → (задача просьбы, открыть)."""
+        gate, good = asyncio.Event(), self.m.source.side_effect
+
+        async def source(g, t, v):
+            await gate.wait()
+            return good(g, t, v)
+        self.m.source.side_effect = source
+        task = asyncio.create_task(self.m.perform(self.g, self.g.get_member(HERE), "play", "Кино"))
+        self.assertTrue(await self.wait(lambda: self.m.player(self.g).loading))
+        return task, gate.set
+
+    async def test_cancelled_request_does_not_break_the_player(self):
+        """Просили голосом, и слушателя выключили, пока песня грузилась: она всё равно включается, а не висит на панели молча."""
+        task, ready = await self.slow()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        ready()
+        self.assertTrue(await self.wait(self.vc.is_playing))
+        self.assertEqual((self.m.player(self.g).current.title, self.m.player(self.g).starting), ("Кино", None))
+
+    async def test_loading_song_keeps_the_bot(self):
+        """Песня первого ещё грузится — второй из другого войса бота не уведёт."""
+        task, ready = await self.slow()
+        self.s.sit(AWAY, STREAM)
+        vc, why = await self.m.enter(self.g, self.g.get_member(AWAY))
+        self.assertIsNone(vc)
+        self.assertIn("уже играю", why)
+        ready()
+        self.assertTrue((await task)[0])
+
+    async def test_buttons_while_loading(self):
+        """⏯ и ⏭, нажатые, пока песня грузится, не пропадают."""
+        me, p = self.g.get_member(HERE), self.m.player(self.g)
+        task, ready = await self.slow()
+        self.assertEqual(await self.m.steer(self.g, me, "toggle"), (True, "⏸ Пауза"))
+        self.assertEqual((await self.m.panel_data(self.g))["state"], "pause")
+        ready()
+        await task
+        self.assertTrue(self.vc.is_paused())
+        self.assertEqual(await self.m.steer(self.g, me, "toggle"), (True, "▶️ Продолжаю"))
+        await self.m.steer(self.g, me, "stop")
+        self.vc.left = False
+        self.db.gset(GID, "music:autoplay", "0")
+        task, ready = await self.slow()
+        self.assertTrue((await self.m.steer(self.g, me, "skip"))[0])
+        ready()
+        await task
+        self.assertTrue(await self.wait(lambda: p.current is None and not self.vc.is_playing()))
+        self.assertEqual(await self.m.steer(self.g, me, "skip"), (False, "Сейчас ничего не играет."))
+
+    async def test_pause_with_people_is_not_the_end(self):
+        """Поставил на паузу, вышел и вернулся: бот не уходит и песню с очередью не стирает. Ушли все — уходит."""
+        p, me = self.playing("Вторая"), self.g.get_member(HERE)
+        await self.m.steer(self.g, me, "pause")
+        for alone in (True, False):
+            self.m.schedule_leave(self.g, 0.01, alone=alone)
+            await asyncio.sleep(0.05)
+            self.assertEqual((self.vc.left, p.current.title, len(p.queue)), (False, "Группа крови", 1), alone)
+        with patch.object(self.m, "humans", return_value=[]):
+            self.m.schedule_leave(self.g, 0.01, alone=True)
+            self.assertTrue(await self.wait(lambda: self.vc.left))
+        self.assertIsNone(p.current)
+
+    async def test_song_changed_while_cover_loads(self):
+        """Пока качали обложку, песню переключили: панель обновляется, а не падает с ошибкой в журнал."""
+        p = self.playing()
+
+        async def cover(url):
+            p.began = None
+        with patch.object(self.mod, "cover_of", cover):
+            self.assertIsInstance((await self.m.panel_data(self.g))["started"], int)
 
 
 class Cover(unittest.IsolatedAsyncioTestCase):

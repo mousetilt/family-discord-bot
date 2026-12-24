@@ -297,6 +297,8 @@ class Player:
         self.fresh = False  # пошла новая песня — проверить, не уехала ли панель вверх
         self.leave_task = None
         self.leave_alone = False
+        self.loading = None  # трек, который сейчас загружается
+        self.then = None  # нажали, пока он грузился: "pause" или "skip" — сделаем, как только пойдёт
         self.starting = None  # play_next уже подбирает/запускает трек — второй параллельный не нужен
         self.again = False  # пока шёл запуск, play_next звали ещё раз
         self.kept = False  # связь оборвалась на старте трека — обещали оставить его в очереди
@@ -304,7 +306,7 @@ class Player:
 
     def reset(self):
         self.queue.clear()
-        self.current, self.kept = None, False
+        self.current, self.kept, self.then = None, False, None
         self.gen += 1
 
     def remember(self, track):
@@ -574,7 +576,7 @@ class Music(commands.Cog):
         ch, vc = self.dn.get_channel(member.voice.channel.id), self.vc(guild)
         try:
             if vc and vc.channel.id != ch.id:
-                if (vc.is_playing() or self.sounding(guild)) and self.humans(guild, vc.channel.id):
+                if (vc.is_playing() or self.sounding(guild) or self.player(guild).starting) and self.humans(guild, vc.channel.id):
                     return None, f"Я уже играю в <#{vc.channel.id}>."
                 await vc.move_to(ch)
             elif not vc:
@@ -674,7 +676,7 @@ class Music(commands.Cog):
             while True:
                 p.again = False
                 await self._play_next(guild, p, failed)
-                failed = 0
+                failed, p.loading = 0, None
                 vc = self.vc(guild)
                 # трек пошёл (starting сброшен) — дальше очередь двигает after; иначе подхватываем отложенный вызов
                 # (если бот как раз что-то говорит, _play_next сам дождётся конца фразы)
@@ -708,14 +710,14 @@ class Music(commands.Cog):
                     self.schedule_leave(guild, 300)
                     return
                 track = p.queue.popleft()
-            p.current = track
+            p.current = p.loading = track
             p.remember(track)
             try:
                 src = await self.source(guild, track, p.volume)
                 break
             except Exception as e:
                 log.warning("Не удалось воспроизвести %s: %s", track.title, e)
-                p.current, track.dead = None, True
+                p.current, p.loading, p.then, track.dead = None, None, None, True
                 if p.gen != gen:
                     return
                 if not track.auto and not track.waits:  # автоплей никто не просил — просто берём другой трек
@@ -724,8 +726,14 @@ class Music(commands.Cog):
                         return
                 if track.auto and not p.queue and failed < 2:
                     await self.add_related(guild, track)  # автоплей не сдаётся с первой осечки
-                if failed >= 3:
+                if failed >= 3:  # дело не в одном треке: остальные только мешали бы следующей просьбе
+                    left = len(p.queue)
+                    p.queue.clear()
+                    self.ears_off(guild)
                     await self.update_panel(guild)
+                    self.schedule_leave(guild, 300)
+                    if left:
+                        await self.tell(guild, f"⚠️ Четыре трека подряд не включились — остальные ({left}) из очереди убрал.", track)
                     return
                 failed += 1
 
@@ -763,8 +771,13 @@ class Music(commands.Cog):
                 await self.update_panel(guild)
                 return
             vc.play(src, after=after)
-            p.kept, p.began, p.fresh = False, None, True
+            p.kept, p.began, p.fresh, p.loading = False, None, True, None
             p.starting = None  # трек пошёл: если он сразу оборвётся, его after должен пройти
+            then, p.then = p.then, None
+            if then == "pause":
+                vc.pause()
+            elif then == "skip":
+                vc.stop()
         except disnake.ClientException as e:
             log.warning("Плеер: голос недоступен (%s) — трек %s вернул в очередь", e, track.title)
             try:
@@ -815,7 +828,7 @@ class Music(commands.Cog):
             nobody = vc and vc.channel and not self.humans(guild, vc.channel.id)
             if guild.id in self.hold and not (alone and nobody):
                 return  # бот слушает команды — остаёмся
-            if vc and ((alone and nobody) or not vc.is_playing()):
+            if vc and (nobody if alone else not (vc.is_playing() or self.on_pause(guild) or p.starting)):
                 p.reset()  # до disconnect: его after и идущий подбор трека не должны ничего включать
                 self.ears_off(guild)
                 await vc.disconnect()
@@ -857,11 +870,12 @@ class Music(commands.Cog):
         t = p.current
         if t is None:
             return base
-        paused, pos, here = self.on_pause(guild), self.position(guild), guild.get_channel(vc.channel.id) if vc and vc.channel else None
+        cover = await cover_of(t.thumb)  # пока качали, песня могла смениться — время и состояние считаем после
+        paused, pos, here = self.on_pause(guild) or p.then == "pause", self.position(guild), guild.get_channel(vc.channel.id) if vc and vc.channel else None
         began = time.time() - pos
         if p.began is None or abs(p.began - began) > 3:  # мелкие расхождения — не повод перерисовывать
             p.began = began
-        return {**base, "state": "pause" if paused else "play", "title": t.title, "artist": t.artist, "cover": await cover_of(t.thumb),
+        return {**base, "state": "pause" if paused else "play", "title": t.title, "artist": t.artist, "cover": cover,
                 "who": t.requester.display_name if t.requester else None, "where": here.name if here else None,
                 "ears": len(self.humans(guild, here.id)) if here else 0, "radio": t.radio, "duration": t.duration,
                 "started": None if paused else int(p.began), "pos": int(pos) if paused else None, "loop": LOOP_NAMES[p.loop],
@@ -958,7 +972,10 @@ class Music(commands.Cog):
         """Перезапустились: панель показывает то, что есть, а не вчерашнюю песню."""
         await asyncio.sleep(20)  # сборка могла только что создать канал
         for g in list(self.bot.home_guilds):
-            await self.refresh(g)
+            try:
+                await self.refresh(g)
+            except Exception:  # noqa: BLE001 — панель одной семьи не мешает остальным
+                log.exception("Панель музыки на «%s»", g.name)
 
     async def update_panel(self, guild):
         """Что-то изменилось — панель поправится сама; несколько изменений подряд склеиваются."""
@@ -1043,19 +1060,25 @@ class Music(commands.Cog):
                 return True, f"➕ Следующим поставил {what}"
             self.switch(guild, vc)
             return True, f"🎵 Включаю {what}"
-        p.queue.extend(added)
+        if busy:
+            p.queue.extend(added)
+        else:  # тишина: осталось что-то с прошлого раза — новая песня всё равно первая, а не после него
+            urls = {t.url for t in added}
+            p.queue = deque([*added, *(t for t in p.queue if t.url not in urls)])
         if busy and p.current and p.current.radio:
             self.switch(guild, vc)
         elif not busy:
             first.waits = True
             try:
-                await self.play_next(guild)
+                await self.advance(guild)
             finally:
                 first.waits = False
             if first.dead:
                 return False, f"Не получилось включить {what} — попробуй другую песню или ссылку."
             if p.current is None and first in p.queue:
-                return False, "Связь с голосовым каналом оборвалась — трек оставил в очереди. Зайди в войс и включи ещё раз."
+                if p.kept or not self.vc(guild):
+                    return False, "Связь с голосовым каналом оборвалась — трек оставил в очереди. Зайди в войс и включи ещё раз."
+                return False, "Сейчас в войсе звучит другое — трек оставил в очереди. Попробуй ещё раз чуть позже."
         else:
             return True, f"➕ В очередь: {what}"
         return True, f"🎵 Включаю {what}"
@@ -1065,9 +1088,29 @@ class Music(commands.Cog):
         p = self.player(guild)
         p.loop = "off" if p.loop == "track" else p.loop
         if p.starting and p.queue:
-            p.gen, p.again = p.gen + 1, True  # загрузку бросаем — play_next сам возьмёт очередь заново
+            p.gen, p.again, p.then = p.gen + 1, True, None  # загрузку бросаем — play_next сам возьмёт очередь заново
         else:
-            vc.stop()
+            self.cut(guild, vc)
+
+    def cut(self, guild, vc):
+        """Оборвать то, что играет. Звучит предупреждение, которое перебивать нельзя (запись, «слушаю команды»), — сразу после него."""
+        s, src = self.speech.get(guild.id), vc.source
+        if s is None or not s.firm or s.off:
+            return vc.stop()
+
+        async def later():
+            for _ in range(600):
+                if self.speech.get(guild.id) is not s:
+                    break
+                await asyncio.sleep(0.1)
+            now = self.vc(guild)
+            if now is not None and now.source is src:
+                now.stop()
+        self.bot.spawn(later(), name="music-cut")
+
+    async def advance(self, guild):
+        """play_next отдельной задачей: просьбу могут отменить на полпути (выключили слушателя), а плеер из-за этого рваться не должен."""
+        await asyncio.shield(self.bot.spawn(self.play_next(guild), name="music-next"))
 
     async def enqueue(self, guild, member, query, text_channel=None, now=False):
         """Для помощника: включить музыку в войсе, где сидит member → (вышло ли, что ответить)."""
@@ -1121,16 +1164,16 @@ class Music(commands.Cog):
 
     async def tune(self, guild, member, vc, name, url, inter=None):
         """Включить станцию вместо того, что играет."""
-        p = self.player(guild)
+        p, music = self.player(guild), self.sounding(guild)
         p.reset()  # и прерывает подбор трека, если он шёл — иначе тот включился бы вместо радио
         p.loop = "off"
         t = Track(name, url, member, radio=True)
         t.tell = self.whisper(inter) if inter else None
         p.queue.append(t)
-        if vc.is_playing() or vc.is_paused():
-            vc.stop()
-        else:
-            await self.play_next(guild)
+        if music:
+            self.cut(guild, vc)
+        else:  # тишина или бот что-то говорит: play_next сам дождётся конца фразы
+            self.bot.spawn(self.play_next(guild), name="music-next")
         if inter:
             await self.show_panel(inter)
         else:
@@ -1175,12 +1218,20 @@ class Music(commands.Cog):
         elif action == "toggle":
             if not p.current:
                 return False, "Сейчас ничего не играет."
-            paused = self.on_pause(guild)
+            paused = self.on_pause(guild) or p.then == "pause"
             self.hold_music(guild, not paused)
             msg = "▶️ Продолжаю" if paused else "⏸ Пауза"
         elif action == "skip":
-            self.switch(guild, vc)
             msg = "⏭ Пропущено"
+            if p.starting and not p.queue:  # грузится последняя — пропустим, как только пойдёт; подбирается следующая — она и так идёт
+                p.then = "skip" if p.loading else p.then
+                p.loop = "off" if p.loop == "track" else p.loop
+            elif p.starting or p.current:
+                self.switch(guild, vc)
+            elif p.queue:
+                self.bot.spawn(self.play_next(guild), name="music-next")
+            else:
+                return False, "Сейчас ничего не играет."
         elif action == "other":  # «другую песню»: очередь пуста — сначала подбираем похожую, прежняя пока играет
             was = p.current
             if was is None:
@@ -1202,10 +1253,12 @@ class Music(commands.Cog):
                 p.queue.appendleft(pick)
             msg = f"{'⏫ Следующим' if action == 'next' else '🗑 Убрал'}: {pick.title[:100]}"
         elif action == "stop":
+            music = self.sounding(guild)
             p.reset()
             p.loop = "off"
             self.ears_off(guild)
-            vc.stop()
+            if music or not self.speaking(guild):
+                self.cut(guild, vc)
             if guild.id not in self.hold:  # голосовой Швейцар слушает — музыку выключаем, но из войса не выходим
                 await vc.disconnect()
             msg = "⏹ Остановлено"
@@ -1228,7 +1281,10 @@ class Music(commands.Cog):
         vc = self.vc(guild)
         if vc is None:
             return
-        if getattr(vc.source, "still", None) is True:
+        p = self.player(guild)
+        if p.starting:  # песня ещё грузится
+            p.then = "pause" if stop else None
+        elif getattr(vc.source, "still", None) is True:
             vc.source.still = stop
         elif self.speaking(guild) and getattr(self.speech[guild.id], "over", None) is not None:
             vc.source.still = stop
