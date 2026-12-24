@@ -145,13 +145,16 @@ class Ears:
             if r.status != 200:
                 raise ValueError(f"{url.rsplit('/', 1)[-1]}: ответ {r.status}")
             seen, n = hashlib.sha256(), 0
-            with open(path, "wb") as f:
+            f = await asyncio.to_thread(open, path, "wb")
+            try:
                 async for part in r.content.iter_chunked(net.CHUNK):
                     n += len(part)
                     if n > size:
                         break
                     seen.update(part)
-                    f.write(part)
+                    await asyncio.to_thread(f.write, part)
+            finally:
+                await asyncio.to_thread(f.close)
         if n != size or seen.hexdigest() != sha:
             raise ValueError(f"{url.rsplit('/', 1)[-1]}: файл не тот, что мы проверяли, — не беру")
 

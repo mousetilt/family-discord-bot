@@ -1088,6 +1088,7 @@ class Jarvis(commands.Cog):
     key_fail: "dict[str, tuple]" = {}  # ключ Groq → (с какого времени распознавание не работает, почему)
     broken: "dict[int, list]" = {}  # id собрания → [когда оборвалась запись (None — идёт), сколько раз возвращались]
     limit_told: "dict[int, tuple]" = {}  # сервер → (счётчик, что уже сказали про лимит)
+    ears = localears.ears  # распознавание на месте, если установлено
     whisper_dead: "set[tuple]" = set()  # (ключ, модель), которых у Groq больше нет
     whisper_rpd: "dict[tuple, int]" = {}  # (ключ, модель) → настоящий предел суток
     whisper_out: "dict[tuple, float]" = {}  # (ключ, модель) → до какого момента Groq отказал из-за него
@@ -1098,7 +1099,6 @@ class Jarvis(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.listeners = {}
-        self.ears = localears.ears  # распознавание на месте, если установлено
         self.music_told = {}  # guild_id → (войс, когда предупредили голосом, что слушаем команды музыки)
         self.ears_asked = False
         self.deaf = set()   # guild_id — слушатель, что включается с музыкой, выключили руками: до её конца не включаем

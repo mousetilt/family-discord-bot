@@ -387,7 +387,7 @@ class VoiceConfirm(JarvisCase):
     async def test_dialog(self):
         li = self.listen()
         said = []
-        self.jv.say = AsyncMock(side_effect=lambda g, t: said.append(t))
+        self.jv.say = AsyncMock(side_effect=lambda g, t, reply=False: said.append(t))
         self.asst.run = AsyncMock(return_value=["ок"])
         self.asst.handle = AsyncMock(return_value="включил")
         plan = ("план", NS(author=NS(id=1)))
