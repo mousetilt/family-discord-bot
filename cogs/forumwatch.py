@@ -182,6 +182,17 @@ def decision_post(posts, applicant, after_id=0, final=False):
     return cand[-1] if final and cand else None
 
 
+def note_part(text, limit):
+    """Начало текста не длиннее limit: режем между новостями, иначе — по строке, иначе — как есть."""
+    if len(text) <= limit:
+        return text
+    for sep in ("\n\n", "\n"):
+        cut = text.rfind(sep, 1, limit)
+        if cut > 0:
+            return text[:cut]
+    return text[:limit]
+
+
 def is_manager(bot, inter):
     return bool(inter.guild) and (inter.user.id == inter.guild.owner_id or bot.has(inter.user, MANAGERS))
 
@@ -600,27 +611,31 @@ class ForumWatch(commands.Cog):
             await self.post_card(g, c["id"])
             c = db.one("SELECT * FROM forum_cases WHERE id=?", c["id"])
         # новость сначала в базу: не дошла (Discord лежит, бот перезапустили) — уйдёт в следующий цикл
-        text = (c["unsent"] + "\n\n" if c["unsent"] else "") + note
-        db.q("UPDATE forum_cases SET unsent=? WHERE id=?", text[-6000:], c["id"])
+        text = ((c["unsent"] + "\n\n" if c["unsent"] else "") + note)[-6000:]
+        db.q("UPDATE forum_cases SET unsent=? WHERE id=?", text, c["id"])
         await self.send_note(g, c, text)
 
     async def send_note(self, g, c, text):
-        """Новость по делу — в ветку под карточкой; не вышло — в канал дел, со ссылкой на тему. → дошла ли."""
-        quiet = discord.AllowedMentions.none()
+        """Новости по делу — в ветку под карточкой; не вышло — в канал дел, со ссылкой на тему. Длинное — частями, от старых
+        к новым; из очереди (unsent) уходит только отправленное. → всё ли дошло."""
         t = await self.dthread(g, c)
         ch = self.bot.ch(g, "forumwatch") or g.get_channel(c["channel_id"] or 0)
         head = f"⚖️ **{c['title'][:150]}** · {c['defendant'] or '?'}\n{'<' + c['url'] + '>' if c['url'] else ''}\n"
-        for where, body in ((t, text), (ch, head + text)):
-            if not where:
-                continue
-            try:
-                await where.send(body[:1900], allowed_mentions=quiet)
-            except discord.HTTPException as e:
-                log.warning("forumwatch: новость по делу #%s не ушла — %s", c["id"], e)
-                continue
-            self.bot.db.q("UPDATE forum_cases SET unsent=NULL WHERE id=?", c["id"])
-            return True
-        return False
+        while text:
+            for where, top in ((t, ""), (ch, head)):
+                if not where:
+                    continue
+                part = note_part(text, 1900 - len(top))
+                try:
+                    await where.send(top + part, allowed_mentions=discord.AllowedMentions.none())
+                    break
+                except discord.HTTPException as e:
+                    log.warning("forumwatch: новость по делу #%s не ушла — %s", c["id"], e)
+            else:
+                return False
+            text = text[len(part):].lstrip()
+            self.bot.db.q("UPDATE forum_cases SET unsent=? WHERE id=?", text or None, c["id"])
+        return True
 
     async def resend_notes(self, g):
         """Новости, которые в прошлый раз не удалось отправить."""

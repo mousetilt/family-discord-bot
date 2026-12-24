@@ -271,3 +271,41 @@ class Sets(unittest.IsolatedAsyncioTestCase):
             for t in q:
                 await self.m.source(self.inter.guild, t, 0.5)
         self.assertEqual([t.title for t in q], ["Night Drive (Remix)", "Night Drive (Remix)", "Есть имя"])
+
+
+class NotesInParts(Cycle):
+    """Р-18: накопленные новости дела доходят все, частями, от старых к новым; отправленное второй раз не уходит."""
+
+    def setUp(self):
+        super().setUp()
+        self.db.q("INSERT INTO forum_cases(guild_id, thread_id, title, url, role, defendant) VALUES(5, 7, 'Дело', 'u', 'defendant', 'x')")
+        for n in ("dthread", "card_message"):
+            setattr(self.fw, n, AsyncMock(return_value=None))
+        self.notes = [f"новость {i}: " + "о" * 400 for i in range(9)] + ["РЕШЕНИЕ СУДА: штраф"]
+
+    def test_all_parts_arrive(self):
+        for n in self.notes:
+            asyncio.run(self.fw.refresh_card(self.g, 1, n))
+        ch = MagicMock(send=AsyncMock(side_effect=[None, discord.HTTPException(MagicMock(status=500), "сбой")]))
+        self.bot.ch.return_value = ch
+        asyncio.run(self.fw.resend_notes(self.g))
+        left = self.db.one("SELECT unsent FROM forum_cases")[0]
+        self.assertNotIn("новость 0", left)  # первая часть ушла и из очереди убрана
+        self.assertTrue(left.startswith("новость "), left[:30])  # режем между новостями, а не посреди слова
+        self.assertIn("РЕШЕНИЕ СУДА", left)
+        ch.send.side_effect = None
+        asyncio.run(self.fw.resend_notes(self.g))
+        self.assertIsNone(self.db.one("SELECT unsent FROM forum_cases")[0])
+        sent = [x.args[0] for i, x in enumerate(ch.send.await_args_list) if i != 1]  # второй вызов упал
+        self.assertTrue(all(len(x) <= 1900 for x in sent))
+        whole = "\n".join(sent)
+        places = [whole.index(n) for n in self.notes]
+        self.assertEqual(places, sorted(places))
+        self.assertTrue(all(whole.count(n) == 1 for n in self.notes))
+
+    def test_one_huge_note(self):
+        self.bot.ch.return_value = ch = MagicMock(send=AsyncMock())
+        asyncio.run(self.fw.refresh_card(self.g, 1, "я" * 4000 + "КОНЕЦ"))
+        self.assertEqual("".join(x.args[0] for x in ch.send.await_args_list).count("я"), 4000)
+        self.assertIn("КОНЕЦ", ch.send.await_args.args[0])
+        self.assertIsNone(self.db.one("SELECT unsent FROM forum_cases")[0])
