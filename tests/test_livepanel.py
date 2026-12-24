@@ -23,7 +23,7 @@ DATA = {
     panelart.quest: {"done": 0, "total": 0, "vacation": 2, "left": [LONG] * 60, "fresh": [(LONG, "24.12 07:02")] * 9},
     panelart.person: {"name": LONG, "rank": "Новичок", "fields": [(LONG, LONG * 4, "long"), (LONG, None, "number"), (LONG, "1" * 60, "number")] * 5},
     panelart.who: {"yes": [LONG] * 80, "no": [(LONG, 4)] * 50, "vacation": [LONG] * 9},
-    panelart.jobs: {"places": [(LONG, [LONG] * 9), ("Ферма", [])] * 8, "none": 5},
+    panelart.jobs: {"places": [(LONG, [LONG] * 9), ("Ферма", [])] * 8, "left": [LONG] * 40, "total": 72},
     panelart.apply: {"steps": [("apps", LONG, LONG)] * 5, "members": 44, "month": 0, "closed": True},
     panelart.treasury: {"balance": -3450000000, "points": [("24.12", -5), ("25.12", 9)], "recent": [("out", 5, LONG, LONG, "24.12")] * 9, "debtors": None},
     panelart.receipt: {"kind": "recount", "amount": 10 ** 12, "who": LONG, "reason": LONG * 3, "extra": LONG * 3, "actor": LONG, "balance": -10 ** 12,
@@ -48,6 +48,27 @@ class Pictures(unittest.TestCase):
     def test_empty(self):
         self.assertTrue(panelart.summary(HOME, {"title": "Пусто", "blocks": [{"title": "Список"}, {"kind": "chart", "title": "График"}]}))
         self.assertTrue(panelart.jobs(HOME, {"places": []}))
+        self.assertTrue(panelart.apply(HOME, {"steps": [("apps", "Анкета", "5 вопросов")], "members": 0, "month": 0}))
+        self.assertTrue(panelart.notify(HOME, {"items": [], "total": 0}))
+
+    def test_jobs_height(self):
+        """Выше 760 точек Discord уменьшает картинку — и мелкий текст не прочесть."""
+        def high(places, left=()):
+            return Image.open(io.BytesIO(panelart.jobs(OTHER, {"places": places, "left": left}))).height
+        few = [("МВД", ["Андрей", "Пётр"]), ("Больница", []), ("Армия", ["Мария"])]
+        self.assertLess(high(few), 420)
+        self.assertLess(high(few), high(few, ["Олег"] * 5))  # есть место — показываем и тех, кто не отметился
+        for n, people in ((9, 60), (12, 9), (20, 3)):
+            self.assertLessEqual(high([(f"Место {i}", ["Имя Фамилия"] * people if i % 2 else []) for i in range(n)], ["Кто-то"] * 90), 760)
+
+    def test_names_are_whole(self):
+        f = panelart.medium(21)
+        self.assertEqual(panelart.wrap_names(["Андрей", "Пётр"], f, 400), ["Андрей, Пётр"])
+        lines = panelart.wrap_names(["Андрей"] * 50, f, 300, 2)
+        self.assertEqual((len(lines), lines[1].endswith("и ещё 45")), (2, True))
+        self.assertTrue(all(f.getlength(s) <= 300 for s in lines))
+        self.assertLessEqual(f.getlength(panelart.wrap_names([LONG], f, 200)[0]), 200)
+        self.assertEqual((panelart.under_face("Анна-Мария"), panelart.under_face("Константин")), ("Анна", "Константин"))
 
     def test_every_panel_is_listed(self):
         """Новая панель без проверки на «плохих» данных не пройдёт."""

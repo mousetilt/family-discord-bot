@@ -2,16 +2,20 @@
 """Кадры и дисциплина: ранги, должности, исключение, выговоры, мут, отпуск, объявления, авто-состав."""
 import asyncio
 import datetime as dt
+import functools
+import logging
 
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from core import config, livepanel, quest, warnlist
+from core import config, livepanel, panelart, quest, warnlist
 from core.botcore import (RoleError, answer_after, attach_image, guarded, image_error, now, now_iso, role_why, safe_dm,
                           staff_only)
+from core.names import short_names
 from core.webmanage import more_power, no_new_power
 
+log = logging.getLogger("family-bot.staff")
 
 LIMIT_ACTS = {"expel": ("Исключить", "🚪", discord.ButtonStyle.danger),
               "chance": ("Дать шанс", "🤝", discord.ButtonStyle.secondary),
@@ -47,6 +51,49 @@ class ExpelReason(discord.ui.Modal, title="Исключение из семьи"
         except (RoleError, discord.HTTPException) as e:  # кнопки решения остаются
             return await inter.followup.send(f"❌ Не исключён: {role_why(e)}", ephemeral=True)
         await self.cog.limit_close(inter, f"🚪 Исключён ({inter.user.mention}): {self.reason.value}")
+
+
+# подписи под аватарками состава: «Начальник отдела кадров» под картинку не влезет
+POSTS = {"leader": "Глава", "deputy": "Зам", "council": "Совет", "hr_head": "Кадры", "treasurer": "Казна", "diplomat": "Дипломат",
+         "recruiter": "Рекрутёр", "events": "Сборы", "mentor": "Наставник"}
+FACES = 7  # столько аватарок в ряду на картинке
+MANY = {"👥 Член семьи": "Члены семьи", "🆕 Новичок": "Новички"}  # названия рангов на картинке — во множественном числе
+
+
+def post_label(key, name):
+    """Подпись под аватаркой: название роли, если семья придумала своё и оно короткое, иначе наше."""
+    own = panelart.plain(name, 24)
+    return own if name != config.ROLE_NAMES[key] and own and panelart.bold(21).getlength(own) <= 136 else POSTS[key]
+
+
+def roster_data(ranks, away, faces, family=""):
+    """Состав для panelart.summary. ranks — [(ключ, название, [люди])], away — кто в отпуске, faces — {id: аватарка}."""
+    p, base, posts = panelart, [r for r in ranks if r[0] in config.BASE_RANKS], [r for r in ranks if r[0] not in config.BASE_RANKS]
+    names = short_names([m for _, _, people in posts for m in people], family, unique=False)
+    heads = [(p.under_face(names[m.id]), faces.get(m.id), post_label(k, name)) for k, name, people in posts for m in people]
+    fresh = [m for k, _, people in base if k == "newbie" for m in people]
+    bars = ([("Руководство", len(heads))] if heads else []) + [
+        (MANY.get(name) or p.plain(name, 24), len(people), p.GREEN if k == "newbie" else None) for k, name, people in base]
+    blocks, wide = [{"kind": "bars", "title": "По рангам", "items": bars, "empty": "Роли семьи пока ни у кого нет"}], None
+    tall, low = 76 + max(56, len(bars) * {2: 56, 3: 42}.get(len(bars), 30)), 0
+    strip = {"kind": "people", "title": "Руководство и должности", "items": heads, "r": 55}
+    few = 0 < len(heads) <= 3  # два-три человека на всю ширину — пустая полоса: ставим их рядом с рангами
+    who = away or fresh        # отпускников по тексту не собрать, поэтому они важнее; новички — если все на месте
+    lines = p.wrap_names(list(short_names(who, family).values()), p.medium(24), p.W - 2 * p.PAD - 48 if few else 496, 3)
+    side = {"title": "Сейчас в отпуске" if away else "Новички", "items": [(s,) for s in lines]}
+    if few:
+        blocks.append(strip)
+        tall, wide, low = 244, side if who else None, 42 * len(lines) + 70 if who else 0
+    else:
+        if who:
+            blocks.append(side)
+            tall = max(tall, 42 * len(lines) + 70)
+        if heads:
+            wide, low = strip, 244
+    return {"title": "Состав семьи", "icon": "crown", "sub": "Кто с нами и кто за что отвечает", "key": "roster", "blocks": blocks,
+            "tiles": [("В семье", str(sum(len(people) for _, _, people in ranks))), ("Новичков", str(len(fresh)), p.GREEN if fresh else None),
+                      ("В отпуске", str(len(away)), p.BLUE if away else None)],
+            "wide": wide, "wide_h": low, "h": 156 + 128 + tall + (low + 16 if low else 0) + 66}
 
 
 def limit_view(uid):
@@ -92,6 +139,7 @@ class Staff(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self._roster_tasks = {}  # guild_id -> отложенное обновление состава
+        livepanel.register("roster", self.update_roster)
         self.vacation_loop.start()
 
     def cog_unload(self):
@@ -99,43 +147,48 @@ class Staff(commands.Cog):
 
     # ---------- состав ----------
     async def post_panels(self, guild, repost):
-        await self.bot.panel_once(guild, "roster", "roster", repost,
-                                  {"embed": self.bot.embed("👥 Состав", "Загружается...", config.COLOR, guild)}, version=2)
+        await self.bot.panel_once(guild, "roster", "roster", repost, functools.partial(self.roster, guild), version=2)
         await self.update_roster(guild)
 
     async def update_roster(self, guild):
-        bot = self.bot
-        c = bot.ch(guild, "roster")
-        mid = bot.db.gget(guild, "panel:roster")
-        if not c or not mid:
-            return
-        vac = bot.role(guild, "vacation")
-        seen, total = set(), 0
-        e = bot.embed(None, None, config.COLOR, guild)
-        for k in config.ROSTER_ORDER:
-            role = bot.role(guild, k)
-            if not role:
-                continue
-            people = [m for m in role.members if m.id not in seen and not m.bot]
-            if not people:
-                continue
-            seen.update(m.id for m in people)
-            total += len(people)
-            lines = [f"{m.mention}{' 🌙' if vac and vac in m.roles else ''}"
-                     for m in sorted(people, key=lambda x: x.display_name.lower())]
-            text = "\n".join(lines)
-            if len(text) > 1000:
-                text = text[:990].rsplit("\n", 1)[0] + "\n…"
-            if len(e.fields) < 25:
-                e.add_field(name=f"{role.name} — {len(people)}", value=text, inline=False)
-        e.title = f"👥 Состав семьи {bot.family(guild)['name']} — {total} чел."
-        e.description = "Обновляется автоматически · 🌙 — в отпуске"
-        e.timestamp = now()
-        try:
-            m = await c.fetch_message(int(mid))
-            await m.edit(embed=e)
-        except discord.HTTPException:
-            pass
+        await livepanel.update(self.bot, guild, "roster", "roster", functools.partial(self.roster, guild))
+
+    def holders(self, guild, key, pool):
+        """Кто из pool носит роль бота key — основную или дополнительную с тем же значением (сайт → «Роли»)."""
+        role = self.bot.role(guild, key)
+        ids = self.bot.role_ids(guild, [key]) | ({role.id} if role else set())
+        return [m for m in pool if any(r.id in ids for r in m.roles)]
+
+    async def roster(self, guild, edit=False):
+        """Картинка: сколько нас, кто в отпуске, руководство в лицах. Под ней — весь состав по рангам, на имя можно нажать."""
+        bot, rest, ranks = self.bot, [m for m in guild.members if not m.bot], []
+        for k in config.ROSTER_ORDER:  # каждый — один раз, по старшему рангу
+            people = sorted(self.holders(guild, k, rest), key=lambda m: m.display_name.lower())
+            if people:
+                role, taken = bot.role(guild, k), {m.id for m in people}
+                ranks.append((k, role.name if role else config.ROLE_NAMES[k], people))
+                rest = [m for m in rest if m.id not in taken]
+        everyone = [m for _, _, people in ranks for m in people]
+        away = self.holders(guild, "vacation", everyone)
+        heads = [m for k, _, people in ranks if k not in config.BASE_RANKS for m in people]
+        faces = await livepanel.avatars(heads[:FACES]) if livepanel.on(bot, guild) else {}
+        data = roster_data(ranks, away, faces, bot.family(guild)["name"])
+        gone = {m.id for m in away}
+        rows = [(name, [m.mention + (" 🌙" if m.id in gone else "") for m in people]) for _, name, people in ranks]
+
+        def embed(pic):
+            text = "\n".join(f"**{name}:** {', '.join(people)}" for name, people in rows)
+            if pic and len(text) < 4000:
+                return bot.embed(None, text + ("\n\n🌙 — в отпуске" if away else ""), config.COLOR, guild)
+            e = bot.embed(None if pic else f"👥 Состав семьи {bot.family(guild)['name']} — {len(everyone)} чел.",
+                          "Обновляется автоматически · 🌙 — в отпуске", config.COLOR, guild)
+            left = 5400  # у эмбеда общий предел — 6000 знаков
+            for name, people in rows:
+                value = livepanel.clip(people, max(60, min(1000, left)))
+                left -= len(value) + len(name) + 10
+                e.add_field(name=name if pic else f"{name} — {len(people)}", value=value, inline=False)
+            return e
+        return await livepanel.build(bot, guild, "roster", "roster", panelart.summary, data, embed, None, edit)
 
     def schedule_roster(self, guild):
         t = self._roster_tasks.get(guild.id)  # у каждой семьи свой таймер — иначе состав второй не обновлялся
@@ -145,7 +198,7 @@ class Staff(commands.Cog):
         async def later():
             await asyncio.sleep(20)
             await self.update_roster(guild)
-        self._roster_tasks[guild.id] = asyncio.create_task(later())
+        self._roster_tasks[guild.id] = self.bot.spawn(later(), name="roster")
 
     @commands.Cog.listener()
     async def on_member_update(self, before, after):
@@ -413,15 +466,15 @@ class Staff(commands.Cog):
     @guarded
     async def vacation_loop(self):
         for row in self.bot.db.all("SELECT * FROM vacations WHERE until<?", now_iso()):
-            for g in filter(None, [self.bot.get_guild(row["guild_id"])]):
-                m = g.get_member(row["user_id"])
-                r = self.bot.role(g, "vacation")
-                if m and r and r in m.roles:
-                    try:
-                        await m.remove_roles(r)
-                    except discord.HTTPException:
-                        continue  # не вышло снять роль — запись оставляем, попробуем через час
-                    await safe_dm(m, f"🌙 Твой отпуск в семье {config.FAMILY} закончился. Ждём в игре!")
+            g = self.bot.get_guild(row["guild_id"])
+            m, r = (g.get_member(row["user_id"]), self.bot.role(g, "vacation")) if g else (None, None)
+            if m and r and r in m.roles:
+                try:
+                    await m.remove_roles(r)
+                except discord.HTTPException as e:
+                    log.warning("«%s»: отпуск кончился, а роль не снялась — %s", g.name, str(e)[:120])
+                    continue  # запись оставляем, попробуем через час
+                await safe_dm(m, f"🌙 Твой отпуск в семье {config.FAMILY} закончился. Ждём в игре!")
             self.bot.db.q("DELETE FROM vacations WHERE guild_id=? AND user_id=?", row["guild_id"], row["user_id"])
 
     @vacation_loop.before_loop

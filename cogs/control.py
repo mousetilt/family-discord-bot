@@ -109,7 +109,11 @@ def module_changed(bot, guild, mod):
         jb = bot.get_cog("Jobs")
         if jb and jb.on(guild):
             bot.spawn(jb.refresh(guild), name="jobs-refresh")
-    if mod in ("service", "treasury"):  # живые картинки панелей и картинки казны: появятся или исчезнут сразу, а не через полчаса
+    elif mod == "hr":  # «Подать заявку» показывает шаги: экзамен могли выключить
+        apps = bot.get_cog("Applications")
+        if apps:
+            bot.spawn(apps.refresh_apply(guild), name="apply-refresh")
+    elif mod in ("service", "treasury"):  # живые картинки включили или выключили — панели не ждут получаса
         bot.spawn(livepanel.refresh_all(bot, guild), name="panels-refresh")
 
 
@@ -161,6 +165,14 @@ async def refresh_after_settings(bot, guild):
             await apps.post_panels(guild, True)
     except Exception:
         log.exception("Обновление панелей после настроек «%s»", guild.name)
+
+
+async def refresh_brand(bot, guild):
+    """Сменили название, цвет или подпись семьи — они на каждой панели и картинке: обновить все сразу."""
+    await refresh_after_settings(bot, guild)
+    for key in livepanel.keys():
+        livepanel.forget(guild, key)
+    await livepanel.refresh_all(bot, guild)
 
 
 class NumbersModal(discord.ui.Modal):

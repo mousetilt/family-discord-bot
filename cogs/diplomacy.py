@@ -2,6 +2,7 @@
 """Дипломатия: переговорные комнаты с другими семьями, доска отношений, договоры с архивом."""
 import asyncio
 import datetime as dt
+import functools
 import io
 import logging
 import re
@@ -10,8 +11,9 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from core import config, livepanel
+from core import config, livepanel, panelart
 from core.botcore import answer_after, guarded, now, now_iso, parse_dt, staff_only
+from core.names import short_names
 
 log = logging.getLogger("family-bot.diplo")
 STATUS_CHOICES = [app_commands.Choice(name=f"{e} {n}", value=k) for k, (e, n, _) in config.RELATIONS.items()]
@@ -20,6 +22,11 @@ STATUS_CHOICES = [app_commands.Choice(name=f"{e} {n}", value=k) for k, (e, n, _)
 def slug(s):
     s = re.sub(r"[^\w\- ]", "", s.lower()).strip().replace(" ", "-")
     return s[:60] or "семья"
+
+
+def fam_key(name):
+    """«Петровы», «петровы», « Петровы» — одна семья (lower() в SQLite кириллицу не меняет)."""
+    return " ".join(str(name or "").casefold().replace("ё", "е").split())
 
 
 NEGO_GAP = 10 * 60  # один человек — не чаще раза в 10 минут
@@ -35,13 +42,14 @@ class DiploPanel(discord.ui.View):
                        custom_id="diplo:request")
     async def request(self, inter: discord.Interaction, _):
         db = inter.client.db
-        for r in db.all("SELECT channel_id FROM negotiations WHERE guild_id=? AND requester_id=? AND status='open'",
-                        inter.guild.id, inter.user.id):
-            if inter.guild.get_channel(r["channel_id"]):
-                return await inter.response.send_message(f"У тебя уже открыты переговоры: <#{r['channel_id']}>",
-                                                         ephemeral=True)
-            # канал удалили вручную — запись больше не должна мешать
-            db.q("UPDATE negotiations SET status='closed' WHERE channel_id=?", r["channel_id"])
+        mine = None
+        for r in db.all("SELECT channel_id, requester_id FROM negotiations WHERE guild_id=? AND status='open'", inter.guild.id):
+            if not inter.guild.get_channel(r["channel_id"]):  # канал удалили вручную — запись больше никому не мешает
+                db.q("UPDATE negotiations SET status='closed' WHERE channel_id=?", r["channel_id"])
+            elif r["requester_id"] == inter.user.id:
+                mine = r["channel_id"]
+        if mine:
+            return await inter.response.send_message(f"У тебя уже открыты переговоры: <#{mine}>", ephemeral=True)
         # защита от спама переговорными: не чаще раза в NEGO_GAP на человека и не больше NEGO_MAX открытых на сервер
         last = db.one("SELECT created_at FROM negotiations WHERE guild_id=? AND requester_id=? ORDER BY rowid DESC LIMIT 1",
                       inter.guild.id, inter.user.id)
@@ -112,6 +120,29 @@ class TreatyModal(discord.ui.Modal, title="Новый договор"):
                                                               self.days)
 
 
+def relations_data(by, treaties=0):
+    """by — {вид: [строки доски]} → (данные для panelart.summary, обрезано ли что-то: тогда полный список нужен и в тексте)."""
+    p, n = panelart, {k: len(v) for k, v in by.items()}
+    tags = {"ally": ("союз", p.GREEN), "pact": ("пакт", p.BLUE), "tension": ("напряжённость", p.AMBER), "war": ("война", p.RED)}
+    good, bad = ([(p.plain(r["family"]) or "—", *tags[k]) for k in keys for r in by[k]] for keys in (("ally", "pact"), ("war", "tension")))
+    calm = p.wrap_names([r["family"] for r in by["neutral"]], p.medium(24), p.W - 2 * p.PAD - 48, 2)
+    cut = any("…" in s or "и ещё " in s for s in calm) or any(  # 496 — ширина строки списка, 20 — просвет до подписи справа
+        p.medium(24).getlength(name) + p.bold(22).getlength(tag) + 20 > 496 for name, tag, _ in good + bad)
+    lines = min(5, max(len(good), len(bad), 1))
+    data = {"title": "Отношения", "icon": "diplo", "sub": "С кем семья дружит, а с кем осторожно", "key": "relations",
+            "hint": f"Действующих договоров: {treaties}" if treaties else "",
+            "tiles": [("Союзы и пакты", str(len(good)), p.GREEN if good else None), ("Нейтралитет", str(n["neutral"])),
+                      ("Напряжённость", str(n["tension"]), p.AMBER if n["tension"] else None), ("Война", str(n["war"]), p.RED if n["war"] else None)],
+            "blocks": [{"title": "С кем дружим", "items": good, "empty": "Пока никого"}, {"title": "С кем осторожно", "items": bad, "empty": "Врагов нет"}],
+            "h": 156 + 128 + 42 * lines + 70 + 66}
+    if calm:
+        data.update(wide={"title": "Нейтралитет", "items": [(s,) for s in calm]}, wide_h=42 * len(calm) + 70)
+        data["h"] += data["wide_h"] + 16
+    if not any(n.values()):
+        data["blocks"] = [{"title": "Пока чисто", "items": [], "empty": "Официальных отношений ни с кем нет. Их записывают дипломаты и руководство"}]
+    return data, cut or len(good) > lines or len(bad) > lines
+
+
 class Diplomacy(commands.Cog):
     rel = app_commands.Group(name="отношения", description="Отношения с другими семьями", default_permissions=discord.Permissions(move_members=True))
     treaty = app_commands.Group(name="договор", description="Договоры с другими семьями", default_permissions=discord.Permissions(move_members=True))
@@ -119,6 +150,9 @@ class Diplomacy(commands.Cog):
 
     def __init__(self, bot):
         self.bot = bot
+        self.merge_twins()
+        livepanel.register("relations_board", self.update_board)
+        livepanel.register("diplo", self.update_desk)
         self.expire.start()
 
     def cog_unload(self):
@@ -126,47 +160,80 @@ class Diplomacy(commands.Cog):
 
     async def post_panels(self, guild, repost):
         bot = self.bot
-
-        async def make():
-            e = bot.embed("🕊 Переговоры с семьёй " + config.FAMILY,
-                          "Представляете другую семью или организацию и хотите договориться — о союзе, перемирии, "
-                          "сделке или спорной ситуации?\n\nНажмите кнопку ниже: бот создаст закрытый канал, где вас "
-                          "встретят наши дипломаты. Всё, что обсуждается там, остаётся между сторонами.",
-                          0x00ACC1, guild)
-            return {"embed": e, "view": DiploPanel()}
-        await bot.panel_once(guild, "diplo", "diplo_request", repost, make, version=1)
-        await bot.panel_once(guild, "relations_board", "relations", repost,
-                             {"embed": bot.embed("🌐 Отношения", "Загружается...", 0x00ACC1, guild)}, version=1)
+        await bot.panel_once(guild, "diplo", "diplo_request", repost, functools.partial(self.desk, guild), version=1)
+        await self.update_desk(guild)
+        await bot.panel_once(guild, "relations_board", "relations", repost, functools.partial(self.board, guild), version=1)
         await self.update_board(guild)
 
+    # ---------- «Запросить переговоры» ----------
+    async def desk(self, guild, edit=False):
+        """Панель для чужих семей: как всё пройдёт и кто встретит. О наших отношениях здесь ни слова."""
+        bot, hosts = self.bot, []
+        for key, label in (("diplomat", "Дипломат"), ("leader", "Глава"), ("deputy", "Зам")):
+            ids, known = bot.role_ids(guild, [key]), {m.id for m, _ in hosts}
+            hosts += [(m, label) for m in guild.members if not m.bot and m.id not in known and any(r.id in ids for r in m.roles)]
+        faces = await livepanel.avatars([m for m, _ in hosts[:3]]) if livepanel.on(bot, guild) else {}
+        names = short_names([m for m, _ in hosts], bot.family(guild)["name"], unique=False)
+        steps = ("1. Нажмите кнопку под картинкой", "2. Напишите, кто вы и о чём разговор", "3. Бот откроет закрытый канал",
+                 "4. Договорились — закрепим договором")
+        data = {"title": "Переговоры", "icon": "diplo", "sub": "Союз, перемирие, сделка или спорная ситуация", "key": "diplo", "h": 466,
+                "hint": "Всё, что обсуждается, остаётся между сторонами", "blocks": [{"title": "Как это проходит", "items": [(s,) for s in steps], "k": 1.3}]}
+        if hosts:
+            data["blocks"].append({"kind": "people", "title": "Кто вас встретит", "r": 55,
+                                   "items": [(panelart.under_face(names[m.id]), faces.get(m.id), label) for m, label in hosts[:3]]})
+
+        def embed(pic):
+            if pic:
+                return bot.embed(None, "Представляете другую семью или организацию? Нажмите **«🕊 Запросить переговоры»** — бот создаст закрытый "
+                                 "канал для вас и наших дипломатов.", 0x00ACC1, guild)
+            return bot.embed("🕊 Переговоры с семьёй " + config.FAMILY,
+                             "Представляете другую семью или организацию и хотите договориться — о союзе, перемирии, "
+                             "сделке или спорной ситуации?\n\nНажмите кнопку ниже: бот создаст закрытый канал, где вас "
+                             "встретят наши дипломаты. Всё, что обсуждается там, остаётся между сторонами.", 0x00ACC1, guild)
+        return await livepanel.build(bot, guild, "diplo", "diplo_request", panelart.summary, data, embed, DiploPanel(), edit)
+
+    async def update_desk(self, guild):
+        await livepanel.update(self.bot, guild, "diplo", "diplo_request", functools.partial(self.desk, guild))
+
     # ---------- доска отношений ----------
-    async def update_board(self, guild):
+    async def board(self, guild, edit=False):
+        """Картинка — кто друг, а кто враг; под ней — чего на ней нет: заметки и сроки договоров."""
         bot = self.bot
-        c, mid = bot.ch(guild, "relations"), bot.db.gget(guild, "panel:relations_board")
-        if not c or not mid:
-            return
         rows = bot.db.all("SELECT * FROM relations WHERE guild_id=? ORDER BY family", guild.id)
-        e = bot.embed(f"🌐 Отношения семьи {config.FAMILY_GEN}", None, 0x00ACC1, guild)
-        for key, (emoji, name, _) in config.RELATIONS.items():
-            fams = [r for r in rows if r["status"] == key]
-            if fams:
-                e.add_field(name=f"{emoji} {name} ({len(fams)})",
-                            value="\n".join(f"**{r['family']}**{' — ' + r['note'] if r['note'] else ''}"
-                                            for r in fams)[:1024], inline=False)
-        treaties = bot.db.all("SELECT * FROM treaties WHERE guild_id=? AND active=1 ORDER BY id DESC LIMIT 10", guild.id)
-        if treaties:
-            e.add_field(name="📜 Действующие договоры",
-                        value="\n".join(f"`№{t['id']}` {t['title']} — **{t['family']}**"
-                                        f"{' до ' + discord.utils.format_dt(parse_dt(t['until']), 'd') if t['until'] else ''}"
-                                        for t in treaties)[:1024], inline=False)
-        if not e.fields:
-            e.description = "Пока ни с кем нет официальных отношений. Команда: `/отношения установить`"
-        e.timestamp = now()
-        try:
-            m = await c.fetch_message(int(mid))
-            await m.edit(embed=e)
-        except discord.HTTPException:
-            pass
+        by = {k: [r for r in rows if r["status"] == k] for k in config.RELATIONS}
+        treaties = bot.db.all("SELECT * FROM treaties WHERE guild_id=? AND active=1 ORDER BY id DESC", guild.id)
+        data, cut = relations_data(by, len(treaties))
+
+        def embed(pic):
+            e = bot.embed(None if pic else f"🌐 Отношения семьи {config.FAMILY_GEN}", None, 0x00ACC1, guild)
+            for key, (emoji, name, _) in config.RELATIONS.items():
+                lines = [f"**{r['family']}**{' — ' + r['note'] if r['note'] else ''}" for r in by[key] if r["note"] or cut or not pic]
+                if lines:
+                    e.add_field(name=f"{emoji} {name}" + ("" if pic else f" ({len(by[key])})"), value=livepanel.clip(lines, 850), inline=False)
+            if treaties:
+                e.add_field(name="📜 Действующие договоры", inline=False, value=livepanel.clip(
+                    [f"`№{t['id']}` {t['title']} — **{t['family']}**"
+                     f"{' до ' + discord.utils.format_dt(parse_dt(t['until']), 'd') if t['until'] else ''}" for t in treaties], 850))
+            if pic or not e.fields:
+                e.description = ("" if pic else "Пока ни с кем нет официальных отношений.\n") + \
+                    "Дипломатам и руководству: записать отношения — `/отношения установить`, договор — `/договор заключить`."
+            return e
+        return await livepanel.build(bot, guild, "relations_board", "relations", panelart.summary, data, embed, None, edit)
+
+    async def update_board(self, guild):
+        await livepanel.update(self.bot, guild, "relations_board", "relations", functools.partial(self.board, guild))
+
+    def find(self, gid, family):
+        """Записи доски об этой семье, свежая — первой: регистр и пробелы в названии не важны."""
+        return [r for r in self.bot.db.all("SELECT * FROM relations WHERE guild_id=? ORDER BY updated_at DESC", gid)
+                if fam_key(r["family"]) == fam_key(family)]
+
+    def merge_twins(self):
+        """Раньше «Петровы» и «петровы» становились двумя записями: на старте оставляем свежую."""
+        db = self.bot.db
+        for r in db.all("SELECT DISTINCT guild_id, family FROM relations"):
+            for old in self.find(r["guild_id"], r["family"])[1:]:
+                db.q("DELETE FROM relations WHERE guild_id=? AND family=?", old["guild_id"], old["family"])
 
     async def family_auto(self, inter: discord.Interaction, current: str):
         """Подсказки названий семей с доски отношений — меньше опечаток и дублей."""
@@ -190,8 +257,12 @@ class Diplomacy(commands.Cog):
         if not family or status not in config.RELATIONS:
             return "❌ С какой семьёй и какие отношения: союз, пакт, нейтралитет, напряжённость, война?"
         db, gid = self.bot.db, guild.id
-        old = db.one("SELECT status FROM relations WHERE guild_id=? AND lower(family)=lower(?)", gid, family)
-        db.q("DELETE FROM relations WHERE guild_id=? AND lower(family)=lower(?)", gid, family)
+        found = self.find(gid, family)
+        old = found[0] if found else None
+        if old and family.islower():
+            family = old["family"]  # сказали голосом или написали с маленькой — название на доске не портим
+        for r in found:
+            db.q("DELETE FROM relations WHERE guild_id=? AND family=?", gid, r["family"])
         db.q("INSERT INTO relations(guild_id, family, status, note, updated_by, updated_at) VALUES(?,?,?,?,?,?)",
              gid, family, status, note, by.id, now_iso())
         await self.update_board(guild)
@@ -206,9 +277,14 @@ class Diplomacy(commands.Cog):
     @app_commands.rename(family="семья")
     @staff_only(config.DIPLO)
     async def rel_del(self, inter: discord.Interaction, family: str):
-        self.bot.db.q("DELETE FROM relations WHERE guild_id=? AND lower(family)=lower(?)", inter.guild.id, family)
+        gid = inter.guild.id
+        found = self.find(gid, family)
+        if not found:
+            return await inter.response.send_message(f"Семьи «{family[:60]}» на доске нет — выбери название из подсказок.", ephemeral=True)
+        for r in found:
+            self.bot.db.q("DELETE FROM relations WHERE guild_id=? AND family=?", gid, r["family"])
         livepanel.touch(self.bot, inter.guild, PANEL)
-        await inter.response.send_message("🗑 Убрано.", ephemeral=True)
+        await inter.response.send_message(f"🗑 Убрал: {found[0]['family']}.", ephemeral=True)
         await self.update_board(inter.guild)
 
     # ---------- переговорные ----------
@@ -323,6 +399,7 @@ class Diplomacy(commands.Cog):
         t = self.bot.db.one("SELECT * FROM treaties WHERE guild_id=? AND id=?", inter.guild.id, tid)
         if not t or not t["active"]:
             return await inter.response.send_message("Нет такого действующего договора.", ephemeral=True)
+        await inter.response.defer(ephemeral=True)  # пост и доска с картинкой — дольше 3 с
         self.bot.db.q("UPDATE treaties SET active=0 WHERE id=?", tid)
         livepanel.touch(self.bot, inter.guild, PANEL)
         c = self.bot.ch(inter.guild, "treaties")
@@ -330,7 +407,7 @@ class Diplomacy(commands.Cog):
             await c.send(embed=self.bot.embed(f"✂️ Договор №{tid} расторгнут", f"«{t['title']}» с **{t['family']}**\n"
                                               f"Причина: {reason}", config.RED, inter.guild))
         await self.update_board(inter.guild)
-        await inter.response.send_message("✅ Расторгнут.", ephemeral=True)
+        await inter.followup.send("✅ Расторгнут.", ephemeral=True)
 
     @treaty.command(name="список", description="Действующие договоры")
     async def treaty_list(self, inter: discord.Interaction):

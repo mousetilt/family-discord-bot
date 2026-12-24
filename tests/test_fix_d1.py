@@ -382,6 +382,23 @@ class BuildLock(SiteCase):
                 await self.setup.run_build(self.g, AsyncMock())
         self.assertEqual(self.runs, 2)
 
+    async def test_failure_is_told(self):
+        """С-141: сборка упала не из-за прав — человек видит причину; сломанная панель не мешает остальным."""
+        self.gate.set()
+        self.fail = self.S.discord.HTTPException(MagicMock(status=400, reason="Bad Request"), "Maximum number of channels reached")
+        it = discord_inter(OWNER, self.g)
+        it.edit_original_response = AsyncMock()
+        with self.assertLogs("family-bot.setup", "ERROR"):
+            await self.setup.build(it)
+        self.assertIn("Maximum number of channels", it.edit_original_response.await_args.kwargs["content"])
+        self.fail, other = None, MagicMock(post_panels=AsyncMock())
+        self.setup.post_panels.side_effect = RuntimeError("панель")
+        self.bot.cogs = {"ServerSetup": self.setup, "Other": other}
+        with self.assertLogs("family-bot.setup", "ERROR"):
+            await self.setup.run_build(self.g, AsyncMock())
+        self.setup.post_panels.assert_awaited_once()
+        other.post_panels.assert_awaited_once()
+
     async def test_site_and_discord(self):
         csrf = self.login(OWNER)
         first = asyncio.create_task(self.setup.build(discord_inter(OWNER, self.g)))

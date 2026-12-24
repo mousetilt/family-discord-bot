@@ -32,7 +32,7 @@ from aiohttp import web
 from discord import app_commands
 from discord.ext import commands
 
-from core import layout, secret, sitepost, uploads
+from core import layout, livepanel, secret, sitepost, uploads
 from core.botcore import safe_dm
 from core.webpub import PublicPages
 from core.webvoice import VoicePages
@@ -1874,13 +1874,14 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         home = uploads.has_default(self.bot.db, g.id)
         for key, (title, default, _) in uploads.KINDS.items():
             own = uploads.path(self.bot.db, g.id, key)
-            state = ("без картинки" if own == "none" or (not own and not home) else "своя" if own
-                     else "стандартная")
+            live = key == "apply" and livepanel.on(self.bot, g)  # своей нет — на панели живая картинка (core/panelart.apply)
+            state = ("своя" if own and own != "none" else "без картинки" if own == "none" or not (home or live) else
+                     "живая" if live else "стандартная")
             mode = uploads.mode(self.bot.db, g.id, key)
-            prev = ("" if state == "без картинки" else
+            prev = ("" if state in ("без картинки", "живая") else
                     f'<img class="prev" src="/g/{g.id}/img/{key}?v={int(time.time())}" alt="">')
-            std = ('<button class="btn ghost" name="do" value="default" type="submit">↩️ Стандартная</button>'
-                   if home else "")
+            std = (f'<button class="btn ghost" name="do" value="default" type="submit">↩️ {"Живая" if live else "Стандартная"}</button>'
+                   if home or live else "")
             mopts = "".join(f'<option value="{m}"{" selected" if m == mode else ""}>{n}</option>'
                             for m, n in (("image", "Большая картинка под текстом"), ("thumb", "Значок справа")))
             card = uploads.KINDS[key][2] == "card"
@@ -1903,8 +1904,8 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
                 f'</form></div>')
         mw, mh = uploads.SIZES["image"][3]
         tw, th = uploads.SIZES["thumb"][3]
-        return ('<h2 class="section">Картинки</h2><p class="muted small">По умолчанию картинок нет — добавь свою, если '
-                'хочешь. Бот сразу перевыложит сообщение в канале с новой картинкой. Проверяю размер: большая — не '
+        return ('<h2 class="section">Картинки</h2><p class="muted small">По умолчанию картинок нет (в заявке — живая: шаги, '
+                'сколько вас, как быстро отвечаете) — добавь свою, если хочешь. Бот сразу перевыложит сообщение в канале с новой картинкой. Проверяю размер: большая — не '
                 f'меньше {mw}×{mh}, значок — не меньше {tw}×{th}, по стороне не больше {uploads.MAX_SIDE}; если '
                 'пропорции далеки от рекомендуемых — подскажу.</p>' + "".join(cards))
 
@@ -1940,7 +1941,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
             changes.append(f"{title}: {'большая' if mode == 'image' else 'значок'}")
         if do == "default":
             uploads.reset(self.bot.db, g.id, key)
-            changes.append(f"{title}: стандартная")
+            changes.append(f"{title}: {'обычная' if key == 'apply' else 'стандартная'}")
         elif do == "none":
             uploads.reset(self.bot.db, g.id, key, none=True)
             changes.append(f"{title}: без картинки")
@@ -2113,6 +2114,11 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
             if what in ("numbers", "texts"):
                 from cogs.control import refresh_after_settings
                 self.bot.spawn(refresh_after_settings(self.bot, g), name="web-refresh")
+            elif what == "profile":
+                from cogs.control import refresh_brand
+                self.bot.spawn(refresh_brand(self.bot, g), name="web-refresh")
+            elif what in ("roles", "rolemap"):  # другая роль стала рангом или подпиской — состав и кнопки уже не те
+                livepanel.touch(self.bot, g, "roster", "selfroles")
         msg = f"Сохранено: {len(changes)} изм." if changes else "Ничего не поменялось"
         tail = ("" if refused and not changes else "&saved=" + urllib.parse.quote(msg)) + (
             "&err=" + urllib.parse.quote("Не изменено: " + "; ".join(refused)) if refused else "")
@@ -2122,13 +2128,15 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         raise web.HTTPFound(f"/g/{g.id}?tab={tab}{tail}")
 
     def save_modules(self, g, data):
+        from cogs.control import module_changed
         db, out = self.bot.db, []
         if any(str(k).startswith("n:") for k in data):
             nums, err = self.save_numbers(g, data)
             if err:
                 return [], err
             out += nums
-        from cogs.control import module_changed
+            if nums:
+                module_changed(self.bot, g, "hr")  # числа экзамена и вопросов о себе видны на панели «Подать заявку»
         for m, (title, acts) in MODULES.items():
             before = len(out)
             want = data.get(f"m:{m}") == "1"

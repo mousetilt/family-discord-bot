@@ -9,6 +9,7 @@ import datetime as dt
 import hashlib
 import io
 import math
+import statistics
 from functools import lru_cache
 
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont, ImageOps
@@ -364,6 +365,21 @@ def plural(n, one, few, many):
     return few if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14 else many
 
 
+def usual(spans):
+    """Обычное время ответа словами («за 3 часа») — середина списка секунд. Ответов меньше трёх — None: судить рано."""
+    spans = [s for s in spans if s >= 0]
+    if len(spans) < 3:
+        return None
+    s = statistics.median(spans)
+    if s < 45 * 60:
+        return f"за {max(1, round(s / 300)) * 5} минут"
+    if s < 36 * 3600:
+        n = max(1, round(s / 3600))
+        return f"за {n} {plural(n, 'час', 'часа', 'часов')}"
+    n = round(s / 86400)
+    return f"за {n} {plural(n, 'день', 'дня', 'дней')}"
+
+
 # ---------- панели ----------
 def room(look, d):
     """Личная комната. d: name, owner, owner_avatar, people [(имя, аватар, подпись)], limit, locked, hidden, private, bitrate, updated."""
@@ -393,7 +409,7 @@ def notify(look, d):
             b.im.paste(im, (int(c - 46), b.top + 22), im)
         b.d.text((c, b.top + 146), fitted(name, bold, (26, 24, 21), w - 20)[1], font=fitted(name, bold, (26, 24, 21), w - 20)[0], fill=b.t.text, anchor="mm")
         b.d.text((c, b.top + 212), str(n), font=heavy(66), fill=b.t.gold, anchor="mm")
-        b.d.text((c, b.top + 264), plural(n, "подписан", "подписаны", "подписаны"), font=medium(21), fill=b.t.muted, anchor="mm")
+        b.d.text((c, b.top + 264), plural(n, "подписан", "подписаны", "подписано") if n else "пока никто", font=medium(21), fill=b.t.muted, anchor="mm")
         b.progress(x0 + 24, b.top + 304, x1 - 24, n / total, thick=16)
     return b.jpg()
 
@@ -575,7 +591,7 @@ def who(look, d):
 
 def summary(look, d):
     """Общая панель-сводка. d: title, icon, sub, key, hint, updated, h, tiles [(подпись, значение, цвет, пояснение, значок)],
-    blocks [{kind: rows | bars | chart | people | names, title, items, empty, k (доля ширины), more, color}] — в ряд под плитками,
+    blocks [{kind: rows | bars | chart | people | names, title, items, empty, k (доля ширины), more, color, r}] — в ряд под плитками,
     wide — такой же блок во всю ширину под ними."""
     blocks, wide, tiles = d.get("blocks") or [], d.get("wide"), d.get("tiles") or []
     b = Board(look, d["title"], d.get("icon"), d.get("sub") or "", d.get("key") or d["title"], d.get("h") or 620, d.get("hint") or "", d.get("updated"))
@@ -605,7 +621,7 @@ def _block(b, q, x0, y0, x1, y1):
     elif kind == "chart":
         b.chart(x0, y0, x1, y1, q["title"], items, q.get("color"), **empty)
     elif kind == "people":
-        b.people(x0, y0, x1, y1, q["title"], items, more=q.get("more") or 0, **empty)
+        b.people(x0, y0, x1, y1, q["title"], items, more=q.get("more") or 0, r=q.get("r") or 48, **empty)
     elif kind == "names" and items:
         y = b.box(x0, y0, x1, y1, q["title"])
         _names(b, x0 + 24, y + 14, x1 - 24, y1 - 14, items)
@@ -613,29 +629,68 @@ def _block(b, q, x0, y0, x1, y1):
         b.rows(x0, y0, x1, y1, q["title"], items, more=q.get("more") or 0, **empty)
 
 
+def wrap_names(names, f, width, room=99):
+    """Имена через запятую построчно, каждое целиком; не влезли в room строк — в конце «и ещё N»."""
+    names = [fit(plain(n, 32), f, width - 10) for n in names]
+    for k in range(min(len(names), room * 20), 0, -1):
+        rest = [f"и ещё {len(names) - k}"] if k < len(names) else []
+        lines = [""]
+        for s in [n + "," for n in names[:k - 1]] + [names[k - 1]] + rest:
+            if lines[-1] and f.getlength(f"{lines[-1]} {s}") > width:
+                lines.append(s)
+            else:
+                lines[-1] = f"{lines[-1]} {s}".strip()
+        if len(lines) <= room or k == 1:
+            return lines[:room]
+    return []
+
+
+def under_face(name, r=55):
+    """Имя под аватаркой (Board.people радиуса r): не влезает — первая часть, «Анна-Мария» → «Анна», а не «Анна-Мар…»."""
+    return name if medium(21).getlength(name) <= r * 2 + 26 else (name.replace("-", " ").split() or [name])[0]
+
+
 def jobs(look, d):
-    """Кто где работает. d: places [(место, [имена])], none (не отметились), total, updated."""
-    places = d["places"][:12]
-    lines = max(1, math.ceil(len(places) / 3))
-    b = Board(look, "Кто где работает", "jobs", "Нажми кнопку со своим местом, и все увидят, где ты", "jobs", 156 + lines * 128 + 60,
-              f"Ещё не отметились: {d['none']}" if d.get("none") else "", d.get("updated"))
-    gap = 14
-    w, h = (W - 2 * PAD - 2 * gap) / 3, (b.bottom - b.top - gap * (lines - 1)) / lines
-    for i, (place, names) in enumerate(places):
-        x, y = int(PAD + i % 3 * (w + gap)), int(b.top + i // 3 * (h + gap))
-        b.box(x, y, int(x + w), int(y + h), line=b.t.gold if names else None)
-        b.d.text((x + w - 24, y + 36), str(len(names)), font=heavy(38), fill=b.t.gold if names else b.t.muted, anchor="rm")
-        b.d.text((x + 22, y + 34), fit(plain(place, 40), bold(24), w - 100), font=bold(24), fill=b.t.text, anchor="lm")
-        if names:
-            _names(b, x + 22, y + 70, x + w - 22, y + h - 18, names, 21, 29)
-        else:
-            b.d.text((x + 22, y + 72), "никого", font=medium(21), fill=b.t.muted, anchor="lm")
+    """Кто где работает. d: places [(место, [имена])], left — имена тех, кто не отметился, total — сколько отметились, updated.
+    Высота ряда — по числу людей в нём, вся картинка — до 760 точек (выше Discord её уменьшает), остальные — «и ещё N»."""
+    places, left, gap, step, f, f2 = list(d["places"]), list(d.get("left") or []), 14, 29, medium(21), medium(25)
+    if len(places) > 12:  # мест много — рисуем те, где кто-то есть
+        places = [p for p in places if p[1]] or places[:12]
+    total = d.get("total") or sum(len(names) for _, names in places)
+    w = (W - 2 * PAD - 2 * gap) / 3
+    rows = [places[i:i + 3] for i in range(0, len(places), 3)]
+    need = [max(1, *(len(wrap_names(names, f, w - 44)) for _, names in r)) for r in rows]
+    room = 760 - 156 - 66 - gap * max(0, len(rows) - 1) - 72 * len(rows)
+    while sum(need) * step > room and max(need, default=1) > 1:
+        need[need.index(max(need))] -= 1
+    spare = room - sum(need) * step - gap - 72  # хватает ли места ещё и на имена тех, кто не отметился
+    tail = wrap_names(left, f2, W - 2 * PAD - 48, spare // 38 + 1) if left and spare >= 0 else []
+    high = [72 + n * step for n in need]
+    b = Board(look, "Кто где работает", "jobs", "Нажми кнопку со своим местом, и все увидят, где ты", "jobs",
+              156 + sum(high) + gap * max(0, len(rows) - 1) + (gap + 62 + len(tail) * 38 if tail else 0) + 66,
+              " · ".join(([f"Отметились: {total}"] if total else ["Пока никто не отметился, будь первым"])
+                         + ([f"ещё нет: {len(left)}"] if left and not tail else [])), d.get("updated"))
+    y = b.top
+    for r, h, n in zip(rows, high, need, strict=True):
+        for i, (place, names) in enumerate(r):
+            x, num = int(PAD + i * (w + gap)), str(len(names))
+            b.box(x, y, int(x + w), y + h, line=b.t.gold if names else None)
+            b.d.text((x + w - 24, y + 36), num, font=heavy(38), fill=b.t.gold if names else b.t.muted, anchor="rm")
+            pf, title = fitted(plain(place, 40), bold, (24, 22, 21), w - 56 - heavy(38).getlength(num))
+            b.d.text((x + 22, y + 34), title, font=pf, fill=b.t.text, anchor="lm")
+            for k, line in enumerate(wrap_names(names, f, w - 44, n) or ["никого"]):
+                b.d.text((x + 22, y + 71 + k * step), line, font=f, fill=b.t.text if names else b.t.muted, anchor="lm")
+        y += h + gap
+    if tail:
+        b.box(PAD, y, W - PAD, b.bottom, f"Ещё не отметились: {len(left)}")
+        for k, line in enumerate(tail):
+            b.d.text((PAD + 24, y + 72 + k * 38), line, font=f2, fill=b.t.text, anchor="lm")
     return b.jpg()
 
 
 def apply(look, d):
-    """Подать заявку (видят гости). d: steps [(значок, заголовок, пояснение)], family, members, month, wait (строка), closed, updated."""
-    b = Board(look, "Стать частью семьи", "apps", "Набор закрыт, загляни позже" if d.get("closed") else "Нажми кнопку под картинкой, это займёт пару минут",
+    """Подать заявку (видят гости). d: steps [(значок, заголовок, пояснение)], members, month, wait (строка или None), closed, updated."""
+    b = Board(look, "Стать частью семьи", "apps", "Набор закрыт, загляни позже" if d.get("closed") else "Нажми кнопку под картинкой: бот проведёт по шагам",
               "apply", 600, "О каждом шаге бот напишет в личку", d.get("updated"))
     steps, gap = d["steps"][:5], 34
     w, y1 = (W - 2 * PAD - gap * (len(steps) - 1)) / len(steps), b.top + 222
@@ -651,8 +706,10 @@ def apply(look, d):
         if i < len(steps) - 1:
             star(b.d, x1 + gap / 2, (b.top + y1) / 2, 15, b.t.text)
             star(b.d, x1 + gap / 2, (b.top + y1) / 2, 9, b.t.accent)
-    b.tiles(y1 + 16, b.bottom, [("Уже с нами", str(d["members"]), b.t.gold), ("Приняли за месяц", str(d["month"]), GREEN if d["month"] else None),
-                                ("Отвечаем обычно", d.get("wait") or "в тот же день")])
+    tiles = [("Уже с нами", str(d["members"]), b.t.gold)] if d["members"] else []
+    if d["month"]:  # ноль не показываем; скорость обещаем, только когда она посчитана по ответам
+        tiles.append(("Приняли за месяц", str(d["month"]), GREEN))
+    b.tiles(y1 + 16, b.bottom, tiles + [("Отвечаем обычно", d["wait"]) if d.get("wait") else ("Ответ придёт", "в личку")])
     return b.jpg()
 
 

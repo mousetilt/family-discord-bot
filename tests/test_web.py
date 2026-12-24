@@ -216,10 +216,29 @@ class Logic(unittest.TestCase):
         data.update({f"a:{m}:{a}": "1" for m, (_, acts) in fam.MODULES.items() for a in acts
                      if fam.action_on(self.bot.db, 5, m, a)})
         data["n:alone_min"] = "45"
+        apps = MagicMock()
+        self.bot.get_cog.side_effect = {"Applications": apps}.get
         out, err = self.cog.save_modules(self.g, data)
         self.assertIsNone(err)
         self.assertEqual(fam.number(self.bot.db, 5, "alone_min"), 45)
         self.assertEqual(len(out), 1)
+        apps.refresh_apply.assert_called_once_with(self.g)  # С-176: там же числа экзамена, а они — на панели заявки
+        self.assertEqual(self.cog.save_modules(self.g, data)[0], [])
+        apps.refresh_apply.assert_called_once()  # ничего не поменяли — панель не трогаем
+
+    def test_apply_picture_can_return_to_live(self):
+        """Своя картинка или «без картинки» в заявке — не навсегда: к живой можно вернуться и не главной семье."""
+        def card():
+            return self.cog.images_block(self.g, {"k": "s", "u": LEAD, "e": 9e9}).split("Картинка в заявке")[1].split("</form>")[0]
+        self.assertIn(">живая<", card())
+        self.assertNotIn("<img", card())
+        self.bot.db.gset(5, "img:apply", "none")
+        self.assertIn(">без картинки<", card())
+        self.assertIn("↩️ Живая", card())
+        self.bot.feature.return_value = False  # живые картинки выключены — и предлагать нечего
+        self.bot.db.gdel(5, "img:apply")
+        self.assertIn(">без картинки<", card())
+        self.assertNotIn("↩️", card())
 
     def test_tips_and_suggest(self):
         r = MagicMock()
