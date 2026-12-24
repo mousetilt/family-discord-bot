@@ -263,6 +263,16 @@ def col(row, key, default=None):
         return default
 
 
+async def safe_followup(inter, text):
+    """Личный ответ после defer; нажатие уже протухло — False, без ошибки."""
+    try:
+        await inter.followup.send(text, ephemeral=True)
+        return True
+    except discord.HTTPException as e:
+        log.info("Ответ на нажатие не дошёл — %s", e)
+        return False
+
+
 def step3_pending(a, exam_on):
     """Заявка дошла до шага 3 (тест сдан или выключен), но «вопросы о себе» не отправлены."""
     if not a or a["status"] != "exam" or a["situational"]:
@@ -746,7 +756,7 @@ class Applications(commands.Cog):
             if self.sessions.get(key) is s:
                 self.sessions.pop(key, None)
             if s.app_id:
-                self.bot.db.q("UPDATE applications SET status='abandoned' WHERE id=?", s.app_id)
+                self.bot.db.q("UPDATE applications SET status='abandoned' WHERE id=? AND status='exam'", s.app_id)
             return await inter.response.edit_message(
                 embed=self.bot.embed("⌛ Время вышло", "Тест не завершён вовремя. Подай заявку заново.", config.RED),
                 view=None)
@@ -798,6 +808,10 @@ class Applications(commands.Cog):
                              if passed else f"**Где ошибся:**\n{wrong_text}\n\nПопробуй снова через "
                                             f"{s.conf['retry']} мин: `/экзамен сдать`"),
                           config.GREEN if passed else config.RED, inter.guild)
+            return await inter.response.edit_message(embed=e, view=None)
+        row = db.one("SELECT status FROM applications WHERE id=?", s.app_id)
+        if row and row["status"] != "exam":  # пока шёл тест, заявку уже решили (приняли вручную) — итог теста её не меняет
+            e = bot.embed("Тест больше не нужен", "По твоей заявке уже есть решение: кнопка «Где моя заявка?».", config.COLOR, inter.guild)
             return await inter.response.edit_message(embed=e, view=None)
         db.q("UPDATE applications SET exam_score=?, exam_total=?, exam_attempt=?, exam_wrong=? WHERE id=?",
              score, total, s.attempt, json.dumps([q["q"] for q in wrong], ensure_ascii=False), s.app_id)
@@ -1170,19 +1184,28 @@ class Applications(commands.Cog):
         # статус — ДО первого await: второй рекрутёр, нажавший одновременно, увидит «закрыта»
         db.q("UPDATE applications SET status='accepted', reviewer_id=?, decided_at=? WHERE id=?",
              inter.user.id, now_iso(), app_id)
-        if card is None:
-            await inter.response.defer()
-        else:
-            await inter.response.edit_message(content=f"Принимаю {member.display_name}…", view=None)
+        try:
+            if card is None:
+                await inter.response.defer()
+            else:
+                await inter.response.edit_message(content=f"Принимаю {member.display_name}…", view=None)
+        except discord.HTTPException as e:  # опоздали с ответом на нажатие — заявка уже наша, принимаем до конца
+            log.info("Заявка №%s: Discord не принял ответ на нажатие — %s", app_id, e)
         if why := await self.accept(inter.guild, inter.user, a, member):
             db.q("UPDATE applications SET status=?, reviewer_id=?, decided_at=? WHERE id=?",
                  a["status"], a["reviewer_id"], a["decided_at"], app_id)  # не приняли — заявка снова открыта
-            await inter.followup.send(why, ephemeral=True)
+            if not await safe_followup(inter, why):  # нажатие протухло — причину всё равно должны увидеть
+                await bot.log(inter.guild, f"{why} (заявка №{app_id}, {inter.user.mention})", "hrlog", config.RED)
             return False
         self.stat(inter.guild, app_id, inter.user.id, "accepted")
         a = db.one("SELECT * FROM applications WHERE id=?", app_id)
-        await (card.edit if card is not None else inter.edit_original_response)(
-            embed=app_embed(bot, a, member, inter.guild), view=app_view(app_id, True))
+        ways = [card.edit] if card is not None else [inter.edit_original_response, getattr(inter.message, "edit", None)]
+        for close in filter(None, ways):  # нажатие протухло — правим само сообщение карточки
+            try:
+                await close(embed=app_embed(bot, a, member, inter.guild), view=app_view(app_id, True))
+                break
+            except discord.HTTPException as e:
+                log.info("Заявка №%s: карточка не закрылась — %s", app_id, e)
         self.to_archive(inter.guild, app_id)
         return True
 
@@ -1210,23 +1233,34 @@ class Applications(commands.Cog):
                 except discord.HTTPException:
                     pass
         await safe_dm(member, (bot.db.gget(g, "rt:accept") or "").strip() or ACCEPT_DM)
-        chat = bot.ch(g, "chat")
-        if chat:
-            try:
-                avatar = await member.display_avatar.replace(size=256, static_format="png").read()
-            except discord.HTTPException:
-                avatar = None
-            bgsrc = uploads.card_bg(bot.db, g.id)  # свой фон с сайта; чужим семьям — без Ульяновых
-            card = await asyncio.to_thread(images.welcome_card, avatar, "Новый член семьи",
-                                           card_name(bot.family(g), a["nick"], None, member.display_name),
-                                           f"Добро пожаловать в семью {bot.family(g)['gen']}!", bgsrc)
-            await chat.send(content=f"🎉 Встречайте нового члена семьи — {member.mention}! Принял: {by.mention}",
-                            file=discord.File(card, filename="new_member.png"))
         manual = " **вручную, минуя экзамен**" if a["manual"] else ""
         await bot.log(g, f"✅ {member.mention} принят в семью{manual} (заявка №{a['id']}) — {by.mention}", "hrlog",
                       config.GREEN)
         bot.emit(g, "accepted", member=member, by=by, nick=a["nick"], app_id=a["id"])
         self.refresh_panel(g)
+        # поздравление в чате — последним и отдельно: не вышло нарисовать или написать — человек всё равно принят
+        bot.spawn(self.welcome(g, by, member, card_name(bot.family(g), a["nick"], None, member.display_name)), name="app-welcome")
+
+    async def welcome(self, g, by, member, name):
+        """Карточка «Новый член семьи» в общий чат; картинка не вышла — поздравляем словами."""
+        bot, chat, kw = self.bot, self.bot.ch(g, "chat"), {}
+        if not chat:
+            return
+        try:
+            avatar = await member.display_avatar.replace(size=256, static_format="png").read()
+        except (discord.DiscordException, OSError, asyncio.TimeoutError):
+            avatar = None
+        try:
+            bgsrc = uploads.card_bg(bot.db, g.id)  # свой фон с сайта; чужим семьям — без Ульяновых
+            card = await asyncio.to_thread(images.welcome_card, avatar, "Новый член семьи", name,
+                                           f"Добро пожаловать в семью {bot.family(g)['gen']}!", bgsrc)
+            kw["file"] = discord.File(card, filename="new_member.png")
+        except Exception:  # noqa: BLE001 — рисование не должно лишать человека поздравления
+            log.exception("Карточка нового члена семьи")
+        try:
+            await chat.send(content=f"🎉 Встречайте нового члена семьи — {member.mention}! Принял: {by.mention}", **kw)
+        except discord.HTTPException as e:
+            log.warning("Новый член семьи: в общий чат не написал — %s", str(e)[:150])
 
     # ---------- архив: в «заявках» — только актуальные ----------
     ARCHIVE_DELAY = 20  # сек: нажавший успевает увидеть итог на карточке
@@ -1294,6 +1328,9 @@ class Applications(commands.Cog):
             return False, "Ботов в семью не принимаем."
         if bot.in_family(member):
             return False, f"{member.display_name} уже в семье."
+        just = (now() - dt.timedelta(minutes=2)).isoformat()
+        if db.one("SELECT 1 FROM applications WHERE guild_id=? AND user_id=? AND status='accepted' AND decided_at>?", g.id, member.id, just):
+            return False, f"{member.display_name}: его уже принимают прямо сейчас."  # два нажатия — одна заявка и одна оплата
         static = "".join(ch for ch in str(static or "") if ch.isdigit())[:10] or None
         nick = str(nick or "").strip()[:32] or None
         # незакрытую заявку (в т.ч. «тест не сдан») закрываем приёмом, иначе заводим новую запись
@@ -1304,6 +1341,10 @@ class Applications(commands.Cog):
         if bl:
             return False, (f"⛔ {member.display_name} в чёрном списке (№{bl['id']}: {bl['reason']}). "
                            "Сначала убери из ЧС.")
+        if bot.feature(g, "hr:exam") and not bot.has(by, config.EXAM_SKIP) and not self.exam_passed(g, member.id) and \
+                not (a and col(a, "exam_skipped")):  # пропускать тест рекрутёрам нельзя — и в обход, ручным приёмом, тоже
+            return False, (f"⛔ {member.display_name} не сдавал тест. Принять без теста могут совет семьи, начальник отдела кадров и старший "
+                           "состав — попроси их, или пусть он сдаст тест.")
         if a:
             db.q("UPDATE applications SET status='accepted', manual=1, reviewer_id=?, decided_at=?, "
                  "nick=COALESCE(?, nick), static_id=COALESCE(?, static_id) WHERE id=?",
@@ -1362,8 +1403,9 @@ class Applications(commands.Cog):
             await inter.response.defer()
         except discord.HTTPException:
             pass
-        db.q("UPDATE applications SET status='denied', reviewer_id=?, deny_reason=?, decided_at=? WHERE id=?",
-             inter.user.id, reason, now_iso(), app_id)
+        if not db.q("UPDATE applications SET status='denied', reviewer_id=?, deny_reason=?, decided_at=? WHERE id=? AND status IN "
+                    "('new','taken','interview')", inter.user.id, reason, now_iso(), app_id).rowcount:
+            return await safe_followup(inter, "Заявка уже закрыта.")  # решил другой, пока Discord принимал наш ответ
         self.stat(inter.guild, app_id, inter.user.id, "denied")
         a = db.one("SELECT * FROM applications WHERE id=?", app_id)
         member = inter.guild.get_member(a["user_id"])
