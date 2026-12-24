@@ -3,10 +3,13 @@
 import asyncio
 import datetime as dt
 import json
+import os
 import re
 import sqlite3
+import tempfile
 import time
 import unittest
+import zipfile
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import discord
@@ -1143,6 +1146,231 @@ class Money(unittest.TestCase):
         self.assertIn("Имя2", self.go(self.gar.give(self.g, self.boss, car, self.cash)).replace("<@2>", "Имя2"))
         self.assertEqual(len(self.go(self.gar.car_auto(press(self.worker, self.g), ""))), 1)
         self.assertEqual(self.go(self.gar.car_auto(press(self.p.add(9), self.g), "")), [])
+
+
+class Copies(unittest.TestCase):
+    """Копии базы: что в них лежит и что можно восстановить."""
+
+    def setUp(self):
+        from cogs import daily
+        self.D = daily
+        d = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(d.cleanup)
+        self.dir, self.path = d.name, os.path.join(d.name, "live.db")
+        self.db = DB(self.path)
+        self.addCleanup(self.db.c.close)
+        self.db.set("home_guild", "6")
+
+    def unpack(self, only=None):
+        with zipfile.ZipFile(self.D.make_backup(self.path, only)) as z:
+            return z.read("family.db")
+
+    def test_no_traces(self):
+        """С-9, С-39: в файле копии нет ни ключей, ни автора анонимного обращения — даже среди «удалённого»."""
+        author = 777_123_456_789_012_345
+        self.db.gset(5, "ai:gemini", "СЕКРЕТНЫЙ_КЛЮЧ")
+        self.db.q("INSERT INTO appeals(guild_id,user_id,anon,topic) VALUES(6,?,1,'тема')", author)
+        raw = author.to_bytes(8, "big")
+        self.db.c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        with open(self.path, "rb") as f:
+            self.assertIn(raw, f.read())
+        for only in (None, 6):
+            data = self.unpack(only)
+            self.assertNotIn(raw, data)
+            self.assertNotIn("СЕКРЕТНЫЙ_КЛЮЧ".encode(), data)
+
+    def test_family_copy_is_not_full(self):
+        """С-58: выгрузкой одной семьи базу бота не заменить; в письме сказано, что это не полная база."""
+        self.db.gset(5, "set:warn_days", "1")
+        for only, bad in ((None, False), (5, True)):
+            path = os.path.join(self.dir, f"{only}.db")
+            with open(path, "wb") as f:
+                f.write(self.unpack(only))
+            self.D.check_copy(path)
+            self.assertEqual(self.D.one_family(path), bad)
+            c = sqlite3.connect(path)
+            c.execute(f"DROP TABLE {self.D.INFO}")  # копия прежней версии, без пометки
+            c.commit()
+            c.close()
+            self.assertEqual(self.D.one_family(path), bad)
+        cog = self.D.Daily.__new__(self.D.Daily)
+        cog.bot, cog.owner = MagicMock(db=self.db), AsyncMock()
+        for home, words in ((False, "только вашей семьи"), (True, "можно вернуть")):
+            cog.bot.is_home.return_value = home
+            with patch.object(config, "DB_PATH", self.path), patch.object(self.D, "safe_dm", AsyncMock(return_value=True)) as dm:
+                asyncio.run(cog.send_backup(MagicMock(id=5)))
+            self.assertIn(words, dm.await_args.args[1])
+
+    def test_uploaded_copy_removed(self):
+        """М-34: папка с загруженной базой не остаётся на хостинге."""
+        cog = self.D.Daily.__new__(self.D.Daily)
+        cog.bot = MagicMock(db=self.db)
+        made, real, files = [], tempfile.mkdtemp, [self.unpack(5), self.unpack()]
+
+        def mk(prefix):
+            made.append(real(dir=self.dir, prefix=prefix))
+            return made[-1]
+        with patch.object(self.D.tempfile, "mkdtemp", mk):
+            for data in files:
+                i = press(MagicMock(id=1), MagicMock(id=6))
+                asyncio.run(cog.ask_restore(i, None, MagicMock(size=9, filename="к.zip", read=AsyncMock(return_value=data))))
+        self.assertFalse(os.path.exists(made[0]))
+        view = i.followup.send.await_args.kwargs["view"]
+        self.assertTrue(os.path.exists(made[1]))
+        asyncio.run(view.no.callback(i))
+        self.assertFalse(os.path.exists(made[1]))
+
+    def test_every_table(self):
+        """М-5: из копии чужой семье уходит всё, что не помечено её сервером, — и в таблицах, которых ещё нет в списках."""
+        from core import webdm
+        webdm.ensure(self.db)
+        self.db.q("INSERT INTO dm_scan(user_id, ts) VALUES(1,1)")
+        self.db.c.execute("CREATE TABLE tomorrow(user_id INTEGER)")
+        self.db.q("INSERT INTO tomorrow VALUES(1)")
+        self.db.c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        c = sqlite3.connect(self.path)
+        self.addCleanup(c.close)
+        self.D.strip_foreign(c, 5)
+        for (t,) in c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchall():
+            if "guild_id" not in {r[1] for r in c.execute(f"PRAGMA table_info({t})")}:
+                self.assertEqual(c.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0], 0, t)
+
+    def test_marks_after_success(self):
+        """М-58: сводка не собралась — ещё попытка; ЛС закрыты — в канал совета; копия на хосте отмечается, когда сделана."""
+        cog = self.D.Daily.__new__(self.D.Daily)
+        cog.digest_fails = {}
+        council = MagicMock(send=AsyncMock())
+        bot = cog.bot = MagicMock(db=self.db, log=AsyncMock())
+        bot.num.return_value, bot.ch.return_value, bot.role.return_value = 1, council, None
+        g = MagicMock(spec=discord.Guild, id=6)
+        g.name = "Семья"
+        t = dt.datetime(2026, 12, 25, 12, tzinfo=dt.timezone.utc)
+        cog.build_digest, cog.digest_view = MagicMock(side_effect=ValueError), MagicMock(return_value=None)
+        with patch.object(self.D, "now", lambda: t), patch.object(self.D, "safe_dm", AsyncMock(return_value=False)):
+            with self.assertRaises(ValueError):
+                asyncio.run(cog.digest(g))
+            cog.build_digest.side_effect = None
+            for _ in range(2):
+                asyncio.run(cog.digest(g))
+            council.send.assert_awaited_once()
+            self.db.gset(6, "backup:day", "2026-12-25")
+            with patch.object(self.D, "host_backup", MagicMock(side_effect=OSError)) as hb, self.assertLogs("family-bot.daily", "ERROR"):
+                asyncio.run(cog.backup(g))
+                hb.side_effect = None
+                for _ in range(2):
+                    asyncio.run(cog.backup(g))
+            self.assertEqual(hb.call_count, 2)
+
+
+class Apps(unittest.TestCase):
+    def setUp(self):
+        from cogs import applications
+        self.A, self.p = applications, People()
+        self.bot, self.g, self.db = self.p.bot, self.p.g, self.p.bot.db
+        self.rec, self.u = self.p.add(4, "recruiter"), self.p.add(9)
+        for m in (self.rec, self.u):
+            m.created_at = now() - dt.timedelta(days=100)
+            m.display_avatar.url = "https://cdn/x.png"
+        cog = self.cog = applications.Applications.__new__(applications.Applications)
+        cog.bot, cog.sessions = self.bot, {}
+        cog.refresh_panel = cog.next_interview = MagicMock()
+        cog.verify_view, cog.surname_init, cog.ping_hr = MagicMock(return_value=None), MagicMock(), AsyncMock()
+        self.review = MagicMock(id=30, send=AsyncMock(return_value=MagicMock(id=70)))
+        self.review.get_partial_message.return_value.edit = AsyncMock()
+        self.bot.ch = MagicMock(side_effect=lambda g, k: self.review if k == "review" else None)
+
+    def app(self, uid=9, status="verify", **kw):
+        row = {"guild_id": GID, "user_id": uid, "nick": "Иван", "static_id": "77", "status": status, "created_at": now().isoformat(), **kw}
+        return self.db.q(f"INSERT INTO applications({','.join(row)}) VALUES({','.join('?' * len(row))})", *row.values()).lastrowid
+
+    def row(self, aid):
+        return self.db.one("SELECT * FROM applications WHERE id=?", aid)
+
+    def test_facts_without_ai(self):
+        """С-215: отказы и чужой Static видны в карточке сразу, хотя ИИ у семьи нет."""
+        self.app(uid=8, status="denied", deny_reason="читы")
+        self.app(status="denied", deny_reason="хамил")
+        self.cog.ai_review = AsyncMock()
+        self.assertTrue(asyncio.run(self.cog.deliver(self.g, self.app())))
+        text = str(self.review.send.await_args.kwargs["embed"].to_dict())
+        for part in ("хамил", "Static ID уже указывал другой аккаунт (<@8>, ему отказали)"):
+            self.assertIn(part, text)
+
+    def test_card_resent(self):
+        """С-105: карточка не ушла или бот упал на полпути — заявку отправит следующий проход; чужая семья при сбое не страдает."""
+        aid = self.app()
+        lost = self.app(uid=5, status="new", created_at=(now() - dt.timedelta(hours=1)).isoformat())
+        self.review.send.side_effect = fail(403)
+        with self.assertLogs("family-bot.apps", "ERROR") as log:
+            self.assertFalse(asyncio.run(self.cog.deliver(self.g, aid)))
+        self.assertIn("не ушла", log.output[0])
+        self.assertEqual(self.row(aid)["status"], "verify")
+        self.review.send.side_effect = None
+        asyncio.run(self.cog.watch(self.g))
+        self.assertEqual([(self.row(x)["status"], self.row(x)["message_id"]) for x in (aid, lost)], [("new", 70)] * 2)
+        other, seen = MagicMock(spec=discord.Guild, id=6), []
+
+        async def watch(g):
+            seen.append(g.id)
+            if g.id == GID:
+                raise ValueError
+        self.cog.watch = watch
+        self.bot.families.add(6)
+        with patch.object(FamilyBot, "guilds", [self.g, other]), self.assertLogs("family-bot.apps", "ERROR"):
+            asyncio.run(self.cog.watch_loop.coro(self.cog))
+        self.assertEqual(seen, [GID, 6])
+
+    def test_forgotten_taken(self):
+        """М-70: взятая и забытая заявка — напоминание рекрутёру, потом обратно в очередь; рекрутёр ушёл — сразу после срока."""
+        aid, hours = self.app(status="taken", reviewer_id=4, message_id=70), 2
+
+        def after(h):
+            with patch.object(self.A.time, "time", lambda: 1_000_000 + h * 3600):
+                asyncio.run(self.cog.watch_taken(self.g, self.row(aid), hours))
+            return self.row(aid)["status"]
+        self.assertEqual([after(0), after(1), after(2.1), after(3)], ["taken"] * 4)
+        self.rec.send.assert_awaited_once()
+        self.assertEqual(after(4.1), "new")
+        self.cog.ping_hr.assert_awaited_once()
+        self.db.q("UPDATE applications SET status='interview', reviewer_id=4 WHERE id=?", aid)
+        self.assertEqual([after(10), after(12.1), after(20)], ["interview"] * 3)
+        self.p.members.pop(4)
+        self.assertEqual(after(21), "new")
+
+    def test_exam_pause(self):
+        """М-4: истёкший тест — несданная попытка; второй экзамен рядом с первым не открыть; старое окно не отвечает."""
+        q = [{"q": "В", "options": ["а", "б"], "correct": 0, "topic": "т"}] * 3
+        conf = {"n": 3, "pass": 2, "time": 10, "retry": 60}
+        s = self.A.ExamSession(9, None, q, 1, conf=conf)
+        self.cog.sessions[(GID, 9)] = s
+        s.started = now() - dt.timedelta(minutes=11)
+        i = press(self.u, self.g)
+        asyncio.run(self.cog.answer(i, s, 0))
+        self.assertEqual(self.db.one("SELECT passed, total FROM exam_attempts")["passed"], 0)
+        self.u.roles = [self.p.roles["newbie"]]
+        i = press(self.u, self.g)
+        asyncio.run(self.A.Applications.exam_pass.callback(self.cog, i))
+        self.assertIn("Повторить можно через", i.said[0])
+        self.db.q("DELETE FROM exam_attempts")
+        live = self.cog.sessions[(GID, 9)] = self.A.ExamSession(9, None, q, 1, conf=conf)
+        with patch.object(self.A, "pick_questions", MagicMock(return_value=q)):
+            asyncio.run(self.A.Applications.exam_pass.callback(self.cog, press(self.u, self.g)))
+        self.assertIs(self.cog.sessions[(GID, 9)], live)
+        asyncio.run(self.cog.answer(press(self.u, self.g), self.A.ExamSession(9, None, q, 1, conf=conf), 0))
+        self.assertEqual((live.answers, self.db.one("SELECT COUNT(*) n FROM exam_attempts")["n"]), ([], 0))
+
+
+class Cover(unittest.TestCase):
+    def test_title(self):
+        """М-80: эмодзи внутри заголовка не превращаются в квадраты, длинное слово не вылезает за край."""
+        from PIL import Image, ImageDraw
+        from core import newsart
+        self.assertEqual(newsart.clean_title("📢 Сбор 🔥 сегодня — в «Арбате» 😀"), "Сбор сегодня — в «Арбате»")
+        self.assertEqual(newsart.clean_title("🔥🔥"), "Новости")
+        d = ImageDraw.Draw(Image.new("RGB", (1, 1)))
+        f, lines, _ = newsart._fit_title(d, "Ы" * 60, 600)
+        self.assertTrue(all(d.textlength(x, font=f) <= 600 for x in lines))
+        self.assertEqual("".join(newsart._wrap(d, "Ы" * 60, f, 600)), "Ы" * 60)
 
 
 if __name__ == "__main__":

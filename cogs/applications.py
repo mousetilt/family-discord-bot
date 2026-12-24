@@ -8,6 +8,7 @@ import logging
 import math
 import random
 import re
+import sqlite3
 import time
 import types
 
@@ -107,6 +108,34 @@ MUST_TEXT = ("Остался последний шаг — **🛡 Подтвер
 
 
 # ─────────────────────────────── карточка заявки ───────────────────────────────
+def history_facts(db, a):
+    """Проверенные факты о кандидате из НАШЕЙ базы (только этот сервер): прошлые заявки, отказы и причины, был ли в семье и
+    когда ушёл, тот же Static у другого Discord-аккаунта. ИИ для них не нужен."""
+    out, gid = [], a["guild_id"]
+    prev = db.all("SELECT status, deny_reason, created_at FROM applications WHERE guild_id=? AND user_id=? AND id<>? "
+                  "ORDER BY id DESC LIMIT 5", gid, a["user_id"], a["id"])
+    denied = [p for p in prev if p["status"] == "denied"]
+    if denied:
+        out.append(f"раньше отказывали {len(denied)} раз" + (f" (последний: {str(denied[0]['deny_reason'])[:80]})"
+                                                              if denied[0]["deny_reason"] else ""))
+    if any(p["status"] == "accepted" for p in prev):
+        out.append("уже был принят в семью раньше")
+    try:
+        left = db.one("SELECT text, ts FROM member_log WHERE guild_id=? AND user_id=? AND kind='members' AND "
+                      "text LIKE '%покинул сервер%' ORDER BY id DESC LIMIT 1", gid, a["user_id"])
+    except sqlite3.Error:  # журнала нет
+        left = None
+    if left:
+        out.append(f"уходил с сервера <t:{left['ts']}:R>")
+    if a["static_id"]:
+        other = db.one("SELECT user_id, status FROM applications WHERE guild_id=? AND static_id=? AND user_id<>? "
+                       "ORDER BY status='denied' DESC, id DESC LIMIT 1", gid, a["static_id"], a["user_id"])
+        if other:
+            out.append(f"этот Static ID уже указывал другой аккаунт (<@{other['user_id']}>"
+                       + (", ему отказали)" if other["status"] == "denied" else ")"))
+    return out
+
+
 def app_embed(bot, a, user, guild):
     label, color = STATUS.get(a["status"], ("?", 0x9E9E9E))
     e = discord.Embed(title=f"Заявка №{a['id']} — {label}", color=color, timestamp=parse_dt(a["created_at"]))
@@ -132,6 +161,8 @@ def app_embed(bot, a, user, guild):
                     else "по решению руководства", inline=False)
     if a["manual"]:
         e.add_field(name="🛂 Принят вручную", value="минуя экзамен — решение руководства", inline=False)
+    if facts := history_facts(bot.db, a):  # сразу и без ИИ: его может не быть
+        e.add_field(name="📂 По нашей базе", value="\n".join(f"⚠️ {x}" for x in facts)[:1024], inline=False)
     if a["ai_review"]:
         e.add_field(name="🤖 ИИ-оценка", value=a["ai_review"][:1024], inline=False)
     bl = bot.blacklist_find(guild, discord_id=a["user_id"], static=a["static_id"], nick=a["nick"])
@@ -519,38 +550,73 @@ class Applications(commands.Cog):
     async def watch_loop(self):
         """Невзятая заявка дольше app_ping_hours — пинг отделу кадров (один раз); брошенный тест — напоминание
         кандидату через сутки, через 3 дня — заявка «брошена»."""
-        db = self.bot.db
-        sensor.prune(db)
+        sensor.prune(self.bot.db)
+        for gid, uid in list(self.sessions):
+            self.close_expired(gid, uid)
         for g in list(self.bot.home_guilds):
-            self.surname_init(g)
-            hours = self.bot.num(g, "app_ping_hours")
-            if hours:
-                border = (now() - dt.timedelta(hours=hours)).isoformat()
-                for a in db.all("SELECT * FROM applications WHERE guild_id=? AND status='new' AND created_at<?",
-                                g.id, border):
-                    if db.gget(g, f"app:pinged:{a['id']}"):
-                        continue
-                    db.gset(g, f"app:pinged:{a['id']}", 1)
-                    await self.ping_hr(g, a, hours)
-            day = (now() - dt.timedelta(days=1)).isoformat()
-            old = (now() - dt.timedelta(days=3)).isoformat()
-            await self.verify_watch(g, day, old)
-            for a in db.all("SELECT * FROM applications WHERE guild_id=? AND status='exam' AND created_at<?", g.id, day):
-                if (g.id, a["user_id"]) in self.sessions:
-                    continue  # прямо сейчас проходит тест
-                if a["created_at"] < old:
-                    db.q("UPDATE applications SET status='abandoned' WHERE id=?", a["id"])
-                    db.gdel(g, f"app:nudged:{a['id']}")
-                elif not db.gget(g, f"app:nudged:{a['id']}"):
-                    db.gset(g, f"app:nudged:{a['id']}", 1)
-                    m = g.get_member(a["user_id"])
-                    if m and step3_pending(a, self.bot.feature(g, "hr:exam")):
-                        await safe_dm(m, f"📨 Твоя заявка в семью {config.FAMILY} ещё не отправлена: остался последний "
-                                         "шаг — 2 вопроса о себе. Нажми «📨 Подать заявку» на сервере — продолжишь с "
-                                         "этого места.")
-                    elif m:
-                        await safe_dm(m, f"📨 Ты начал заявку в семью {config.FAMILY}, но не прошёл тест до конца. "
-                                         "Вернись на сервер и нажми «📨 Подать заявку» — начнёшь заново, это быстро.")
+            try:
+                await self.watch(g)
+            except Exception:  # noqa: BLE001 — сбой одной семьи не оставляет без присмотра заявки остальных
+                log.exception("Присмотр за заявками «%s»", g.name)
+
+    async def watch(self, g):
+        db = self.bot.db
+        self.surname_init(g)
+        hours = self.bot.num(g, "app_ping_hours")
+        if hours:
+            border = (now() - dt.timedelta(hours=hours)).isoformat()
+            for a in db.all("SELECT * FROM applications WHERE guild_id=? AND status='new' AND created_at<?",
+                            g.id, border):
+                if db.gget(g, f"app:pinged:{a['id']}"):
+                    continue
+                db.gset(g, f"app:pinged:{a['id']}", 1)
+                await self.ping_hr(g, a, hours)
+            for a in db.all("SELECT * FROM applications WHERE guild_id=? AND status IN ('taken','interview')", g.id):
+                await self.watch_taken(g, a, hours)
+        day = (now() - dt.timedelta(days=1)).isoformat()
+        old = (now() - dt.timedelta(days=3)).isoformat()
+        # бот упал между «отправлена» и карточкой — рекрутёры её не видели (5 минут — чтобы не спутать с отправкой, которая идёт сейчас)
+        for a in db.all("SELECT id FROM applications WHERE guild_id=? AND status='new' AND message_id IS NULL AND "
+                        "COALESCE(archived, 0)=0 AND created_at<?", g.id, (now() - dt.timedelta(minutes=5)).isoformat()):
+            db.q("UPDATE applications SET status='verify' WHERE id=?", a["id"])
+            await self.deliver(g, a["id"])
+        await self.verify_watch(g, day, old)
+        for a in db.all("SELECT * FROM applications WHERE guild_id=? AND status='exam' AND created_at<?", g.id, day):
+            if (g.id, a["user_id"]) in self.sessions:
+                continue  # прямо сейчас проходит тест
+            if a["created_at"] < old:
+                db.q("UPDATE applications SET status='abandoned' WHERE id=?", a["id"])
+                db.gdel(g, f"app:nudged:{a['id']}")
+            elif not db.gget(g, f"app:nudged:{a['id']}"):
+                db.gset(g, f"app:nudged:{a['id']}", 1)
+                m = g.get_member(a["user_id"])
+                if m and step3_pending(a, self.bot.feature(g, "hr:exam")):
+                    await safe_dm(m, f"📨 Твоя заявка в семью {config.FAMILY} ещё не отправлена: остался последний "
+                                     "шаг — 2 вопроса о себе. Нажми «📨 Подать заявку» на сервере — продолжишь с "
+                                     "этого места.")
+                elif m:
+                    await safe_dm(m, f"📨 Ты начал заявку в семью {config.FAMILY}, но не прошёл тест до конца. "
+                                     "Вернись на сервер и нажми «📨 Подать заявку» — начнёшь заново, это быстро.")
+
+    async def watch_taken(self, g, a, hours):
+        """Взятая и забытая заявка: рекрутёру — напоминание, ещё через столько же (или если он ушёл) — обратно в общую очередь."""
+        db, key, t = self.bot.db, f"app:taken:{a['id']}", int(time.time())
+        who, _, rest = str(db.gget(g, key) or "").partition(":")
+        since, _, told = rest.partition(":")
+        if who != str(a["reviewer_id"]) or not since.isdigit():  # только что взяли или передали другому
+            return db.gset(g, key, f"{a['reviewer_id']}:{t}:")
+        rev, age = g.get_member(a["reviewer_id"] or 0), t - int(since)
+        gone = rev is None or not self.bot.has(rev, config.HR)
+        if (gone or (told and a["status"] == "taken")) and age >= (hours * 3600 if gone else 2 * hours * 3600):
+            db.gdel(g, key)
+            if db.q("UPDATE applications SET status='new', reviewer_id=NULL WHERE id=? AND status=?", a["id"], a["status"]).rowcount:
+                db.gset(g, f"app:pinged:{a['id']}", 1)
+                await self.redraw(g, a["id"])
+                await self.ping_hr(g, db.one("SELECT * FROM applications WHERE id=?", a["id"]), hours)
+        elif not gone and not told and age >= hours * 3600:
+            db.gset(g, key, f"{who}:{since}:1")
+            await safe_dm(rev, f"⏰ Заявка №{a['id']} от <@{a['user_id']}> у тебя уже {hours}+ ч. Реши её"
+                               + (", иначе она вернётся в общую очередь." if a["status"] == "taken" else ": человек ждёт собеседования."))
 
     def surname_init(self, g):
         """Один раз на семью: главному серверу фамилия семьи в нике включается сразу (заказ владельца). Остальным — только если бот и
@@ -667,8 +733,7 @@ class Applications(commands.Cog):
         if bl:
             await bot.log(inter.guild, f"⛔ {u.mention} из чёрного списка (№{bl['id']}) пытался подать заявку", "hrlog")
             return await inter.response.send_message("К сожалению, мы не можем принять твою заявку.", ephemeral=True)
-        s = self.sessions.get((inter.guild.id, u.id))
-        if s and not s.expired and not s.training:  # окно с тестом закрыли или Discord перезапустился — показываем его снова
+        if s := self.running(inter):  # окно с тестом закрыли или Discord перезапустился — показываем его снова
             going = s.begun or s.answers
             e = self.question_embed(s, inter.guild) if going else self.exam_intro(s, inter.guild)
             return await inter.response.send_message(embed=e, view=(QuestionView if going else StartExamView)(self, s), ephemeral=True)
@@ -795,15 +860,37 @@ class Applications(commands.Cog):
         e.set_footer(text=f"Тема: {q['topic']} · осталось ~{left} мин · нужно {s.need()} из {total}")
         return e
 
-    async def time_up(self, inter, s):
-        """Время теста вышло: заявка брошена, начинать заново."""
-        key = (inter.guild.id if inter.guild else 0, s.user_id)
-        if self.sessions.get(key) is s:
-            self.sessions.pop(key, None)
+    def attempt_row(self, gid, s, score, passed, answers):
+        """Попытка — в базу: по ней считаются пауза на пересдачу и история."""
+        details = json.dumps([{"q": q["q"], "options": q["options"], "correct": q["correct"],
+                               "picked": a, "topic": q.get("topic")} for q, a in zip(s.questions, answers, strict=False)],
+                             ensure_ascii=False)
+        self.bot.db.q("INSERT INTO exam_attempts(guild_id, user_id, score, total, passed, training, created_at, details, app_id) "
+                      "VALUES(?,?,?,?,?,?,?,?,?)", gid, s.user_id, score, len(s.questions), int(passed), int(s.training),
+                      now_iso(), details, s.app_id)
+
+    def close_expired(self, gid, uid):
+        """Время теста вышло: это несданная попытка (иначе паузу на пересдачу можно обойти, дождавшись конца), заявка — брошена."""
+        s = self.sessions.get((gid, uid))
+        if s is None or not s.expired:
+            return
+        self.sessions.pop((gid, uid), None)
+        if s.begun or s.answers or not s.app_id:  # вопросы видел; одно вступление — не попытка
+            self.attempt_row(gid, s, sum(q["correct"] == a for q, a in zip(s.questions, s.answers, strict=False)), False, s.answers)
         if s.app_id:
             self.bot.db.q("UPDATE applications SET status='abandoned' WHERE id=? AND status='exam'", s.app_id)
+
+    def running(self, inter):
+        """Настоящий тест, который человек проходит прямо сейчас (истёкший закрываем), или None."""
+        key = (inter.guild.id, inter.user.id)
+        self.close_expired(*key)
+        s = self.sessions.get(key)
+        return s if s and not s.training else None
+
+    async def time_up(self, inter, s):
+        self.close_expired(inter.guild.id if inter.guild else 0, s.user_id)
         return await inter.response.edit_message(
-            embed=self.bot.embed("⌛ Время вышло", "Тест не завершён вовремя. Подай заявку заново.", config.RED),
+            embed=self.bot.embed("⌛ Время вышло", f"Тест не завершён вовремя. Повторить можно через {s.conf['retry']} мин.", config.RED),
             view=None)
 
     async def answer(self, inter: discord.Interaction, s: ExamSession, i: int):
@@ -813,6 +900,11 @@ class Applications(commands.Cog):
             return await self.show_skipped(inter, s)
         if s.expired:
             return await self.time_up(inter, s)
+        if not s.training and self.sessions.get((inter.guild.id if inter.guild else 0, s.user_id)) is not s:
+            a = self.bot.db.one("SELECT status FROM applications WHERE id=?", s.app_id) if s.app_id else None
+            text = "По твоей заявке уже есть решение: кнопка «Где моя заявка?»." if a and a["status"] not in ("exam", "abandoned") \
+                else "Открыт другой тест или этот уже закончен."
+            return await inter.response.edit_message(embed=self.bot.embed("Этот тест уже закрыт", text, config.COLOR), view=None)
         s.answers.append(i)
         s.idx += 1
         if s.idx < len(s.questions):
@@ -838,12 +930,7 @@ class Applications(commands.Cog):
         score = total - len(wrong)
         need = s.need()
         passed = score >= need
-        details = json.dumps([{"q": q["q"], "options": q["options"], "correct": q["correct"],
-                               "picked": a, "topic": q.get("topic")} for q, a in zip(s.questions, s.answers)],
-                             ensure_ascii=False)
-        db.q("INSERT INTO exam_attempts(guild_id, user_id, score, total, passed, training, created_at, details, app_id) "
-             "VALUES(?,?,?,?,?,?,?,?,?)", inter.guild.id, s.user_id, score, total, int(passed), int(s.training),
-             now_iso(), details, s.app_id)
+        self.attempt_row(inter.guild.id, s, score, passed, s.answers)
         wrong_text = "\n".join(f"• {q['q']}\n  ✅ {q['options'][q['correct']]}" for q in wrong[:8])
         if s.training:
             e = bot.embed("🎓 Тренировка завершена",
@@ -975,9 +1062,14 @@ class Applications(commands.Cog):
         a = db.one("SELECT * FROM applications WHERE id=?", app_id)
         user = user or g.get_member(a["user_id"])
         ping = bot.role(g, "recruiter")
-        msg = await review.send(content=ping.mention if ping else None, embed=app_embed(bot, a, user, g),
-                                view=app_view(app_id, probe=bool(bot.feature(g, sensor.FEATURE))),
-                                allowed_mentions=discord.AllowedMentions(roles=True))
+        try:
+            msg = await review.send(content=ping.mention if ping else None, embed=app_embed(bot, a, user, g),
+                                    view=app_view(app_id, probe=bool(bot.feature(g, sensor.FEATURE))),
+                                    allowed_mentions=discord.AllowedMentions(roles=True))
+        except livepanel.NET as e:  # вернём на полку — watch_loop отправит снова, кандидату ничего делать не нужно
+            log.error("Заявка №%s: карточка не ушла в канал заявок — %s. Попробую ещё раз", app_id, str(e)[:200])
+            db.q("UPDATE applications SET status='verify' WHERE id=? AND status='new'", app_id)
+            return False
         db.q("UPDATE applications SET message_id=? WHERE id=?", msg.id, app_id)
         self.refresh_panel(g)
         self.next_interview(g)
@@ -1044,7 +1136,8 @@ class Applications(commands.Cog):
         db = self.bot.db
         for a in db.all("SELECT * FROM applications WHERE guild_id=? AND status='verify'", g.id):
             v, key = self.verify_view(g, a), f"app:nudged:{a['id']}"
-            if not v or db.gget(g, sensor.MUST_KEY) != "1":
+            checked = {"n", "skip"} & set(json.loads(a["sensor"] or "{}"))  # проверку прошёл, а карточка тогда не ушла
+            if not v or checked or db.gget(g, sensor.MUST_KEY) != "1":
                 await self.deliver(g, a["id"])
             elif a["created_at"] < old:
                 db.q("UPDATE applications SET status='abandoned' WHERE id=?", a["id"])
@@ -1088,35 +1181,6 @@ class Applications(commands.Cog):
             except discord.HTTPException:
                 pass
 
-    def history_facts(self, guild, a, user):
-        """Проверенные факты о кандидате из НАШЕЙ базы (только этот сервер): прошлые заявки, отказы и причины, был ли
-        в семье и когда ушёл, тот же Static у другого Discord-аккаунта, возраст аккаунта."""
-        db, out, gid = self.bot.db, [], guild.id
-        prev = db.all("SELECT status, deny_reason, created_at FROM applications WHERE guild_id=? AND user_id=? AND id<>? "
-                      "ORDER BY id DESC LIMIT 5", gid, a["user_id"], a["id"])
-        denied = [p for p in prev if p["status"] == "denied"]
-        if denied:
-            out.append(f"раньше отказывали {len(denied)} раз" + (f" (последний: {str(denied[0]['deny_reason'])[:80]})"
-                                                                  if denied[0]["deny_reason"] else ""))
-        if any(p["status"] == "accepted" for p in prev):
-            out.append("уже был принят в семью раньше")
-        try:
-            left = db.one("SELECT text, ts FROM member_log WHERE guild_id=? AND user_id=? AND kind='members' AND "
-                          "text LIKE '%покинул сервер%' ORDER BY id DESC LIMIT 1", gid, a["user_id"])
-        except Exception:  # noqa: BLE001 — журнала нет
-            left = None
-        if left:
-            out.append(f"уходил с сервера <t:{left['ts']}:R>")
-        if a["static_id"]:
-            other = db.one("SELECT user_id FROM applications WHERE guild_id=? AND static_id=? AND user_id<>? LIMIT 1",
-                           gid, a["static_id"], a["user_id"])
-            if other:
-                out.append(f"этот Static ID уже указывал другой аккаунт (<@{other['user_id']}>)")
-        created = getattr(user, "created_at", None)
-        if created and (now() - created).days < 30:
-            out.append(f"аккаунту Discord всего {(now() - created).days} дн.")
-        return out
-
     async def ai_review(self, guild, app_id, msg, user):
         bot = self.bot
         a = bot.db.one("SELECT * FROM applications WHERE id=?", app_id)
@@ -1129,7 +1193,9 @@ class Applications(commands.Cog):
                   "Учитывай их; ничего сверх них о прошлом кандидата не придумывай.\n"
                   'Формат: {"answers":[{"score":0-10,"comment":"кратко"}], '
                   '"verdict":"принять"|"собеседование"|"отказать", "summary":"2-3 предложения", "red_flags":["..."]}')
-        history = self.history_facts(guild, a, user)
+        history, created = history_facts(bot.db, a), getattr(user, "created_at", None)
+        if created and (now() - created).days < 30:
+            history.append(f"аккаунту Discord всего {(now() - created).days} дн.")
         prompt = json.dumps({
             "история_по_нашей_базе": history,
             "анкета": {"ник": a["nick"], "static": a["static_id"], "возраст_и_стаж": a["age_exp"],
@@ -1154,8 +1220,7 @@ class Applications(commands.Cog):
         flags = [str(f) for f in data.get("red_flags", []) if f]
         if flags:
             text += "\n⚠️ " + "; ".join(flags[:4])
-        if history:  # факты бота — рекрутёру как есть, отдельно от мнения ИИ
-            text += "\n📂 " + "; ".join(history[:4])
+
         bot.db.q("UPDATE applications SET ai_review=? WHERE id=?", text[:1000], app_id)
         a = bot.db.one("SELECT * FROM applications WHERE id=?", app_id)
         try:
@@ -1538,6 +1603,8 @@ class Applications(commands.Cog):
                 ephemeral=True)
         if self.exam_passed(g, u.id):
             return await inter.response.send_message("✅ Экзамен у тебя уже сдан.", ephemeral=True)
+        if s := self.running(inter):  # второй экзамен рядом с первым — способ подсмотреть верные ответы
+            return await inter.response.send_message(embed=self.question_embed(s, g), view=QuestionView(self, s), ephemeral=True)
         last_fail = db.one("SELECT created_at FROM exam_attempts WHERE guild_id=? AND user_id=? AND passed=0 AND "
                            "training=0 ORDER BY id DESC LIMIT 1", g.id, u.id)
         if last_fail:
