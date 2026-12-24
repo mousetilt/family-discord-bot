@@ -584,6 +584,12 @@ async def execute(bot, inter, cmd, kwargs):
             pass
 
 
+def room_for(p):
+    """Сколько знаков дать полю окна: не больше, чем примет сама команда."""
+    size = 1500 if p.name in TEXTY else 200
+    return min(size, int(p.max_value)) if p.type == discord.AppCommandOptionType.string and p.max_value else size
+
+
 class ArgModal(discord.ui.Modal):
     def __init__(self, bot, plan, values, title):
         super().__init__(title=title[:45])
@@ -596,7 +602,7 @@ class ArgModal(discord.ui.Modal):
                 hint = f"число{f' от {lo}' if lo is not None else ''}{f' до {hi}' if hi is not None else ''}. " + hint
             ti = discord.ui.TextInput(label=plabel(p)[:45], required=p.required, placeholder=hint[:100] or None,
                                       style=discord.TextStyle.paragraph if p.name in TEXTY else discord.TextStyle.short,
-                                      max_length=1500 if p.name in TEXTY else 200)
+                                      max_length=room_for(p))
             self.inputs[p.name] = (p, ti)
             self.add_item(ti)
 
@@ -660,7 +666,7 @@ class OneModal(discord.ui.Modal):
                 hint = f"число{f' от {lo}' if lo is not None else ''}{f' до {hi}' if hi is not None else ''}. " + hint
             ti = discord.ui.TextInput(required=p.required, placeholder=hint[:100] or None,
                                       style=discord.TextStyle.paragraph if p.name in TEXTY else discord.TextStyle.short,
-                                      max_length=1500 if p.name in TEXTY else 200)
+                                      max_length=room_for(p))
             self.fields[p.name] = ("text", p, ti)
             self.add_item(discord.ui.Label(text=plabel(p)[:45], component=ti))
 

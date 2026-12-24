@@ -149,7 +149,7 @@ def stars(bot, g):
 
 def trouble(bot, g):
     """Что у бота не работает: [короткие названия]. Чужой семье — только её ИИ и голос: память хостинга не её забота."""
-    names = {"ai": "ИИ", "whisper": "распознавание речи", "voice": "голос", "mem": "мало памяти"}
+    names = {"ai": "ИИ", "whisper": "слух", "voice": "голос", "mem": "память"}  # коротко: на плитке мало места
     mt, home = bot.get_cog("Maintenance"), bot.is_home(g)
     bad = [k for k, *_ in (mt.problems() if mt else []) if home or k == "voice"]
     ai = None if home else bot.ai_for(g)

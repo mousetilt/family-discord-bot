@@ -192,7 +192,7 @@ class Lead(unittest.TestCase):
         w.bot.ai_for.return_value.fail_since = time.time()
         self.assertEqual(tiles(self.data())["Бот"], "сбой: ИИ")
         w.bot.is_home.return_value = True
-        self.assertEqual(tiles(self.data())["Бот"], "сбой: мало памяти")
+        self.assertEqual(tiles(self.data())["Бот"], "сбой: память")
 
     def test_one_broken(self):
         self.w.db.q("DROP TABLE appeals")

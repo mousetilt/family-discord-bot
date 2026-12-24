@@ -521,6 +521,18 @@ class Buttons(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(cmd.checks)
         self.assertFalse(await hub.can_run(self.bot, self.inter("council"), cmd))
 
+    async def test_blacklist_window(self):
+        """«Добавить» на панели ЧС: всё одним окном, причина — не длиннее, чем примет команда."""
+        it = self.inter("leader")
+        await hub.start_action(self.bot, it, "bl_add")
+        modal = it.response.send_modal.await_args.args[0]
+        self.assertEqual(set(modal.fields), {"member", "reason", "static", "nick", "days"})
+        self.assertEqual(modal.fields["reason"][2].max_length, blacklist.REASON_MAX)
+        self.assertEqual(modal.fields["nick"][2].max_length, 200)
+        with patch.object(self.bot.get_cog("Blacklist"), "window", AsyncMock()) as window:
+            await hub.start_action(self.bot, self.inter("hr_head"), "bl_del")  # номер не спрашиваем — сразу список
+        self.assertTrue(window.await_args.args[1])
+
     async def test_channel_choice_in_window(self):
         """М-84: у команды есть параметр «канал» — выбираем его прямо в окне, а не «набери команду»."""
         plan = hub.Plan(hub.find_command(self.bot, "ретранслятор настроить"), {})
