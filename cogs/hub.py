@@ -870,6 +870,9 @@ def member_embed(bot, guild):
     return bot.embed("👤 Панель участника", "\n".join(lines), config.GOLD, guild)
 
 
+EMBLEM = "family_emblem2"  # сменился герб — новое имя: Discord не даёт заменить картинку эмодзи
+
+
 def emoji_png(path):
     """Картинка → PNG 128×128 (лимит Discord на эмодзи — 256 КБ, герб в assets весит больше мегабайта)."""
     import io as _io
@@ -943,9 +946,11 @@ class Hub(commands.Cog):
             return
         try:
             have = {e.name: e for e in await self.bot.fetch_application_emojis()}
-            e = have.get("family_emblem")
+            e = have.get(EMBLEM)
             if e is None:
-                e = await self.bot.create_application_emoji(name="family_emblem", image=emoji_png(config.ASSETS / "emblem.png"))
+                e = await self.bot.create_application_emoji(name=EMBLEM, image=emoji_png(config.ASSETS / "family" / "icon.png"))
+                if have.get("family_emblem"):  # герб прежнего оформления
+                    await have["family_emblem"].delete()
             self.emblem = str(e)
         except (discord.HTTPException, OSError, AttributeError) as ex:
             log.info("Эмодзи приложения не загружено: %s", ex)
