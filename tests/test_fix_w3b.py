@@ -5,6 +5,7 @@ import datetime as dt
 import io
 import os
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import time
@@ -309,3 +310,35 @@ class NotesInParts(Cycle):
         self.assertEqual("".join(x.args[0] for x in ch.send.await_args_list).count("я"), 4000)
         self.assertIn("КОНЕЦ", ch.send.await_args.args[0])
         self.assertIsNone(self.db.one("SELECT unsent FROM forum_cases")[0])
+
+
+class Neighbours(unittest.TestCase):
+    """Р-19: тесты не создают и не трогают family.db в папке проекта — там лежит настоящая база."""
+    ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+    def state(self):
+        p = os.path.join(self.ROOT, "family.db")
+        return os.path.exists(p) and (os.path.getsize(p), os.path.getmtime(p))
+
+    def python(self, *args):
+        env = {k: v for k, v in os.environ.items() if k not in ("DB_PATH", "DISCORD_TOKEN")}
+        env["PYTHONUTF8"] = "1"
+        return subprocess.run([sys.executable, "-W", "ignore", *args], cwd=self.ROOT, env=env, capture_output=True, text=True,
+                              encoding="utf-8", timeout=60)
+
+    def test_project_base_is_untouched(self):
+        was = self.state()
+        for args in (("-m", "unittest", "discover", "-s", "tests", "-p", "test_revision3.py"),
+                     ("-m", "unittest", "tests.test_context_names", "tests.test_claude")):  # первый базу себе не задаёт
+            r = self.python(*args)
+            self.assertEqual(r.returncode, 0, r.stderr[-1500:])
+            self.assertEqual(self.state(), was, args)
+
+    def test_guard(self):
+        """Новый тест, который полезет в базу проекта, упадёт сразу и с понятной причиной — в любом порядке запуска."""
+        was = self.state()
+        with self.assertRaisesRegex(AssertionError, "настоящую базу"):
+            DB(os.path.join(self.ROOT, "family.db"))
+        self.assertEqual(self.state(), was)
+        r = self.python("-c", "import tests; from core import config; print(config.DB_PATH)")
+        self.assertNotEqual(os.path.dirname(r.stdout.strip()), self.ROOT, r.stderr)

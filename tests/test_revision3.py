@@ -5,8 +5,9 @@ import tempfile
 import unittest
 import zipfile
 
+os.environ.setdefault("DB_PATH", os.path.join(tempfile.mkdtemp(), "test.db"))  # не трогать боевую базу
 
-from core.family import NUMBER_GROUPS, NUMBERS
+from core.family import NUMBER_GROUPS, NUMBERS  # noqa: E402
 
 
 class NumberGroups(unittest.TestCase):
