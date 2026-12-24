@@ -1,182 +1,163 @@
 # -*- coding: utf-8 -*-
-"""Оформление домашней семьи из одного герба (assets/family/source.webp): иконка, баннер, заставка приглашения, фон
-карточек. Герб не перерисовываем — вырезаем части и кладём на ту же бумагу умножением, поэтому краёв не видно.
-Запуск: python tools/brand_family.py [папка] — по умолчанию пишет в assets/."""
+"""Оформление домашней семьи из двух гербов владельца: woman.webp (девушка на бордовом с узором) и arch.webp (кокошник-арка
+на светлом). Основа всего — бордовый фон с узором: четверть орнамента с герба зеркалим в бесшовную плитку. Сами гербы не
+перерисовываем. Запуск: python tools/brand_family.py [папка] — по умолчанию пишет в assets/."""
 import os
 import sys
 
-from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageStat
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FONTS = os.path.join(ROOT, "assets", "fonts")
-INK, RED = (22, 20, 20), (200, 8, 12)
-PORTRAIT, WORD, FLOWER = (232, 0, 1022, 752), (204, 755, 1036, 1046), (286, 960, 970, 1250)
-# граница между буквами и узором под ними и хвост косы между «Ь» и «Я» — сняты с герба, точки на исходнике 1254×1254
-EDGE = [(0, 1046), (286, 1046), (288, 1000), (300, 998), (350, 989), (400, 976), (450, 972), (500, 967), (550, 965), (627, 962),
-        (700, 964), (735, 971), (790, 973), (850, 977), (900, 990), (950, 1003), (966, 1010), (970, 1046), (1254, 1046)]
-BRAID = [(457, 740), (545, 740), (530, 758), (524, 766), (516, 776), (508, 787), (505, 800), (500, 822), (470, 822), (457, 800)]
+CREAM, PEACH, RED, WINE = (242, 232, 216), (232, 190, 160), (208, 20, 24), (64, 2, 4)
+QUARTER = (121, 118, 242, 240)  # от центра одного мотива до центра соседнего
+WORD_Y = 716  # на гербе с девушкой ниже — надпись
+FIGURE = [(627, 18), (705, 66), (806, 142), (876, 226), (894, 300), (884, 384), (846, 432), (892, 466), (944, 536), (980, 636),
+          (1006, 690), (1010, 716), (246, 716), (250, 690), (276, 636), (312, 536), (364, 466), (410, 432), (372, 384), (360, 300),
+          (376, 226), (448, 142), (549, 66)]
+WHOLE = FIGURE[:11] + [(1022, 720), (1022, 1006), (960, 1000), (926, 1080), (700, 1160), (627, 1196), (554, 1160), (330, 1080),
+                       (296, 1000), (230, 1006), (230, 720)] + FIGURE[13:]
 
 
 def font(name, size):
     return ImageFont.truetype(os.path.join(FONTS, name), size)
 
 
-def source():
-    return Image.open(os.path.join(ROOT, "assets", "family", "source.webp")).convert("RGB")
+def load(name):
+    return Image.open(os.path.join(ROOT, "assets", "family", name)).convert("RGB")
 
 
-def paper(w, h, src):
-    """Бумага из пустого угла герба: зеркальная мозаика — швов не видно."""
-    p = src.crop((4, 4, 344, 404))
-    row = Image.new("RGB", (p.width * 2, p.height * 2))
-    row.paste(p, (0, 0))
-    row.paste(p.transpose(Image.FLIP_LEFT_RIGHT), (p.width, 0))
-    row.paste(row.crop((0, 0, row.width, p.height)).transpose(Image.FLIP_TOP_BOTTOM), (0, p.height))
+def pattern(w, h, scale=0.62, cx=None, cy=None):
+    """Бордовый фон с узором; cx, cy — куда поставить центр мотива."""
+    q = load("woman.webp").crop(QUARTER)
+    t = Image.new("RGB", (q.width * 2, q.height * 2))
+    t.paste(q, (0, 0))
+    t.paste(q.transpose(Image.FLIP_LEFT_RIGHT), (q.width, 0))
+    t.paste(t.crop((0, 0, t.width, q.height)).transpose(Image.FLIP_TOP_BOTTOM), (0, q.height))
+    t = t.resize((round(t.width * scale), round(t.height * scale)), Image.LANCZOS)
     out = Image.new("RGB", (w, h))
-    for x in range(0, w, row.width):
-        for y in range(0, h, row.height):
-            out.paste(row, (x, y))
+    x0 = (cx if cx is not None else w // 2) % t.width - t.width
+    y0 = (cy if cy is not None else h // 2) % t.height - t.height
+    for x in range(x0, w, t.width):
+        for y in range(y0, h, t.height):
+            out.paste(t, (x, y))
     return out
 
 
-def clean(im, src):
-    """Бумага куска → чистый белый (для умножения), рисунок остаётся."""
-    base = ImageStat.Stat(src.crop((4, 4, 344, 404))).mean
-    lut = [min(255, int(v * 255 / (m - 7))) for m in base for v in range(256)]
-    return im.point(lut)
+def calm(im, box, strength=0.86, blur=26):
+    """Приглушить узор под текстом: мягкое бордовое пятно."""
+    m = Image.new("L", im.size, 0)
+    ImageDraw.Draw(m).rounded_rectangle(box, 40, fill=int(255 * strength))
+    return Image.composite(Image.new("RGB", im.size, WINE), im, m.filter(ImageFilter.GaussianBlur(blur)))
 
 
-def put(canvas, piece, xy, size):
-    piece = piece.resize(size, Image.LANCZOS)
-    layer = Image.new("RGB", canvas.size, (255, 255, 255))
-    layer.paste(piece, xy)
-    return ImageChops.multiply(canvas, layer)
-
-
-def erase(im, box, points):
-    ImageDraw.Draw(im).polygon([(x - box[0], y - box[1]) for x, y in points], fill=(255, 255, 255))
-
-
-def part(src, box, fade=0, left=0):
-    """Кусок герба на белом; fade и left — сколько точек снизу и слева растворить в бумагу."""
-    im = clean(src.crop(box), src)
-    if fade or left:
-        m = Image.new("L", im.size, 255)
-        d = ImageDraw.Draw(m)
-        for k in range(left):
-            d.line((k, 0, k, im.height), fill=int(255 * k / left))
-        if fade:
-            low = Image.new("L", im.size, 255)
-            d = ImageDraw.Draw(low)
-            for k in range(fade):
-                d.line((0, im.height - fade + k, im.width, im.height - fade + k), fill=int(255 * (1 - (k + 1) / fade)))
-            m = ImageChops.multiply(m, low)
-        im = Image.composite(im, Image.new("RGB", im.size, (255, 255, 255)), m)
+def figure(im, xy, height, whole=False):
+    """Девушка с герба (whole — вместе с надписью и птицами) с мягким краем поверх узора; xy — середина и верх."""
+    src = load("woman.webp")
+    m = Image.new("L", src.size, 0)
+    ImageDraw.Draw(m).polygon(WHOLE if whole else FIGURE, fill=255)
+    m = m.filter(ImageFilter.GaussianBlur(9))
+    box = (0, 0, src.width, 1210 if whole else WORD_Y)
+    k = height / box[3]
+    size = (round(src.width * k), height)
+    im.paste(src.crop(box).resize(size, Image.LANCZOS), (round(xy[0] - 627 * k), xy[1]), m.crop(box).resize(size, Image.LANCZOS))
     return im
 
 
-def wordmark(src):
-    """Надпись «УЛЬЯНОВЫ» отдельно: без косы и без узора."""
-    im = part(src, WORD)
-    erase(im, WORD, EDGE + [(1254, 1254), (0, 1254)])
-    erase(im, WORD, BRAID)
+def plate(im, box, radius=26):
+    """Светлая плашка с тенью и двойной рамкой, в ней герб-арка."""
+    x0, y0, x1, y1 = box
+    sh = Image.new("L", im.size, 0)
+    ImageDraw.Draw(sh).rounded_rectangle((x0 + 4, y0 + 8, x1 + 4, y1 + 8), radius, fill=170)
+    im = Image.composite(Image.new("RGB", im.size, (18, 0, 0)), im, sh.filter(ImageFilter.GaussianBlur(14)))
+    k = 3
+    art = load("arch.webp")
+    p = Image.new("RGB", ((x1 - x0) * k, (y1 - y0) * k), art.getpixel((8, 8)))
+    side = round(min(p.size) * 0.94)
+    p.paste(art.crop((40, 20, 1214, 1234)).resize((round(side * 1174 / 1214), side), Image.LANCZOS),
+            ((p.width - round(side * 1174 / 1214)) // 2, (p.height - side) // 2))
+    d = ImageDraw.Draw(p)
+    d.rounded_rectangle((9 * k, 9 * k, p.width - 9 * k, p.height - 9 * k), (radius - 8) * k, outline=RED, width=2 * k)
+    m = Image.new("L", p.size, 0)
+    ImageDraw.Draw(m).rounded_rectangle((0, 0, p.width - 1, p.height - 1), radius * k, fill=255)
+    size = (x1 - x0, y1 - y0)
+    im.paste(p.resize(size, Image.LANCZOS), (x0, y0), m.resize(size, Image.LANCZOS))
     return im
 
 
-def flower(src):
-    """Птицы и цветок отдельно: без низа букв."""
-    im = part(src, FLOWER)
-    erase(im, FLOWER, EDGE + [(1254, 0), (0, 0)])
-    return im
-
-
-def text(d, xy, s, f, fill, spacing=0, center=True):
+def text(im, xy, s, f, fill, spacing=0):
+    """Надпись по центру с мягкой тенью."""
     w = sum(f.getlength(c) + spacing for c in s) - spacing
-    x = xy[0] - (w / 2 if center else 0)
-    for c in s:
-        d.text((x, xy[1]), c, font=f, fill=fill)
-        x += f.getlength(c) + spacing
-    return w
+    for color, shift, blur in (((20, 0, 0), 2, 3), (fill, 0, 0)):
+        m = Image.new("L", im.size, 0)
+        d, x = ImageDraw.Draw(m), xy[0] - w / 2
+        for c in s:
+            d.text((x + shift, xy[1] + shift), c, font=f, fill=255)
+            x += f.getlength(c) + spacing
+        im.paste(Image.new("RGB", im.size, color), (0, 0), m.filter(ImageFilter.GaussianBlur(blur)) if blur else m)
+    return im
 
 
-def rule(d, cx, y, half, gap=16, w=2):
+def star(d, x, y, r, fill):
+    k = r * 0.28
+    d.polygon([(x, y - r), (x + k, y - k), (x + r, y), (x + k, y + k), (x, y + r), (x - k, y + k), (x - r, y), (x - k, y - k)], fill=fill)
+
+
+def rule(im, cx, y, half):
+    d = ImageDraw.Draw(im)
     for s in (-1, 1):
-        d.line((cx + s * gap, y, cx + s * half, y), fill=INK, width=w)
-    r = 7
-    d.polygon([(cx, y - r), (cx + r, y), (cx, y + r), (cx - r, y)], fill=RED)
+        d.line((cx + s * 20, y, cx + s * half, y), fill=PEACH, width=2)
+    star(d, cx, y, 12, RED)
 
 
-def frame(im, m, w=3):
+def frame(im, m, w=2):
     d = ImageDraw.Draw(im)
-    W, H = im.size
-    d.rectangle((m, m, W - m - 1, H - m - 1), outline=INK, width=w)
-    d.rectangle((m + w + 4, m + w + 4, W - m - w - 5, H - m - w - 5), outline=RED, width=1)
-    for x, y in ((m, m), (W - m - 1, m), (m, H - m - 1), (W - m - 1, H - m - 1)):
-        r = 9
-        d.polygon([(x, y - r), (x + r, y), (x, y + r), (x - r, y)], fill=RED)
+    x1, y1 = im.width - m - 1, im.height - m - 1
+    d.rectangle((m, m, x1, y1), outline=CREAM, width=w)
+    d.rectangle((m + w + 4, m + w + 4, x1 - w - 4, y1 - w - 4), outline=(168, 60, 52), width=1)
+    for x, y in ((m, m), (x1, m), (m, y1), (x1, y1)):
+        star(d, x, y, 15, CREAM)
+        star(d, x, y, 9, RED)
 
 
-def emblem(src):
-    return src.resize((1024, 1024), Image.LANCZOS)
-
-
-def icon(src):
+def icon():
     """Иконка сервера: Discord режет её в круг и показывает мелко — только портрет, без надписи."""
-    im = paper(1024, 1024, src)
-    p = part(src, PORTRAIT, fade=60)
-    k = 1000 / 790
-    im = put(im, p, (12, 40), (1000, int(752 * k)))
+    im = calm(pattern(1024, 1024, 1.05), (190, 90, 834, 1100), 0.7, 70)
+    return figure(im, (512, 66), 960)
+
+
+def banner(w=960, h=540):
+    im = pattern(w, h, 0.56, 262, 60)
+    im = figure(im, (262, 12), h - 12)
+    im = plate(im, (536, 34, 936, 434))
+    im = calm(im, (548, 456, 924, 524), 0.94, 12)
+    return text(im, (736, 470), "Честь · Верность · Семья", font("CormorantSC-Bold.ttf", 29), CREAM, 1)
+
+
+def splash(w=1920, h=1080):
+    im = pattern(w, h, 0.95)
+    im = figure(im, (w // 2, 50), 980, whole=True)
+    for cx, s in ((285, "Честь"), (w - 285, "Верность")):
+        im = calm(im, (cx - 190, 440, cx + 190, 610), 0.8, 40)
+        im = text(im, (cx, 440), s, font("CormorantSC-Bold.ttf", 92), CREAM, 2)
+        rule(im, cx, 580, 150)
+    frame(im, 26, 3)
     return im
 
 
-def banner(src, W=960, H=540):
-    im = paper(W, H, src)
-    p = part(src, PORTRAIT)
-    im = put(im, p, (6, 10), (int(p.width * (H - 10) / p.height), H - 10))
-    cx = 762
-    w = wordmark(src)
-    im = put(im, w, (cx - 184, 112), (368, int(w.height * 368 / w.width)))
-    f = flower(src)
-    im = put(im, f, (cx - 128, 352), (256, int(f.height * 256 / f.width)))
-    d = ImageDraw.Draw(im)
-    text(d, (cx, 72), "СЕМЬЯ", font("Montserrat-Bold.ttf", 20), INK, 12)
-    text(d, (cx, 268), "РОССИЯ ОНЛАЙН · АРБАТСКИЙ", font("Montserrat-Bold.ttf", 15), INK, 3)
-    text(d, (cx, 296), "Честь · Верность · Семья", font("CormorantSC-Bold.ttf", 27), RED, 1)
-    return im
-
-
-def splash(src, W=1920, H=1080):
-    im = paper(W, H, src)
-    e = clean(src, src)
-    im = put(im, e, ((W - 940) // 2, 62), (940, 940))
-    f = flower(src)
-    for x in (70, W - 70 - 430):
-        im = put(im, f, (x, H - 250), (430, int(f.height * 430 / f.width)))
-    d = ImageDraw.Draw(im)
-    text(d, (285, 420), "Честь", font("CormorantSC-Bold.ttf", 92), INK, 2)
-    text(d, (W - 285, 420), "Верность", font("CormorantSC-Bold.ttf", 92), INK, 2)
-    rule(d, 285, 548, 150)
-    rule(d, W - 285, 548, 150)
-    frame(im, 26, 4)
-    return im
-
-
-def welcome_bg(src, W=1100, H=400):
-    """Фон карточек: слева круг с аватаром, посередине текст (рисует core/images.welcome_card), справа портрет."""
-    im = paper(W, H, src)
-    p = part(src, (318, 0, 936, 720), fade=80, left=70)
-    h = H - 30
-    w = int(p.width * h / p.height)
-    im = put(im, p, (W - 18 - w, 19), (w, h))
-    frame(im, 10, 3)
+def welcome_bg(w=1100, h=400):
+    """Фон карточек: слева круг с аватаром, посередине текст (рисует core/images.brand_card), справа портрет."""
+    im = calm(pattern(w, h, 0.5, 940, 200), (258, 44, 760, 352), 0.95, 26)
+    im = figure(im, (930, 20), h - 30)
+    frame(im, 10)
     return im
 
 
 def main(out):
-    src = source()
     os.makedirs(os.path.join(out, "family"), exist_ok=True)
-    for name, im in (("emblem.png", emblem(src)), ("family/icon.png", icon(src)), ("banner.png", banner(src)),
-                     ("splash.png", splash(src)), ("welcome_bg.png", welcome_bg(src))):
+    for name, im in (("emblem.png", load("woman.webp").resize((1024, 1024), Image.LANCZOS)), ("family/icon.png", icon()),
+                     ("family/arch.png", load("arch.webp").resize((512, 512), Image.LANCZOS)), ("banner.png", banner()),
+                     ("splash.png", splash()), ("welcome_bg.png", welcome_bg())):
         im.convert("RGB").save(os.path.join(out, name), optimize=True)
         print(name, im.size, os.path.getsize(os.path.join(out, name)) // 1024, "КБ")
 

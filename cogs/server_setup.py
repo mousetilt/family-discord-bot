@@ -327,7 +327,7 @@ async def build_server(bot, guild, progress):
 
 
 BRAND_V = "2"  # новое оформление домашней семьи (assets/family, tools/brand_family.py): сменили — бот один раз обновит сам
-BRAND_COLOR = "C8080C"  # красный с герба — полоска сообщений семьи
+BRAND_COLOR = "D01418"  # красный с герба — полоска сообщений семьи
 
 
 async def apply_branding(bot, guild, progress, force=False):

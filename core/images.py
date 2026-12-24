@@ -156,40 +156,41 @@ def card_background(src=None):
     return bg
 
 
-INK, INK_SOFT, BRAND_RED = (22, 20, 20), (74, 68, 66), (200, 8, 12)
+BRAND_CREAM, BRAND_PEACH, BRAND_RED = (246, 238, 226), (236, 194, 164), (208, 20, 24)
 
 
-def light_card(bg, avatar_bytes, title, name, subtitle):
-    """Карточка на светлой бумаге (герб домашней семьи): чёрный текст, красная линия, справа — портрет с фона."""
+def brand_card(bg, avatar_bytes, title, name, subtitle):
+    """Карточка домашней семьи: бордовый узор, светлый текст, справа — портрет с герба (он уже на фоне)."""
     size, cx, cy, x, maxw = 212, 158, 200, 296, 440
-    ring = Image.new("RGBA", bg.size, (0, 0, 0, 0))
+    k = 3  # круги рисуем крупно и уменьшаем — ровный край
+    ring = Image.new("RGBA", (244 * k, 244 * k), (0, 0, 0, 0))
     d = ImageDraw.Draw(ring)
-    d.ellipse((cx - 119, cy - 119, cx + 119, cy + 119), fill=INK + (255,))
-    d.ellipse((cx - 115, cy - 115, cx + 115, cy + 115), fill=(250, 249, 246, 255))
-    d.ellipse((cx - 111, cy - 111, cx + 111, cy + 111), fill=BRAND_RED + (255,))
-    bg.alpha_composite(ring)
+    for r, color in ((121, (24, 0, 0)), (118, BRAND_CREAM), (113, BRAND_RED), (108, (24, 0, 0))):
+        d.ellipse(((122 - r) * k, (122 - r) * k, (122 + r) * k, (122 + r) * k), fill=color + (255,))
+    bg.alpha_composite(ring.resize((244, 244), Image.LANCZOS), (cx - 122, cy - 122))
     bg.alpha_composite(circle(load_avatar(avatar_bytes, size), size), (cx - size // 2, cy - size // 2))
-    f_title = fit_font(title.upper(), "Montserrat-ExtraBold.ttf", maxw, 27, 16, spacing=4)
-    draw_text(bg, (x, 96), title.upper(), f_title, fill=BRAND_RED, spacing=4, shadow=False)
+    f_title = fit_font(title.upper(), "Montserrat-ExtraBold.ttf", maxw, 26, 16, spacing=4)
+    draw_text(bg, (x, 98), title.upper(), f_title, fill=BRAND_PEACH, spacing=4)
     f_name = fit_font(name, "Montserrat-Bold.ttf", maxw, 56, 24)
     if text_width(name, f_name) > maxw:  # очень длинное имя — с многоточием, на портрет не залезаем
         while name and text_width(name + "…", f_name) > maxw:
             name = name[:-1]
         name = name.rstrip() + "…"
-    draw_text(bg, (x, 138), name, f_name, fill=INK, shadow=False)
+    draw_text(bg, (x, 138), name, f_name, fill=BRAND_CREAM)
     line = ImageDraw.Draw(bg)
-    line.line((x, 226, x + maxw - 40, 226), fill=INK + (255,), width=2)
-    line.polygon([(x - 7, 226), (x, 219), (x + 7, 226), (x, 233)], fill=BRAND_RED + (255,))
+    line.line((x + 14, 226, x + maxw - 40, 226), fill=BRAND_PEACH + (255,), width=2)
+    line.polygon([(x, 217), (x + 3, 223), (x + 9, 226), (x + 3, 229), (x, 235), (x - 3, 229), (x - 9, 226), (x - 3, 223)],
+                 fill=BRAND_RED + (255,))
     f_sub = font("Montserrat-Medium.ttf", 23)
     for i, ln in enumerate(wrap(subtitle, f_sub, maxw, 3)):
-        draw_text(bg, (x, 246 + i * 32), ln, f_sub, fill=INK_SOFT, shadow=False)
+        draw_text(bg, (x, 246 + i * 32), ln, f_sub, fill=(232, 216, 202))
     return _png(bg)
 
 
 def welcome_card(avatar_bytes, title, name, subtitle, background="default"):
     bg = card_background(background)
     if background == "default":
-        return light_card(bg, avatar_bytes, title, name, subtitle)
+        return brand_card(bg, avatar_bytes, title, name, subtitle)
     size = 236
     cx, cy = 185, 200
     glow = Image.new("RGBA", bg.size, (0, 0, 0, 0))

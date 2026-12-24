@@ -1,4 +1,4 @@
-"""Оформление домашней семьи: картинки из герба, светлая карточка, одноразовая установка на сервер."""
+"""Оформление домашней семьи: картинки из герба, карточка на узоре, одноразовая установка на сервер."""
 import asyncio
 import io
 import os
@@ -21,18 +21,19 @@ HOME, OTHER = 10, 20
 class Pictures(unittest.TestCase):
     def test_sizes(self):
         for name, size in (("emblem.png", (1024, 1024)), ("family/icon.png", (1024, 1024)), ("banner.png", (960, 540)),
-                           ("splash.png", (1920, 1080)), ("welcome_bg.png", images.CARD_SIZE)):
+                           ("splash.png", (1920, 1080)), ("family/arch.png", (512, 512)), ("welcome_bg.png", images.CARD_SIZE)):
             with Image.open(config.ASSETS / name) as im:
                 self.assertEqual(im.size, size, name)
 
-    def test_card_is_readable_on_paper(self):
-        """На белой бумаге текст тёмный, портрет справа не задет даже длинным именем."""
+    def test_card_is_readable(self):
+        """На бордовом текст светлый, портрет справа не задет даже длинным именем."""
         png = images.welcome_card(None, "Новый член семьи", "Константин Константинопольский-Заречный", "Принят в семью " * 9)
         im = Image.open(io.BytesIO(png.getvalue() if hasattr(png, "getvalue") else png)).convert("RGB")
         self.assertEqual(im.size, images.CARD_SIZE)
         bg = images.card_background("default").convert("RGB")
         name = im.crop((296, 138, 736, 215)).convert("L")
-        self.assertLess(min(name.getdata()), 60)
+        self.assertGreater(max(name.getdata()), 215)
+        self.assertLess(sorted(bg.crop((296, 138, 736, 215)).convert("L").getdata())[-1], 90)  # узор под текстом приглушён
         box = (760, 30, 1080, 370)
         self.assertEqual(list(im.crop(box).getdata()), list(bg.crop(box).getdata()))
 
