@@ -1,12 +1,17 @@
 # -*- coding: utf-8 -*-
 """Оформление домашней семьи из двух гербов владельца: woman.webp (девушка на бордовом с узором) и arch.webp (кокошник-арка
-на светлом). Основа всего — бордовый фон с узором: четверть орнамента с герба зеркалим в бесшовную плитку. Сами гербы не
-перерисовываем. Запуск: python tools/brand_family.py [папка] — по умолчанию пишет в assets/."""
+на светлом). Основа — бордовый фон; STYLE "flora" — роспись по краям в духе хохломы (tools/flora.py), "stars" — узор из
+орнамента с герба. Сами гербы не перерисовываем.
+Запуск: python tools/brand_family.py [папка] [flora|stars] — по умолчанию пишет в assets/."""
 import os
 import sys
 
-from PIL import Image, ImageDraw, ImageFilter, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import flora  # noqa: E402 — соседний файл
+
+STYLE = "flora"
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FONTS = os.path.join(ROOT, "assets", "fonts")
 CREAM, PEACH, RED, WINE = (242, 232, 216), (232, 190, 160), (208, 20, 24), (64, 2, 4)
@@ -42,6 +47,30 @@ def pattern(w, h, scale=0.62, cx=None, cy=None):
         for y in range(y0, h, t.height):
             out.paste(t, (x, y))
     return out
+
+
+def ground(w, h, s, mid=False, corners="tl tr bl br", scale=0.62, cx=None, cy=None):
+    """Фон в выбранном стиле: s — размер росписи по углам, scale/cx/cy — для узора."""
+    if STYLE != "flora":
+        return pattern(w, h, scale, cx, cy)
+    glow = Image.new("L", (w, h), 0)
+    ImageDraw.Draw(glow).ellipse((w * 0.14, h * 0.12, w * 0.86, h * 0.88), fill=255)
+    glow = glow.filter(ImageFilter.GaussianBlur(min(w, h) * 0.17))
+    paint = Image.composite(Image.new("RGB", (w, h), (182, 15, 28)), Image.new("RGB", (w, h), (112, 6, 14)), glow)
+    return Image.composite(paint, Image.new("RGB", (w, h), (66, 3, 7)), flora.border(w, h, s, corners, mid))
+
+
+def arch_light(size):
+    """Герб-арка для тёмного фона: чёрное и надпись — кремовые, птицы и цветы — красные."""
+    a = load("arch.webp")
+    r, g, b = a.split()
+    low = ImageChops.darker(ImageChops.darker(r, g), b)
+    cover = low.point(lambda v: max(0, min(255, int((238 - v) * 255 / 205))))
+    red = ImageChops.subtract(r, ImageChops.lighter(g, b)).point(lambda v: min(255, int(v * 255 / 110)))
+    ImageDraw.Draw(red).rectangle((190, 586, 1050, 818), fill=0)  # надпись «УЛЬЯНОВЫ»
+    im = Image.composite(Image.new("RGB", a.size, (222, 30, 34)), Image.new("RGB", a.size, CREAM), red)
+    im.putalpha(cover)
+    return im.resize((size, size), Image.LANCZOS)
 
 
 def calm(im, box, strength=0.86, blur=26):
@@ -122,32 +151,59 @@ def frame(im, m, w=2):
 
 def icon():
     """Иконка сервера: Discord режет её в круг и показывает мелко — только портрет, без надписи."""
-    im = calm(pattern(1024, 1024, 1.05), (190, 90, 834, 1100), 0.7, 70)
+    im = ground(1024, 1024, 1.25, scale=1.05)
+    if STYLE != "flora":
+        im = calm(im, (190, 90, 834, 1100), 0.7, 70)
     return figure(im, (512, 66), 960)
 
 
+def emblem():
+    if STYLE != "flora":
+        return load("woman.webp").resize((1024, 1024), Image.LANCZOS)
+    return figure(ground(1024, 1024, 1.1), (512, 26), 972, whole=True)
+
+
+def arch_icon():
+    """Герб-арка квадратом — значок летописи."""
+    if STYLE != "flora":
+        return load("arch.webp").resize((512, 512), Image.LANCZOS)
+    im = ground(512, 512, 0.5)
+    a = arch_light(476)
+    im.paste(a, (18, 14), a)
+    return im
+
+
 def banner(w=960, h=540):
-    im = pattern(w, h, 0.56, 262, 60)
-    im = figure(im, (262, 12), h - 12)
+    if STYLE == "flora":
+        im = ground(w, h, 0.84, corners="tl bl")
+        right = ground(w, h, 0.62, corners="tr br")
+        im.paste(right.crop((w // 2, 0, w, h)), (w // 2, 0))
+        im = figure(im, (262, 12), h - 12)
+        im = calm(im, (556, 52, 916, 492), 0.55, 30)
+        a = arch_light(424)
+        im.paste(a, (736 - 212, 34), a)
+        return text(im, (736, 462), "Честь · Верность · Семья", font("CormorantSC-Bold.ttf", 29), CREAM, 1)
+    im = figure(pattern(w, h, 0.56, 262, 60), (262, 12), h - 12)
     im = plate(im, (536, 34, 936, 434))
     im = calm(im, (548, 456, 924, 524), 0.94, 12)
     return text(im, (736, 470), "Честь · Верность · Семья", font("CormorantSC-Bold.ttf", 29), CREAM, 1)
 
 
 def splash(w=1920, h=1080):
-    im = pattern(w, h, 0.95)
-    im = figure(im, (w // 2, 50), 980, whole=True)
-    for cx, s in ((285, "Честь"), (w - 285, "Верность")):
-        im = calm(im, (cx - 190, 440, cx + 190, 610), 0.8, 40)
-        im = text(im, (cx, 440), s, font("CormorantSC-Bold.ttf", 92), CREAM, 2)
-        rule(im, cx, 580, 150)
+    im = figure(ground(w, h, 1.5, scale=0.95), (w // 2, 50), 980, whole=True)
+    for cx, s in ((330, "Честь"), (w - 330, "Верность")):
+        if STYLE != "flora":
+            im = calm(im, (cx - 190, 440, cx + 190, 610), 0.8, 40)
+        im = text(im, (cx, 452), s, font("CormorantSC-Bold.ttf", 92), CREAM, 2)
+        rule(im, cx, 592, 150)
     frame(im, 26, 3)
     return im
 
 
 def welcome_bg(w=1100, h=400):
     """Фон карточек: слева круг с аватаром, посередине текст (рисует core/images.brand_card), справа портрет."""
-    im = calm(pattern(w, h, 0.5, 940, 200), (258, 44, 760, 352), 0.95, 26)
+    im = ground(w, h, 0.6, scale=0.5, cx=940, cy=200)
+    im = calm(im, (258, 44, 760, 352), 0.95 if STYLE != "flora" else 0.9, 26)
     im = figure(im, (930, 20), h - 30)
     frame(im, 10)
     return im
@@ -155,12 +211,13 @@ def welcome_bg(w=1100, h=400):
 
 def main(out):
     os.makedirs(os.path.join(out, "family"), exist_ok=True)
-    for name, im in (("emblem.png", load("woman.webp").resize((1024, 1024), Image.LANCZOS)), ("family/icon.png", icon()),
-                     ("family/arch.png", load("arch.webp").resize((512, 512), Image.LANCZOS)), ("banner.png", banner()),
+    for name, im in (("emblem.png", emblem()), ("family/icon.png", icon()),
+                     ("family/arch.png", arch_icon()), ("banner.png", banner()),
                      ("splash.png", splash()), ("welcome_bg.png", welcome_bg())):
         im.convert("RGB").save(os.path.join(out, name), optimize=True)
         print(name, im.size, os.path.getsize(os.path.join(out, name)) // 1024, "КБ")
 
 
 if __name__ == "__main__":
+    STYLE = sys.argv[2] if len(sys.argv) > 2 else STYLE
     main(sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT, "assets"))
