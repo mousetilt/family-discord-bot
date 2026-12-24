@@ -367,8 +367,7 @@ class BuildAndOffRoles(unittest.TestCase):
     """Р-10: сборка не берёт роль, отмеченную «не нужна», а взятую — действительно видит."""
 
     def build(self, db, own):
-        from cogs import server_setup as ss
-        from tests.test_layout import Build
+        from tests.test_layout import Build, ss  # тот же модуль, что у сборки: другие тесты могли его перезагрузить
         said, real = [], ss.build_server
 
         async def spy(bot, guild, progress):

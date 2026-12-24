@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import discord
 from discord.webhook.async_ import AsyncWebhookAdapter
 
-from core import config
+from core import botcore, config
 from core.botcore import FamilyBot
 
 GID, BOT, BOSS = 500, 99, 98  # сервер, бот, владелец сервера (его самого на стенде нет: ему можно всё)
@@ -40,6 +40,7 @@ class Stand:
         perms = bot_perms or discord.Permissions(ALLOW.value | discord.Permissions(
             manage_channels=True, manage_roles=True, move_members=True, mute_members=True, manage_messages=True,
             embed_links=True, attach_files=True).value)
+        self.brand = botcore._BRAND  # бот запоминает себя для подписи писем — вернём, как было: база стенда закроется
         with patch.object(config, "DB_PATH", ":memory:"), patch.object(config, "GUILD_ID", GID):
             self.bot = FamilyBot(presences=False)
         self.last, self.log, self.replies, self.windows = 10_000, [], [], []
@@ -105,6 +106,7 @@ class Stand:
             t.cancel()
         for p in self.patches:
             p.stop()
+        botcore._BRAND = self.brand
         self.bot.db.c.close()
 
     async def settle(self, sec=0.02):

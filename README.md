@@ -78,7 +78,7 @@
 ## 🧪 Проверка кода
 ```
 pip install -r requirements.txt pyflakes
-python -m unittest discover -s tests
+python -m unittest discover -s tests -t .
 ```
 Токен и ключи не нужны, в Discord тесты не ходят. То же самое GitHub делает на каждый `push`.
 

@@ -35,7 +35,8 @@ jobs:
       - name: Тесты
         run: |  # упавшие тесты — ещё и аннотациями: их видно без входа в GitHub
           set -o pipefail
-          python -m unittest discover -s tests -v 2>&1 | tee tests.log || {
+          # -t . — tests загружается как пакет: временная база (tests/__init__.py) ставится раньше любого теста
+          python -m unittest discover -s tests -t . -v 2>&1 | tee tests.log || {
             python - <<'EOF'
           import re
           text = open("tests.log", encoding="utf-8", errors="replace").read()

@@ -51,6 +51,7 @@ class LoadAllCogs(unittest.TestCase):
         """Все модули из config.EXTENSIONS загружаются на офлайн-боте (как перед каждым деплоем)."""
         from core.botcore import FamilyBot
         logging.disable(logging.CRITICAL)
+        self.addCleanup(logging.disable, logging.NOTSET)  # и если тест упал: иначе молчат журналы у всех остальных
 
         async def run():
             bot = FamilyBot(presences=False)
