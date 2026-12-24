@@ -4,10 +4,18 @@ import logging
 import sys
 from logging.handlers import RotatingFileHandler
 
+import aiohttp
 import discord
 
+import launcher
 from core import config
 from core.botcore import FamilyBot
+
+
+def not_code(e):
+    """Не поднялись из-за связи или самого Discord, а не из-за нового кода — launcher не должен его за это откатывать."""
+    return isinstance(e, (aiohttp.ClientConnectionError, discord.GatewayNotFound, discord.DiscordServerError)) \
+        or (isinstance(e, discord.HTTPException) and e.status == 429)
 
 
 def main():
@@ -26,15 +34,18 @@ def main():
         print(f"⚠️ Не могу писать журнал ошибок: {e}")
     if not config.TOKEN:
         print("❌ Нет DISCORD_TOKEN. Открой файл .env и вставь токен бота после DISCORD_TOKEN=")
+        launcher.forgive_start()
         sys.exit(2)
     for presences in (True, False):
         bot = FamilyBot(presences=presences)
         try:
             bot.run(config.TOKEN, log_handler=None)
             logging.warning("=== бот остановлен штатно ===")
+            launcher.forgive_start()
             return
         except discord.LoginFailure:
             print("❌ Неверный токен. Developer Portal → Bot → Reset Token, вставь новый в .env")
+            launcher.forgive_start()
             sys.exit(2)
         except discord.PrivilegedIntentsRequired:
             if presences:
@@ -43,6 +54,7 @@ def main():
                 continue
             print("❌ Включи интенты: Developer Portal → твоё приложение → Bot → Privileged Gateway Intents → "
                   "включи Presence, Server Members и Message Content → Save Changes")
+            launcher.forgive_start()
             sys.exit(2)
 
 
@@ -51,6 +63,8 @@ if __name__ == "__main__":
         main()
     except SystemExit:
         raise
-    except BaseException:
+    except BaseException as e:
         logging.exception("Бот упал")
+        if not_code(e):
+            launcher.forgive_start()
         raise
