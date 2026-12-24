@@ -720,7 +720,7 @@ class GatherBonus(unittest.TestCase):
         tr.bot = f.bot
         f.bot.db.c.executescript(treasury.PENDING_SCHEMA)
         f.bot.get_cog = MagicMock(side_effect=lambda n: tr if n == "Treasury" else None)
-        f.bot.ch = MagicMock(return_value=MagicMock(send=AsyncMock(return_value=MagicMock(id=900))))
+        f.bot.ch = MagicMock(return_value=MagicMock(send=AsyncMock(return_value=MagicMock(id=900, channel=MagicMock(id=30)))))
         tr.journal = AsyncMock()
         self.boss, self.cash, self.worker = f.member(1, "leader"), f.member(2, "treasurer"), f.member(3, "member")
         f.g.get_member.side_effect = {1: self.boss, 2: self.cash, 3: self.worker}.get

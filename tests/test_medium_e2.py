@@ -4,6 +4,7 @@ import asyncio
 import datetime as dt
 import json
 import re
+import sqlite3
 import time
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -959,6 +960,189 @@ class Joints(unittest.TestCase):
         asyncio.run(cog.relive(m, dict(p.bot.db.one("SELECT * FROM streams"))))
         self.assertNotIn("content", ch.send.await_args.kwargs)
         self.assertEqual(p.bot.db.one("SELECT message_id FROM streams WHERE id=?", sid)["message_id"], 10)
+
+
+class Money(unittest.TestCase):
+    """С-217: выплаты, второе подтверждение, штрафы и автопарк."""
+
+    def setUp(self):
+        from cogs import garage, treasury
+        self.T, self.p = treasury, People()
+        self.bot, self.g, self.db = self.p.bot, self.p.g, self.p.bot.db
+        self.db.c.executescript(treasury.PENDING_SCHEMA + treasury.RECOUNT_SCHEMA + garage.SCHEMA)
+        tr = self.tr = treasury.Treasury.__new__(treasury.Treasury)
+        tr.bot = self.bot
+        self.bot.feature = MagicMock(side_effect=lambda g, k: k != "treasury:cards")
+        self.bot.log = AsyncMock()
+        self.ch = MagicMock(id=30, mention="#казна")
+        self.msg = MagicMock(edit=AsyncMock(), reply=AsyncMock())
+        self.ch.send = AsyncMock(return_value=MagicMock(id=900, channel=self.ch))
+        self.ch.get_partial_message.return_value = self.msg
+        self.g.get_channel_or_thread.side_effect = {30: self.ch}.get
+        self.bot.ch = MagicMock(return_value=self.ch)
+        self.gar = garage.Garage.__new__(garage.Garage)
+        self.gar.bot = self.bot
+        self.bot.get_cog = MagicMock(side_effect={"Treasury": tr}.get)
+        self.boss, self.cash, self.worker = self.p.add(1, "leader"), self.p.add(2, "treasurer", "member"), self.p.add(3, "member")
+
+    def go(self, coro):
+        return asyncio.run(coro)
+
+    def rows(self, kind=None):
+        return [r["amount"] for r in self.db.all("SELECT * FROM treasury_tx ORDER BY id") if kind in (None, r["kind"])]
+
+    def decide(self, who, ok=True, pid=None, broken=None):
+        i = press(who, self.g)
+        i.response.edit_message.side_effect = broken
+        pid = pid or self.db.one("SELECT MAX(id) m FROM treasury_pending")["m"]
+        self.go(self.tr.decide_pending(i, pid, ok))
+        return " | ".join(i.said)
+
+    def test_payout_survives_network(self):
+        self.worker.send.side_effect = OSError("обрыв")
+        self.assertIn("Выплачено 2", self.go(self.tr.payout(self.g, self.boss, [(self.cash, 100), (self.worker, 100)], "роли")))
+        self.assertEqual(self.tr.balance(GID), -200)
+
+    def test_payout_to_self(self):
+        """Себе — только через второго человека, один раз, даже если Discord не принял ответ на кнопку."""
+        text = self.go(self.tr.payout(self.g, self.cash, [(self.cash, 500), (self.worker, 300)], "по ставкам", True))
+        self.assertTrue(text.startswith("🔐"), text)
+        self.assertIn("Себе подтвердить нельзя", self.decide(self.cash))
+        self.assertIsNone(self.db.gget(GID, "salary:last"))
+        self.decide(self.boss, broken=fail(404, 10062))
+        self.assertIn("Уже решено", self.decide(self.boss))
+        self.assertEqual(self.rows("out"), [500, 300])
+        self.assertIsNotNone(self.db.gget(GID, "salary:last"))
+
+    def full_disk(self, after):
+        """Место кончилось на записи номер after."""
+        real, n = self.db.q, [0]
+
+        def q(sql, *a):
+            if "INTO treasury_tx" in sql or "FROM treasury_archive" in sql:
+                n[0] += 1
+                if n[0] == after:
+                    raise sqlite3.OperationalError("database or disk is full")
+            return real(sql, *a)
+        return patch.object(self.db, "q", q)
+
+    def test_all_or_nothing(self):
+        """С-88: сбой записи посреди выплаты, штрафов, перерасчёта и его отмены — не записано ничего."""
+        people = [(self.cash, 100), (self.worker, 100)]
+        with self.full_disk(2), self.assertRaises(sqlite3.Error):
+            self.go(self.tr.payout(self.g, self.boss, people, "роли", ranks=True))
+        self.assertEqual((self.rows(), self.db.gget(GID, "salary:last")), ([], None))
+        for n in (10, 20):
+            self.go(self.tr.fine(self.g, self.boss, self.worker, n, "мат"))
+        with self.full_disk(2), self.assertRaises(sqlite3.Error):
+            self.go(self.tr.fine_paid(self.g, self.boss, self.worker))
+        self.assertEqual((self.rows(), len(self.tr.unpaid(self.g, 3))), ([], 2))
+        self.go(self.tr.deposit(self.g, self.boss, 700, "было"))
+        with self.full_disk(1), self.assertRaises(sqlite3.Error):
+            self.go(self.tr.recount(self.g, self.boss, 50))
+        self.assertEqual((self.tr.balance(GID), self.db.one("SELECT COUNT(*) n FROM treasury_archive")["n"]), (700, 0))
+        self.go(self.tr.recount(self.g, self.boss, 50))
+        with self.full_disk(1), self.assertRaises(sqlite3.Error):
+            self.go(self.tr.recount_undo(self.g, self.boss))
+        self.assertEqual(self.tr.balance(GID), 50)
+        self.go(self.tr.recount_undo(self.g, self.boss))
+        self.assertEqual(self.tr.balance(GID), 700)
+
+    def test_own_due(self):
+        """С-43: свой взнос отмечает другой человек."""
+        self.db.gset(GID, "dues:amount", 100)
+        self.assertTrue(self.go(self.tr.take_due(self.g, self.cash, self.cash)).startswith("🔐"))
+        self.assertEqual(self.rows(), [])
+        self.assertIn("закрыт ✅", self.decide(self.boss))
+        self.assertEqual(self.rows("due"), [100])
+
+    def test_due_twice(self):
+        """С-90: взнос за период уже закрыт — ни заявка, ни команда второй раз его не проводят без явного «да»."""
+        self.db.gset(GID, "dues:amount", 100)
+        self.go(self.tr.claim(self.g, self.worker))
+        self.go(self.tr.take_due(self.g, self.boss, self.worker))
+        self.assertIn("второй раз не записал", self.decide(self.boss))
+        i = press(self.boss, self.g)
+        self.go(self.T.Treasury.c_due.callback(self.tr, i, self.worker, None))
+        self.assertIn("Точно записать ещё один", i.said[-1])
+        self.assertEqual(self.rows("due"), [100])
+        self.assertIn("уже отмечен", self.go(self.tr.claim(self.g, self.worker)))
+        view = i.response.send_message.await_args.kwargs["view"]
+        self.go(view.yes.callback(press(self.boss, self.g)))
+        self.assertEqual(self.rows("due"), [100, 100])
+
+    def test_claim_race(self):
+        """С-90: две заявки «сдал» подряд, пока ИИ читает скрин, — остаётся одна."""
+        self.db.gset(GID, "dues:amount", 100)
+
+        async def shot(*a):
+            await asyncio.sleep(0)
+        self.tr.read_shot = shot
+
+        async def both():
+            return await asyncio.gather(*(self.tr.claim(self.g, self.worker, "due", None, ("a.png", "image/png", b"x")) for _ in range(2)))
+        said = self.go(both())
+        self.assertEqual((self.db.one("SELECT COUNT(*) n FROM treasury_pending")["n"], sum("уже ждёт" in s for s in said)), (1, 1))
+
+    def test_later_fine_stays(self):
+        """С-91: подтверждение закрывает только штрафы из заявки — и в заявках прежней версии тоже."""
+        for old in (False, True):
+            self.db.q("DELETE FROM fines")
+            self.go(self.tr.fine(self.g, self.boss, self.cash, 30, "а"))
+            self.go(self.tr.fine_paid(self.g, self.cash, self.cash))
+            if old:
+                self.db.q("UPDATE treasury_pending SET payload='{\"uid\": 2, \"fid\": null}' WHERE status='wait'")
+            self.go(self.tr.fine(self.g, self.boss, self.cash, 1000, "б"))
+            self.db.q("UPDATE fines SET ts=ts+60 WHERE amount=1000")
+            self.decide(self.boss)
+            self.assertEqual([r["amount"] for r in self.tr.unpaid(self.g, 2)], [1000])
+        self.assertEqual(self.rows("in"), [30, 30])
+
+    def test_expired_claim(self):
+        """М-91: заявка сгорает не молча, а перед этим казначею напоминают один раз."""
+        self.db.gset(GID, "dues:amount", 100)
+        self.go(self.tr.claim(self.g, self.worker))
+        self.db.q("UPDATE treasury_pending SET ts=ts-?", 45 * 3600)
+        for _ in range(2):
+            self.go(self.tr.expire_pending(self.g))
+        self.assertEqual((self.msg.reply.await_count, self.worker.send.await_count), (1, 0))
+        self.db.q("UPDATE treasury_pending SET ts=ts-?", 4 * 3600)
+        self.go(self.tr.expire_pending(self.g))
+        self.assertEqual(self.db.one("SELECT status FROM treasury_pending")["status"], "expired")
+        self.worker.send.assert_awaited_once()
+        self.msg.edit.assert_awaited_once()
+
+    def test_zero_or_unclear(self):
+        """М-90: «не понял сумму» ставку не убирает, ноль — убирает; взнос можно отключить; «тыщ» понимаем."""
+        from core.parse import parse_amount
+        self.assertEqual(parse_amount("30 тыщ"), 30000)
+
+        def say(amount, t="salary_rate_set"):
+            return self.go(self.tr.speech(self.g, self.boss, {"type": t, "role": "member", "amount": amount}))
+        say("30к")
+        self.assertIn("не трогаю", say("тридцать пять"))
+        self.assertEqual(self.tr.rates(self.g), {"member": 30000})
+        for zero in ("0", None):
+            say("30к"), say(zero)
+            self.assertEqual(self.tr.rates(self.g), {})
+        say("100к", "dues_set")
+        self.assertIn("отключён", say("0", "dues_set"))
+        self.assertEqual(self.tr.dues(self.g)[0], 0)
+
+    def test_garage(self):
+        """М-93, М-13: ремонт дороже казны не списывается, в журнале — только списанное; гостю подсказок нет."""
+        self.go(self.tr.deposit(self.g, self.boss, 1000, "старт"))
+        self.go(self.gar.add(self.g, self.boss, "Elegy", "a123bc", self.worker))
+        car = self.gar.find(self.g, "А123ВС")
+        self.assertIn("не записал", self.go(self.gar.set_status(self.g, self.boss, car, "repair", None, "5к")))
+        self.assertEqual(self.tr.balance(GID), 1000)
+        self.assertNotIn("ремонт 5", self.db.one("SELECT details FROM vehicle_log ORDER BY id DESC")["details"])
+        self.go(self.gar.set_status(self.g, self.boss, car, "ok", None, "400"))
+        self.assertEqual(self.tr.balance(GID), 600)
+        self.assertIn("ремонт 400", self.db.one("SELECT details FROM vehicle_log ORDER BY id DESC")["details"])
+        self.assertIn("Имя2", self.go(self.gar.give(self.g, self.boss, car, self.cash)).replace("<@2>", "Имя2"))
+        self.assertEqual(len(self.go(self.gar.car_auto(press(self.worker, self.g), ""))), 1)
+        self.assertEqual(self.go(self.gar.car_auto(press(self.p.add(9), self.g), "")), [])
 
 
 if __name__ == "__main__":
