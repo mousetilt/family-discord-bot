@@ -72,6 +72,7 @@ class Health(unittest.TestCase):
         import types
         from core.ai import AI
         from core.db import DB
+        from core.kb import KnowledgeBase
         db = DB(":memory:")
         perms = types.SimpleNamespace(administrator=True)
         top = types.SimpleNamespace(position=99)
@@ -85,6 +86,7 @@ class Health(unittest.TestCase):
 
             def __init__(self):
                 self.db = db
+                self.kb = KnowledgeBase(db)
 
             def feature(self, g, k):
                 return k in ("lawyer", "forum")
