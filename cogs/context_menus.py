@@ -11,7 +11,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from core import config, quest, sensor
-from core.botcore import RoleError, fmt_hours, fresh, now, parse_dt, role_why
+from core.botcore import RoleError, fmt_hours, fresh, now, parse_dt, role_why, warn_note
 from core.webmanage import more_power, no_new_power
 from cogs.lawyer import GUEST_NO
 
@@ -212,7 +212,7 @@ class ContextMenus(commands.Cog):
             return await inter.response.send_message("⛔ Нельзя управлять тем, кто не ниже тебя по иерархии семьи.",
                                                      ephemeral=True)
         if kind == "rank":
-            if why := quest.rank_block(bot, target, arg):
+            if why := bot.rank_deny(inter.user, target, arg) or quest.rank_block(bot, target, arg):
                 return await inter.response.send_message(why, ephemeral=True)
             role = bot.role(g, arg)
             if role is not None and not no_new_power(g, inter.user, role):
@@ -241,21 +241,8 @@ class ContextMenus(commands.Cog):
             return await inter.followup.send(f"✅ {role.name}: {'выдана' if added else 'снята'}", ephemeral=True)
         if kind == "mentor":
             ms = bot.get_cog("Mentorship")
-            row = bot.db.one("SELECT * FROM mentorships WHERE guild_id=? AND newbie_id=? AND status='active'", g.id,
-                             target.id)
             await inter.response.defer(ephemeral=True)
-            if row:
-                bot.db.q("UPDATE mentorships SET mentor_id=? WHERE id=?", inter.user.id, row["id"])
-                th = await ms.get_thread(g, row["thread_id"])
-                if th:
-                    try:
-                        await th.add_user(inter.user)
-                        await th.send(f"🔁 Новый наставник: {inter.user.mention}")
-                    except discord.HTTPException:
-                        pass
-            else:
-                await ms.assign(g, target, inter.user, by=inter.user)
-            return await inter.followup.send(f"✅ Ты наставник {target.mention}.", ephemeral=True)
+            return await inter.followup.send(await ms.set_mentor(g, target, inter.user, inter.user, anyone=True), ephemeral=True)
         if kind in ("mute", "unmute"):
             try:
                 await target.timeout(dt.timedelta(minutes=int(arg)) if kind == "mute" else None,
@@ -271,7 +258,7 @@ class ContextMenus(commands.Cog):
             async def done(i, reason):
                 await i.response.defer(ephemeral=True)
                 n = await bot.give_warn(g, target, i.user, reason)
-                await i.followup.send(f"✅ Выговор ({n}/{bot.num(g, 'warn_limit')}).", ephemeral=True)
+                await i.followup.send(f"✅ Выговор ({n}/{bot.num(g, 'warn_limit')}).{warn_note(n)}", ephemeral=True)
             return await inter.response.send_modal(ReasonModal(f"Выговор: {target.display_name}", done))
         if kind == "blacklist":
             bl = bot.get_cog("Blacklist")
@@ -319,7 +306,7 @@ class ContextMenus(commands.Cog):
         async def done(i, reason):
             await i.response.defer(ephemeral=True)
             n = await self.bot.give_warn(i.guild, member, i.user, reason)
-            await i.followup.send(f"✅ Выговор {member.mention} ({n}/{self.bot.num(i.guild, 'warn_limit')}).", ephemeral=True)
+            await i.followup.send(f"✅ Выговор {member.mention} ({n}/{self.bot.num(i.guild, 'warn_limit')}).{warn_note(n)}", ephemeral=True)
         await inter.response.send_modal(ReasonModal(f"Выговор: {member.display_name}", done))
 
     # ---------- по сообщению ----------

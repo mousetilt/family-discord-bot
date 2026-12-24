@@ -45,6 +45,7 @@ def setup_bot():
     bot.set_post = AsyncMock(side_effect=set_post)
     bot.outranks.return_value = True
     bot.can_post.return_value = (True, "")
+    bot.can_unwarn.return_value, bot.rank_deny.return_value = (True, ""), ""
     bot.set_rank = AsyncMock()
     bot.give_warn = AsyncMock(return_value=1)
     bot.log = AsyncMock()

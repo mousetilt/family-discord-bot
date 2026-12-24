@@ -16,7 +16,8 @@ import urllib.parse
 import discord
 from aiohttp import web
 
-from .botcore import RoleError, role_why
+from . import warnlist
+from .botcore import RoleError, role_why, warn_note
 from .layout import is_admin, no_new_power
 
 ROLE_LIMIT = 60  # ролей сервера в форме
@@ -179,7 +180,7 @@ class ManagePages:
                 if not bot.has(by, config.LEAD + ["hr_head"]) or not bot.outranks(by, m):
                     go("Нет прав: ранг меняют руководство и начальник кадров, и только тем, кто ниже")
                 from . import quest
-                if why := quest.rank_block(bot, m, key):
+                if why := bot.rank_deny(by, m, key) or quest.rank_block(bot, m, key):
                     go(why.replace("`", ""))
                 if (rr := bot.role(g, key)) is not None and not no_new_power(g, by, rr):
                     go("Нельзя: " + more_power(rr))
@@ -266,7 +267,8 @@ class ManagePages:
                 if len(reason) < 2:
                     go("Укажи причину")
                 n = await bot.give_warn(g, m, by, reason + " (сайт)")
-                msg = f"Выговор {m.display_name} ({n}/{bot.num(g, 'warn_limit')})"
+                msg = f"Выговор {m.display_name} ({n}/{bot.num(g, 'warn_limit')})" + ("" if not warn_note(n) else
+                                                                                      ". ⚠️ В канал выговоров написать не смог")
                 fine = str(data.get("fine") or "").strip()
                 tr = bot.get_cog("Treasury")
                 if fine and tr:
@@ -277,9 +279,11 @@ class ManagePages:
                     go("Снимают выговоры только руководство")
                 wid = int(data.get("wid") or 0)
                 r = db.one("SELECT * FROM warns WHERE guild_id=? AND id=? AND user_id=?", g.id, wid, m.id)
-                if not r:
-                    go("Выговор не найден")
-                db.q("UPDATE warns SET active=0 WHERE id=?", wid)
+                ok, why = bot.can_unwarn(by, m.id)
+                if not r or not ok:
+                    go(why or "Выговор не найден")
+                if not warnlist.lift(db, g.id, wid):
+                    go("Этот выговор уже снят")
                 await bot.log(g, f"⚪ Снят выговор №{wid} с {m.mention} ({by.mention}, сайт)", "warns")
                 msg = f"Снят выговор №{wid} с {m.display_name}"
             else:

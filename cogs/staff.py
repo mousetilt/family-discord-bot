@@ -11,7 +11,7 @@ from discord.ext import commands, tasks
 
 from core import config, livepanel, panelart, quest, warnlist
 from core.botcore import (RoleError, answer_after, attach_image, guarded, image_error, now, now_iso, role_why, safe_dm,
-                          staff_only)
+                          staff_only, warn_note)
 from core.names import short_names
 from core.webmanage import more_power, no_new_power
 
@@ -45,10 +45,13 @@ class ExpelReason(discord.ui.Modal, title="Исключение из семьи"
         self.cog, self.member = cog, member
 
     async def on_submit(self, inter: discord.Interaction):
+        if not await self.cog.limit_claim(inter):
+            return
         await inter.response.defer()
         try:
             await self.cog.bot.expel(self.member, inter.user, self.reason.value)
-        except (RoleError, discord.HTTPException) as e:  # кнопки решения остаются
+        except (RoleError, *livepanel.NET) as e:  # кнопки решения остаются
+            self.cog.limit_claim_back(inter)
             return await inter.followup.send(f"❌ Не исключён: {role_why(e)}", ephemeral=True)
         await self.cog.limit_close(inter, f"🚪 Исключён ({inter.user.mention}): {self.reason.value}")
 
@@ -140,6 +143,7 @@ class Staff(commands.Cog):
         self.bot = bot
         self._roster_tasks = {}  # guild_id -> отложенное обновление состава
         self._roster_locks = {}
+        self.limit_done = set()  # сообщения «лимит выговоров», по которым уже решили: второе нажатие не должно решить ещё раз
         livepanel.register("roster", self.update_roster)
         self.vacation_loop.start()
 
@@ -241,7 +245,7 @@ class Staff(commands.Cog):
         if not self.bot.outranks(inter.user, member):
             return await inter.response.send_message("⛔ Нельзя менять ранг тому, кто не ниже тебя по иерархии.",
                                                      ephemeral=True)
-        if why := quest.rank_block(self.bot, member, rank.value):
+        if why := self.bot.rank_deny(inter.user, member, rank.value) or quest.rank_block(self.bot, member, rank.value):
             return await inter.response.send_message(why, ephemeral=True)
         role = self.bot.role(inter.guild, rank.value)
         if role is not None and not no_new_power(inter.guild, inter.user, role):
@@ -288,12 +292,14 @@ class Staff(commands.Cog):
             return await inter.response.send_message("⛔ Он не ниже тебя по иерархии.", ephemeral=True)
         if action == "expel":
             return await inter.response.send_modal(ExpelReason(self, m))
+        if not await self.limit_claim(inter):
+            return
         await inter.response.defer()
         if action == "unwarn":
             r = bot.db.one("SELECT id FROM warns WHERE guild_id=? AND user_id=? AND active=1 ORDER BY id DESC LIMIT 1",
                            g.id, m.id)
             if r:
-                bot.db.q("UPDATE warns SET active=0 WHERE id=?", r["id"])
+                warnlist.lift(bot.db, g.id, r["id"])
                 livepanel.touch(bot, g, "ch_warns")
                 await bot.log(g, f"⚪ Снят выговор №{r['id']} с {m.mention} ({inter.user.mention}, по лимиту)", "warns")
             return await self.limit_close(inter, f"⚪ Снят последний выговор ({inter.user.mention}).")
@@ -301,6 +307,18 @@ class Staff(commands.Cog):
         await safe_dm(m, f"🤝 У тебя лимит выговоров, но руководство семьи {config.FAMILY} решило дать тебе шанс. "
                          "Следующий выговор — разговор будет другой.")
         await self.limit_close(inter, f"🤝 Дали шанс ({inter.user.mention}).")
+
+    async def limit_claim(self, inter):
+        """Решение под сообщением принимают один раз. → False — уже решили (человеку сказано)."""
+        if inter.message.id in self.limit_done:
+            await inter.response.send_message("Тут уже решили.", ephemeral=True)
+            return False
+        self.limit_done.add(inter.message.id)
+        return True
+
+    def limit_claim_back(self, inter):
+        """Решение не выполнилось — можно решать снова."""
+        self.limit_done.discard(inter.message.id)
 
     async def limit_close(self, inter, text, defer=False):
         """Убрать кнопки и дописать решение в сообщение совету."""
@@ -341,7 +359,8 @@ class Staff(commands.Cog):
         if fine and tr:  # выговор + штраф
             extra = "\n" + await tr.speech(inter.guild, inter.user, {"type": "fine_add", "amount": fine,
                                                                       "reason": reason}, member)
-        await inter.followup.send(f"✅ Выговор выдан ({n}/{self.bot.num(inter.guild, 'warn_limit')}).{extra}", ephemeral=True)
+        await inter.followup.send(f"✅ Выговор выдан ({n}/{self.bot.num(inter.guild, 'warn_limit')}).{warn_note(n)}{extra}",
+                                  ephemeral=True)
 
     @app_commands.default_permissions(manage_messages=True)  # участникам — кнопкой (панель) или речью
     @app_commands.command(name="выговоры", description="Все, у кого есть выговоры, или выговоры одного человека")
@@ -375,10 +394,14 @@ class Staff(commands.Cog):
         r = self.bot.db.one("SELECT * FROM warns WHERE guild_id=? AND id=?", inter.guild.id, warn_id)
         if not r:
             return await inter.response.send_message("Не найден.", ephemeral=True)
-        self.bot.db.q("UPDATE warns SET active=0 WHERE id=?", warn_id)
+        ok, why = self.bot.can_unwarn(inter.user, r["user_id"])
+        if not ok:
+            return await inter.response.send_message(f"⛔ {why}", ephemeral=True)
+        if not warnlist.lift(self.bot.db, r["guild_id"], warn_id):
+            return await inter.response.send_message("Этот выговор уже снят.", ephemeral=True)
         livepanel.touch(self.bot, inter.guild, "ch_warns")
-        await self.bot.log(inter.guild, f"⚪ Снят выговор №{warn_id} с <@{r['user_id']}> ({inter.user.mention})", "warns")
         await inter.response.send_message("✅ Снят.", ephemeral=True)
+        await self.bot.log(inter.guild, f"⚪ Снят выговор №{warn_id} с <@{r['user_id']}> ({inter.user.mention})", "warns")
 
     @app_commands.default_permissions(moderate_members=True)
     @app_commands.command(name="мут", description="Временно запретить писать и говорить")

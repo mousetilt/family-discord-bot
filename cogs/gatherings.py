@@ -461,6 +461,27 @@ class Gatherings(commands.Cog):
             log.info("Событие сервера для сбора не создано: %s", e)
             return None
 
+    async def add_event(self, guild, mid, start):
+        """Событие сервера к уже стоящей карточке."""
+        d = self.data(mid)
+        eid = await self.make_event(guild, d, start, d.get("where")) if d else None
+        if not eid:
+            return
+        if self.data(mid).get("checked") != "cancelled":
+            return self.patch(mid, event_id=eid)
+        try:  # сбор успели отменить, пока создавали событие
+            await (guild.get_scheduled_event(eid) or await guild.fetch_scheduled_event(eid)).delete()
+        except livepanel.NET as e:
+            log.info("Событие отменённого сбора не удалено: %s", e)
+
+    def data(self, mid):
+        row = self.bot.db.one("SELECT data FROM events WHERE message_id=?", mid)
+        return json.loads(row["data"]) if row else {}
+
+    def patch(self, mid, **fields):
+        """Дописать поля сбора поверх свежих: пока мы ждали Discord, люди могли отметиться."""
+        self.bot.db.q("UPDATE events SET data=? WHERE message_id=?", json.dumps({**self.data(mid), **fields}), mid)
+
     def event_row(self, guild_id, event_id):
         for row in self.bot.db.all("SELECT message_id, data FROM events WHERE guild_id=?", guild_id):
             try:
@@ -518,7 +539,8 @@ class Gatherings(commands.Cog):
                            limit="Сколько людей нужно (0 — без лимита)",
                            remind="Через сколько минут бот голосом позовёт всех на сбор (0 — только сразу)")
     @staff_only(config.ORGANIZERS)
-    async def gather(self, inter: discord.Interaction, what: str, when: str, where: str = None,
+    async def gather(self, inter: discord.Interaction, what: app_commands.Range[str, 1, 200], when: app_commands.Range[str, 1, 100],
+                     where: app_commands.Range[str, 1, 200] = None,
                      limit: app_commands.Range[int, 0, 100] = 0, remind: app_commands.Range[int, 0, 240] = 0):
         await inter.response.defer(ephemeral=True)
         msg = await self.create(inter.guild, inter.user, what, when, where, limit, remind, inter.channel)
@@ -529,15 +551,12 @@ class Gatherings(commands.Cog):
     async def create(self, guild, author, what, when, where=None, limit=0, remind=0, fallback=None):
         """Создать сбор (команда /сбор и помощник «Швейцар»)."""
         c = self.bot.ch(guild, "gather") or fallback
+        what, when, where = str(what)[:200], str(when)[:100], str(where)[:200] if where else None  # заголовок карточки — не длиннее 256
         d = {"what": what, "when": when, "where": where, "limit": limit, "author": author.id,
              "yes": [author.id], "maybe": [], "no": [], "ch": c.id}
         start = parse_when(when)
         if start:
             d["ts"], d["made"] = int(start.timestamp()), int(now().timestamp())
-            if start > now() + dt.timedelta(minutes=2):  # событие Discord нельзя создать «в прошлом»
-                eid = await self.make_event(guild, d, start, where)
-                if eid:
-                    d["event_id"] = eid
         v = discord.ui.View(timeout=None)
         for k in RSVP:
             v.add_item(RsvpButton(k))
@@ -548,6 +567,9 @@ class Gatherings(commands.Cog):
         self.bot.db.q("INSERT INTO events(message_id, guild_id, data, created_at) VALUES(?,?,?,?)", msg.id, guild.id,
                       json.dumps(d), now_iso())
         livepanel.touch(self.bot, guild, "hub_member", "hub_lead")  # ближайший сбор на панелях
+        # событие сервера — когда карточка уже стоит: не вышла карточка — не останется и «пустого» события
+        if start and start > now() + dt.timedelta(minutes=2):  # «в прошлом» его создать нельзя
+            await self.add_event(guild, msg.id, start)
         music = self.bot.get_cog("Music")
         if music:
             place = f" Место: {where}." if where else ""
@@ -559,8 +581,7 @@ class Gatherings(commands.Cog):
                 auto.remind_later(guild, "gather", now().timestamp() + remind * 60,
                                   text=f"Сбор семьи начинается! {what}.{place} Все, кто отметился, — на выход!")
                 last = self.bot.db.one("SELECT MAX(id) m FROM reminders WHERE guild_id=? AND kind='gather'", guild.id)
-                d["reminder"] = last["m"]  # отменят сбор — не позовёт и голос
-                self.bot.db.q("UPDATE events SET data=? WHERE message_id=?", json.dumps(d), msg.id)
+                self.patch(msg.id, reminder=last["m"])  # отменят сбор — не позовёт и голос
             elif remind:
                 async def later():
                     await asyncio.sleep(remind * 60)

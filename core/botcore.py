@@ -185,6 +185,16 @@ def event_guild_id(args):
     return None
 
 
+class Warned(int):
+    """Сколько выговоров стало у человека. note — что при этом не вышло (« ⚠️ …»), пусто — всё в порядке."""
+    note = ""
+
+
+def warn_note(n):
+    """Приписка к ответу «выговор выдан»: запись есть, а канал её не увидел."""
+    return getattr(n, "note", "")
+
+
 class RoleError(Exception):
     """Роль не выдать и не снять — причина словами для человека. Поднимается ДО любых изменений."""
 
@@ -285,16 +295,15 @@ class FamilyBot(commands.Bot):
     @property
     def home_guilds(self):
         """Все серверы, где работает семья (домашний + подключённые). По ним ходят фоновые задачи."""
-        if self.home_id is None:
-            return list(self.guilds)
         return [g for g in self.guilds if self.is_family_id(g.id)]
 
     def is_home(self, guild):
-        """Главный (домашний) сервер — где живёт владелец бота."""
-        return guild is None or self.home_id is None or guild.id == self.home_id
+        """Главный (домашний) сервер — где живёт владелец бота. Он неизвестен — главным не считаем никого: у главного
+        перезапуск, копия всей базы и ключи хоста."""
+        return guild is None or (self.home_id is not None and guild.id == self.home_id)
 
     def is_family_id(self, gid):
-        return self.home_id is None or gid == self.home_id or gid in self.families
+        return gid in self.families or (self.home_id is not None and gid == self.home_id)
 
     def is_family(self, guild):
         """Сервер, где работает полный функционал семьи."""
@@ -313,7 +322,7 @@ class FamilyBot(commands.Bot):
         ai = self._ai_for(guild)
         ai.claude_limit, ai.claude_scope = self.num(guild, "claude_daily"), guild_id_of(guild)
         gid = guild_id_of(guild)
-        if gid != self.home_id and self.home_id is not None and not secret.read(self.db, "ai:claude", gid):
+        if gid != self.home_id and not secret.read(self.db, "ai:claude", gid):
             # Claude хоста по подписке: семья может только уменьшить лимит, не поднять выше тарифа
             cap = billing.claude_cap(self.db)
             ai.claude_limit = min(ai.claude_limit, cap) if ai.claude_limit else cap
@@ -326,7 +335,7 @@ class FamilyBot(commands.Bot):
         keys = {p: secret.read(self.db, f"ai:{p}", gid) for p in KEYED}
         keys = {p: k for p, k in keys.items() if k}
         primary = self.db.gget(gid, "ai:primary") or None  # /ии основной; нет — AI_PROVIDER / бесплатный
-        home = self.home_id is None or gid == self.home_id
+        home = gid == self.home_id
         tier = "pro" if home else self.plan(gid)
         if home:
             if not keys and not primary:
@@ -352,7 +361,7 @@ class FamilyBot(commands.Bot):
         """Тариф семьи: free · plus · pro (core/billing). Главный сервер — всегда pro."""
         gid = guild_id_of(guild)
         try:
-            return billing.tier_of(self.db, gid, home=self.home_id is None or gid == self.home_id)
+            return billing.tier_of(self.db, gid, home=gid == self.home_id)
         except Exception:  # noqa: BLE001 — база не готова и т.п.: бесплатный
             return "free"
 
@@ -480,17 +489,29 @@ class FamilyBot(commands.Bot):
             except discord.Forbidden:
                 log.error("Нет доступа к серверу GUILD_ID=%s — после подключения проверю, на каких серверах бот.",
                           config.GUILD_ID)
+            except (*livepanel.NET, app_commands.AppCommandError):  # сбой Discord или одна плохая команда — не повод не запуститься
+                log.exception("Команды при запуске не зарегистрированы — повторю после подключения")
 
-    async def on_ready(self):
-        log.info("Бот запущен как %s (серверов: %d)", self.user, len(self.guilds))
-        # запоминаем домашний сервер: если GUILD_ID пропадёт из окружения, а бот стоит на нескольких серверах,
-        # без этого «домашним» (с /бот обновить, /бот перезапуск, токеном разработчика) стал бы любой сервер
+    def remember_home(self):
+        """Запомнить домашний сервер: GUILD_ID пропадёт из окружения, а бот стоит на нескольких серверах — главным останется он же."""
         hid = config.GUILD_ID or (self.guilds[0].id if len(self.guilds) == 1 else None)
         if hid and str(self.db.get("home_guild") or "") != str(hid) and \
                 (config.GUILD_ID or not self.db.get("home_guild")):
             self.db.set("home_guild", str(hid))
         if self.home_id:
             self.db.adopt_orphans(self.home_id)
+        elif self.guilds:
+            text = ("Не знаю, какой сервер главный: база пустая, а бот стоит на нескольких. Задай GUILD_ID (ID главного сервера) "
+                    "в окружении хостинга и перезапусти бота — до этого команды главного сервера закрыты.")
+            log.error(text)
+            print("❌ " + text, flush=True)
+
+    async def on_guild_join(self, _guild):
+        self.remember_home()  # бот стартовал без серверов: первый, куда его позвали, — главный
+
+    async def on_ready(self):
+        log.info("Бот запущен как %s (серверов: %d)", self.user, len(self.guilds))
+        self.remember_home()
         from .projects import name as project_name
         game = project_name(self.db, self.home_id) if self.home_id else "Россия Онлайн"
         name = game if self.families else f"{game} · семья {config.FAMILY}"
@@ -597,6 +618,25 @@ class FamilyBot(commands.Bot):
         """Может ли actor применять кадровые меры к target (строго выше по иерархии)."""
         return self.rank_index(actor) < self.rank_index(target)
 
+    def rank_deny(self, by, member, key):
+        """Почему by не может дать человеку ранг key («» — может): не из семьи — выше новичка только через приём."""
+        if key != "newbie" and not self.in_family(member) and not self.has(by, ["leader", "deputy"]):
+            return ("Этот человек не в семье. Сначала прими его: заявка или `/принять`. "
+                    "Сразу выше новичка ставят только Глава и заместитель.")
+        return ""
+
+    def can_unwarn(self, by, uid):
+        """Может ли by снять выговор человеку uid → (можно, причина отказа): не себе и только тем, кто ниже. Владельцу сервера — всё."""
+        guild = by.guild
+        if by.id == guild.owner_id:
+            return True, ""
+        if uid == by.id:
+            return False, "Себе выговор не снимают — попроси того, кто выше."
+        m = guild.get_member(uid)
+        if m is not None and not self.outranks(by, m):
+            return False, "Снять выговор можно только тому, кто ниже тебя по иерархии."
+        return True, ""
+
     def can_post(self, actor, target, post):
         """Может ли actor выдать/снять должность post участнику target → (можно, причина отказа)."""
         if self.has(actor, ["leader", "deputy"]):
@@ -653,24 +693,32 @@ class FamilyBot(commands.Bot):
                 pass
 
     async def panel_once(self, guild, key, channel_key, repost, make_kwargs, version=1):
-        """Отправляет панель один раз. Если панель устарела (новая версия) или repost — пересоздаёт."""
+        """Отправляет панель один раз. Если панель устарела (новая версия) или repost — пересоздаёт. Прочитать старую не вышло
+        (сбой Discord, нет права на историю) — оставляем её: вторая панель хуже несвежей. → сообщение или None."""
         c = self.ch(guild, channel_key)
         if not c:
             return None
         old = self.db.gget(guild, f"panel:{key}")
-        old_ver = int(self.db.gget(guild, f"panelv:{key}") or 0)
+        old_ver, before = int(self.db.gget(guild, f"panelv:{key}") or 0), None
         if old:
             try:
-                msg = await c.fetch_message(int(old))
+                before = await c.fetch_message(int(old))
                 if not repost and old_ver >= version:
-                    return msg
-                await msg.delete()
-            except discord.HTTPException:
-                pass
+                    return before
+            except discord.NotFound:
+                pass  # панель удалили руками или канал сменился
+            except livepanel.NET as e:
+                log.warning("Панель %s на «%s»: старую не прочитать (%s) — новую не ставлю", key, guild.name, str(e)[:150])
+                return None
         kwargs = await make_kwargs() if callable(make_kwargs) else make_kwargs
         msg = await c.send(**kwargs)
         self.db.gset(guild, f"panel:{key}", msg.id)
         self.db.gset(guild, f"panelv:{key}", version)
+        if before is not None:  # старую убираем, когда новая уже стоит
+            try:
+                await before.delete()
+            except livepanel.NET as e:
+                log.info("Панель %s на «%s»: старая не удалена — %s", key, guild.name, str(e)[:150])
         return msg
 
     # ---------- общие действия ----------
@@ -766,24 +814,23 @@ class FamilyBot(commands.Bot):
 
     async def give_warn(self, guild, member, moderator, reason, trace=None):
         """Выговор: запись в базе — главное, карточка и сообщения — потом и по отдельности (не ушли — выговор всё равно выдан).
-        trace — словарь: сюда кладём id записи и что не вышло сообщить (notes). → сколько активных выговоров."""
+        trace — словарь: сюда кладём id записи. → Warned: сколько активных выговоров, .note — куда написать не вышло."""
         trace = {} if trace is None else trace
-        notes = trace.setdefault("notes", [])
         trace["id"] = self.db.q("INSERT INTO warns(guild_id, user_id, moderator_id, reason, created_at) VALUES(?,?,?,?,?)",
-                  guild.id, member.id, moderator.id, reason, now_iso()).lastrowid
+                                guild.id, member.id, moderator.id, reason, now_iso()).lastrowid
         livepanel.touch(self, guild, "ch_warns")
         n = self.db.one("SELECT COUNT(*) n FROM warns WHERE guild_id=? AND user_id=? AND active=1", guild.id, member.id)["n"]
         lim = self.num(guild, "warn_limit")
         e = self.embed(f"⚖️ Выговор ({n}/{lim})",
                        f"**Кому:** {member.mention}\n**Выдал:** {moderator.mention}\n**Причина:** {reason}",
                        config.RED, guild)
-        c = self.ch(guild, "warns")
+        c, failed = self.ch(guild, "warns"), []
         if c:
             try:
                 await c.send(embed=e)
-            except livepanel.NET as x:
-                log.warning("Карточка выговора №%s не отправлена: %s", trace["id"], x)
-                notes.append(f"карточку в {c.mention} отправить не смог")
+            except livepanel.NET as ex:
+                log.warning("Выговор записан, но канал его не увидел: %s", ex)
+                failed.append(c.mention)
         await safe_dm(member, f"⚖️ Ты получил выговор в семье {config.FAMILY} ({n}/{lim}).\nПричина: {reason}")
         if n >= lim:
             council = self.ch(guild, "council_chat")
@@ -794,11 +841,15 @@ class FamilyBot(commands.Bot):
                 except Exception:  # noqa: BLE001 — без кнопок сообщение всё равно нужно
                     view = discord.utils.MISSING
                 try:
-                    await council.send(f"🚨 У {member.mention} **{n} активных выговора** (лимит {lim}). Решите:", view=view)
-                except livepanel.NET as x:
-                    log.warning("Совету о лимите выговоров не написал: %s", x)
-                    notes.append(f"в {council.mention} о лимите выговоров написать не смог")
-        return n
+                    await council.send(f"🚨 У {member.mention} **{n} активных выговора** (лимит {lim}). Решите:",
+                                       view=view)
+                except livepanel.NET as ex:
+                    log.warning("Лимит выговоров: совету написать не вышло — %s", ex)
+                    failed.append(council.mention)
+        out = Warned(n)
+        if failed:
+            out.note = f" ⚠️ Выговор записан, но в {' и '.join(failed)} написать не смог — проверь права бота."
+        return out
 
     def blacklist_find(self, guild, discord_id=None, static=None, nick=None):
         """Активная запись ЧС по Discord ID, Static ID или нику."""

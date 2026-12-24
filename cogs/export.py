@@ -3,7 +3,6 @@
 • казна, штрафы — руководство и казна (config.TREASURY); активность, выговоры, заявки, журнал — руководство.
 • Только данные этого сервера (guild_id). Файл — в ответ только тому, кто просил (ephemeral).
 • Ключи ИИ, анонимные обращения и прочее служебное сюда не попадают — только перечисленные таблицы."""
-import csv
 import datetime as dt
 import io
 import time
@@ -12,7 +11,9 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
+from cogs.journal import sees as journal_sees
 from core import config
+from core.plots import to_csv
 
 KINDS = {
     "treasury": ("💰 Казна", config.TREASURY),
@@ -35,8 +36,8 @@ def ts_text(v):
         return str(v)
 
 
-def rows_for(db, guild, kind):
-    """(заголовок, строки) для CSV. Имена — как сейчас на сервере (ушедшие — по ID)."""
+def rows_for(db, guild, kind, sees=lambda row: True):
+    """(заголовок, строки) для CSV. Имена — как сейчас на сервере (ушедшие — по ID). sees — какие записи журнала показать."""
     gid = guild.id
 
     def name(uid):
@@ -80,16 +81,8 @@ def rows_for(db, guild, kind):
         except Exception:  # noqa: BLE001 — журнал ещё не создан
             rows = []
         return head, [[ts_text(r["ts"]), r["kind"], name(r["user_id"]), name(r["actor_id"]), r["text"] or ""]
-                      for r in rows]
+                      for r in rows if sees(r)]
     return [], []
-
-
-def to_csv(head, rows):
-    buf = io.StringIO()
-    w = csv.writer(buf, delimiter=";")  # «;» — Excel в русской локали открывает сразу по столбцам
-    w.writerow(head)
-    w.writerows(rows)
-    return buf.getvalue().encode("utf-8-sig")  # BOM — чтобы Excel не ломал кириллицу
 
 
 class Export(commands.Cog):
@@ -106,7 +99,8 @@ class Export(commands.Cog):
         if not (inter.user.id == inter.guild.owner_id or self.bot.has(inter.user, who)):
             return await inter.response.send_message("⛔ Эти данные выгружает руководство.", ephemeral=True)
         await inter.response.defer(ephemeral=True, thinking=True)
-        head, rows = rows_for(self.bot.db, inter.guild, kind.value)
+        boss = self.bot.has(inter.user, config.LEAD)
+        head, rows = rows_for(self.bot.db, inter.guild, kind.value, lambda r: journal_sees(inter.guild, inter.user, r, boss))
         if not rows:
             return await inter.followup.send(f"{title}: пока пусто.", ephemeral=True)
         day = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")

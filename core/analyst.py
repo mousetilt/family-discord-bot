@@ -501,10 +501,13 @@ class Space:
         return out
 
     def l_journal(self):
+        from cogs.journal import sees  # текст из каналов, закрытых для спросившего, ему не показываем и здесь
+        boss = self.bot.has(self.me, config.LEAD)
         return ({"person": self.name(r["user_id"]), "by": self.name(r["actor_id"]), "kind": r["kind"],
                  "text": re.sub(r"<@!?(\d+)>", lambda x: self.name(int(x[1])) or "?", r["text"] or ""),
                  "date": msk(r["ts"])}
-                for r in self.rows("SELECT * FROM member_log WHERE guild_id=? ORDER BY id DESC LIMIT 50000", self.g.id))
+                for r in self.rows("SELECT * FROM member_log WHERE guild_id=? ORDER BY id DESC LIMIT 50000", self.g.id)
+                if sees(self.g, self.me, r, boss))
 
     # ---------- данные из игры ----------
     def l_game_prices(self):

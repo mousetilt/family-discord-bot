@@ -620,7 +620,8 @@ class Helper(unittest.TestCase):
         trace = {}
         with patch("core.botcore.safe_dm", AsyncMock()), patch("core.botcore.livepanel.touch"):
             n = asyncio.run(FamilyBot.give_warn(self.bot, MagicMock(id=5), self.all[6], self.all[0], "r", trace))
-        self.assertEqual((n, len(trace["notes"])), (1, 1))
+        self.assertEqual(n, 1)
+        self.assertIn("#выговоры", n.note)
         self.assertTrue(trace["id"])
 
     def test_errors_in_words(self):

@@ -15,6 +15,7 @@ from discord.ext import commands
 
 from core import config
 from core.botcore import answer_after, staff_only
+from core.parse import fmt_amount, parse_amount
 
 log = logging.getLogger("family-bot.garage")
 GARAGE = config.LEAD + ["senior", "treasurer"]
@@ -144,28 +145,31 @@ class Garage(commands.Cog):
             return "❌ Статус: в строю, в ремонте или списана."
         self.bot.db.q("UPDATE vehicles SET status=?, note=COALESCE(?, note), updated=? WHERE id=?", status,
                       (note or "")[:200] or None, int(time.time()), v["id"])
+        paid, said = await self.repair_cost(guild, actor, v, cost) if cost else (None, "")
         await self.journal(guild, actor, v["id"], status, f"{label(v)}: {STATUS[status]}" + (f" ({note})" if note else "")
-                           + (f" · ремонт {cost}" if cost else ""))
-        text = f"{STATUS[status].split()[0]} {label(v)} — {STATUS[status]}"
-        if cost:
-            text += "\n" + await self.repair_cost(guild, actor, v, cost)
-        return text
+                           + (f" · ремонт {fmt_amount(paid)}" if paid else ""))
+        return f"{STATUS[status].split()[0]} {label(v)} — {STATUS[status]}" + (f"\n{said}" if said else "")
 
     async def repair_cost(self, guild, actor, v, cost):
-        """Ремонт машины → расход из казны с пометкой машины (только тем, кто ведёт казну)."""
-        from core.parse import parse_amount
+        """Ремонт машины → расход из казны с пометкой машины (только тем, кто ведёт казну). → (сколько списано или None, текст)."""
         tr = self.bot.get_cog("Treasury")
         amount = parse_amount(cost)
         if not amount:
-            return f"⚠️ Сумму ремонта «{cost}» не понял — в казну не записал."
+            return None, f"⚠️ Сумму ремонта «{cost}» не понял — в казну не записал."
         if not tr or not self.bot.feature(guild, "treasury"):
-            return "💰 Казна выключена — расход на ремонт не записан."
+            return None, "💰 Казна выключена — расход на ремонт не записан."
         if not tr.allowed(actor):
-            return "💰 Расход на ремонт в казну проводит казначей или руководство — передай им сумму."
-        return await tr.spend(guild, actor, amount, f"ремонт: {label(v)}")
+            return None, "💰 Расход на ремонт в казну проводит казначей или руководство — передай им сумму."
+        have = tr.balance(guild.id)
+        if amount > have:  # лишний ноль в сумме — казна молча ушла бы в минус
+            return None, (f"⚠️ Ремонт {fmt_amount(amount)}, а в казне {fmt_amount(have)} — расход не записал. Сумма верная? "
+                          "Проведи его сам: `/казна расход`, там спрошу подтверждение.")
+        return amount, await tr.spend(guild, actor, amount, f"ремонт: {label(v)}")
 
     # ---------- автодополнение ----------
     async def car_auto(self, inter: discord.Interaction, current: str):
+        if not self.bot.feature(inter.guild, "garage") or not self.bot.has(inter.user, config.FAMILY_PLUS):
+            return []  # подсказки видны до проверки прав самой команды — гостю машины семьи не показываем
         cur = (current or "").lower()
         out = []
         for v in self.cars(inter.guild):
@@ -270,8 +274,8 @@ class Garage(commands.Cog):
                                inter.guild.id, v["id"])
         lines = [f"<t:{r['ts']}:d> · {r['details']}" + (f" — <@{r['actor_id']}>" if r["actor_id"] else "")
                  for r in rows]
-        await inter.response.send_message(f"🚗 **{label(v)}** — {self.owner(inter.guild, v)}\n" +
-                                          ("\n".join(lines) or "Истории нет."), ephemeral=True,
+        await inter.response.send_message((f"🚗 **{label(v)}** — {self.owner(inter.guild, v)}\n" +
+                                           ("\n".join(lines) or "Истории нет."))[:1990], ephemeral=True,
                                           allowed_mentions=discord.AllowedMentions.none())
 
     # ---------- речь (assistant.py) ----------

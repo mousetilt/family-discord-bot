@@ -4,11 +4,12 @@
   (mentor_id=0, без ветки) — тогда напоминания и решение идут в кадровый журнал.
 • /настройки → Кадры: «auto» — по окончании срока бот сам переводит в Члены семьи, если экзамен сдан (или выключен)
   и за срок не было выговоров; иначе спрашивает. «remind» — напоминания на середине срока и за сутки до конца."""
-import asyncio
 import datetime as dt
 import json
 import logging
 import random
+import time
+from typing import NamedTuple
 
 import discord
 from discord import app_commands
@@ -26,12 +27,24 @@ DECISIONS = {
     "fail": ("Не прошёл — исключить", "❌", discord.ButtonStyle.danger),
 }
 BULK_MAX = 50       # за один массовый перевод — не больше (лимиты Discord на роли)
+ASK_AGAIN = 3 * 86400  # решение по новичку так и не приняли — напоминаем раз в столько секунд
+AUTO_RETRY = 6 * 3600  # автоперевод не вышел (роль бота ниже нужной) — пробуем снова не раньше
+
+
+class Pool(NamedTuple):
+    """Новички для массового перевода: готовы и пропущенные — по причинам."""
+    ready: list
+    idle: list      # давно не появлялись
+    no_exam: list   # без экзамена или данных члена семьи
+    fresh: list     # не отбыли срок
+    higher: list    # не по чину тому, кто переводит
+    warned: list    # получили выговор за срок
 
 
 def clamp_days(v):
     """Срок из речи ИИ («7 дней или более») → 0..365 или None (не назвали — берём настройку семьи)."""
     try:
-        return None if v in (None, "", False) else max(0, min(365, int(v)))
+        return None if v is None or v is False or v == "" else max(0, min(365, int(v)))  # 0 — это срок «сейчас», а не «не назвали»
     except (TypeError, ValueError):
         return None
 
@@ -115,10 +128,14 @@ class Mentorship(commands.Cog):
         self.bot = bot
         self._assigning = set()  # (guild, newbie): событие «ранг новичок» и «принят» приходят почти одновременно
         self.last_why = {}  # (guild, newbie) → почему не вышло назначить наставника (для ответа человеку)
+        self.auto_failed = {}  # id срока → когда автоперевод не вышел из-за прав
+        bot.db.q("UPDATE mentorships SET status='active' WHERE status='deciding'")  # перезапуск посреди решения
         self.due_loop.start()
+        self.ask_loop.start()
 
     def cog_unload(self):
         self.due_loop.cancel()
+        self.ask_loop.cancel()
 
     # ---------- данные ----------
     def days(self, guild):
@@ -149,10 +166,12 @@ class Mentorship(commands.Cog):
                     gatherings += 1
             except (ValueError, TypeError, AttributeError):
                 pass
-        # все выговоры за срок — и уже снятые автоматически (иначе выговор в начале срока «сгорал» к его концу)
-        warns = db.one("SELECT COUNT(*) n FROM warns WHERE guild_id=? AND user_id=? AND created_at>=?",
-                       gid, row["newbie_id"], row["started_at"])["n"]
-        return voice, gatherings, warns
+        return voice, gatherings, self.warns_since(gid, row["newbie_id"], row["started_at"])
+
+    def warns_since(self, gid, uid, since):
+        """Выговоры за срок — и уже сгоревшие (иначе выговор в начале срока «сгорал» к его концу), но не снятые руководством."""
+        return self.bot.db.one("SELECT COUNT(*) n FROM warns WHERE guild_id=? AND user_id=? AND created_at>=? "
+                               "AND COALESCE(closed, '')<>'removed'", gid, uid, since)["n"]
 
     def card(self, guild, row):
         checklist = json.loads(row["checklist"] or "[]")
@@ -195,12 +214,31 @@ class Mentorship(commands.Cog):
             v.add_item(MentorDecision(row["id"], "promote"))
         return v
 
-    async def get_thread(self, guild, tid):
+    async def find(self, guild, uid):
+        """Новичок на сервере? → (участник или None, точно ли знаем). Сразу после переподключения список людей пуст,
+        поэтому «ушёл» решаем только по ответу Discord."""
+        m = guild.get_member(uid)
+        if m is not None or guild.unavailable:
+            return m, m is not None
+        try:
+            return await guild.fetch_member(uid), True
+        except discord.NotFound:
+            return None, True
+        except livepanel.NET as e:
+            log.info("Новичок %s: Discord не ответил — %s", uid, str(e)[:120])
+            return None, False
+
+    async def get_thread(self, guild, tid, strict=False):
+        """Ветка (архивную открываем) или None. strict — «Discord не ответил» не путаем с «ветку удалили»: ошибку отдаём дальше."""
         th = guild.get_thread(tid) if tid else None
         if th is None and tid:
             try:
                 th = await self.bot.fetch_channel(tid)
+            except discord.NotFound:
+                return None
             except discord.HTTPException:
+                if strict:
+                    raise
                 return None
         if th is not None and getattr(th, "archived", False):
             try:
@@ -264,31 +302,19 @@ class Mentorship(commands.Cog):
         if mentor is None:
             why = ("нет свободного наставника: роль 🎓 Наставник ни у кого не стоит или все наставники в отпуске "
                    "(привяжи свою роль на сайте → «Роли» → доступ «Наставник»)")
-        # ветка — в канале наставничества; нет его — в кадровом журнале или общем чате (приватная ветка)
-        for key in ("mentoring", "hrlog", "chat") if mentor else ():
+        # ветка — в канале наставничества; нет его — в общем чате (приватная ветка). Канал должны видеть оба: кадровый
+        # журнал, например, новичку закрыт — и ветка в нём тоже
+        for key in ("mentoring", "chat") if mentor else ():
             ch = bot.ch(guild, key)
             if not isinstance(ch, discord.TextChannel):
                 continue
-            if not ch.permissions_for(guild.me).create_private_threads:
-                why = f"у бота нет права «Создавать приватные ветки» в #{ch.name}"
-                continue
-            try:
-                thread = await ch.create_thread(name=f"🎓 {newbie.display_name}"[:100],
-                                                type=discord.ChannelType.private_thread, invitable=False,
-                                                auto_archive_duration=10080)
+            thread, bad = await self.make_thread(guild, ch, newbie, mentor)
+            if thread:
                 break
-            except discord.HTTPException as e:
-                why = f"Discord не дал создать ветку в #{ch.name}: {str(e)[:80]}"
-        else:
-            if mentor is not None and why is None:
-                why = "нет канала наставничества (создай его на сайте → «Каналы» или кнопкой «Собрать сервер»)"
-        self.__dict__.setdefault("last_why", {})[(guild.id, newbie.id)] = why
-        if thread:
-            for u in (newbie, mentor):
-                try:
-                    await thread.add_user(u)
-                except discord.HTTPException:
-                    pass
+            why = why or bad
+        if mentor is not None and thread is None and why is None:
+            why = "нет канала наставничества (создай его на сайте → «Каналы» или кнопкой «Собрать сервер»)"
+        self.__dict__.setdefault("last_why", {})[(guild.id, newbie.id)] = None if thread else why
         days = self.days(guild)
         if keep:
             db.q("UPDATE mentorships SET mentor_id=?, thread_id=? WHERE id=?", mentor.id if thread else 0,
@@ -324,6 +350,31 @@ class Mentorship(commands.Cog):
                       "hrlog", 0x26A69A)
         bot.emit(guild, "mentor_assigned", member=newbie, mentor=mentor)
         return row
+
+    async def make_thread(self, guild, ch, newbie, mentor):
+        """Приватная ветка для двоих → (ветка или None, почему не вышло)."""
+        if not ch.permissions_for(guild.me).create_private_threads:
+            return None, f"у бота нет права «Создавать приватные ветки» в #{ch.name}"
+        rank = self.bot.role(guild, "newbie")  # роль выдали секунду назад — в памяти у новичка её может ещё не быть
+        if not (ch.permissions_for(newbie).view_channel or (rank and ch.permissions_for(rank).view_channel)):
+            return None, f"новичок не видит #{ch.name}"
+        if not ch.permissions_for(mentor).view_channel:
+            return None, f"наставник не видит #{ch.name}"
+        try:
+            thread = await ch.create_thread(name=f"🎓 {newbie.display_name}"[:100], type=discord.ChannelType.private_thread,
+                                            invitable=False, auto_archive_duration=10080)
+        except livepanel.NET as e:
+            return None, f"Discord не дал создать ветку в #{ch.name}: {str(e)[:80]}"
+        try:
+            for u in (newbie, mentor):
+                await thread.add_user(u)
+        except livepanel.NET as e:
+            try:
+                await thread.delete()
+            except livepanel.NET as e2:
+                log.info("Лишняя ветка наставника не удалена: %s", e2)
+            return None, f"Discord не пустил {u.display_name} в ветку в #{ch.name}: {str(e)[:80]}"
+        return thread, None
 
     @commands.Cog.listener()
     async def on_family_event(self, guild, kind, data):
@@ -401,35 +452,62 @@ class Mentorship(commands.Cog):
         if message.author.bot or not isinstance(ch, discord.Thread) or not message.guild \
                 or not self.bot.is_family(message.guild) or not self.bot.feature(message.guild, "hr:ai_mentor"):
             return
+        db = self.bot.db
+        row = db.one("SELECT * FROM mentorships WHERE guild_id=? AND thread_id=? AND status='active'", message.guild.id, ch.id)
+        if not row:
+            return
+        if row["newbie_id"] != message.author.id:  # ответил человек — боту отвечать уже не нужно
+            if row["ask_at"]:
+                db.q("UPDATE mentorships SET ask_at=0 WHERE id=?", row["id"])
+            return
         text = (message.content or "").strip()
         if len(text) < 8 or not any(q in text.lower() for q in self.QUESTION):
             return
-        row = self.bot.db.one("SELECT * FROM mentorships WHERE guild_id=? AND thread_id=? AND status='active'",
-                              message.guild.id, ch.id)
-        if not row or row["newbie_id"] != message.author.id:
-            return
-        self.bot.spawn(self.ai_answer_later(message, row))
+        # один ответ на все вопросы подряд: каждый новый сдвигает срок, отвечаем с первого. В базе — чтобы пережить перезапуск
+        db.q("UPDATE mentorships SET ask_msg=CASE WHEN ask_at>0 THEN ask_msg ELSE ? END, ask_at=? WHERE id=?", message.id,
+             int(time.time()) + self.AI_WAIT, row["id"])
 
-    async def ai_answer_later(self, message, row):
-        await asyncio.sleep(self.AI_WAIT)
-        ch = message.channel
-        try:
-            async for m in ch.history(after=message, limit=20):
-                if not m.author.bot and m.author.id != row["newbie_id"]:
-                    return  # наставник (или руководство) уже ответил
-        except discord.HTTPException:
+    @tasks.loop(minutes=1)
+    @guarded
+    async def ask_loop(self):
+        """Вопросы новичков, на которые за 10 минут никто не ответил."""
+        for row in self.bot.db.all("SELECT * FROM mentorships WHERE status='active' AND ask_at>0 AND ask_at<=?", int(time.time())):
+            self.bot.db.q("UPDATE mentorships SET ask_at=0 WHERE id=?", row["id"])
+            guild = self.bot.get_guild(row["guild_id"])
+            # бот лежал сутки — разговор уже ушёл
+            if guild and self.bot.feature(guild, "hr:ai_mentor") and time.time() - row["ask_at"] < 86400:
+                try:
+                    await self.answer_waiting(guild, row)
+                except Exception:
+                    log.exception("ИИ-наставник, срок №%s", row["id"])
+
+    async def answer_waiting(self, guild, row):
+        """Собрать вопросы новичка, оставшиеся без ответа, и ответить на все разом."""
+        ch = await self.get_thread(guild, row["thread_id"])
+        if ch is None or not row["ask_msg"]:
             return
+        asked = []
+        try:
+            async for m in ch.history(after=discord.Object(row["ask_msg"] - 1), limit=50, oldest_first=True):
+                if m.author.id == row["newbie_id"]:
+                    asked.append(m)
+                elif not m.author.bot:
+                    return  # наставник (или руководство) уже ответил
+        except livepanel.NET:
+            return
+        text = "\n".join(t for m in asked if (t := (m.content or "").strip()))
+        if text:
+            await self.ai_answer(asked[-1], row, text)
+
+    async def ai_answer(self, message, row, question):
         ai = self.bot.ai_for(message.guild)
         if ai.on and getattr(ai, "is_claude", False):  # Claude — адаптивный наставник по статусу новичка
-            row = self.bot.db.one("SELECT * FROM mentorships WHERE id=?", row["id"]) or row
-            if row["status"] == "active":
-                return await self.adaptive_answer(message, row, ai)
-            return
+            return await self.adaptive_answer(message, row, ai, question)
         law = self.bot.get_cog("Lawyer")
         if not law or not ai.on:
             return
         try:
-            text, _, used_ai = await law.answer(message.guild.id, message.content[:500])
+            text, _, used_ai = await law.answer(message.guild.id, question[:800])
         except Exception as e:  # noqa: BLE001 — лимит ИИ и т.п.: молчим, наставник ответит сам
             log.info("ИИ-наставник: %s", str(e)[:120])
             return
@@ -455,18 +533,18 @@ class Mentorship(commands.Cog):
         return (f"СТАТУС НОВИЧКА: до решения ~{left} дн.; войс за срок {fmt_hours(voice)}; сборов {gatherings}; "
                 f"выговоров {warns}; {exam}\nЧЕК-ЛИСТ ([x] — уже отмечено наставником):\n" + "\n".join(lines))
 
-    async def adaptive_answer(self, message, row, ai):
+    async def adaptive_answer(self, message, row, ai, question=None):
         """ИИ-наставник на Claude: ответ + следующий шаг; отметки чек-листа — только кнопкой наставнику, важное —
         в ветку с упоминанием наставника. Ничего не пишет в базу сам."""
-        g = message.guild
+        g, question = message.guild, question or message.content
         try:
-            kb_text, _, _ = await self.bot.kb.context_smart(g.id, message.content[:500], ai)
+            kb_text, _, _ = await self.bot.kb.context_smart(g.id, question[:500], ai)
         except Exception:  # noqa: BLE001 — без базы ответит по статусу
             kb_text = ""
         system = (MENTOR_SYSTEM.format(family=self.bot.family(g).get("name")) + "\n\n" + self.status_text(g, row) +
                   "\n\nБАЗА ЗНАНИЙ:\n" + (kb_text or "пусто")[:12000])
         try:
-            d = await ai.ask_json(system, f"Вопрос новичка: {message.content[:800]}", max_tokens=700, smart=True)
+            d = await ai.ask_json(system, f"Вопрос новичка: {question[:1500]}", max_tokens=700, smart=True)
         except Exception as e:  # noqa: BLE001 — лимит ИИ: молчим, наставник ответит сам
             log.info("ИИ-наставник: %s", str(e)[:120])
             return
@@ -582,8 +660,9 @@ class Mentorship(commands.Cog):
             return await inter.response.send_message("Решение уже принято.", ephemeral=True)
         if not self.can_manage(inter.user, row):
             return await inter.response.send_message("Решение принимает наставник или руководство.", ephemeral=True)
-        newbie = inter.guild.get_member(row["newbie_id"])
-        if action == "promote" and not self.exam_ok(inter.guild, row["newbie_id"]):
+        g = inter.guild
+        newbie = g.get_member(row["newbie_id"])
+        if action == "promote" and not self.exam_ok(g, row["newbie_id"]):
             return await inter.response.send_message("📕 Новичок ещё не сдал экзамен — сначала `/экзамен сдать`. "
                                                      "Или продлите срок.", ephemeral=True)
         if action == "promote" and newbie and (why := quest.rank_block(bot, newbie, "member")):
@@ -591,25 +670,36 @@ class Mentorship(commands.Cog):
         if action == "extend":
             # от «сейчас», если срок уже прошёл (бот был выключен); напоминания по продлению — заново
             due = max(parse_dt(row["due_at"]), now()) + dt.timedelta(days=3)
-            db.q("UPDATE mentorships SET due_at=?, asked=0, reminded=0 WHERE id=?", due.isoformat(), mid)
-            livepanel.touch(bot, inter.guild, "hub_lead")
+            # «половина срока позади» уже была: reminded=1 — остаётся только «за сутки до конца»
+            if not db.q("UPDATE mentorships SET due_at=?, asked=0, asked_ts=0, reminded=1 WHERE id=? AND asked=1", due.isoformat(),
+                        mid).rowcount:
+                return await inter.response.send_message("Срок уже продлили.", ephemeral=True)
+            livepanel.touch(bot, g, "hub_lead")
             await inter.response.edit_message(view=None)
             return await inter.followup.send(f"⏳ Испытательный срок продлён до {discord.utils.format_dt(due, 'D')} "
                                              f"({inter.user.mention}).")
-        await inter.response.defer()
-        if not newbie:
-            db.q("UPDATE mentorships SET status='left', closed_at=? WHERE id=?", now_iso(), mid)
-            return await inter.followup.send("Новичок уже не на сервере.")
+        # до первого ожидания: двое нажали разное одновременно — выполнится только первое
+        if not db.q("UPDATE mentorships SET status='deciding' WHERE id=? AND status='active'", mid).rowcount:
+            return await inter.response.send_message("Решение уже принято.", ephemeral=True)
+        text = ""
         try:
+            await inter.response.defer()
+            newbie, sure = await self.find(g, row["newbie_id"])
+            if newbie is None and not sure:
+                return await inter.followup.send("Discord сейчас не отвечает — нажми ещё раз через минуту.", ephemeral=True)
+            if newbie is None:
+                db.q("UPDATE mentorships SET status='left', closed_at=? WHERE id=?", now_iso(), mid)
+                return await inter.followup.send("Новичок уже не на сервере.")
             if action == "promote":
-                text = await self.promote(inter.guild, row, newbie, inter.user)
+                text = await self.promote(g, row, newbie, inter.user, decided=True)
             else:
                 await bot.expel(newbie, inter.user, "Не прошёл испытательный срок")
-        except (RoleError, discord.HTTPException) as e:  # кнопки остаются — можно нажать ещё раз
-            return await inter.followup.send(f"❌ {newbie.mention}: не вышло — {role_why(e)}", ephemeral=True)
-        if action != "promote":
-            db.q("UPDATE mentorships SET status='failed', closed_at=? WHERE id=?", now_iso(), mid)
-            text = f"❌ {newbie.mention} не прошёл испытательный срок. Решение: {inter.user.mention}"
+                db.q("UPDATE mentorships SET status='failed', closed_at=? WHERE id=?", now_iso(), mid)
+                text = f"❌ {newbie.mention} не прошёл испытательный срок. Решение: {inter.user.mention}"
+        except (RoleError, *livepanel.NET) as e:  # кнопки остаются — можно нажать ещё раз
+            return await inter.followup.send(f"❌ <@{row['newbie_id']}>: не вышло — {role_why(e)}", ephemeral=True)
+        finally:
+            db.q("UPDATE mentorships SET status='active' WHERE id=? AND status='deciding'", mid)
         try:
             await inter.edit_original_response(view=None)
         except discord.HTTPException:
@@ -630,12 +720,14 @@ class Mentorship(commands.Cog):
     @guarded
     async def due_loop(self):
         db = self.bot.db
-        for row in db.all("SELECT * FROM mentorships WHERE status='active' AND asked=0"):
+        for row in db.all("SELECT * FROM mentorships WHERE status='active'"):
             guild = self.bot.get_guild(row["guild_id"])
-            if not guild or not self.bot.is_family(guild):
+            if not guild or guild.unavailable or not self.bot.is_family(guild):
                 continue
             try:
-                if parse_dt(row["due_at"]) <= now():
+                if row["asked"]:
+                    await self.still_waiting(guild, row)
+                elif parse_dt(row["due_at"]) <= now():
                     await self.term_over(guild, row)
                 elif self.bot.feature(guild, "hr:remind"):
                     await self.remind(guild, row)
@@ -682,34 +774,51 @@ class Mentorship(commands.Cog):
             return
         self.bot.db.q("UPDATE mentorships SET reminded=? WHERE id=?", stage, row["id"])
 
-    async def term_over(self, guild, row):
-        bot, db = self.bot, self.bot.db
+    async def still_waiting(self, guild, row):
+        """Решение спросили, а его нет: мешавшее автопереводу могло уйти (сдал экзамен, вернулся) — проверяем снова;
+        иначе раз в несколько дней спрашиваем ещё раз."""
+        if not row["asked_ts"]:  # спросили ещё до этой версии — отсчёт с сегодняшнего дня
+            return self.bot.db.q("UPDATE mentorships SET asked_ts=? WHERE id=?", int(time.time()), row["id"])
+        again = time.time() - row["asked_ts"] >= ASK_AGAIN
         newbie = guild.get_member(row["newbie_id"])
-        if not newbie:
-            db.q("UPDATE mentorships SET status='left', closed_at=? WHERE id=?", now_iso(), row["id"])
-            return
-        why = []
+        if again or (newbie and self.bot.feature(guild, "hr:auto") and not self.blockers(guild, row, newbie)
+                     and time.time() - self.auto_failed.get(row["id"], float("-inf")) > AUTO_RETRY):
+            await self.term_over(guild, row)
+
+    def blockers(self, guild, row, newbie):
+        """Что мешает перевести новичка → [причины словами]."""
+        bot, why = self.bot, []
         _, _, warns = self.stats(row)
         exam = self.exam_ok(guild, newbie.id)
         idle_days = bot.num(guild, "auto_idle_days")
         idle = bool(idle_days) and is_inactive(bot, guild, newbie, idle_days)
-        filled = self.quest_ok(guild, newbie.id)
-        if bot.feature(guild, "hr:auto") and exam and filled and not warns and not idle:
-            # авто-перевод: срок вышел, экзамен сдан (или не нужен), выговоров за срок нет
-            db.q("UPDATE mentorships SET asked=1 WHERE id=?", row["id"])
-            try:
-                return await self.promote(guild, row, newbie, guild.me, auto=True)
-            except (RoleError, discord.HTTPException) as e:
-                log.warning("Автоперевод новичка (срок №%s): %s", row["id"], e)
-                why.append(f"🔧 {role_why(e)}")
         if not exam:
             why.append("📕 экзамен не сдан")
-        if not filled:
+        if not self.quest_ok(guild, newbie.id):
             why.append("🗄 данные члена семьи не заполнены — до этого не повысить")
         if warns:
             why.append(f"⚖️ выговоров за срок: {warns}")
         if idle:
             why.append(f"💤 не появлялся {idle_days}+ дн.")
+        return why
+
+    async def term_over(self, guild, row):
+        bot, db = self.bot, self.bot.db
+        newbie, sure = await self.find(guild, row["newbie_id"])
+        if newbie is None:
+            if sure:
+                db.q("UPDATE mentorships SET status='left', closed_at=? WHERE id=? AND status='active'", now_iso(), row["id"])
+            return
+        why = self.blockers(guild, row, newbie)
+        if bot.feature(guild, "hr:auto") and not why:
+            # авто-перевод: срок вышел, экзамен сдан (или не нужен), выговоров за срок нет
+            db.q("UPDATE mentorships SET asked=1 WHERE id=?", row["id"])
+            try:
+                return await self.promote(guild, row, newbie, guild.me, auto=True)
+            except (RoleError, *livepanel.NET) as e:
+                log.warning("Автоперевод новичка (срок №%s): %s", row["id"], e)
+                self.auto_failed[row["id"]] = time.time()
+                why.append(f"🔧 {role_why(e)}")
         if bot.feature(guild, "hr:auto") and why:
             why.insert(0, "Автоперевод не сработал:")
         c = await self.where(guild, row)
@@ -728,16 +837,18 @@ class Mentorship(commands.Cog):
                          view=v, allowed_mentions=discord.AllowedMentions(users=True, roles=True))
         except discord.HTTPException:
             return
-        db.q("UPDATE mentorships SET asked=1 WHERE id=?", row["id"])
+        db.q("UPDATE mentorships SET asked=1, asked_ts=? WHERE id=?", int(time.time()), row["id"])
         livepanel.touch(bot, guild, "hub_lead")  # решение ждёт руководство — оно видно на панели
 
-    async def promote(self, guild, row, newbie, by, auto=False):
-        """Перевод в Члены семьи по итогам срока (кнопкой или автоматически)."""
+    async def promote(self, guild, row, newbie, by, auto=False, decided=False):
+        """Перевод в Члены семьи по итогам срока (кнопкой или автоматически). decided — решение уже занято кнопкой."""
         bot, db = self.bot, self.bot.db
-        db.q("UPDATE mentorships SET status='done', closed_at=? WHERE id=?", now_iso(), row["id"])
+        if not db.q("UPDATE mentorships SET status='done', closed_at=? WHERE id=? AND status=?", now_iso(), row["id"],
+                    "deciding" if decided else "active").rowcount:
+            raise RoleError("решение по нему уже приняли")
         try:
             await bot.set_rank(newbie, "member", by, reason="Испытательный срок пройден" + (" (автоматически)" if auto else ""))
-        except (RoleError, discord.HTTPException):  # не перевели — срок остаётся открытым
+        except (RoleError, *livepanel.NET):  # не перевели — срок остаётся открытым
             db.q("UPDATE mentorships SET status='active', closed_at=NULL WHERE id=?", row["id"])
             raise
         await safe_dm(newbie, f"🎓 Поздравляем! Испытательный срок пройден — теперь ты 👥 Член семьи {config.FAMILY}!")
@@ -795,33 +906,50 @@ class Mentorship(commands.Cog):
         return (now() - start).days >= self.days(guild)
 
     # ---------- массовый перевод (речь: promote_newbies) ----------
+    def term(self, guild, actor, min_days):
+        """Какой срок проверяем: свой в команде, но короче семейного — только у руководства и начальника кадров."""
+        own = self.days(guild)
+        if min_days is None or (actor is not None and min_days < own and not self.bot.has(actor, config.LEAD + ["hr_head"])):
+            return own
+        return min_days
+
     def newbie_pool(self, guild, only_active=True, days=INACTIVE_DAYS, actor=None, min_days=None):
-        """Новички семьи → (готовы, неактив, без экзамена, не отбыли срок, не по чину). Мерки те же, что у
-        авто-испытательного срока: выслуга (served), экзамен (если включён hr:exam), активность как в «Неактиве»."""
+        """Новички семьи, разложенные по причинам (Pool). Мерки те же, что у авто-испытательного срока: выслуга (served),
+        выговоры за срок, экзамен (если включён hr:exam), активность как в «Неактиве»."""
         role = self.bot.role(guild, "newbie")
-        ready, idle, no_exam, fresh, higher = [], [], [], [], []
+        pool = Pool([], [], [], [], [], [])
         if not role:
-            return ready, idle, no_exam, fresh, higher
+            return pool
+        boss = min_days is not None and (actor is None or self.bot.has(actor, config.LEAD + ["hr_head"]))
         for m in role.members:
             if m.bot:
                 continue
+            start, _ = self.newbie_since(guild, m)
             if actor is not None and (m.id == actor.id or not self.bot.outranks(actor, m)):
-                higher.append(m)
-            elif not self.served(guild, m, min_days):
-                fresh.append(m)
+                pool.higher.append(m)
+            elif not self.served(guild, m, min_days) or not (boss or self.served(guild, m)):  # рекрутёр срок не сократит
+                pool.fresh.append(m)
+            elif start and self.warns_since(guild.id, m.id, start.isoformat()):
+                pool.warned.append(m)
             elif not self.exam_ok(guild, m.id) or not self.quest_ok(guild, m.id):
-                no_exam.append(m)
+                pool.no_exam.append(m)
             elif only_active and is_inactive(self.bot, guild, m, days):
-                idle.append(m)
+                pool.idle.append(m)
             else:
-                ready.append(m)
-        return ready, idle, no_exam, fresh, higher
+                pool.ready.append(m)
+        return pool
 
-    async def promote_newbies(self, guild, by, only_active=True, days=INACTIVE_DAYS, min_days=None):
+    def bulk_ids(self, guild, by, only_active=True, min_days=None):
+        """Кого переведёт одно подтверждение — ровно этих людей и показываем."""
+        return [m.id for m in self.newbie_pool(guild, only_active, actor=by, min_days=clamp_days(min_days)).ready[:BULK_MAX]]
+
+    async def promote_newbies(self, guild, by, only_active=True, days=INACTIVE_DAYS, min_days=None, only=None):
         """Перевести всех подходящих новичков в Члены семьи. Идущий испытательный срок закрывается как пройденный
-        (тот же promote, что у кнопки и автоперевода). min_days — срок из команды, иначе срок семьи. → отчёт."""
+        (тот же promote, что у кнопки и автоперевода). min_days — срок из команды, иначе срок семьи.
+        only — id тех, кого показали перед подтверждением: остальных не трогаем, а этих проверяем ещё раз. → отчёт."""
         min_days = clamp_days(min_days)
-        ready, idle, no_exam, fresh, higher = self.newbie_pool(guild, only_active, days, by, min_days)
+        ready, idle, no_exam, fresh, higher, warned = self.newbie_pool(guild, only_active, days, by, min_days)
+        ready = [m for m in ready if only is None or m.id in only]
         done, failed, cause = [], [], ""
         for m in ready[:BULK_MAX]:
             try:
@@ -833,16 +961,18 @@ class Mentorship(commands.Cog):
                 else:
                     await self.bot.set_rank(m, "member", by, reason="Массовый перевод новичков")
                 done.append(m.display_name)
-            except (RoleError, discord.HTTPException) as e:
+            except (RoleError, *livepanel.NET) as e:
                 failed.append(m.display_name)
                 cause = role_why(e)
         lines = [f"🎓 Переведены в Члены семьи ({len(done)}): " + (", ".join(done) or "никого")]
         if len(ready) > BULK_MAX:
             lines.append(f"🔁 Ещё {len(ready) - BULK_MAX} — повтори команду.")
         if fresh:
-            term = min_days if min_days is not None else self.days(guild)
-            lines.append(f"⏳ Ещё не отбыли срок ({term} дн.) — {len(fresh)} чел.: "
+            lines.append(f"⏳ Ещё не отбыли срок ({self.term(guild, by, min_days)} дн.) — {len(fresh)} чел.: "
                          + ", ".join(m.display_name for m in fresh[:20]))
+        if warned:
+            lines.append(f"⚖️ Выговоры за срок ({len(warned)}): " + ", ".join(m.display_name for m in warned[:20]) +
+                         " — решай по каждому отдельно")
         if idle:
             lines.append(f"💤 Пропустил неактивных {days}+ дн. ({len(idle)}): " + ", ".join(m.display_name for m in idle[:20]))
         if no_exam:
@@ -859,18 +989,22 @@ class Mentorship(commands.Cog):
     @app_commands.command(name="перевести-новичков",
                           description="Перевести в Члены семьи всех новичков, кто отбыл срок, активен и сдал экзамен")
     @app_commands.rename(min_days="мин_дней", all_="и_неактивных")
-    @app_commands.describe(min_days="Свой срок вместо срока семьи", all_="Переводить и тех, кто давно не появлялся")
+    @app_commands.describe(min_days="Свой срок вместо срока семьи; короче семейного — только руководство и начальник кадров",
+                           all_="Переводить и тех, кто давно не появлялся")
     @app_commands.default_permissions(manage_roles=True)
     @app_commands.guild_only()
     async def promote_cmd(self, inter: discord.Interaction, min_days: app_commands.Range[int, 0, 365] = None,
                           all_: bool = False):
         if not self.bot.has(inter.user, config.HR):
             return await inter.response.send_message("⛔ Это решают кадры и руководство.", ephemeral=True)
-        ready, idle, no_exam, fresh, higher = self.newbie_pool(inter.guild, not all_, actor=inter.user, min_days=min_days)
-        term = min_days if min_days is not None else self.days(inter.guild)
-        text = (f"🎓 Переведу в Члены семьи: **{len(ready)}** — " + (", ".join(m.display_name for m in ready[:20]) or "никого")
-                + (f"\n⏳ Не отбыли срок ({term} дн.): {len(fresh)}" if fresh else "")
-                + (f"\n💤 Неактивны: {len(idle)}" if idle else "") + (f"\n📕 Без экзамена или данных: {len(no_exam)}" if no_exam else ""))
+        found = self.newbie_pool(inter.guild, not all_, actor=inter.user, min_days=min_days)
+        ready, ids = found.ready[:BULK_MAX], [m.id for m in found.ready[:BULK_MAX]]
+        skipped = [(f"⏳ Не отбыли срок ({self.term(inter.guild, inter.user, min_days)} дн.)", found.fresh),
+                   ("⚖️ Есть выговоры за срок", found.warned), ("💤 Неактивны", found.idle),
+                   ("📕 Без экзамена или данных", found.no_exam), ("🔁 Не поместились, повтори команду", found.ready[BULK_MAX:])]
+        text = f"🎓 Переведу в Члены семьи: **{len(ready)}** — " + (", ".join(m.display_name for m in ready)[:1200] or "никого")
+        text += "".join(f"\n{why}: {len(people)} — {', '.join(m.display_name for m in people[:5])}{'…' if len(people) > 5 else ''}"
+                        for why, people in skipped if people)[:700]
         if not ready:
             return await inter.response.send_message(text, ephemeral=True)
         cog, author = self, inter.user
@@ -882,33 +1016,49 @@ class Mentorship(commands.Cog):
                     return await i.response.send_message("Подтверждает тот, кто запускал.", ephemeral=True)
                 self.stop()
                 await i.response.edit_message(content="🎓 Перевожу…", view=None)
-                report = await cog.promote_newbies(i.guild, author, not all_, min_days=min_days)
+                report = await cog.promote_newbies(i.guild, author, not all_, min_days=min_days, only=ids)
                 await i.followup.send(report[:1990])
 
         await inter.response.send_message(text, view=Go(timeout=300), ephemeral=True)
 
-    async def set_mentor(self, guild, newbie, mentor, by):
-        """Речь «назначь Пете наставником Дашу» (mentor=None — подобрать свободного). → текст ответа."""
+    async def set_mentor(self, guild, newbie, mentor, by, anyone=False):
+        """Назначить или сменить наставника (mentor=None — подобрать свободного) — для команды, карточки и речи. → текст ответа.
+        Есть ли наставник — по mentor_id: ветка остаётся и без него. anyone — человек выбран явно, роль наставника не нужна."""
         db = self.bot.db
-        if mentor is not None and (mentor.bot or not (self.bot.has(mentor, config.MENTORS) or
+        if mentor is not None and (mentor.bot or not (anyone or self.bot.has(mentor, config.MENTORS) or
                                                       any(r.id in self.mentor_ids(guild) for r in mentor.roles))):
             return f"❌ {mentor.display_name} — не наставник (нужна роль 🎓 Наставник)."
+        if mentor is not None and mentor.id == newbie.id:
+            return "❌ Новичок не может быть наставником самому себе."
         row = db.one("SELECT * FROM mentorships WHERE guild_id=? AND newbie_id=? AND status='active'", guild.id, newbie.id)
-        if not row or not row["thread_id"]:
-            r = await self.assign(guild, newbie, mentor, by=by, keep=row)
-            return (f"✅ {newbie.display_name}: наставник назначен." if r and r["thread_id"]
-                    else "❌ Не назначил: " + self.why_not(guild, newbie))
-        if not mentor:
+        if row and row["mentor_id"] and not mentor:
             return f"У {newbie.display_name} уже есть наставник — скажи, кого назначить вместо."
+        try:
+            th = await self.get_thread(guild, row["thread_id"], strict=True) if row and row["thread_id"] else None
+        except livepanel.NET:
+            return "❌ Discord сейчас не отвечает — попробуй ещё раз через минуту."
+        if th is None:  # срока ещё нет, он шёл без наставника или ветку удалили
+            r = await self.assign(guild, newbie, mentor, by=by, keep=row)
+            return (f"✅ {newbie.display_name}: наставник назначен — <@{r['mentor_id']}>." if r and r["mentor_id"]
+                    else "❌ Не назначил: " + self.why_not(guild, newbie))
+        mentor = mentor or self.pick_mentor(guild, newbie.id)
+        if mentor is None:
+            return "❌ Не назначил: нет свободного наставника (роль 🎓 Наставник). Укажи человека сам."
+        if mentor.id == row["mentor_id"]:
+            return f"{mentor.display_name} и так наставник {newbie.display_name}."
+        try:
+            await th.add_user(mentor)
+        except livepanel.NET as e:
+            return f"❌ {mentor.display_name} не попал в ветку новичка: {role_why(e)}"
         db.q("UPDATE mentorships SET mentor_id=? WHERE id=?", mentor.id, row["id"])
-        th = await self.get_thread(guild, row["thread_id"])
-        if th:
-            try:
-                await th.add_user(mentor)
-                await th.send(f"🔁 Новый наставник: {mentor.mention} (назначил {by.mention})")
-            except discord.HTTPException:
-                pass
-        await safe_dm(mentor, f"🎓 Тебе передан новичок **{newbie.display_name}**.")
+        row = db.one("SELECT * FROM mentorships WHERE id=?", row["id"])
+        try:
+            await th.send(f"🔁 Новый наставник: {mentor.mention} (назначил {by.mention})")
+            if row["message_id"]:
+                await th.get_partial_message(row["message_id"]).edit(embed=self.card(guild, row), view=self.view(row))
+        except livepanel.NET as e:
+            log.info("Смена наставника: ветка не обновлена — %s", str(e)[:120])
+        await safe_dm(mentor, f"🎓 Тебе передан новичок **{newbie.display_name}**. Ветка: {th.jump_url}")
         await self.bot.log(guild, f"🔁 Наставник {newbie.mention} → {mentor.mention} ({by.mention})", "hrlog", 0x26A69A)
         return f"✅ {newbie.display_name}: новый наставник — {mentor.display_name}."
 
@@ -923,6 +1073,7 @@ class Mentorship(commands.Cog):
             except discord.HTTPException:
                 pass
 
+    @ask_loop.before_loop
     @due_loop.before_loop
     async def _before(self):
         await self.bot.wait_until_ready()
@@ -932,35 +1083,8 @@ class Mentorship(commands.Cog):
     @app_commands.rename(newbie="новичок", mentor="наставник")
     @staff_only(config.MENTORS)
     async def assign_cmd(self, inter: discord.Interaction, newbie: discord.Member, mentor: discord.Member = None):
-        db = self.bot.db
-        row = db.one("SELECT * FROM mentorships WHERE guild_id=? AND newbie_id=? AND status='active'", inter.guild.id,
-                     newbie.id)
-        if row and not row["thread_id"]:  # срок идёт без наставника — назначаем, даты сохраняем
-            await inter.response.defer(ephemeral=True)
-            r = await self.assign(inter.guild, newbie, mentor, by=inter.user, keep=row)
-            ok = bool(r and r["thread_id"])
-            return await inter.followup.send("✅ Наставник назначен." if ok else
-                                             "❌ Не назначил: " + self.why_not(inter.guild, newbie), ephemeral=True)
-        if row:
-            if not mentor:
-                return await inter.response.send_message("У новичка уже есть наставник. Укажи нового, чтобы сменить.",
-                                                         ephemeral=True)
-            db.q("UPDATE mentorships SET mentor_id=? WHERE id=?", mentor.id, row["id"])
-            th = await self.get_thread(inter.guild, row["thread_id"])
-            if th:
-                try:
-                    await th.add_user(mentor)
-                    await th.send(f"🔁 Новый наставник: {mentor.mention} (назначил {inter.user.mention})")
-                except discord.HTTPException:
-                    pass
-            await self.bot.log(inter.guild, f"🔁 Наставник {newbie.mention} → {mentor.mention} ({inter.user.mention})",
-                               "hrlog", 0x26A69A)
-            return await inter.response.send_message("✅ Наставник сменён.", ephemeral=True)
         await inter.response.defer(ephemeral=True)
-        r = await self.assign(inter.guild, newbie, mentor, by=inter.user)
-        await inter.followup.send("✅ Наставник назначен." if r and r["thread_id"] else
-                                  "❌ Не назначил: " + self.why_not(inter.guild, newbie),
-                                  ephemeral=True)
+        await inter.followup.send(await self.set_mentor(inter.guild, newbie, mentor, inter.user, anyone=True), ephemeral=True)
 
     @group.command(name="срок", description="Длительность испытательного срока для новых новичков (в днях)")
     @app_commands.rename(days="дней")
@@ -994,7 +1118,7 @@ class Mentorship(commands.Cog):
     @group.command(name="рейтинг", description="Лучшие наставники")
     async def rating_cmd(self, inter: discord.Interaction):
         rows = self.bot.db.all("""SELECT mentor_id, SUM(status='done') ok, SUM(status='failed') bad,
-                                  SUM(status='active') act FROM mentorships WHERE guild_id=? GROUP BY mentor_id
+                                  SUM(status='active') act FROM mentorships WHERE guild_id=? AND mentor_id<>0 GROUP BY mentor_id
                                   ORDER BY ok DESC, act DESC LIMIT 15""", inter.guild.id)
         medals = ["🥇", "🥈", "🥉"]
         lines = [f"{medals[i] if i < 3 else f'`{i + 1}.`'} <@{r['mentor_id']}> — 🎓 выпустил: **{r['ok'] or 0}** · "

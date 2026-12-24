@@ -21,7 +21,7 @@ from discord.ext import commands, tasks
 
 from core import config, livepanel, panelart
 from core.botcore import answer_after, guarded, now, safe_dm
-from core.parse import fmt_amount as fmt, parse_amount  # noqa: F401 — их берут и другие коги
+from core.parse import fmt_amount as fmt, is_zero, parse_amount  # noqa: F401 — их берут и другие коги
 
 log = logging.getLogger("family-bot.treasury")
 TREASURY = config.TREASURY
@@ -35,8 +35,9 @@ NET = (discord.DiscordException, aiohttp.ClientError, OSError)  # Discord не �
 PENDING_SCHEMA = """
 CREATE TABLE IF NOT EXISTS treasury_pending(
     id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, actor_id INTEGER NOT NULL, kind TEXT NOT NULL,
-    payload TEXT, summary TEXT, ts INTEGER NOT NULL, status TEXT DEFAULT 'wait');
-"""
+    payload TEXT, summary TEXT, ts INTEGER NOT NULL, status TEXT DEFAULT 'wait', channel_id INTEGER, message_id INTEGER,
+    nudged INTEGER DEFAULT 0);
+"""  # nudged — казначею напомнили, что заявка скоро сгорит
 RECOUNT_SCHEMA = """
 CREATE TABLE IF NOT EXISTS treasury_recounts(
     id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, actor_id INTEGER, before INTEGER, actual INTEGER,
@@ -48,6 +49,8 @@ CREATE INDEX IF NOT EXISTS ix_treasury_archive ON treasury_archive(guild_id, rec
 """
 RECOUNT_REASON = "перерасчёт: остаток в казне"
 PENDING_TTL = 48 * 3600  # операция «себе» ждёт второго подтверждения не дольше двух суток
+PENDING_NUDGE = 6 * 3600  # за столько до срока напоминаем казначею
+CLAIMS = ("due_claim", "fine_claim")  # «я сдал» от самого участника
 
 
 class SecondConfirm(discord.ui.DynamicItem[discord.ui.Button], template=r"trp:(?P<a>ok|no):(?P<id>\d+)"):
@@ -101,6 +104,28 @@ class OverdraftView(discord.ui.View):
         self.stop()
         await inter.response.defer()
         text = await self.cog.spend(inter.guild, inter.user, self.amount, self.reason)
+        await inter.edit_original_response(content=text, view=None)
+
+    @discord.ui.button(label="Отмена", style=discord.ButtonStyle.secondary)
+    async def no(self, inter, _):
+        self.stop()
+        await inter.response.edit_message(content="Отменено. Казна не тронута.", view=None)
+
+
+class DueAgainView(discord.ui.View):
+    """Взнос за период уже закрыт — ещё один записываем только после явного подтверждения."""
+
+    def __init__(self, cog, author_id, member, amount):
+        super().__init__(timeout=180)
+        self.cog, self.author_id, self.member, self.amount = cog, author_id, member, amount
+
+    @discord.ui.button(label="Да, сдал ещё раз — записать", style=discord.ButtonStyle.danger, emoji="⚠️")
+    async def yes(self, inter, _):
+        if inter.user.id != self.author_id:
+            return await inter.response.send_message("Подтвердить может только тот, кто отмечает взнос.", ephemeral=True)
+        self.stop()
+        await inter.response.defer()
+        text = await self.cog.take_due(inter.guild, inter.user, self.member, self.amount, again=True)
         await inter.edit_original_response(content=text, view=None)
 
     @discord.ui.button(label="Отмена", style=discord.ButtonStyle.secondary)
@@ -177,6 +202,10 @@ class Treasury(commands.Cog):
         self.bot = bot
         bot.db.c.executescript(PENDING_SCHEMA)
         bot.db.c.executescript(RECOUNT_SCHEMA)
+        have = {r[1] for r in bot.db.c.execute("PRAGMA table_info(treasury_pending)")}
+        for col, kind in (("channel_id", "INTEGER"), ("message_id", "INTEGER"), ("nudged", "INTEGER DEFAULT 0")):
+            if col not in have:  # база прежней версии
+                bot.db.c.execute(f"ALTER TABLE treasury_pending ADD COLUMN {col} {kind}")
         bot.db.c.commit()
         self.remind_loop.start()
 
@@ -215,13 +244,15 @@ class Treasury(commands.Cog):
         period = db.gget(guild, "dues:period") or "week"
         return amount, (period if period in PERIODS else "week")
 
-    async def tx(self, guild, kind, amount, actor, user_id=None, reason="", quiet=False):
+    def record(self, guild, kind, amount, actor, user_id=None, reason=""):
+        """Строка операции — без журнала и без ожиданий: пачку таких пишут внутри db.tx()."""
+        return self.bot.db.q("INSERT INTO treasury_tx(guild_id, user_id, actor_id, amount, kind, reason, ts) "
+                             "VALUES(?,?,?,?,?,?,?)", guild.id, user_id, actor.id, int(amount), kind, clean(reason, 200),
+                             int(now().timestamp())).lastrowid
+
+    async def tx(self, guild, kind, amount, actor, user_id=None, reason=""):
         reason = clean(reason, 200)
-        cur = self.bot.db.q("INSERT INTO treasury_tx(guild_id, user_id, actor_id, amount, kind, reason, ts) "
-                            "VALUES(?,?,?,?,?,?,?)", guild.id, user_id, actor.id, int(amount), kind, reason,
-                            int(now().timestamp()))
-        if quiet:  # пачку (зарплаты) пишем в журнал одной записью
-            return cur.lastrowid
+        rid = self.record(guild, kind, amount, actor, user_id, reason)
         sign = {"in": "➕ Приход", "out": "➖ Расход", "due": "✅ Взнос"}[kind]
         who = f" от <@{user_id}>" if user_id and kind != "out" else ""
         bal = self.balance(guild.id)
@@ -232,7 +263,7 @@ class Treasury(commands.Cog):
                            card=dict(kind=kind, amount=amount, who=m.display_name if m and kind != "out" else "",
                                      reason=reason, actor=actor.display_name, balance=bal))
         log.info("Казна «%s»: %s %s (%s)", guild.name, kind, amount, actor)
-        return cur.lastrowid
+        return rid
 
     def cards_on(self, guild):
         return self.bot.feature(guild, "treasury:cards")
@@ -307,15 +338,30 @@ class Treasury(commands.Cog):
         return (f"➖ Из казны **{fmt(amount)}**" + (f" — {clean(reason)}" if reason else "")
                 + f". Баланс: **{fmt(bal)}**" + (" ⚠️ казна в минусе!" if bal < 0 else "."))
 
-    async def take_due(self, guild, actor, member, amount=None):
+    def due_got(self, guild, uid):
+        """Сколько человек уже сдал взносами за текущий период."""
+        return int(self.bot.db.one("SELECT COALESCE(SUM(amount), 0) s FROM treasury_tx WHERE guild_id=? AND kind='due' AND user_id=? "
+                                   "AND ts>=?", guild.id, uid, period_start(self.dues(guild)[1]))["s"])
+
+    def due_closed(self, guild, uid):
+        """Взнос за текущий период сдан полностью?"""
+        need = self.dues(guild)[0]
+        return bool(need) and self.due_got(guild, uid) >= need
+
+    async def take_due(self, guild, actor, member, amount=None, confirmed=False, again=False):
+        """confirmed — свой взнос уже подтвердил другой человек; again — период закрыт, но взнос записываем ещё раз."""
         need, period = self.dues(guild)
         amount = amount or need
         if not amount:
             return "❌ Сумма взноса не настроена — укажи сумму или настрой взнос (Глава/зам)."
+        if not again and self.due_closed(guild, member.id):
+            return (f"⚠️ {member.display_name}: взнос за {PERIODS[period]} уже закрыт (сдано {fmt(self.due_got(guild, member.id))}) — "
+                    "второй раз не записал.")
+        if not confirmed and member.id == actor.id:  # свой взнос «сдан» — только чужими руками
+            return await self.second_confirm(guild, actor, "due_self", {"uid": member.id, "amount": int(amount), "again": again},
+                                             f"отметить свой членский взнос за {PERIODS[period]} сданным: **{fmt(amount)}**")
         await self.tx(guild, "due", amount, actor, member.id, f"членский взнос за {PERIODS[period]}")
-        got = sum(int(r["amount"]) for r in self.bot.db.all(
-            "SELECT amount FROM treasury_tx WHERE guild_id=? AND kind='due' AND user_id=? AND ts>=?",
-            guild.id, member.id, period_start(period)))
+        got = self.due_got(guild, member.id)
         tail = (f" Сдано за {PERIODS[period]}: {fmt(got)} из {fmt(need)}." if need and got < need
                 else f" Взнос за {PERIODS[period]} закрыт ✅." if need else "")
         return f"✅ Взнос {member.display_name}: **{fmt(amount)}**.{tail}"
@@ -324,6 +370,8 @@ class Treasury(commands.Cog):
         self.bot.db.gset(guild, "dues:amount", int(amount))
         self.bot.db.gset(guild, "dues:period", period)
         self.bot.db.gset(guild, "dues:since", int(now().timestamp()))
+        if not amount:
+            return "⚙️ Членский взнос отключён: сдавать ничего не нужно, должников нет."
         return f"⚙️ Членский взнос: **{fmt(amount)}** в {PERIODS[period]}. Прошлые периоды не меняются."
 
     def balance_text(self, guild):
@@ -430,20 +478,17 @@ class Treasury(commands.Cog):
         db, gid, t = self.bot.db, guild.id, int(now().timestamp())
         before = self.balance(gid)
         since, kept, _ = self.recount_keep(guild)
-        rid = db.q("INSERT INTO treasury_recounts(guild_id, actor_id, before, actual, ts) VALUES(?,?,?,?,?)",
-                   gid, actor.id, before, int(actual), t).lastrowid
         cond = "guild_id=? AND NOT (kind='due' AND ts>=?)"
-        db.q(f"INSERT INTO treasury_archive(id, guild_id, user_id, actor_id, amount, kind, reason, ts, recount_id, "
-             f"archived_ts) SELECT id, guild_id, user_id, actor_id, amount, kind, reason, ts, ?, ? FROM treasury_tx "
-             f"WHERE {cond}", rid, t, gid, since)
-        moved = db.q(f"DELETE FROM treasury_tx WHERE {cond}", gid, since).rowcount
-        start = int(actual) - kept
-        tx_id = None
-        if start:
-            tx_id = db.q("INSERT INTO treasury_tx(guild_id, user_id, actor_id, amount, kind, reason, ts) "
-                         "VALUES(?,?,?,?,?,?,?)", gid, None, actor.id, abs(start), "in" if start > 0 else "out",
-                         RECOUNT_REASON, t).lastrowid
-        db.q("UPDATE treasury_recounts SET moved=?, tx_id=? WHERE id=?", moved, tx_id, rid)
+        with db.tx():
+            rid = db.q("INSERT INTO treasury_recounts(guild_id, actor_id, before, actual, ts) VALUES(?,?,?,?,?)",
+                       gid, actor.id, before, int(actual), t).lastrowid
+            db.q(f"INSERT INTO treasury_archive(id, guild_id, user_id, actor_id, amount, kind, reason, ts, recount_id, "
+                 f"archived_ts) SELECT id, guild_id, user_id, actor_id, amount, kind, reason, ts, ?, ? FROM treasury_tx "
+                 f"WHERE {cond}", rid, t, gid, since)
+            moved = db.q(f"DELETE FROM treasury_tx WHERE {cond}", gid, since).rowcount
+            start = int(actual) - kept
+            tx_id = self.record(guild, "in" if start > 0 else "out", abs(start), actor, None, RECOUNT_REASON) if start else None
+            db.q("UPDATE treasury_recounts SET moved=?, tx_id=? WHERE id=?", moved, tx_id, rid)
         bal = self.balance(gid)
         diff = bal - before
         await self.journal(guild, f"🔄 **Перерасчёт казны** №{rid}: было по боту **{fmt(before)}** → стало **{fmt(bal)}** "
@@ -461,13 +506,14 @@ class Treasury(commands.Cog):
         r = db.one("SELECT * FROM treasury_recounts WHERE guild_id=? ORDER BY id DESC LIMIT 1", gid)
         if not r or r["undone"]:
             return "Отменять нечего: последнего перерасчёта нет или он уже отменён."
-        if r["tx_id"]:
-            db.q("DELETE FROM treasury_tx WHERE id=? AND guild_id=?", r["tx_id"], gid)
-        db.q("INSERT INTO treasury_tx(id, guild_id, user_id, actor_id, amount, kind, reason, ts) SELECT id, guild_id, "
-             "user_id, actor_id, amount, kind, reason, ts FROM treasury_archive WHERE guild_id=? AND recount_id=?",
-             gid, r["id"])
-        db.q("DELETE FROM treasury_archive WHERE guild_id=? AND recount_id=?", gid, r["id"])
-        db.q("UPDATE treasury_recounts SET undone=1 WHERE id=?", r["id"])
+        with db.tx():
+            if r["tx_id"]:
+                db.q("DELETE FROM treasury_tx WHERE id=? AND guild_id=?", r["tx_id"], gid)
+            db.q("INSERT INTO treasury_tx(id, guild_id, user_id, actor_id, amount, kind, reason, ts) SELECT id, guild_id, "
+                 "user_id, actor_id, amount, kind, reason, ts FROM treasury_archive WHERE guild_id=? AND recount_id=?",
+                 gid, r["id"])
+            db.q("DELETE FROM treasury_archive WHERE guild_id=? AND recount_id=?", gid, r["id"])
+            db.q("UPDATE treasury_recounts SET undone=1 WHERE id=?", r["id"])
         bal = self.balance(gid)
         await self.journal(guild, f"↩️ Перерасчёт №{r['id']} отменён — история вернулась, баланс **{fmt(bal)}**.\n"
                                   f"Отменил: {actor.mention}")
@@ -633,18 +679,21 @@ class Treasury(commands.Cog):
             amount = amount or need
             if not amount:
                 return "Членский взнос в семье не настроен — сдавать пока нечего."
+            if self.due_closed(guild, member.id):
+                return f"✅ Твой взнос за {PERIODS[period]} уже отмечен. Сдал вперёд — скажи казначею."
             head = f"сдал членский взнос за {PERIODS[period]} — **{fmt(amount)}**"
         dup = db.one("SELECT id FROM treasury_pending WHERE guild_id=? AND actor_id=? AND kind=? AND status='wait' "
                      "AND ts>?", guild.id, member.id, f"{what}_claim", int(now().timestamp()) - PENDING_TTL)
         if dup:
             return f"⏳ Твоя заявка №{dup['id']} уже ждёт казначея — дождись решения."
+        # заявка — до чтения скрина (ИИ думает секунды): второе нажатие увидит, что она уже есть
+        pid = db.q("INSERT INTO treasury_pending(guild_id, actor_id, kind, payload, summary, ts) VALUES(?,?,?,?,?,?)",
+                   guild.id, member.id, f"{what}_claim", json.dumps({"uid": member.id, "amount": amount, "fid": fid}),
+                   f"{member.mention} {head}"[:900], int(now().timestamp())).lastrowid
         seen = await self.read_shot(guild, image[1], image[2]) if image else None
         summary = f"{member.mention} {head}" + (f"\n{seen}" if seen else "") + ("" if image else "\n📎 Без скрина")
-        cur = db.q("INSERT INTO treasury_pending(guild_id, actor_id, kind, payload, summary, ts) VALUES(?,?,?,?,?,?)",
-                   guild.id, member.id, f"{what}_claim", json.dumps({"uid": member.id, "amount": amount, "fid": fid}),
-                   summary[:900], int(now().timestamp()))
+        db.q("UPDATE treasury_pending SET summary=? WHERE id=?", summary[:900], pid)
         livepanel.touch(self.bot, guild, "hub_lead")  # «Подтвердить в казне» на панели руководства
-        pid = cur.lastrowid
         c = self.bot.ch(guild, "treasury_log") or self.bot.ch(guild, "hrlog")
         if not c:
             db.q("UPDATE treasury_pending SET status='fail' WHERE id=?", pid)
@@ -660,8 +709,9 @@ class Treasury(commands.Cog):
             e.set_image(url=f"attachment://{image[0]}")
             kw["file"] = discord.File(io.BytesIO(image[2]), filename=image[0])
         try:
-            await c.send(content=who or None, embed=e, view=v, allowed_mentions=discord.AllowedMentions(roles=True), **kw)
-        except discord.HTTPException:
+            self.posted(pid, await c.send(content=who or None, embed=e, view=v, allowed_mentions=discord.AllowedMentions(roles=True),
+                                          **kw))
+        except NET:
             db.q("UPDATE treasury_pending SET status='fail' WHERE id=?", pid)
             return "❌ Не смог отправить заявку в канал казны — скажи казначею лично."
         return (f"🧾 Заявка №{pid} ушла казначею: {head.replace('**', '')}. Подтвердят — напишу в ЛС."
@@ -689,6 +739,38 @@ class Treasury(commands.Cog):
         return None
 
     # ---------- второе подтверждение операций «себе» ----------
+    def posted(self, pid, msg):
+        """Где стоит заявка с кнопками: сгорит — кнопки уберём."""
+        self.bot.db.q("UPDATE treasury_pending SET channel_id=?, message_id=? WHERE id=?", msg.channel.id, msg.id, pid)
+
+    async def expire_pending(self, g):
+        """Заявки старше двух суток закрываем и говорим автору; за несколько часов до срока — напоминаем казначею."""
+        db, t = self.bot.db, int(now().timestamp())
+        for r in db.all("SELECT * FROM treasury_pending WHERE guild_id=? AND status='wait' AND ts<?", g.id, t - PENDING_TTL + PENDING_NUDGE):
+            ch = g.get_channel_or_thread(r["channel_id"]) if r["channel_id"] else None
+            msg = ch.get_partial_message(r["message_id"]) if ch and r["message_id"] else None
+            try:
+                if t - r["ts"] <= PENDING_TTL:
+                    if msg and not r["nudged"]:
+                        db.q("UPDATE treasury_pending SET nudged=1 WHERE id=?", r["id"])
+                        role = self.bot.role(g, "treasurer")
+                        await msg.reply(f"⏰ {role.mention if role else ''} Заявка №{r['id']} сгорит <t:{r['ts'] + PENDING_TTL}:R> — "
+                                        "подтвердите или отклоните.", allowed_mentions=discord.AllowedMentions(roles=True))
+                    continue
+                if not db.q("UPDATE treasury_pending SET status='expired' WHERE id=? AND status='wait'", r["id"]).rowcount:
+                    continue
+                if event := json.loads(r["payload"] or "{}").get("event"):
+                    self.bonus_mark(g.id, event, None)
+                livepanel.touch(self.bot, g, "hub_lead")
+                m = g.get_member(r["actor_id"])
+                if m:
+                    await safe_dm(m, f"⌛ Казна за 2 суток не ответила на заявку №{r['id']} — она закрыта, ничего не записано. "
+                                     + ("Отправь ещё раз: `/сдал`." if r["kind"] in CLAIMS else "Если нужно — проведи операцию заново."))
+                if msg:
+                    await msg.edit(content="⌛ Не подтвердили за 2 суток — отменено.", view=None)
+            except NET as e:
+                log.info("Казна: заявка №%s — %s", r["id"], str(e)[:150])
+
     async def second_confirm(self, guild, actor, kind, payload, summary):
         """Операция, где проводящий — сам получатель. Не проводим: в канал казны с кнопками для другого человека."""
         cur = self.bot.db.q("INSERT INTO treasury_pending(guild_id, actor_id, kind, payload, summary, ts) "
@@ -710,8 +792,8 @@ class Treasury(commands.Cog):
                            "Подтвердить может любой другой человек с доступом к казне. Ждёт 2 суток.",
                            0xFB8C00, guild)
         try:
-            await c.send(content=who or None, embed=e, view=v, allowed_mentions=discord.AllowedMentions(roles=True))
-        except discord.HTTPException:
+            self.posted(pid, await c.send(content=who or None, embed=e, view=v, allowed_mentions=discord.AllowedMentions(roles=True)))
+        except NET:
             self.bot.db.q("UPDATE treasury_pending SET status='fail' WHERE id=?", pid)
             return "❌ Не смог отправить операцию на подтверждение — проверь права бота в канале казны."
         return f"🔐 Это операция себе — ушла на подтверждение другому человеку из казны (№{pid}, канал {c.mention})."
@@ -738,7 +820,7 @@ class Treasury(commands.Cog):
             db.q("UPDATE treasury_pending SET status='no' WHERE id=?", pid)
             if event:
                 self.bonus_mark(g.id, event, None)
-            if r["kind"] in ("due_claim", "fine_claim"):
+            if r["kind"] in CLAIMS:
                 m = g.get_member(r["actor_id"])
                 if m:
                     await safe_dm(m, f"✖️ Казна не подтвердила твою заявку №{pid}. Уточни у {inter.user.display_name}.")
@@ -757,24 +839,26 @@ class Treasury(commands.Cog):
                                          p.get("ranks", False), confirmed=True, after=p.get("after"))
                 if event and text.startswith("❌"):
                     self.bonus_mark(g.id, event, None)
-            elif r["kind"] in ("due_claim", "fine_claim"):
+            elif r["kind"] == "fine_cancel":
+                text = await self.fine_cancel(g, inter.user, p.get("fid"), confirmed=True)
+            else:
                 m = g.get_member(p.get("uid", 0))
                 if not m:
                     text = "Человек ушёл с сервера — не провожу."
-                elif r["kind"] == "due_claim":
-                    text = await self.take_due(g, inter.user, m, p.get("amount"))
-                else:
-                    text = await self.fine_paid(g, inter.user, m, p.get("fid"), confirmed=True)
-                if m:
-                    await safe_dm(m, f"✅ Казна подтвердила заявку №{pid}: {text}")
-            elif r["kind"] == "fine_paid":
-                m = g.get_member(p.get("uid", 0))
-                text = await self.fine_paid(g, inter.user, m, p.get("fid"), confirmed=True) if m else "Человек ушёл."
-            else:
-                text = await self.fine_cancel(g, inter.user, p.get("fid"), confirmed=True)
+                elif r["kind"] in ("due_claim", "due_self"):
+                    text = await self.take_due(g, inter.user, m, p.get("amount"), confirmed=True, again=bool(p.get("again")))
+                else:  # закрываем ровно те штрафы, что были в заявке: выписанные позже она не касается
+                    ids = p["fids"] if "fids" in p else [f["id"] for f in self.unpaid(g, m.id) if f["id"] == p.get("fid") or
+                                                         (not p.get("fid") and f["ts"] <= r["ts"])]
+                    text = await self.fine_paid(g, inter.user, m, ids, confirmed=True)
+                if m and r["kind"] in CLAIMS:
+                    await safe_dm(m, f"✅ Казна рассмотрела заявку №{pid}: {text}")
         except Exception as e:
             log.exception("Казна: подтверждённая операция №%s", pid)
-            text = f"❌ Не получилось: {str(e)[:150]}"
+            text = f"❌ Не получилось, казна не тронута: {str(e)[:150]}"
+            db.q("UPDATE treasury_pending SET status='fail' WHERE id=?", pid)
+            if event:
+                self.bonus_mark(g.id, event, None)
         try:
             await inter.followup.send(text[:1900])
         except NET:  # ответить на кнопку уже нельзя — итог сообщением в тот же канал
@@ -793,13 +877,14 @@ class Treasury(commands.Cog):
                                              {"pairs": [[m.id, a] for m, a in pairs], "reason": reason, "ranks": ranks,
                                               "after": after or {}, "event": event},
                                              self.pay_preview(guild, pairs, reason))
-        for m, a in pairs:
-            await self.tx(guild, "out", a, actor, m.id, f"зарплата: {reason}", quiet=True)
         total = sum(a for _, a in pairs)
-        if ranks:
-            self.bot.db.gset(guild, "salary:last", int(now().timestamp()))
-        for k, v in (after or {}).items():  # отметки «оплачено до» и т.п. — только когда деньги реально ушли
-            self.bot.db.gset(guild, k, v)
+        with self.bot.db.tx():  # либо выплата всем, либо никому: иначе повтор заплатил бы части людей дважды
+            for m, a in pairs:
+                self.record(guild, "out", a, actor, m.id, f"зарплата: {reason}")
+            if ranks:
+                self.bot.db.gset(guild, "salary:last", int(now().timestamp()))
+            for k, v in (after or {}).items():  # отметки «оплачено до» и т.п. — только когда деньги реально ушли
+                self.bot.db.gset(guild, k, v)
         fam = self.bot.family(guild)["name"]
         for m, a in pairs:
             await self.tell(m, f"💸 Тебе выплата из казны семьи {fam}: **{fmt(a)}** — {reason}.")
@@ -837,21 +922,20 @@ class Treasury(commands.Cog):
         return f"🧾 Штраф №{fid} {member.display_name}: **{fmt(amount)}** — {reason}. Неоплачено у него: {fmt(total)}."
 
     async def fine_paid(self, guild, actor, member, fid=None, confirmed=False):
-        if not confirmed and member.id == actor.id:  # свой штраф «оплачен» — только чужими руками
-            return await self.second_confirm(guild, actor, "fine_paid", {"uid": member.id, "fid": fid},
-                                             f"отметить свои штрафы оплаченными{f' (№{fid})' if fid else ''}: "
-                                             f"{fmt(sum(int(r['amount']) for r in self.unpaid(guild, member.id)))}")
-        rows = self.unpaid(guild, member.id)
-        if fid:
-            rows = [r for r in rows if r["id"] == int(fid)]
+        """Штраф оплачен. fid — номер, список номеров или None (все неоплаченные)."""
+        only = None if fid is None else {int(x) for x in (fid if isinstance(fid, (list, tuple)) else [fid])}
+        rows = [r for r in self.unpaid(guild, member.id) if only is None or r["id"] in only]
         if not rows:
-            return f"У {member.display_name} нет неоплаченных штрафов" + (f" с №{fid}" if fid else "") + "."
-        ts = int(now().timestamp())
-        for r in rows:
-            self.bot.db.q("UPDATE fines SET paid=1, paid_ts=? WHERE id=?", ts, r["id"])
-            await self.tx(guild, "in", r["amount"], actor, member.id, f"штраф №{r['id']}: {r['reason']}", quiet=True)
+            return f"У {member.display_name} нет неоплаченных штрафов" + (f" с №{fid}" if isinstance(fid, int) else "") + "."
         total = sum(int(r["amount"]) for r in rows)
         nums = ", ".join(f"№{r['id']}" for r in rows)
+        if not confirmed and member.id == actor.id:  # свой штраф «оплачен» — только чужими руками
+            return await self.second_confirm(guild, actor, "fine_paid", {"uid": member.id, "fids": [r["id"] for r in rows]},
+                                             f"отметить свои штрафы оплаченными ({nums}): {fmt(total)}")
+        with self.bot.db.tx():
+            for r in rows:
+                self.bot.db.q("UPDATE fines SET paid=1, paid_ts=? WHERE id=?", int(now().timestamp()), r["id"])
+                self.record(guild, "in", r["amount"], actor, member.id, f"штраф №{r['id']}: {r['reason']}")
         bal = self.balance(guild.id)
         await self.journal(guild, f"✅ Оплачены штрафы {member.mention} ({nums}): **{fmt(total)}** → в казну\n"
                                   f"Отметил: {actor.mention} · баланс: **{fmt(bal)}**", config.GREEN,
@@ -894,8 +978,10 @@ class Treasury(commands.Cog):
         """Раз в день (после 12:00 МСК) — ЛС тем, у кого неоплаченные штрафы. И табло: начался новый период взносов —
         число должников другое, хотя операций не было."""
         hub = self.bot.get_cog("Hub")
-        for g in self.bot.home_guilds if hub else ():
-            await hub.refresh_channel(g, "treasury_log")
+        for g in self.bot.home_guilds:
+            await self.expire_pending(g)
+            if hub:
+                await hub.refresh_channel(g, "treasury_log")
         t = msk_now()
         if t.hour < 12:
             return
@@ -962,8 +1048,11 @@ class Treasury(commands.Cog):
             warn = " ⚠️ больше баланса — казна уйдёт в минус" if amount and amount > self.balance(guild.id) else ""
             return f"➖ Расход из казны {s} — {clean(a.get('reason'), 100)}{warn}"
         if t == "treasury_due":
-            return f"✅ Взнос {who.display_name if who else '❓кто'}: {s if amount else 'сумма взноса по умолчанию'}"
+            again = " ⚠️ за этот период уже сдано — запишу ещё один" if who and self.due_closed(guild, who.id) else ""
+            return f"✅ Взнос {who.display_name if who else '❓кто'}: {s if amount else 'сумма взноса по умолчанию'}{again}"
         if t == "dues_set":
+            if is_zero(a.get("amount")):
+                return "⚙️ Отключить членский взнос"
             return f"⚙️ Взнос {s} в {PERIODS.get(a.get('period'), 'неделю')}"
         if t == "fine_add":
             return f"🧾 Штраф {who.display_name if who else '❓кому'}: {s} — {clean(a.get('reason'), 100)}"
@@ -971,7 +1060,7 @@ class Treasury(commands.Cog):
             return f"✅ {who.display_name if who else '❓кто'} оплатил штраф" + (f" №{a['id']}" if a.get("id") else "ы")
         if t == "salary_rate_set":
             key = a.get("role")
-            return f"💸 Ставка «{config.ROLE_NAMES.get(key, '❓роль')}»: {s if amount else 'убрать'}"
+            return f"💸 Ставка «{config.ROLE_NAMES.get(key, '❓роль')}»: {'убрать' if self.no_rate(a) else s}"
         if t == "salary_ranks":
             text = self.pay_preview(guild, self.payroll(guild), "по ставкам")
             last = self.bot.db.gget(guild, "salary:last")
@@ -990,6 +1079,11 @@ class Treasury(commands.Cog):
                 return f"💸 Выплата {', '.join(m.display_name for m in people) or '❓кому'} по {s}"
             return self.pay_preview(guild, [(m, amount) for m in people], a.get("reason") or "разовая выплата")
         return t
+
+    @staticmethod
+    def no_rate(a):
+        """Ставку просят убрать (пусто или явный ноль), а не назвали сумму, которую мы не поняли."""
+        return a.get("amount") in (None, "") or is_zero(a.get("amount"))
 
     async def speech(self, guild, actor, a, who=None):
         """Выполняет действие казны из речи. Возвращает строку-итог."""
@@ -1035,6 +1129,8 @@ class Treasury(commands.Cog):
         if t == "salary_rate_set":
             if a.get("role") not in RATE_ROLES:
                 return "❌ Не понял, для какой роли ставка."
+            if not amount and not self.no_rate(a):
+                return f"❌ Не понял сумму «{clean(a.get('amount'), 40)}» — ставку не трогаю. Пиши как в игре: 30к, 1.5кк."
             return self.set_rate(guild, a["role"], amount)
         if t in ("salary_role", "salary_pay") and not amount:
             return "❌ Не понял сумму на человека. Пиши как в игре: 50к, 1.5кк."
@@ -1051,7 +1147,9 @@ class Treasury(commands.Cog):
         if t == "treasury_due":
             if not who:
                 return "❌ Не понял, кто сдал взнос — назови ник точнее."
-            return await self.take_due(guild, actor, who, amount)
+            return await self.take_due(guild, actor, who, amount, again=True)  # про «уже сдано» сказали до «Выполнить»
+        if t == "dues_set" and is_zero(a.get("amount")):
+            return self.set_dues(guild, 0, a.get("period") if a.get("period") in PERIODS else self.dues(guild)[1])
         if not amount:
             return "❌ Не понял сумму. Пиши как в игре: 50к, 1.5кк, 200000."
         if t == "treasury_in":
@@ -1133,6 +1231,10 @@ class Treasury(commands.Cog):
             n = await self._amount(inter, amount)
             if not n:
                 return
+        if self.due_closed(inter.guild, member.id):
+            return await inter.response.send_message(
+                f"⚠️ {member.display_name} за этот период уже сдал {fmt(self.due_got(inter.guild, member.id))}. Точно записать ещё один взнос?",
+                view=DueAgainView(self, inter.user.id, member, n), ephemeral=True)
         await answer_after(inter, self.take_due(inter.guild, inter.user, member, n), ephemeral=True)
 
     @group.command(name="должники", description="Кто не сдал членский взнос за текущий период")
@@ -1175,14 +1277,15 @@ class Treasury(commands.Cog):
 
     @group.command(name="настроить-взнос", description="Сумма членского взноса и период (Глава/зам)")
     @app_commands.rename(amount="сумма", period="период")
+    @app_commands.describe(amount="Например 100к; 0 — взноса нет")
     @app_commands.choices(period=[app_commands.Choice(name="В неделю", value="week"),
                                   app_commands.Choice(name="В месяц", value="month")])
     @treasury_only()
     async def c_dues(self, inter: discord.Interaction, amount: str, period: app_commands.Choice[str]):
         if not await self.gate(inter, "dues", DUES_SETTERS):
             return
-        n = await self._amount(inter, amount)
-        if n:
+        n = 0 if is_zero(amount) else await self._amount(inter, amount)
+        if n is not None:
             text = self.set_dues(inter.guild, n, period.value)
             await inter.response.send_message(text, ephemeral=True)
             await self.journal(inter.guild, f"{text}\nНастроил: {inter.user.mention}")
@@ -1261,7 +1364,7 @@ class Treasury(commands.Cog):
     async def c_rate(self, inter: discord.Interaction, role: app_commands.Choice[str], amount: str):
         if not await self.gate(inter, "salary", DUES_SETTERS):
             return
-        n = 0 if str(amount).strip() in ("0", "-") else await self._amount(inter, amount)
+        n = 0 if is_zero(amount) else await self._amount(inter, amount)
         if n is None:
             return
         text = self.set_rate(inter.guild, role.value, n)
