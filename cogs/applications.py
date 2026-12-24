@@ -520,6 +520,8 @@ class Applications(commands.Cog):
                            "заявку» — продолжишь с этого места.")
         if st == "exam":
             return head + "Ты начал анкету, но тест не закончил. Жми «📨 Подать заявку» и пройди заново."
+        if st == "verify" and self.bot.db.gget(g, sensor.MUST_KEY) != "1":  # проверка не нужна — просто карточка ещё не ушла
+            return head + "Отправляю рекрутёрам — это займёт несколько минут. Ничего делать не нужно."
         if st == "verify":
             return head + f"⚠️ Заявка ещё НЕ отправлена. {MUST_TEXT}"
         if st == "exam_failed":
@@ -577,7 +579,8 @@ class Applications(commands.Cog):
         old = (now() - dt.timedelta(days=3)).isoformat()
         # бот упал между «отправлена» и карточкой — рекрутёры её не видели (5 минут — чтобы не спутать с отправкой, которая идёт сейчас)
         for a in db.all("SELECT id FROM applications WHERE guild_id=? AND status='new' AND message_id IS NULL AND "
-                        "COALESCE(archived, 0)=0 AND created_at<?", g.id, (now() - dt.timedelta(minutes=5)).isoformat()):
+                        "COALESCE(archived, 0)=0 AND created_at<?", g.id, (now() - dt.timedelta(minutes=5)).isoformat()) \
+                if self.bot.ch(g, "review") else ():
             db.q("UPDATE applications SET status='verify' WHERE id=?", a["id"])
             await self.deliver(g, a["id"])
         await self.verify_watch(g, day, old)
@@ -749,7 +752,7 @@ class Applications(commands.Cog):
         wait = self.waiting_verify(gid, u.id)
         if wait:
             v = self.verify_view(inter.guild, wait)
-            if v:
+            if v and db.gget(gid, sensor.MUST_KEY) == "1":
                 return await inter.response.send_message(f"📄 Заявка №{wait['id']} почти готова. {MUST_TEXT}", view=v, ephemeral=True)
             await inter.response.send_message(f"✅ Заявка №{wait['id']} отправлена! Ответ придёт в личные сообщения.", ephemeral=True)
             return await self.deliver(inter.guild, wait["id"])  # проверку успели выключить
