@@ -76,6 +76,8 @@ CHANNEL_ONLY = {"purge", "slowmode", "poll"}  # работают с текущи
 EVERYONE = config.FAMILY_PLUS
 MUSIC = frozenset(musicwords.RIGHTS.values())  # о музыке: ответы на такие просьбы в канале музыки не копятся
 MUSIC_FADE = 15    # через столько секунд они исчезают
+VOICE = {"listen", "listen_stop", "leave"}  # «зайди в войс», «выйди»: это между человеком и ботом, в общем чате такой ответ не нужен
+VOICE_FADE = 30    # поэтому он сам исчезает; подсказку, как командовать, открывает кнопка — её видит только нажавший
 # (только для семьи, без друзей, — forum_check, paid_claim, vacation, vacation_end, data: их права целиком в PERMS)
 FOR_ALL = {*GAME_ACTS, "image", "image_edit", "chat_find", "jobs", "events", "law_doc", "room", "car_list", "web_search", "missed", "law",
            "roll", "queue", "top", "profile", "remind", "market", "music_play", "music_skip", "music_stop", "music_pause", "music_resume",
@@ -876,6 +878,15 @@ class Assistant(commands.Cog):
             return send
         return functools.partial(send, delete_after=MUSIC_FADE)
 
+    def brief(self, ctx, send, plan):
+        """Ответы, которым в общем чате не место: «зайди в войс» — в любом канале, о музыке — в её канале. Исчезают сами."""
+        types = {a["type"] for a in plan}
+        if types <= MUSIC:
+            return self.fading(ctx, send)
+        if types <= VOICE and getattr(ctx, "voice", False) is not True and not getattr(ctx, "dm", False):
+            return functools.partial(send, delete_after=VOICE_FADE)
+        return send
+
     async def song(self, ctx, request, send):
         """Просьба о музыке — сразу, без ИИ («пауза», «другую песню», «включи Кино»). → итог или None — это не о музыке."""
         g, music = ctx.author.guild, self.bot.get_cog("Music")
@@ -1424,8 +1435,7 @@ class Assistant(commands.Cog):
                 what = ", ".join(dict.fromkeys(LABEL[a["type"]] for a in here))
                 await send(content=f"🙅 {what} — это делается в канале сервера, а не в личке. Напиши там.")
                 return "Это только в канале сервера"
-        if all(a["type"] in MUSIC for a in plan):
-            send = self.fading(ctx, send)
+        send = self.brief(ctx, send, plan)
         denied = [a for a in plan if not self.may(ctx.author, a["type"])]
         if denied:
             what = ", ".join(dict.fromkeys(LABEL[a["type"]] for a in denied))
@@ -1597,7 +1607,11 @@ class Assistant(commands.Cog):
             said = (text if facts or failed else reply or "Готово")
             # справка закончилась вопросом («кто ты по игре?») — следующий ответ автора без «Швейцар» тоже наш
             self.remember(ctx, request, said[:1200], ask=str(said).rstrip().endswith("?"))
-            await send(content=(text or "Готово.")[:1900])
+            kw = {}
+            if any(a["type"] == "listen" for a in plan) and not failed and getattr(ctx, "voice", False) is not True:
+                from cogs.jarvis import howto_view
+                kw["view"] = howto_view()
+            await send(content=(text or "Готово.")[:1900], **kw)
             for e in extra[:2]:
                 await (send(**e) if isinstance(e, dict) else send(embed=e))
             if facts:  # в голосе зачитываем сам ответ, без разметки и ссылок

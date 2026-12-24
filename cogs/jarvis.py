@@ -1088,6 +1088,27 @@ class Radio(Listener):
         return any(m.id == uid and not m.bot for m in getattr(ch, "members", []))
 
 
+class HowToButton(discord.ui.DynamicItem[discord.ui.Button], template=r"jv:howto"):
+    """«Как командовать» под коротким ответом в чате: подсказку видит только нажавший."""
+
+    def __init__(self):
+        super().__init__(discord.ui.Button(label="Как командовать", emoji="🎙", style=discord.ButtonStyle.secondary, custom_id="jv:howto"))
+
+    @classmethod
+    async def from_custom_id(cls, inter, item, match):
+        return cls()
+
+    async def callback(self, inter):
+        jv = inter.client.get_cog("Jarvis")
+        await inter.response.send_message(jv.howto(inter.guild) if jv and inter.guild else "Голосовой режим сейчас не загружен.", ephemeral=True)
+
+
+def howto_view():
+    v = discord.ui.View(timeout=None)
+    v.add_item(HowToButton())
+    return v
+
+
 class Jarvis(commands.Cog):
     closing: "set[int]" = set()  # собрания, у которых дораспознаём конец: их отчёт ещё впереди
     key_fail: "dict[str, tuple]" = {}  # ключ Groq → (с какого времени распознавание не работает, почему)
@@ -1672,8 +1693,15 @@ class Jarvis(commands.Cog):
                 self.bot.spawn(self.say(guild, self.MUSIC_HELLO))
         elif hello != "":
             self.bot.spawn(self.say(guild, hello or self.named(guild, random.choice(HELLO))))
-        return self.named(guild, f"🎙 Слушаю команды в {ch.mention}. Говори: «Швейцар, …». Первые 15 минут что услышал и что сделал "
-                                 "покажу здесь (видишь только ты), дальше — только голосом. В чат ничего не пишу.\n"
+        said = f"🎙 Слушаю команды в {ch.mention}."
+        if inter is None:  # позвали словами в общем чате: там хватит строки, подсказка — под кнопкой (HowToButton)
+            return said
+        return (f"{said} Первые 15 минут что услышал и что сделал покажу здесь (видишь только ты), дальше — только голосом.\n"
+                + self.howto(guild))
+
+    def howto(self, guild):
+        return self.named(guild, "Говори: «Швейцар, …». В чат ничего не пишу.\n"
+                                 "Музыка: «Швейцар, пауза», «дальше», «громче», «включи …».\n"
                                  "Меня можно перебить: «стоп» — замолчу, «всё, выйди» — уйду.\n"
                                  "Серьёзное (мут, выговор…) подтверждай голосом: «Швейцар, да» / «Швейцар, нет». "
                                  "Выключить: «Швейцар, выйди» или `/швейцар`.")
@@ -2398,4 +2426,5 @@ class Jarvis(commands.Cog):
 
 
 async def setup(bot):
+    bot.add_dynamic_items(HowToButton)
     await bot.add_cog(Jarvis(bot))
