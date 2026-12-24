@@ -421,6 +421,8 @@ class Automation(commands.Cog):
     async def missed(self, member, hours=12, voice=False):
         """voice=True — коротко и без разметки, для озвучки при входе в войс (Persona.catchup)."""
         g = member.guild
+        if voice and not (self.on(g, "missed") and self.bot.ai_for(g).on):
+            return None  # вслух про выключенную функцию не рассказываем
         if not self.on(g, "missed"):
             return "Сводка «что пропустил» у семьи выключена (`/настройки` → «Автоматизация»)."
         hours = max(1, min(72, int(hours or 12)))
@@ -451,7 +453,7 @@ class Automation(commands.Cog):
             rest.append([f"[летопись] {str(r['text'])[:200]}" for r in reversed(rows)])
         lines = [x for part in must + rest for x in part]
         if not lines:
-            return f"😴 За {hours} ч ничего не было. Тишина, как на кладбище."
+            return None if voice else f"😴 За {hours} ч ничего не было. Тишина, как на кладбище."
         top = "\n".join(x for part in share_out(must, MUST_CHARS) for x in part)
         low = "\n".join(x for part in share_out(rest, MISSED_CHARS - len(top)) for x in part)
         blob = "\n\n".join(x for x in (top and "ОБЪЯВЛЕНИЯ И СБОРЫ:\n" + top, low and "ОСТАЛЬНОЕ:\n" + low) if x)

@@ -22,13 +22,24 @@ HEAD_NONE = ["Таких нет. Не выдумывай.", "Никого. Чи�
              "Нету таких, хоть обыщись."]
 
 
+def role_ids(bot, guild, key):
+    """Все роли сервера с этим значением: основная и дополнительные (сайт → «Роли»). Пусто — роли у семьи нет."""
+    main = bot.role(guild, key)
+    return set(bot.role_ids(guild, [key])) | ({main.id} if main else set())
+
+
+def wears(member, ids):
+    return any(r.id in ids for r in member.roles)
+
+
 def is_inactive(bot, guild, member, days=INACTIVE_DAYS):
     """Мерка «💤 Неактив»: отпускник или сидит в войсе — активен, иначе по last_seen (activity, по guild_id)."""
-    vac = bot.role(guild, "vacation")
-    if (vac and vac in member.roles) or member.voice:
+    if member.voice or wears(member, role_ids(bot, guild, "vacation")):
         return False
     last = last_seen(bot, guild, member)
-    return not last or last < now() - dt.timedelta(days=days)
+    if last is None:  # ни разу не видели: новичку даём те же days дней со дня вступления
+        last = getattr(member, "joined_at", None)
+    return not isinstance(last, dt.datetime) or last < now() - dt.timedelta(days=days)
 
 
 def last_seen(bot, guild, member):
@@ -54,8 +65,7 @@ def week_elapsed_days(t=None):
 def at_risk(bot, guild, member):
     """«На грани неактива» → причина строкой или None. Ещё не неактив, но гаснет: давно не заходил, в войсе намного
     реже своего обычного, пропустил два последних сбора, на которые записывался. Без ИИ — только по данным."""
-    vac = bot.role(guild, "vacation")
-    if (vac and vac in member.roles) or is_inactive(bot, guild, member):
+    if wears(member, role_ids(bot, guild, "vacation")) or is_inactive(bot, guild, member):
         return None
     why = []
     last = last_seen(bot, guild, member)
@@ -151,14 +161,14 @@ def query(bot, guild, a):
     pool = bot.family_members(guild) if f["in_family"] else [m for m in guild.members if not m.bot]
     for key in (f["rank"], f["post"]):
         if key:
-            role = bot.role(guild, key)
-            pool = [m for m in pool if role and role in m.roles]
-            if not role:
+            ids = role_ids(bot, guild, key)
+            pool = [m for m in pool if wears(m, ids)]
+            if not ids:
                 notes.append(f"роли «{config.ROLE_NAMES.get(key, key)}» на сервере нет")
     # «отбыл срок» имеет смысл только у новичков
     if f["probation_done"] is not None and not f["rank"]:
-        nb = bot.role(guild, "newbie")
-        pool = [m for m in pool if nb and nb in m.roles]
+        ids = role_ids(bot, guild, "newbie")
+        pool = [m for m in pool if wears(m, ids)]
     info = {m.id: [] for m in pool}
     men = bot.get_cog("Mentorship")
 
@@ -218,14 +228,14 @@ def query(bot, guild, a):
         else:
             from core.parse import fmt_amount
             owe = {m.id: got for m, got in tr.debtors(guild)}
-            free = [r for r in (bot.role(guild, "vacation"), bot.role(guild, "newbie")) if r]
+            free = role_ids(bot, guild, "vacation") | role_ids(bot, guild, "newbie")
             if f["dues"] == "unpaid":
                 keep(lambda m: m.id in owe)
                 for m in pool:
                     info[m.id].append(f"сдал {fmt_amount(owe[m.id])} из {fmt_amount(need)}")
             else:
-                keep(lambda m: m.id not in owe and not any(r in m.roles for r in free))
-            if any(any(r in m.roles for r in free) for m in bot.family_members(guild)):
+                keep(lambda m: m.id not in owe and not wears(m, free))
+            if any(wears(m, free) for m in bot.family_members(guild)):
                 notes.append("новички и отпускники взнос не платят")
     if f["at_risk"] is not None:
         risk = {m.id: at_risk(bot, guild, m) for m in pool}

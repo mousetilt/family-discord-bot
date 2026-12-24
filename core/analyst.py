@@ -9,7 +9,9 @@
 Считает база. Числа ответа сверяются с результатами (`ungrounded`), таблица и график строятся из них же — не из слов ИИ.
 Новые данные — строчка в TABLES + загрузчик `l_<имя>`. Тумблер — `assistant:analyst`."""
 import asyncio
+import collections
 import datetime as dt
+import itertools
 import json
 import logging
 import re
@@ -31,6 +33,17 @@ LOG_CHARS = 9000
 SQL_SEC = 4
 TOTAL_SEC = 100
 LOAD_MAX = 150_000   # строк одной таблицы (новые важнее)
+
+
+# функции SQL, которые нужны для подсчётов; остальное (load_extension, zeroblob, hex…) — нельзя
+FUNCS = frozenset("""abs avg ceil ceiling coalesce concat concat_ws count cume_dist current_date current_time current_timestamp date
+    datetime dense_rank exp first_value floor format glob group_concat if ifnull iif instr julianday lag last_value lead length like ln
+    log log10 log2 lower ltrim max min mod nth_value ntile nullif percent_rank pow power printf random rank replace round row_number rtrim
+    sign sqrt strftime string_agg substr substring sum time timediff total trim trunc typeof unicode unixepoch upper""".split())
+CELL = 1000          # знаков в одной ячейке
+RESULT_ROOM = 200_000    # знаков в ответе одного запроса
+QUESTION_ROOM = 600_000  # …и во всех ответах на вопрос
+CHUNK = 2000         # строк за раз: между порциями бот отвечает другим
 
 
 def msk(v, day=False):
@@ -71,7 +84,7 @@ TABLES = {
     "exams": ("попытки экзамена", {"person": "кто", "score": "верных", "total": "вопросов", "passed": "1 — сдал",
               "training": "1 — тренировка", "date": "когда"}, "own", None),
     "newbie_form": ("база данных: данные членов семьи — игровой счёт, телефон, статики…", {"person": "кто", "question": "вопрос",
-                    "answer": "ответ", "confirmed": "1 — засчитано", "date": "когда"}, "all", "hr"),
+                    "answer": "ответ", "confirmed": "1 — засчитано", "date": "когда"}, "all", "hr:quest"),
     "mentoring": ("испытательный срок и наставники", {"newbie": "новичок", "mentor": "наставник или NULL",
                   "started": "начало", "due": "срок до", "status": "active — идёт", "closed": "закрыт"}, "staff", None),
     "warns": ("выговоры", {"person": "кому", "given_by": "кто выдал", "reason": "за что", "date": "когда",
@@ -150,18 +163,20 @@ class Space:
     def __init__(self, bot, guild, member):
         self.bot, self.g, self.me, self.db = bot, guild, member, bot.db
         self.boss = bool(bot.has(member, STAFF))
-        self.names, self.loaded, self.since = {}, set(), {}
+        self.names, self.loaded, self.since, self.chans = {}, set(), {}, {}
+        self.room, self.twins = QUESTION_ROOM, None
         self.c = sqlite3.connect(":memory:", check_same_thread=False)
         self.locked, self.deadline = False, 0.0
         self.busy = None  # future запроса, который сейчас выполняет поток
         self.c.create_function("lower", 1, lambda s: s.lower().replace("ё", "е") if isinstance(s, str) else s)
         self.c.create_function("upper", 1, lambda s: s.upper() if isinstance(s, str) else s)
         if hasattr(self.c, "setlimit"):  # Python 3.11+
-            self.c.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 1_000_000)
+            self.c.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 30_000)  # одна операция над строкой не прерывается — строки короткие
+            self.c.setlimit(sqlite3.SQLITE_LIMIT_LIKE_PATTERN_LENGTH, 200)
             self.c.setlimit(sqlite3.SQLITE_LIMIT_SQL_LENGTH, 20_000)
             self.c.setlimit(sqlite3.SQLITE_LIMIT_ATTACHED, 0)
         self.c.set_authorizer(self._auth)
-        self.c.set_progress_handler(lambda: 1 if self.locked and time.monotonic() > self.deadline else 0, 5000)
+        self.c.set_progress_handler(lambda: 1 if self.locked and time.monotonic() > self.deadline else 0, 200)
         self.allowed = {t: v for t, v in TABLES.items() if self._may(v)}
 
     def close(self):
@@ -197,8 +212,7 @@ class Space:
         if action == sqlite3.SQLITE_READ:
             return sqlite3.SQLITE_OK if not str(a).startswith("sqlite_") else sqlite3.SQLITE_DENY
         if action == sqlite3.SQLITE_FUNCTION:
-            bad = ("load_extension", "randomblob", "zeroblob", "readfile", "writefile")
-            return sqlite3.SQLITE_DENY if str(b).lower() in bad else sqlite3.SQLITE_OK
+            return sqlite3.SQLITE_OK if str(b).lower() in FUNCS else sqlite3.SQLITE_DENY
         return sqlite3.SQLITE_DENY
 
     # ---------- описание для ИИ ----------
@@ -217,7 +231,7 @@ class Space:
         out = []
         for m in self.bot.family_members(self.g)[:limit]:
             alias = self.db.gget(self.g.id, f"alias:{m.id}")
-            out.append(m.display_name + (f" (зовут: {alias})" if alias else ""))
+            out.append(self.name(m.id) + (f" (зовут: {alias})" if alias else ""))
         return "; ".join(out)
 
     # ---------- загрузка ----------
@@ -231,10 +245,22 @@ class Space:
                 r = self.rows("SELECT nick FROM applications WHERE guild_id=? AND user_id=? ORDER BY id DESC LIMIT 1",
                               self.g.id, uid)
                 nick = r[0]["nick"] if r else None
-            self.names[uid] = m.display_name if m else f"{nick} (ушёл)" if nick else f"ушедший …{str(uid)[-4:]}"
+            self.names[uid] = self.unlike(m) if m else f"{nick} (ушёл)" if nick else f"ушедший …{str(uid)[-4:]}"
         return self.names[uid]
 
+    def unlike(self, m):
+        """Имя человека; у тёзок — с различием: в таблицах человек — это имя, и двое одинаковых слились бы в одного."""
+        if self.twins is None:
+            many = collections.Counter(x.display_name.casefold() for x in self.g.members if not x.bot)
+            self.twins = {n for n, k in many.items() if k > 1}
+        return f"{m.display_name} (ID …{str(m.id)[-4:]})" if m.display_name.casefold() in self.twins else m.display_name
+
     def chan(self, cid):
+        if cid not in self.chans:
+            self.chans[cid] = self.chan_name(cid)
+        return self.chans[cid]
+
+    def chan_name(self, cid):
         c = self.g.get_channel(int(cid)) if cid else None
         if c is None:
             return "удалённый канал" if cid else None
@@ -247,23 +273,46 @@ class Space:
             log.info("Аналитик: нет данных — %s", str(e)[:100])
             return []
 
+    def whose(self):
+        """Чьи записи больших таблиц читать: (сервер, человек, человек); 0 — всех, рядовому — только свои."""
+        uid = 0 if self.boss else self.me.id
+        return self.g.id, uid, uid
+
     def mine(self, uid):
         return self.boss or uid == self.me.id
 
+    def pages(self, sql, *args):
+        """Большая таблица порциями по id записи (в запросе он — rid), новые сначала: год войса одним куском остановил бы бота."""
+        last, left = 1 << 62, LOAD_MAX
+        while left > 0:
+            rows = self.rows(sql + " AND rowid<? ORDER BY rowid DESC LIMIT ?", *args, last, min(CHUNK, left))
+            yield from rows
+            if len(rows) < CHUNK:
+                return
+            last, left = rows[-1]["rid"], left - len(rows)
+
     def load(self, names):
         """Подтянуть таблицы, упомянутые в запросе."""
+        for _ in self.loading(names):
+            pass
+
+    def loading(self, names):
+        """load() по шагам: между ними можно отдать управление."""
         self.locked = False
         for t in names:
             if t in self.loaded or t not in self.allowed:
                 continue
             cols = list(self.cols(t))
-            data = [tuple(r.get(c) for c in cols) for r in getattr(self, f"l_{t}")()][:LOAD_MAX]
             self.c.execute(f"CREATE TABLE {t}(" + ", ".join(f'"{c}"' for c in cols) + ")")
-            self.c.executemany(f"INSERT INTO {t} VALUES({','.join('?' * len(cols))})", data)
+            i, days = cols.index(DATED[t]) if t in DATED else None, set()
+            rows = itertools.islice(getattr(self, f"l_{t}")(), LOAD_MAX)
+            while part := [tuple(v[:CELL] if isinstance(v, str) else v for v in map(r.get, cols)) for r in itertools.islice(rows, CHUNK)]:
+                self.c.executemany(f"INSERT INTO {t} VALUES({','.join('?' * len(cols))})", part)
+                if i is not None:
+                    days.update(r[i][:10] for r in part if r[i])
+                yield
             self.loaded.add(t)
-            if t in DATED:
-                i = cols.index(DATED[t])
-                days = [r[i][:10] for r in data if r[i]]
+            if i is not None:
                 self.since[t] = (min(days), max(days)) if days else None
         self.c.commit()
 
@@ -292,7 +341,7 @@ class Space:
                 days = max(0, int((now_ - t) // 86400))
             fam = bot.in_family(m)
             out.append({
-                "person": m.display_name, "in_family": int(bool(fam)), "rank": bot.rank_name(m) if fam else "не в семье",
+                "person": self.name(m.id), "in_family": int(bool(fam)), "rank": bot.rank_name(m) if fam else "не в семье",
                 "posts": ", ".join(n for n, r in posts if r is not None and r in m.roles) or None,
                 "server_roles": ", ".join(r.name for r in m.roles if r.name != "@everyone"),
                 "nick": ap["nick"] if ap else None, "static": ap["static_id"] if ap else None,
@@ -313,15 +362,17 @@ class Space:
                 act.flush_all(self.g)  # дописать тех, кто сидит прямо сейчас
             except Exception:  # noqa: BLE001
                 log.exception("Аналитик: не дописал текущие сессии")
-        return [{"person": self.name(r["user_id"]), "channel": self.chan(r["channel_id"]), "start": msk(r["start"]),
-                 "finish": msk(r["end"]), "minutes": round((r["end"] - r["start"]) / 60, 1), "day": msk(r["start"], True)}
-                for r in self.rows("SELECT * FROM voice_sess WHERE guild_id=? ORDER BY start DESC LIMIT ?", self.g.id,
-                                   LOAD_MAX) if self.mine(r["user_id"])]
+        # даты считает база: в Python это вдесятеро дольше
+        return ({"person": self.name(r["user_id"]), "channel": self.chan(r["channel_id"]), "start": r["a"], "finish": r["b"],
+                 "minutes": round((r["end"] - r["start"]) / 60, 1), "day": r["a"] and r["a"][:10]}
+                for r in self.pages("SELECT rowid AS rid, user_id, channel_id, start, end, "
+                                    "strftime('%Y-%m-%d %H:%M', start, 'unixepoch', '+3 hours') a, "
+                                    "strftime('%Y-%m-%d %H:%M', end, 'unixepoch', '+3 hours') b FROM voice_sess "
+                                    "WHERE guild_id=? AND (?=0 OR user_id=?)", *self.whose()))
 
     def l_messages(self):
-        return [{"person": self.name(r["user_id"]), "day": r["day"], "channel": self.chan(r["channel_id"]),
-                 "count": r["n"]} for r in self.rows("SELECT * FROM msg_day WHERE guild_id=? ORDER BY day DESC LIMIT ?",
-                                                     self.g.id, LOAD_MAX) if self.mine(r["user_id"])]
+        return ({"person": self.name(r["user_id"]), "day": r["day"], "channel": self.chan(r["channel_id"]), "count": r["n"]}
+                for r in self.pages("SELECT rowid AS rid, * FROM msg_day WHERE guild_id=? AND (?=0 OR user_id=?)", *self.whose()))
 
     def l_applications(self):
         return [{"id": r["id"], "person": self.name(r["user_id"]), "nick": r["nick"], "static": r["static_id"],
@@ -344,10 +395,10 @@ class Space:
 
     def l_newbie_form(self):
         from . import quest
-        items = {t["id"]: t for t in quest.tasks(self.db, self.g.id)}
+        items, full = {t["id"]: t for t in quest.tasks(self.db, self.g.id)}, quest.sees_all(self.bot, self.me)
         return [{"person": self.name(r["user_id"]), "question": items[r["task"]]["q"], "answer": r["value"], "confirmed": r["ok"],
                  "date": msk(r["ts"])} for r in self.rows("SELECT * FROM quest_answers WHERE guild_id=?", self.g.id)
-                if r["task"] in items and (items[r["task"]]["open"] or self.mine(r["user_id"]))]
+                if r["task"] in items and (items[r["task"]]["open"] or full or r["user_id"] == self.me.id)]
 
     def l_mentoring(self):
         return [{"newbie": self.name(r["newbie_id"]), "mentor": self.name(r["mentor_id"]), "started": msk(r["started_at"]),
@@ -450,10 +501,10 @@ class Space:
         return out
 
     def l_journal(self):
-        return [{"person": self.name(r["user_id"]), "by": self.name(r["actor_id"]), "kind": r["kind"],
+        return ({"person": self.name(r["user_id"]), "by": self.name(r["actor_id"]), "kind": r["kind"],
                  "text": re.sub(r"<@!?(\d+)>", lambda x: self.name(int(x[1])) or "?", r["text"] or ""),
                  "date": msk(r["ts"])}
-                for r in self.rows("SELECT * FROM member_log WHERE guild_id=? ORDER BY id DESC LIMIT 50000", self.g.id)]
+                for r in self.rows("SELECT * FROM member_log WHERE guild_id=? ORDER BY id DESC LIMIT 50000", self.g.id))
 
     # ---------- данные из игры ----------
     def l_game_prices(self):
@@ -511,6 +562,19 @@ class Space:
     # ---------- запрос ----------
     def prepare(self, sql):
         """Проверить и подтянуть таблицы (в потоке бота: база бота — только из него). → чистый SQL."""
+        sql, need = self.check(sql)
+        self.load(need)
+        return sql
+
+    async def ready(self, sql):
+        """prepare(), который не держит бота: большие таблицы грузятся порциями."""
+        sql, need = self.check(sql)
+        for _ in self.loading(need):
+            await asyncio.sleep(0)
+        return sql
+
+    def check(self, sql):
+        """→ (чистый SQL, какие таблицы ему нужны); нельзя — ValueError."""
         sql = str(sql or "").strip().rstrip(";").strip()
         if not re.match(r"(?is)(select|with)\b", sql):
             raise ValueError("можно только SELECT")
@@ -518,17 +582,23 @@ class Space:
         closed = [t for t in TABLES if t not in self.allowed and re.search(rf"(?i)\b(?:from|join)\s+[\"`]?{t}\b", sql)]
         if closed:
             raise ValueError(f"таблица {closed[0]} этому человеку недоступна")
-        self.load([t for t in self.allowed if t in words])
-        return sql
+        return sql, [t for t in self.allowed if t in words]
 
     def run(self, sql):
         """Выполнить (можно в отдельном потоке) → (колонки, строки)."""
         self.locked, self.deadline = True, time.monotonic() + SQL_SEC
         cur = self.c.execute(sql)
-        rows = cur.fetchmany(ROWS + 1)
-        cols = [d[0] for d in cur.description or []]
-        cur.close()
-        return cols, [tuple(r) for r in rows]
+        cols, rows, size = [d[0] for d in cur.description or []], [], 0
+        try:
+            for r in itertools.islice(cur, ROWS + 1):
+                rows.append(tuple(v[:CELL] if isinstance(v, str) else v for v in r))
+                size += sum(len(v) if isinstance(v, str) else 8 for v in rows[-1])
+                if size > min(RESULT_ROOM, self.room):
+                    raise ValueError("ответ слишком большой — выбери меньше колонок или строк, считай в SQL")
+        finally:
+            cur.close()
+        self.room -= size
+        return cols, rows
 
 
 # ---------- проверка чисел ----------
@@ -673,7 +743,7 @@ async def _ask(bot, ai, space, guild, member, question, history, nsfw):
         if sqls and left:
             for sql in list(sqls)[:STEP_SQL]:
                 try:
-                    sql = space.prepare(sql)
+                    sql = await space.ready(sql)
                     cols, rows = await space.query(sql)
                     results.append((cols, rows))
                     used |= _uses(sql, space.loaded)
@@ -692,7 +762,7 @@ async def _ask(bot, ai, space, guild, member, question, history, nsfw):
         if not text:
             parts.append("Ответ пустой. Верни один из трёх видов JSON.")
             continue
-        bad = ungrounded(text, results, question, chat)
+        bad = await asyncio.to_thread(ungrounded, text, results, question, chat)
         bad += [t for t in re.findall(r"<[@#][^>]*>|@everyone|@here", text) if t not in chat]
         if bad:
             if warned or not left:
@@ -720,7 +790,7 @@ def _final(space, d, text, results, used, chat):
     if chat:
         foot = (foot + "; история чата") if foot else "-# Основано на истории чата"
     return {"text": text + ("\n" + foot if foot else ""),
-            "table": (t[0], t[1][:ROWS]) if t and len(t[0]) > 1 and len(t[1]) > 1 else None,
+            "table": (t[0], t[1][:ROWS]) if t and len(t[0]) > 1 and len(t[1]) > 1 else None, "more": bool(t and len(t[1]) > ROWS),
             "chart": (ch.get("type") if ch.get("type") in ("bar", "line") else "bar",
                       " ".join(str(ch.get("title") or "").split())[:80], c[0], c[1][:ROWS]) if c else None}
 
@@ -735,6 +805,7 @@ async def _chat(bot, ai, guild, member, a, question):
     except (TypeError, ValueError):
         days = 60
     keys = chatsearch.stems(a.get("words") or [])
+    names = [re.sub(r"\s*\(ID …\d+\)$", "", n) for n in names]  # различие тёзок — наше, в нике его нет
     low = [n.lower().replace("ё", "е") for n in names]
     who = next((m for m in bot.family_members(guild) if m.display_name.lower().replace("ё", "е") in low), None)
     found, info = await chatsearch.collect(guild, member, who, keys, days, None, bot.db, names)

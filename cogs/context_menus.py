@@ -11,7 +11,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from core import config, quest, sensor
-from core.botcore import RoleError, fmt_hours, now, parse_dt, role_why
+from core.botcore import RoleError, fmt_hours, fresh, now, parse_dt, role_why
 from core.webmanage import more_power, no_new_power
 from cogs.lawyer import GUEST_NO
 
@@ -126,6 +126,8 @@ class ContextMenus(commands.Cog):
     # ---------- по участнику ----------
     async def m_card(self, inter: discord.Interaction, member: discord.Member):
         bot = self.bot
+        if member.id != inter.user.id and not (bot.in_family(inter.user) or bot.has(inter.user, config.FAMILY_PLUS)):
+            return await inter.response.send_message("👤 Карточки людей видят только семья и её друзья.", ephemeral=True)
         if not bot.has(inter.user, DOSSIER):  # рядовым — обычная карточка участника
             act = bot.get_cog("Activity")
             if not act:
@@ -195,7 +197,7 @@ class ContextMenus(commands.Cog):
         return v
 
     async def do_action(self, inter: discord.Interaction, target: discord.Member, key: str):
-        bot, g = self.bot, inter.guild
+        bot, g, target = self.bot, inter.guild, fresh(target)  # меню живёт 5 минут — роли могли смениться
         kind, _, arg = key.partition(":")
         rule = next((who for k, _, _, who in ACTIONS if k == key), None)
         if rule is None or (kind != "probe" and not bot.has(inter.user, rule)):  # «Пробить» — свой список доступа

@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS quest_state(
     told INTEGER DEFAULT 0, told_ts INTEGER DEFAULT 0, gone INTEGER DEFAULT 0, PRIMARY KEY(guild_id, user_id));
 """
 ADDED = (("quest_answers", "kind", "TEXT"), ("quest_state", "gone", "INTEGER DEFAULT 0"))  # колонки, которых нет в старых базах
+STAFF = config.HR + ["mentor", "senior"]  # засчитывают задания и видят скрытые ответы — и в канале, и через аналитика
 DONE = "выполнил"   # ответ на задание-дело; by_id у него — кто засчитал, у остальных — кто заполнил за человека
 GONE_DAYS = 3       # вышел из семьи без нашего ведома (бот не работал, роль сняли руками) — через столько дней данные стираем
 INTRO = ("Здесь игровые данные всей семьи: счёт, телефон, другие персонажи. По ним тебе переведут зарплату, позвонят в игре и узнают "
@@ -148,6 +149,11 @@ def fresh(db, gid, limit=20):
     """Кто последним менял свои данные: [(id человека, когда)] — без самих данных."""
     return [(r["user_id"], r["ts"]) for r in db.all("SELECT user_id, MAX(ts) ts FROM quest_answers WHERE guild_id=? GROUP BY user_id "
                                                     "ORDER BY ts DESC LIMIT ?", gid, limit) if r["ts"]]
+
+
+def sees_all(bot, me):
+    """Видит ли человек чужие ответы с пометкой «🔒 видит руководство»."""
+    return bool(bot.has(me, STAFF))
 
 
 def away(bot, guild):

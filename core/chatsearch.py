@@ -14,6 +14,7 @@ import time
 SCAN_MAX = 15000     # сообщений за один вопрос
 SCAN_SEC = 55        # секунд на чтение истории
 HITS = 160           # строк в ИИ
+BLOB = 14000         # …и знаков
 DAYS_MAX = 400
 MSK = dt.timezone(dt.timedelta(hours=3))
 
@@ -53,13 +54,13 @@ def fmt_line(i, m):
 
 
 def plan_days(db, gid, uid, since_day, channels_ok):
-    """Где и когда человек писал (по статистике): [(channel_id, 'YYYY-MM-DD')] — новые сначала."""
+    """Где, когда и сколько человек писал (по статистике): [(channel_id, 'YYYY-MM-DD', n)] — новые сначала."""
     try:
-        rows = db.all("SELECT channel_id, day FROM msg_day WHERE guild_id=? AND user_id=? AND day>=? AND n>0 "
+        rows = db.all("SELECT channel_id, day, n FROM msg_day WHERE guild_id=? AND user_id=? AND day>=? AND n>0 "
                       "ORDER BY day DESC", gid, uid, since_day)
     except Exception:  # noqa: BLE001 — таблицы может не быть
         return []
-    return [(r["channel_id"], r["day"]) for r in rows if r["channel_id"] in channels_ok]
+    return [(r["channel_id"], r["day"], r["n"]) for r in rows if r["channel_id"] in channels_ok]
 
 
 def _msg(m):
@@ -94,7 +95,9 @@ async def collect(guild, member, who=None, keys=None, days=365, channel=None, db
     def text_of(m):
         return (m.content or "") + " " + " ".join((e.description or "") for e in m.embeds)
 
-    async def read(ch, want, **kw):
+    async def read(ch, want, enough=None, **kw):
+        """enough — столько подходящих сообщений там и должно быть: нашли все — дальше не читаем."""
+        got = 0
         try:
             async for m in ch.history(**kw):
                 info["scanned"] += 1
@@ -103,6 +106,9 @@ async def collect(guild, member, who=None, keys=None, days=365, channel=None, db
                 if m.id not in seen and (m.content or m.embeds or m.attachments) and want(m):
                     seen.add(m.id)
                     found.append(_msg(m))
+                    got += 1
+                    if got == enough:
+                        return
                 if info["scanned"] >= SCAN_MAX or time.monotonic() - t0 > SCAN_SEC:
                     info["cut"] = True
                     return
@@ -114,10 +120,11 @@ async def collect(guild, member, who=None, keys=None, days=365, channel=None, db
         plan = plan_days(db, guild.id, who.id, since.astimezone(MSK).strftime("%Y-%m-%d"), by_id) if db else []
         mine = lambda m: m.author.id == who.id  # noqa: E731
         if plan:
-            for cid, day in plan:
+            today = dt.datetime.now(MSK).strftime("%Y-%m-%d")
+            for cid, day, n in plan:
                 d0 = dt.datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=MSK)
                 await read(by_id[cid], mine, after=d0 - dt.timedelta(minutes=1), before=d0 + dt.timedelta(days=1),
-                           limit=500)
+                           limit=None, enough=n if day != today else None)  # сутки — до конца: предел один на весь вопрос
                 if info["cut"]:
                     break
         elif not keys:
@@ -144,14 +151,21 @@ async def collect(guild, member, who=None, keys=None, days=365, channel=None, db
     return found, info
 
 
-def pick(found, keys, limit=HITS):
-    """Что отдать ИИ: совпадения по словам (если они есть) + свежие, не больше limit."""
-    if keys:
-        hit = [m for m in found if matches(m["text"], keys)]
-        if hit:
-            rest = [m for m in found if m not in hit][-max(0, limit - len(hit)) // 3:] if len(hit) < limit else []
-            found = sorted(hit[-limit:] + rest, key=lambda m: m["ts"])
-    return found[-limit:]
+def pick(found, keys, limit=HITS, chars=BLOB):
+    """Что отдать ИИ: сначала совпадения по словам (свежие важнее), остаток места — прочими свежими. Не больше limit строк и
+    chars знаков: ради болтовни без нужных слов совпадение не выкидываем."""
+    hit = [m for m in found if matches(m["text"], keys)] if keys else []
+    rest = [m for m in found if m not in hit]
+    if hit:
+        rest = rest[-(max(0, limit - len(hit)) // 3):] if limit - len(hit) >= 3 else []
+    out = []
+    for m in hit[::-1] + rest[::-1]:
+        size = len(fmt_line(limit, m)) + 1
+        if len(out) >= limit or size > chars:
+            break
+        chars -= size
+        out.append(m)
+    return sorted(out, key=lambda m: m["ts"])
 
 
 async def answer(ai, question, msgs, info, who_name=None):
@@ -164,7 +178,7 @@ async def answer(ai, question, msgs, info, who_name=None):
     if not msgs:
         whom = f" от {who_name} или про него" if who_name else ""
         return f"🔎 Ничего подходящего{whom} в доступных тебе каналах не нашёл.\n{cover}"
-    blob = "\n".join(fmt_line(i + 1, m) for i, m in enumerate(msgs))[-14000:]
+    blob = "\n".join(fmt_line(i + 1, m) for i, m in enumerate(msgs))  # сколько влезает — решил pick()
     try:
         raw = await ai.ask(SYSTEM, f"ВОПРОС: {question[:500]}\n\nНАЙДЕННЫЕ СООБЩЕНИЯ:\n{blob}", max_tokens=600,
                            json_mode=True)
