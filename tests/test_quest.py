@@ -131,6 +131,31 @@ def person(uid, name, g, *roles, in_family=True):
     return m
 
 
+class RealData(unittest.TestCase):
+    """С-33: настоящие личные данные не спрашиваем — ни с сайта, ни через перенос настроек."""
+    BAD = ("ФИО полностью", "СНИЛС", "ИНН", "Номер банковской карты", "Логин и код от аккаунта", "Пароль от аккаунта", "Код из СМС", "Дата рождения",
+           "Адрес проживания", "Твой настоящий номер телефона", "Реальная фамилия", "Почта", "e-mail", "CVC", "Доступ к твоему аккаунту", "Код подтверждения")
+    GOOD = ("Игровой банковский счёт", "Игровой номер телефона", "Номер телефона персонажа", "Статики других персонажей", "Доп. информация", "ФИО персонажа",
+            "Дата рождения персонажа", "Номер банковской карты в игре", "Логин Discord", "Возраст (реальный) и сколько играешь", "Код региона в игре",
+            "Почему именно мы? Где состоял раньше?", "Чем ты будешь полезен семье?", "Любимая карта на сборах")
+
+    def test_words(self):
+        for q in self.BAD:
+            self.assertTrue(quest.asks_real(q), q)
+        for q in self.GOOD:
+            self.assertFalse(quest.asks_real(q), q)
+        for t in quest.DEFAULT:
+            self.assertFalse(quest.asks_real(t["q"] + " " + t["hint"]))
+
+    def test_import(self):
+        from core import portable
+        db = DB(":memory:")
+        quest.ensure(db)
+        form = [{"id": "a", "q": "Пароль от аккаунта", "need": True}, {"id": "b", "q": "Счёт в игре"}, {"id": "c", "q": "ФИО"}]
+        portable.apply(db, 5, {"quest:form": json.dumps(form, ensure_ascii=False)})
+        self.assertEqual([t["id"] for t in quest.tasks(db, 5)], ["b", "c"])  # пароль не спросим; «ФИО» уже спрашивали — не прячем
+
+
 class Base(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         bot = self.bot = MagicMock(db=DB(":memory:"))
