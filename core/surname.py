@@ -46,6 +46,12 @@ def _parse(low):
     return (m.parse(low), m.word_is_known(low)) if m is not None else ([], False)
 
 
+def _proper(low):
+    """Слово прежде всего имя собственное: словарь его не знает или на первом месте у него фамилия, имя или место."""
+    ps, known = _parse(low)
+    return not known or any(mark in ps[0].tag for mark in ("Surn", "Geox", "Name"))
+
+
 # ---------- фамилия из названия семьи ----------
 def _pair(he):
     """Мужская форма → (он, она)."""
@@ -102,6 +108,8 @@ def _en(word):
 def forms(family):
     """Название семьи → (мужская фамилия, женская) или None: «Ульяновы» → («Ульянов», «Ульянова»), «Белые волки» → None."""
     words = [w for w in WORD.findall(str(family or "")) if w.lower() not in EXTRA]
+    if len(words) > 1:  # «Ульяновы RP», «Великие Вороновы»: берём слово, которое точно фамилия во множественном числе
+        words = [w for w in words if re.search(r"(ов|ев|ёв|ин|ын)(ы|ых)$", w.lower()) and _proper(w.lower())]
     if len(words) != 1:
         return None
     word = _case(words[0])
