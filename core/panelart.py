@@ -381,17 +381,68 @@ def usual(spans):
 
 
 # ---------- панели ----------
+def _two_lines(text, sizes, width):
+    """Имя в одну строку или в две (по словам), кегль — первый, при котором влезло целиком. → (шрифт, строки)."""
+    for size in sizes:
+        f, words, first = medium(size), text.split(" "), ""
+        while words and (not first or f.getlength(f"{first} {words[0]}") <= width):
+            first = f"{first} {words.pop(0)}".strip()
+        lines = [first] + ([" ".join(words)] if words else [])
+        if all(f.getlength(x) <= width for x in lines):
+            break
+    return f, [fit(x, f, width) for x in lines]
+
+
+def _more_room(people):
+    """На сколько выше сделать картинку: больше четырёх человек — это уже два ряда."""
+    return 60 if len(people) > 4 else 0
+
+
+def _faces(b, x0, y0, x1, y1, title, people, empty):
+    """Люди: аватар, рядом имя целиком и подпись. До четырёх — крупно в один ряд, больше — в два ряда, лишние — «+N»."""
+    top, low, n = b.box(x0, y0, x1, y1, title), y1 - 16, len(people)
+    if not n:
+        return b.d.text(((x0 + x1) / 2, (top + low) / 2), empty, font=medium(30), fill=b.t.muted, anchor="mm")
+    cols, lines = (n, 1) if n <= 4 else (3, 2) if n <= 6 else (4, 2)
+    w, h = (x1 - x0 - 32) / cols, (low - top) / lines
+    r = int(min(h / 2 - 6, 50 if cols < 4 else 38 if lines == 1 else 34))
+    size, room_ = 30 if cols < 3 else 25 if lines == 1 else 23, w - r * 2 - 42
+    shown = people if n <= cols * lines else people[:cols * lines - 1]
+    for i, (name, data, sub) in enumerate((tuple(p) + (None, None))[:3] for p in shown):
+        name = plain(name, 40) or "без имени"
+        f, parts = _two_lines(name, (size, 23, 21), room_)
+        texts = [(s, f, b.t.text) for s in parts]
+        if sub:
+            texts.append((sub, bold(21), b.t.gold))
+        # мало людей — ставим посередине своей доли, рядами — ровно по левому краю
+        wide = r * 2 + 16 + max(f.getlength(s) for s, f, _ in texts)
+        x = x0 + 16 + i % cols * w + ((w - wide) / 2 if cols < 3 else 14)
+        cy = top + (i // cols + 0.5) * h
+        b.avatar(x + r, cy, r, data, name)
+        step = min(size + 6, (h - 4) / len(texts))
+        for j, (s, f, color) in enumerate(texts):
+            b.d.text((x + r * 2 + 16, cy + (j - (len(texts) - 1) / 2) * step), s, font=f, fill=color, anchor="lm")
+    if len(shown) < n:
+        x, cy = x0 + 16 + (cols - 1) * w + 14, top + (lines - 0.5) * h
+        b.d.ellipse((x, cy - r, x + r * 2, cy + r), fill=mix(b.t.accent, b.t.box, 0.35), outline=b.t.line, width=2)
+        b.d.text((x + r, cy), f"+{n - len(shown)}", font=heavy(23), fill=b.t.text, anchor="mm")
+        b.d.text((x + r * 2 + 16, cy), "и другие", font=medium(size), fill=b.t.muted, anchor="lm")
+
+
 def room(look, d):
-    """Личная комната. d: name, owner, owner_avatar, people [(имя, аватар, подпись)], limit, locked, hidden, private, bitrate, updated."""
-    b = Board(look, d["name"], "live" if d.get("private") else "room", f"Хозяин: {plain(d['owner'], 40)} · управляй кнопками ниже", "room", 540,
-              "Все выйдут — комната удалится сама", d.get("updated"))
+    """Личная комната. d: name, owner, people [(имя, аватар, подпись)], limit, locked, hidden, private, bitrate, updated."""
+    private, owner, name = d.get("private"), plain(d["owner"], 40), plain(d["name"], 60)
+    if name in ("", owner, f"Стрим · {owner}"):  # имя по умолчанию — это имя хозяина, оно и так под заголовком
+        name = "Закрытый стрим" if private else "Личная комната"
+    b = Board(look, name, "live" if private else "room", f"Хозяин: {owner}", "room", 540 + _more_room(d["people"]),
+              "Сами сюда не зайдут — пусти, кого хочешь, кнопкой" if private else "Все выйдут — комната удалится сама", d.get("updated"))
     n, limit = len(d["people"]), int(d.get("limit") or 0)
     b.tiles(b.top, b.top + 112, [
         ("Вход", "Закрыт" if d.get("locked") else "Открыт", RED if d.get("locked") else GREEN),
         ("Мест", f"{n} из {limit}" if limit else "без лимита", AMBER if limit and n >= limit else None),
         ("Комнату видят", "только свои" if d.get("hidden") else "все", AMBER if d.get("hidden") else None),
         ("Звук", f"{d.get('bitrate') or 64} кбит/с")])
-    b.people(PAD, b.top + 128, W - PAD, b.bottom, f"Сейчас в комнате: {n}", d["people"], "Пока никого")
+    _faces(b, PAD, b.top + 128, W - PAD, b.bottom, f"Сейчас в комнате: {n}", d["people"], "Пока никого")
     return b.jpg()
 
 
@@ -423,14 +474,16 @@ def boosts(look, d):
             share = (i + (count - prev) / (n - prev)) / len(goals)
             break
         prev = n
-    left = f"До цели «{d['goal'][1]}» осталось {d['goal'][0] - count}" if d.get("goal") else "Максимальный уровень. Спасибо каждому!"
-    b = Board(look, "Бусты сервера", "premium", left, "boosts", 690, "Спасибо каждому, кто поддерживает семью", d.get("updated"))
+    need = d["goal"][0] - count if d.get("goal") else 0
+    left = f"До цели «{d['goal'][1]}» ещё {need} {plural(need, 'буст', 'буста', 'бустов')}" if need else "Максимальный уровень. Спасибо каждому!"
+    b = Board(look, "Бусты сервера", "premium", left, "boosts", 690 + _more_room(d["people"]), "Спасибо каждому, кто поддерживает семью",
+              d.get("updated"))
     b.tiles(b.top, b.top + 132, [("Бустов", str(count), b.t.gold, None, "premium"), ("Уровень", f"{d['level']} из 3", None, None, "star"),
                                  ("Бустеров", str(len(d["people"])), None, None, "crown")])
     b.box(PAD, b.top + 148, W - PAD, b.top + 268)
     b.progress(PAD + 34, b.top + 192, W - PAD - 90, share, (244, 127, 255),
                [((i + 1) / len(goals), f"{n} · {what}", count >= n) for i, (n, what) in enumerate(goals)], 28)
-    b.people(PAD, b.top + 284, W - PAD, b.bottom, "Зал почёта", [(p[0], p[1]) for p in d["people"]], "Пока пусто — стань первым")
+    _faces(b, PAD, b.top + 284, W - PAD, b.bottom, "Зал почёта", [(p[0], p[1]) for p in d["people"]], "Пока пусто — стань первым!")
     return b.jpg()
 
 
