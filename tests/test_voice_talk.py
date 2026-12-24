@@ -82,7 +82,7 @@ class Talk(JarvisCase):
         self.music._play_file = play
         self.asst.handle = AsyncMock(return_value=LONG)
         self.li = self.listen()
-        p = patch.object(j, "pcm_to_wav16k", lambda pcm: (b"", len(pcm) / j.BYTES_PER_SEC))  # весь звук — речь
+        p = patch.object(self.J, "pcm_to_wav16k", lambda pcm: (b"", len(pcm) / j.BYTES_PER_SEC))  # весь звук — речь
         p.start()
         self.addCleanup(p.stop)
 
