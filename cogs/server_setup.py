@@ -392,7 +392,7 @@ class SelfRoleButton(discord.ui.DynamicItem[discord.ui.Button], template=r"selfr
         bot: Any = inter.client
         g, user, role = inter.guild, inter.user, bot.role(inter.guild, self.key)
         if not role:
-            return "Такой роли у семьи больше нет — кнопка сейчас пропадёт."
+            return "Такой роли у семьи больше нет."
         name = panelart.plain(role.name)
         try:
             if role in user.roles:
@@ -890,10 +890,9 @@ class ServerSetup(commands.Cog):
     async def _run_build(self, guild, progress, repost, branding):
         await build_server(self.bot, guild, progress)
         await apply_branding(self.bot, guild, progress, force=branding)
-        await self.post_panels(guild, repost)
-        for cog in self.bot.cogs.values():
-            if cog is not self and hasattr(cog, "post_panels"):
-                try:
+        for cog in [self, *(c for c in self.bot.cogs.values() if c is not self)]:
+            if hasattr(cog, "post_panels"):
+                try:  # сломалась одна панель — остальные всё равно ставим
                     await cog.post_panels(guild, repost)
                 except Exception:
                     log.exception("Панель модуля %s", type(cog).__name__)
@@ -924,6 +923,11 @@ class ServerSetup(commands.Cog):
         except discord.Forbidden:
             await inter.edit_original_response(content="❌ Боту не хватает прав. Дай ему роль с правами Администратора "
                                                        "и перетащи её на самый верх списка ролей.")
+        except Exception as e:  # лимит каналов, сбой Discord: сказать причину, а не оставить «Собираю сервер…» навсегда
+            log.exception("Сборка «%s» остановилась", inter.guild.name)
+            why = str(e)[:300] if isinstance(e, discord.HTTPException) else type(e).__name__
+            await inter.edit_original_response(content=(f"❌ Сборка остановилась: {why}\nИсправь причину и запусти ещё раз — готовое бот не "
+                                                        "пересоздаёт.\n\nУже сделано:\n" + ("\n".join(lines[-20:]) or "—"))[:1990])
 
     @app_commands.command(name="права", description="Проверить доступ: какие роли что видят, где пишут и говорят")
     @app_commands.default_permissions(administrator=True)
