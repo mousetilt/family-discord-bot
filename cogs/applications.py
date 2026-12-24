@@ -13,7 +13,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from core import config, images, sensor, uploads
+from core import config, images, layout, sensor, uploads
 from core.botcore import RoleError, guarded, now, now_iso, parse_dt, role_why, safe_dm, staff_only
 
 log = logging.getLogger("family-bot.apps")
@@ -1189,11 +1189,13 @@ class Applications(commands.Cog):
     async def accept(self, g, by, a, member):
         """Роль новичка, ник, поздравления. → None или почему не принят (тогда ничего не сделано)."""
         bot = self.bot
+        # у семьи нет ранга «Новичок» (сайт → «Роли»: не нужен) — принимаем сразу в члены семьи
+        rank = "member" if layout.role_off(bot.db, g, "newbie") else "newbie"
         try:
-            await bot.set_rank(member, "newbie", by, reason=f"Заявка №{a['id']}", silent=True)
+            await bot.set_rank(member, rank, by, reason=f"Заявка №{a['id']}", silent=True)
         except (RoleError, discord.HTTPException) as e:
-            log.warning("Заявка №%s: роль новичка не выдана — %s", a["id"], e)
-            return f"❌ {member.display_name} не принят — роль новичка не выдалась: {role_why(e)}. Исправь и прими ещё раз."
+            log.warning("Заявка №%s: роль «%s» не выдана — %s", a["id"], rank, e)
+            return f"❌ {member.display_name} не принят — роль {'члена семьи' if rank == 'member' else 'новичка'} не выдалась: {role_why(e)}. Исправь и прими ещё раз."
         if a["nick"]:
             # своя форма ника у семьи (/ник шаблон) — ник собираем по ней, чтобы новичку не прилетело «поправь ник»
             nick = None

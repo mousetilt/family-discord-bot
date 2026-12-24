@@ -70,6 +70,7 @@ class Health(unittest.TestCase):
 
     def make(self, built=True, keys=None):
         import types
+        from discord import Permissions
         from core.ai import AI
         from core.db import DB
         from core.kb import KnowledgeBase
@@ -92,7 +93,7 @@ class Health(unittest.TestCase):
                 return k in ("lawyer", "forum")
 
             def role(self, g, k):
-                return object() if k != "treasurer" else None
+                return types.SimpleNamespace(id=2, name=k, permissions=Permissions.none()) if k != "treasurer" else None
 
             def ch(self, g, k):
                 return None if k == "news" else object()

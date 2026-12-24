@@ -135,7 +135,7 @@ def host_of(url):
 
 def magic_link(base, member, to=None):
     """Одноразовая ссылка входа (из /семья сайт, /помощник кабинет): Discord уже знает, кто нажал.
-    Помнит адрес, для которого выпущена («h»): на другом известном адресе сайта не сработает."""
+    Помнит адрес, для которого выпущена («h»): перестал быть адресом сайта — ссылка не сработает."""
     av = getattr(getattr(member, "display_avatar", None), "url", None)
     tok = sign({"k": "m", "u": member.id, "n": str(getattr(member, "display_name", ""))[:40],
                 "a": str(av) if av else None, "j": pysecrets.token_hex(8), "e": int(time.time()) + MAGIC_MIN * 60,
@@ -593,14 +593,13 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         return (self.bot.db.get("web:url") or os.getenv("WEB_URL") or DEFAULT_URL).rstrip("/")
 
     def known_hosts(self):
-        """Адреса, на которых сайт точно бывает: стандартный, из окружения хоста и заданный командой."""
+        """Адреса, которые у сайта сейчас действуют: стандартный, из окружения хоста и заданный командой."""
         return {host_of(u) for u in (DEFAULT_URL, os.getenv("WEB_URL"), self.bot.db.get("web:url")) if u}
 
-    def wrong_host(self, request, d):
-        """Ссылка выпущена для другого адреса сайта (её могли увести на чужой домен). За прокси Host бывает
-        внутренним, нам незнакомым — тогда судить не по чему и вход не ломаем."""
-        here = host_of(request.host)
-        return bool(d.get("h")) and here in self.known_hosts() and d["h"] != here
+    def wrong_host(self, d):
+        """Ссылка выпущена для адреса, который сайту больше не принадлежит (её могли увести на чужой домен). С заголовком
+        Host не сверяем: его пишет сам открывающий, а прокси своего адреса подменяет на стандартный."""
+        return bool(d.get("h")) and d["h"] not in self.known_hosts()
 
     def redirect_uri(self):
         return self.base_url() + "/callback"
@@ -635,9 +634,8 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
     async def h_magic(self, request):
         """Вход по ссылке из /семья сайт: одноразовая, 10 минут. Токен из адреса сразу меняем на куку."""
         d = unsign(request.query.get("t", ""))
-        if d and d.get("k") == "m" and self.wrong_host(request, d):
-            log.warning("Сайт: ссылка входа %s выпущена для %s, а открыта на %s — не пускаю", d.get("u"), d["h"],
-                        request.host)
+        if d and d.get("k") == "m" and self.wrong_host(d):
+            log.warning("Сайт: ссылка входа %s выпущена для %s — такого адреса у сайта нет, не пускаю", d.get("u"), d["h"])
             d = None
         if not d or d.get("k") != "m" or d.get("j") in self.used:
             return self.html(page("Вход", '<div class="card"><h2>Ссылка не подошла</h2><p class="muted">Она '
@@ -899,8 +897,8 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         flash = ""
         if request.query.get("saved"):
             flash = f'<div class="flash">✅ {esc(request.query.get("saved"))}</div>'
-        elif request.query.get("err"):
-            flash = f'<div class="flash err">❌ {esc(request.query.get("err"))}</div>'
+        if request.query.get("err"):  # часть сохранили, часть нельзя — показываем оба
+            flash += f'<div class="flash err">❌ {esc(request.query.get("err"))}</div>'
         self.q = request.query  # фильтры вкладок статистики и журнала
         self.wiz_next = None
         content = getattr(self, f"t_{tab}")(g, sess)
@@ -1052,8 +1050,10 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         data = await request.post()
         if not hmac.compare_digest(str(data.get("csrf", "")).encode(), csrf_of(sess).encode()):
             raise web.HTTPFound(f"/g/{g.id}")
-        done = []
+        done, by = [], g.get_member(sess["u"])
         for k, role in self.role_suggestions(g, sess["u"]).items():
+            if layout.bind_refusal(self.bot.db, g, by, role, k):
+                continue
             layout.bind_role(self.bot.db, g, k, role.id)
             done.append(f"{self.role_label(k)} → {role.name}")
         if done:
@@ -2098,13 +2098,11 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
               "chanmap": self.save_chanmap, "persona": self.save_persona}.get(what)
         if not fn:
             raise web.HTTPFound(f"/g/{g.id}")
-        if why := self.leader_block(g, sess["u"], what, data):
-            changes, err = [], why
-        else:
-            res = fn(g, data)
-            if inspect.isawaitable(res):
-                res = await res
-            changes, err = res
+        data, refused = self.role_guard(g, sess["u"], what, data)
+        res = fn(g, data)
+        if inspect.isawaitable(res):
+            res = await res
+        changes, err = res
         tab = {"rolemap": "roles", "chanmap": "channels"}.get(what, what)
         if err:
             raise web.HTTPFound(f"/g/{g.id}?tab={tab}&err=" + urllib.parse.quote(err))
@@ -2115,10 +2113,12 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
                 from cogs.control import refresh_after_settings
                 self.bot.spawn(refresh_after_settings(self.bot, g), name="web-refresh")
         msg = f"Сохранено: {len(changes)} изм." if changes else "Ничего не поменялось"
+        tail = ("" if refused and not changes else "&saved=" + urllib.parse.quote(msg)) + (
+            "&err=" + urllib.parse.quote("Не изменено: " + "; ".join(refused)) if refused else "")
         nxt = str(data.get("next") or "")
         if nxt.startswith(f"/g/{g.id}?tab=setup&step="):
-            raise web.HTTPFound(safe_path(nxt) + "&saved=" + urllib.parse.quote(msg))
-        raise web.HTTPFound(f"/g/{g.id}?tab={tab}&saved=" + urllib.parse.quote(msg))
+            raise web.HTTPFound(safe_path(nxt) + tail)
+        raise web.HTTPFound(f"/g/{g.id}?tab={tab}{tail}")
 
     def save_modules(self, g, data):
         db, out = self.bot.db, []
@@ -2520,11 +2520,28 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         if now == was:
             return
         log.warning("Сайт: адрес изменён %s → %s (%s)", was, now, by)
+        self.bot.db.set("web:url_told", now)
         for uid in self.owner_ids():
             u = self.bot.get_user(uid)
             if u:
                 await safe_dm(u, f"🌐 Адрес сайта бота изменён: {was} → **{now}**\nКто: {by} (`/бот сайт`). Если это "
                                  "не ты — верни прежний: `/бот сайт адрес:сброс`.")
+
+    @commands.Cog.listener()
+    async def on_ready(self):
+        """Один раз на адрес: сайт раздаёт ссылки входа не на стандартный адрес — владелец бота должен это знать (раньше
+        адрес мог сменить не только он)."""
+        url = str(self.bot.db.get("web:url") or "").rstrip("/")
+        if not url or host_of(url) == host_of(DEFAULT_URL) or self.bot.db.get("web:url_told") == url:
+            return
+        told = False
+        for uid in self.owner_ids():
+            u = self.bot.get_user(uid)
+            told |= bool(u) and await safe_dm(u, f"🌐 Сайт бота работает на своём адресе: **{url}** — на него ведут личные "
+                                              "ссылки входа. Адрес твой — ничего делать не нужно. Не твой — верни "
+                                              "стандартный: `/бот сайт адрес:сброс`.")
+        if told:
+            self.bot.db.set("web:url_told", url)
 
     # ---------- /бот сайт ----------
     @app_commands.command(name="сайт", description="Сайт-панель бота: адрес, вход через Discord, настройка (владелец)")

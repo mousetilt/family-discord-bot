@@ -377,20 +377,23 @@ class Staff(commands.Cog):
         forever = (until - now()).days >= FOREVER_DAYS - 2
         self.bot.db.q("INSERT OR REPLACE INTO vacations(guild_id, user_id, until, reason) VALUES(?,?,?,?)",
                       guild.id, member.id, until.isoformat(), reason)
-        r = self.bot.role(guild, "vacation")
-        if r:
+        r, note = self.bot.role(guild, "vacation"), ""
+        if r and not self.bot.auto_role(guild, r):
+            note = (f"\n⚠️ Роль «{r.name}» не выдал: она даёт власть над сервером или семьёй. Для отпуска нужна "
+                    "обычная роль: сайт → «Роли».")
+        elif r:
             try:
                 await member.add_roles(r)
             except discord.HTTPException:
                 pass
         till = "бессрочно (до возвращения)" if forever else f"до {discord.utils.format_dt(until, 'D')}"
         who = f" (оформил {by.mention})" if by is not None and by.id != member.id else ""
-        await self.bot.log(guild, f"🌙 {member.mention} в отпуске {till}{who}: {reason}", "hrlog")
+        await self.bot.log(guild, f"🌙 {member.mention} в отпуске {till}{who}: {reason}{note}", "hrlog")
         if by is not None and by.id != member.id:
             await safe_dm(member, f"🌙 Тебе оформили отпуск в семье {config.FAMILY} {till}. Вернёшься раньше — "
                                   "напиши «Швейцар, я вернулся» или `/вернулся`.")
-            return f"🌙 {member.display_name} в отпуске {till}."
-        return f"🌙 Отпуск {till}. Отдыхай!"
+            return f"🌙 {member.display_name} в отпуске {till}.{note}"
+        return f"🌙 Отпуск {till}. Отдыхай!{note}"
 
     async def end_vacation(self, guild, member):
         self.bot.db.q("DELETE FROM vacations WHERE guild_id=? AND user_id=?", guild.id, member.id)

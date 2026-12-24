@@ -974,11 +974,12 @@ class Assistant(commands.Cog):
         blind = False  # картинка есть, но её содержимого ИИ не знает — молчать об этом нельзя
         if pic is not None and not redraw:
             own = vision.has_images(ctx)
-            about = bool((vision.ABOUT_PICTURE if own else REPLIED_PICTURE).search(request or ""))
+            asked = vision.asks_content(request)
+            about = asked or bool((vision.ABOUT_PICTURE if own else REPLIED_PICTURE).search(request or ""))
             if about or own:  # ответ на чужое сообщение с картинкой — смотрим, только если спросили о ней
                 seen = await self.look(ctx, ai, request, pic) if ai.vision else None
                 blind = seen is None
-            if blind and about:
+            if blind and (about if own else asked):  # прочие просьбы в ответ на картинку выполняем — с пометкой «не вижу»
                 await send(content="Картинку я сейчас не вижу — перескажи суть текстом." if not ai.vision else
                            "Картинку разобрать не вышло, а гадать не буду — перескажи суть текстом.")
                 return "Картинку не вижу, перескажи текстом"

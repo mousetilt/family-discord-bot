@@ -11,6 +11,7 @@ import urllib.parse
 
 import discord
 from aiohttp import web
+from multidict import MultiDict
 
 from . import layout, setupwiz
 
@@ -65,6 +66,13 @@ def vals(data, name):
     return v if isinstance(v, list) else ([v] if v else [])
 
 
+def put(data, name, values):
+    """Заменить все значения поля формы (пусто — убрать поле)."""
+    data.popall(name, None)
+    for v in values:
+        data.add(name, str(v))
+
+
 def ids(raw):
     return [int(x) for x in str(raw or "").split(",") if x.strip().isdigit()]
 
@@ -82,33 +90,76 @@ def is_text(c):
     return getattr(c, "type", None) in (discord.ChannelType.text, discord.ChannelType.news)
 
 
-LEADER_ONLY = "Роль «Глава» назначает, меняет и снимает только владелец сервера — остальное сохрани без неё"
+LEADER_ONLY = "роль «Глава» назначает, меняет и снимает только владелец сервера"
 
 
 class LayoutPages:
     # ---------- роли ----------
-    def leader_block(self, g, uid, what, data):
-        """Роль «Глава» привязывает, меняет и отвязывает только владелец сервера: зам не поднимет себя до Главы и не
-        снимет права с него. Форма, где «Глава» не тронут, проходит. → причина отказа или None."""
-        if uid == g.owner_id:
-            return None
+    def role_guard(self, g, uid, what, data):
+        """Что вошедшему нельзя менять в ролях, возвращаем в форме к прежнему — остальное сохранится. «Главу» привязывает,
+        меняет и отвязывает только владелец сервера; к любому значению нельзя НОВО привязать роль, у которой больше
+        власти, чем у вошедшего (layout.bind_refusal). → (форма, [что не изменено и почему])."""
+        if what not in ("rolemap", "roles") or uid == g.owner_id:
+            return data, []
+        out, no = MultiDict(data), []
+        (self.guard_map if what == "rolemap" else self.guard_adv)(g, g.get_member(uid), out, no)
+        return out, list(dict.fromkeys(no))
+
+    def guard_map(self, g, by, data, no):
+        """Форма «Ваша иерархия»: lv:<роль> — уровень, ac:<роль> — доступы."""
+        db, shown = self.bot.db, {r.id: r for r in self.server_roles(g)}
+        cur = layout.current(db, g)
+        heads = [x for x in layout.key_ids(db, g, "leader") if x in shown]
+        listed = [x for x in ids(data.get("rids")) if x in shown]
+        if not listed:
+            return
+        for rid in heads:
+            if rid not in listed:  # в форме нет роли Главы — без неё он бы отвязался
+                listed.append(rid)
+                data[f"lv:{rid}"] = ""
+                put(data, f"ac:{rid}", cur[rid][1])
+        data["rids"] = ",".join(map(str, listed))
+        for rid in listed:
+            role, was = shown[rid], cur.get(rid, ("", []))
+            lv = str(data.get(f"lv:{rid}") or "")
+            if (lv == "leader") != (rid in heads):
+                data[f"lv:{rid}"] = was[0]
+                no.append(LEADER_ONLY)
+            elif lv in layout.LEVEL_KEY and (why := layout.bind_refusal(db, g, by, role, layout.LEVEL_KEY[lv])):
+                data[f"lv:{rid}"] = was[0]
+                no.append(why)
+            acc = []
+            for a in vals(data, f"ac:{rid}"):
+                why = layout.bind_refusal(db, g, by, role, a) if a in layout.ACCESS_NAME else None
+                no.extend([why] if why else [])
+                acc.extend([] if why else [a])
+            put(data, f"ac:{rid}", acc)
+
+    def guard_adv(self, g, by, data, no):
+        """Форма «Расширенно»: r:<ключ> — роль бота, rx:<ключ> — ещё роли с тем же значением."""
         db = self.bot.db
-        have = [x for x in layout.key_ids(db, g, "leader") if g.get_role(x)]
-        if what == "rolemap":
-            shown = {r.id for r in self.server_roles(g)}
-            listed = [x for x in ids(data.get("rids")) if x in shown]
-            same = not listed or {x for x in listed if str(data.get(f"lv:{x}") or "") == "leader"} == \
-                {x for x in have if x in shown}
-        elif what == "roles" and "r:leader" in data:
-            main = have[0] if have and str(have[0]) == str(db.gget(g.id, "role:leader")) else None
-            raw = str(data.get("r:leader") or "").strip()
-            # пусто у роли, созданной ботом, — «не менять» (так же понимает save_roles)
-            new = int(raw) if raw.isdigit() else (None if raw or db.gget(g.id, "rolemap:leader") else main)
-            more = {int(x) for x in vals(data, "rx:leader") if str(x).isdigit() and g.get_role(int(x))} - {new}
-            same = new == main and more == set(have) - {main}
-        else:
-            same = True
-        return None if same else LEADER_ONLY
+        for k, _, main, own in self.role_rows(g):
+            if f"r:{k}" not in data:
+                continue
+            raw = str(data.get(f"r:{k}") or "").strip()
+            more = [int(x) for x in vals(data, f"rx:{k}") if str(x).isdigit() and g.get_role(int(x))]
+            if k == "leader":
+                have = {x for x in layout.key_ids(db, g, k) if g.get_role(x)}
+                was = main.id if main else None
+                # пусто у роли, созданной ботом, — «не менять» (так же понимает save_roles)
+                new = int(raw) if raw.isdigit() else (None if raw or own else was)
+                if new != was or set(more) - {new} != have - {was}:
+                    put(data, f"r:{k}", [])
+                    put(data, f"rx:{k}", [])
+                    no.append(LEADER_ONLY)
+                continue
+            role = g.get_role(int(raw)) if raw.isdigit() else None
+            if role is not None and (why := layout.bind_refusal(db, g, by, role, k)):
+                data[f"r:{k}"] = str(main.id) if main else ""
+                no.append(why)
+            whys = {x: layout.bind_refusal(db, g, by, g.get_role(x), k) for x in more}
+            no.extend(w for w in whys.values() if w)
+            put(data, f"rx:{k}", [x for x in more if not whys[x]])
 
     def server_roles(self, g):
         return [r for r in sorted(getattr(g, "roles", []) or [], key=lambda r: -r.position)
@@ -119,10 +170,11 @@ class LayoutPages:
         p = getattr(getattr(getattr(g, "me", None), "top_role", None), "position", None)
         return p if isinstance(p, int) else None
 
-    def level_options(self, cur):
+    def level_options(self, cur, boss=True):
+        """boss — владелец сервера: «Главу» назначает только он, остальным этот уровень виден лишь у роли Главы."""
         return ('<option value="">— бот не учитывает —</option>' + "".join(
             f'<option value="{lv}"{" selected" if lv == cur else ""} title="{esc(about)}">{esc(name)}</option>'
-            for lv, name, _, about in layout.LEVELS))
+            for lv, name, _, about in layout.LEVELS if boss or lv != "leader" or cur == lv))
 
     def access_boxes(self, field, have=(), sug=()):
         return '<div class="acc">' + "".join(
@@ -137,7 +189,7 @@ class LayoutPages:
         top = self.bot_top(g) or 10 ** 6
         bot_made = {int(db.gget(g.id, f"role:{k}")) for k in layout.KEYS
                     if str(db.gget(g.id, f"role:{k}") or "").isdigit() and not db.gget(g.id, f"rolemap:{k}")}
-        cards, nsug = [], 0
+        cards, nsug, boss = [], 0, sess["u"] == g.owner_id
         ai = (setupwiz.saved(self.bot, g) or {}).get("roles") or {}
         for r in roles:
             lv, acc = cur.get(r.id, ("", []))
@@ -148,6 +200,8 @@ class LayoutPages:
                     hint, why = (x.get("lvl") or "", list(x.get("acc") or [])), "🤖 " + (x.get("why") or "")
                 else:
                     hint = layout.role_hint(r.name)
+                if hint[0] == "leader" and not boss:
+                    hint = ("", hint[1])
             nsug += bool(hint[0] or hint[1])
             n = len(getattr(r, "members", []) or [])
             tags = []
@@ -160,7 +214,7 @@ class LayoutPages:
                 f'<div class="rr{" on" if lv or acc else ""}"><div class="rn"><span class="dot" style="background:'
                 f'{color_of(r)}"></span><b>{esc(r.name)}</b><span class="muted small">· {n}</span>{"".join(tags)}</div>'
                 f'<select name="lv:{r.id}"{f" data-sug={chr(34)}{hint[0]}{chr(34)}" if hint[0] else ""}>'
-                f'{self.level_options(lv)}</select>{self.access_boxes(f"ac:{r.id}", acc, hint[1])}'
+                f'{self.level_options(lv, boss)}</select>{self.access_boxes(f"ac:{r.id}", acc, hint[1])}'
                 + (f'<div class="sug">💡 похоже: {esc(layout.describe(*hint))}'
                    f'{f" <span class=muted>— {esc(why)}</span>" if why else ""}</div>' if hint[0] or hint[1] else "")
                 + '</div>')
@@ -221,7 +275,7 @@ class LayoutPages:
                 f'Название (можно с эмодзи)</label><input type="text" name="name" maxlength="100" required '
                 f'placeholder="🦅 Капитан"></div><div class="colw"><label class="f small">Цвет</label><input type="color" '
                 f'name="color" value="#5865f2"></div></div><label class="f small">Уровень в семье</label><select '
-                f'name="lv">{self.level_options("member")}</select><label class="f small">Доступы через бота</label>'
+                f'name="lv">{self.level_options("member", sess["u"] == g.owner_id)}</select><label class="f small">Доступы через бота</label>'
                 f'{self.access_boxes("ac")}<label class="f small">Права в Discord</label><select name="perms">{presets}'
                 f'</select><div class="acc" style="margin-top:10px"><label><input type="checkbox" name="hoist" '
                 f'checked>показывать отдельно в списке</label><label><input type="checkbox" name="mention">можно '

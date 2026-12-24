@@ -17,6 +17,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from core import appemoji, config
+from core.botcore import RoleError, role_why
 from core.family import MODULES, module_on, action_on
 
 log = logging.getLogger("family-bot.hub")
@@ -548,8 +549,12 @@ async def execute(bot, inter, cmd, kwargs):
     try:
         await cmd.callback(cmd.binding, inter, **kwargs)
     except Exception as e:
-        log.exception("Панель: /%s упала", cmd.qualified_name)
-        text = f"❌ Не получилось: {str(e)[:200] or type(e).__name__}"
+        if isinstance(e, RoleError):  # роль выше бота и т.п. — настройка сервера, а не сбой: разработчику не пишем
+            log.info("Панель: /%s — %s", cmd.qualified_name, e)
+            text = f"❌ {role_why(e)}"
+        else:
+            log.exception("Панель: /%s упала", cmd.qualified_name)
+            text = f"❌ Не получилось: {str(e)[:200] or type(e).__name__}"
         try:
             if inter.response.is_done():
                 await inter.followup.send(text, ephemeral=True)

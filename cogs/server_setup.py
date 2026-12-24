@@ -2,6 +2,7 @@
 """/настройка — собирает сервер: роли, каналы, права, оформление, панели. Приветствие новичков."""
 import asyncio
 import logging
+from typing import Any
 
 import discord
 from discord import app_commands
@@ -208,13 +209,18 @@ def _needs(bot, guild, key):
 
 async def build_server(bot, guild, progress):
     db = bot.db
-    R, skipped = {}, []
+    R, skipped, lost = {}, [], []
     for key, name, color, perms, hoist in config.ROLES:
         # сначала по сохранённому ID: если роль переименовали вручную, дубль не создаём
         rid = db.gget(guild, f"role:{key}")
-        role = (guild.get_role(int(rid)) if rid else None) or discord.utils.get(guild.roles, name=name)
-        if not role and (layout.role_off(db, guild, key) or layout.bind_only(db, guild)):
-            skipped.append(name)  # семье такая роль не нужна (сайт → Роли) — не создаём
+        role, same = guild.get_role(int(rid)) if rid else None, discord.utils.get(guild.roles, name=name)
+        off = layout.role_off(db, guild, key)
+        if not role and not off:
+            role = same
+        if not role and (off or layout.bind_only(db, guild)):
+            skipped.append(name)  # семье такая роль не нужна (сайт → Роли) — не создаём и по названию не привязываем
+            if same is not None:
+                lost.append(name)
             continue
         if not role:
             role = await guild.create_role(
@@ -229,8 +235,11 @@ async def build_server(bot, guild, progress):
             except discord.HTTPException:
                 pass
         R[key] = role
-        db.gset(guild, f"role:{key}", role.id)
+        layout.bind_role(db, guild, key, role.id, own=False)  # и снять «не нужна»: иначе бот своей роли не увидит
     await progress(f"✅ Роли ({len(R)})" + (f" · не создаю ненужные: {len(skipped)}" if skipped else ""))
+    if lost:
+        await progress("⚠️ Есть на сервере, но отмечены «не нужны», поэтому не использую: " + ", ".join(lost[:5])
+                       + ". Нужны — выбери их: сайт → «Роли» или /семья роли")
     RR = family_roles(bot, guild, R)  # + свои роли семьи того же уровня — им те же права в каналах
 
     # Бережно к готовому серверу: порядок ролей, @everyone, AFK и системные уведомления меняем только на домашнем.
@@ -361,12 +370,16 @@ class SelfRoleButton(discord.ui.DynamicItem[discord.ui.Button], template=r"selfr
         return cls(match["key"])
 
     async def callback(self, inter: discord.Interaction):
-        role = inter.client.role(inter.guild, self.key)
+        bot: Any = inter.client
+        role = bot.role(inter.guild, self.key)
         if not role:
             return await inter.response.send_message("Роль не найдена, запусти /настройка.", ephemeral=True)
         if role in inter.user.roles:
             await inter.user.remove_roles(role)
             await inter.response.send_message(f"🔕 {role.name} — выключено", ephemeral=True)
+        elif not bot.auto_role(inter.guild, role):
+            await inter.response.send_message(f"⛔ Роль «{role.name}» даёт власть над сервером или семьёй — по кнопке её "
+                                              "не выдаю. Скажи руководству.", ephemeral=True)
         else:
             await inter.user.add_roles(role)
             await inter.response.send_message(f"🔔 {role.name} — включено", ephemeral=True)
@@ -639,6 +652,9 @@ class ServerSetup(commands.Cog):
                 healed = layout.heal_bound(self.bot.db, g)
                 if healed:
                     log.warning("«%s»: привязанные роли снова видны боту: %s", g.name, ", ".join(healed))
+                    await self.bot.log(g, "🎭 Снова учитываю роли, которые были привязаны, но помечены «не нужны»: **"
+                                       + "**, **".join(config.ROLE_NAMES[k] for k in healed)
+                                       + "**. Какая-то и правда не нужна — сними её: сайт → «Роли».")
                 made = await ensure_new_channels(self.bot, g)
                 if made:
                     log.info("«%s»: созданы каналы %s", g.name, ", ".join(made))
@@ -880,7 +896,7 @@ class ServerSetup(commands.Cog):
         if member.bot:
             return
         guest = bot.role(member.guild, "guest")
-        if guest:
+        if guest and bot.auto_role(member.guild, guest):
             try:
                 await member.add_roles(guest)
             except discord.HTTPException:

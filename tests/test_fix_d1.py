@@ -90,6 +90,8 @@ class SiteUrl(SiteCase):
         self.assertEqual(await go(w.DEFAULT_URL, real), 302)
         self.assertEqual(await go("https://new.example", "new.example"), 302)
         self.assertEqual(await go("https://new.example", "10.0.0.5:26076"), 302)  # прокси скрыл адрес — не мешаем
+        self.assertEqual(await go("https://new.example", real), 302)  # прокси подставил стандартный (Р-15)
+        self.assertEqual(await go("https://evil.example", "10.0.0.5:26076"), 400)  # незнакомый Host не обходит проверку
 
 
 def make_role(rid, name, position=2, **perms):
@@ -109,8 +111,8 @@ def set_roles(g, *roles):
     g.me.top_role.position = 50
 
 
-class Deputy(SiteCase):
-    """К-2: заместитель без прав администратора не становится администратором и не трогает «Главу»."""
+class DeputyCase(SiteCase):
+    """Сервер, на сайт которого вошёл заместитель без прав администратора."""
 
     async def asyncSetUp(self):
         await super().asyncSetUp()
@@ -136,6 +138,10 @@ class Deputy(SiteCase):
     async def post(self, path, **data):
         r = await self.c.post(path, data={"csrf": self.csrf, **data}, allow_redirects=False)
         return urllib.parse.unquote(r.headers.get("Location", ""))
+
+
+class Deputy(DeputyCase):
+    """К-2: заместитель без прав администратора не становится администратором и не трогает «Главу»."""
 
     async def test_build_needs_admin(self):
         self.assertIn("err=", await self.post("/g/5/build"))
@@ -326,10 +332,12 @@ class HealBound(unittest.TestCase):
         bot, g = make_bot()
         set_roles(g, make_role(800, "Новичок"))
         for k, v in (("role:newbie", 800), ("rolemap:newbie", 1), ("roleoff:newbie", 1), ("roleoff:member", 1),
-                     ("role:guest", 800), ("roleoff:guest", 1)):
+                     ("role:guest", 800), ("roleoff:guest", 1),  # привязала сборка (Р-10): rolemap нет, роль живая
+                     ("role:live", 801), ("roleoff:live", 1)):  # роли на сервере уже нет
             bot.db.gset(5, k, v)
-        self.assertEqual(layout.heal_bound(bot.db, g), ["newbie"])
-        self.assertEqual([bot.db.gget(5, f"roleoff:{k}") for k in ("newbie", "member", "guest")], [None, "1", "1"])
+        self.assertEqual(layout.heal_bound(bot.db, g), ["newbie", "guest"])
+        self.assertEqual([bot.db.gget(5, f"roleoff:{k}") for k in ("newbie", "member", "guest", "live")],
+                         [None, "1", None, "1"])
 
 
 class BuildLock(SiteCase):
@@ -557,10 +565,12 @@ class ProjectNames(unittest.TestCase):
         for key, names in {
             "ro": ("Россия Онлайн", "россия  онлайн", "Россия-Онлайн", "РоссияОнлайн", "Russia Online", "russia-online",
                    "RUS online", "РО", "ро", "RO", "Р.О.", "«Россия Онлайн»", "Россия Онлайн, Арбатский",
-                   "игра Россия Онлайн", "Проект «Россия Онлайн»", "Россия Online"),
+                   "игра Россия Онлайн", "Проект «Россия Онлайн»", "Россия Online", "GTA Россия Онлайн", "РП Россия Онлайн",
+                   "RP Россия Онлайн", "CRMP «Россия Онлайн»", "Сервер Россия Онлайн", "Семья на Россия Онлайн",
+                   "РО Арбатский", "сервер RO", "RP RO", "игра «РО»"),
             "majestic": ("Majestic RP", "majestic", "Маджестик", "мажестик рп", "Меджестик", "Мадж", "GTA 5 Majestic"),
             "other": ("Black Russia", "Amazing Russia", "Amazing Russia Online", "Radmir Россия", "CRMP Россия", "Россия RP",
-                      "Россия", "GTA5RP", "Мажор РП", "Major RP", "Россия 90-х", "Проспект РО-ДИНА", "Матрёшка РП"),
+                      "Россия", "GTA5RP", "Мажор РП", "Major RP", "Россия 90-х", "Проспект РО-ДИНА", "Матрёшка РП", "Black Russia Online", "Блэк Россия онлайн", "Родина", "Про РП", "Roblox"),
         }.items():
             for n in names:
                 self.assertEqual(projects.detect(n), key, n)

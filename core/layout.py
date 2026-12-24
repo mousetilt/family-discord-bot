@@ -90,12 +90,54 @@ def unbind_role(db, g, key):
 
 
 def heal_bound(db, g):
-    """Старые записи: семья привязала роль, а «не нужна» осталась — бот эту роль не видел. → исправленные ключи."""
-    bad = [k for k, *_ in config.ROLES if role_off(db, g, k) and db.gget(gid(g), f"rolemap:{k}")
-           and any(g.get_role(x) for x in _ids(db.gget(gid(g), f"role:{k}")))]
+    """Старые записи: роль привязана (семьёй или сборкой сервера) и есть на сервере, а «не нужна» осталась — бот её не
+    видел. Когда роль и правда снимают, привязки уже нет. → исправленные ключи."""
+    bad = [k for k, *_ in config.ROLES if role_off(db, g, k) and any(
+        g.get_role(x) for x in _ids(db.gget(gid(g), f"role:{k}")))]
     for k in bad:
         db.gdel(gid(g), f"roleoff:{k}")
     return bad
+
+
+# ---------- власть через роль ----------
+# права, с которыми роль даёт власть над сервером: такую роль не выдаёт и не привязывает тот, у кого этих прав нет
+POWER = ("administrator", "manage_guild", "manage_roles")
+
+
+def is_admin(g, m):
+    """Владелец сервера или администратор Discord — тот же порог, что у «Собрать сервер» в Discord."""
+    return m is not None and (m.id == g.owner_id or m.guild_permissions.administrator)
+
+
+def no_new_power(g, by, role):
+    """Мягче, чем webmanage.role_fits, — для ранга и должностей: их роли выбрала семья, и кадры вправе их раздавать, но
+    роль с властью над сервером через них не получить."""
+    return is_admin(g, by) or (by is not None and all(
+        getattr(by.guild_permissions, p) or not getattr(role.permissions, p) for p in POWER))
+
+
+def gives_power(db, g, role):
+    """Роль даёт власть над сервером или над ботом (Глава, заместитель) — сам по себе бот такую никому не выдаёт."""
+    return any(getattr(role.permissions, p) for p in POWER) or role.id in key_ids(db, g, "leader") + key_ids(db, g, "deputy")
+
+
+def may_give(db, g, by, role):
+    """Может ли by (None — сам бот, по событию или сроку) выдать роль, не раздав власть, которой у него нет."""
+    if by is None:
+        return not gives_power(db, g, role)
+    return is_admin(g, by) or (no_new_power(g, by, role) and role.id not in key_ids(db, g, "leader"))
+
+
+def bind_refusal(db, g, by, role, key):
+    """Почему by не может привязать роль к значению бота key: роли «Гость», «В отпуске», «Новичок»… бот выдаёт сам, и
+    через привязку можно было стать администратором. Прежняя привязка — не новая, её пропускаем. → причина или None."""
+    if is_admin(g, by) or role.id in key_ids(db, g, key):
+        return None
+    if role.id in key_ids(db, g, "leader"):
+        return f"роль «{role.name}» — это роль Главы, к другому значению её привяжет владелец сервера или администратор"
+    if not no_new_power(g, by, role):
+        return f"у роли «{role.name}» больше прав на сервере, чем у тебя, — привязать её может владелец или администратор"
+    return None
 
 
 def key_ids(db, g, key):

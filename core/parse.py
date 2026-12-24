@@ -88,17 +88,31 @@ _MONTH = (r"(янв(?:ар[ьяе])?|фев(?:рал[ьяе])?|мар(?:та?|т
           r"сент?(?:ябр[ьяе])?|окт(?:ябр[ьяе])?|ноя(?:б|бр[ьяе])?|дек(?:абр[ьяе])?)\b\.?")
 _IN = re.compile(rf"\bчерез\s+(?:{_N}\s*)?(минут\w*|мин|час\w*|ч|дн\w*|день|сут\w*|недел\w*|нед|месяц\w*|мес)\b\.?")
 _HALF = re.compile(r"\bчерез\s+(полчаса|пол\s+часа|полтора\s+часа)\b")
-_CLOCK = re.compile(r"(?<![\d.])([01]?\d|2[0-3]):([0-5]\d)(?!\d)")
+_CLOCK = re.compile(r"(?<![\d.])([01]?\d|2[0-3]):([0-5]\d)(?::[0-5]\d)?(?!\d)(?:\s*(?:часов|часа|час|ч)\b\.?)?")
+# «в 20-00», «сегодня 20 00» — тоже время, но только сразу после «в / к / на / завтра…» и не «в 8-10 человек»
+_CLOCK_LOOSE = re.compile(r"(?<!\w)(?:в|к|на|сегодня|завтра|послезавтра)\s+(?:в\s+)?([01]?\d|2[0-3])[- ]([0-5][05])"
+                          r"(?![\d.:/-])(?!\s*(?:чел|мин|игрок|машин))(?:\s*(?:часов|часа|час|ч)\b\.?)?")
+_ISO = re.compile(r"(?<!\d)(\d{4})-(\d{1,2})-(\d{1,2})(?:t(?=\d)|(?!\d))")
 _DATE = re.compile(r"(?<!\d)(\d{1,2})([./])(\d{1,2})(?:[./](\d{2,4}))?(?!\d)")
 _DATE_WORD = re.compile(rf"(?<!\d)(\d{{1,2}})(?:-?го)?\s+{_MONTH}(?:\s+(\d{{4}})(?:\s*г(?:ода|од)?\b\.?)?)?")
 _DATE_DAY = re.compile(r"(?<!\d)(\d{1,2})(?:-?го(?:\s+числа)?|\s+числа)\b")
 _PART = r"(утра|утром|дня|днем|вечера|вечером|ночи|ночью)"
 _HOUR = re.compile(rf"\b(?:(?:в|к|с)\s+{_N}(?:\s*(?:часов|часа|час|ч)\b\.?)?(?:\s+{_PART})?|{_N}\s+(?:часов\s+|часа\s+)?{_PART})(?!\w)")
-_TILL = re.compile(r"^\s*(?:[-–—]|до)\s*(?:[01]?\d|2[0-3])(?:[:.][0-5]\d)?(?!\d)")  # «20:00–22:00»: нам нужно начало
+_TILL = re.compile(r"^\s*(?:[-–—]|до)\s*(?:[01]?\d|2[0-3])(?:[:.-][0-5]\d)?(?!\d)")  # «20:00–22:00»: нам нужно начало
 # что осталось неразобранным и похоже на дату или время — повод переспросить, а не взять остальное
 _SUSPECT = re.compile(rf"\d|\bчерез\b|\b{_MONTH}|\b(?:сегодня|завтра|послезавтра|вчера|позавчера)\b|недел|месяц|выходн|"
                       r"полчас|\bчас(?:а|ов|ик\w*)?\b|минут|полдень|полдня|полноч|половин|\bпол\w+ого\b|\bчисл[ао]\b|"
                       r"следующ|нов(?:ый|ом|ого)\s+год|\bназад\b|\bбез\s+(?:четверти|пят)")
+
+# время ЧЧ:ММ уже есть: «на 2 часа», «за 10 минут», «сервер 5» ему не мешают. Мешают второе время, вторая дата, другой день
+_ALSO = re.compile(rf"\bчерез\b|\b{_MONTH}|\d\s*(?:{'|'.join(_MONTHS)})\w*|\b(?:сегодня|завтра|послезавтра|вчера|позавчера)\b|"
+                   r"недел|месяц|выходн|полдень|полдня|полноч|половин|\bпол(?!час)\w+ого\b|\bчисл[ао]\b|следующ|"
+                   r"нов(?:ый|ом|ого)\s+год|\bназад\b|\bбез\s+(?:четверти|пят)|\bза\s+[\w ]{1,20}\s+до\b|"
+                   r"\d[:./]\d|\d-(?:00|15|30|45)(?!\d)|\d{4}|"
+                   # «или в 21», «и к 9»: второй час; «25 в 20:00»: число без месяца
+                   r"\b(?:в|к|с|до|или|либо)\s+\d{1,2}(?=\s*(?:$|[|,;.)]|час|ч\b|утр|вечер|дня|ноч|или\b|и\s+\d))|"
+                   r"(?:^|\|)[\s,(]*(?:на\s+)?\d{1,2}[\s,)]*(?:(?:в|к|на|с)\s+)?(?:\||$)")
+_WD_DAY = re.compile(r"^\s*,?\s*(\d{1,2})(?=\s*,?\s*(?:(?:в|к|на|с)\s+)?(?:\||$))")  # «в понедельник 28 в 20:00»
 
 
 def _num(raw, default=1):
@@ -126,8 +140,10 @@ def parse_when(text, base=None, max_days=60, grace_min=0):
     «в пятницу 20:00», «следующий понедельник 20:00» (время семьи, по умолчанию Москва) → datetime в UTC или None.
     grace_min — сколько минут «в прошлом» ещё считать этим временем (сбор, который только что начался);
     уже прошедшее сегодня время без «сегодня» — это завтра, прошедшая дата без года — следующий год.
-    Осталось непонятое слово, похожее на дату или время («в выходные», второе время), — None: лучше переспросить."""
+    Осталось непонятое слово, похожее на дату или время («в выходные», второе время), — None: лучше переспросить. Но
+    если ЧЧ:ММ названо, длительность и посторонние числа («на 2 часа», «сервер 5») не мешают."""
     s = " ".join(str(text or "").lower().replace("ё", "е").split())
+    s = _ISO.sub(lambda m: f"{m[3]}.{m[2]}.{m[1]} ", s)  # «2026-12-25 20:00»
     base = (base or dt.datetime.now(dt.timezone.utc)).astimezone(MSK)
     grace = dt.timedelta(minutes=grace_min)
 
@@ -138,6 +154,7 @@ def parse_when(text, base=None, max_days=60, grace_min=0):
         if m:
             s = s[:m.start()] + " | " + s[m.end():]
         return m
+    clock = wd_day = False  # время ЧЧ:ММ названо явно · число сказано при дне недели
     next_wd = bool(NEXT_WEEK.search(s)) and not re.search(r"через\s+неделю", s)
     # 1) «через …»
     ahead, exact = dt.timedelta(0), None  # на сколько дней вперёд · точный момент (минуты и часы)
@@ -161,8 +178,11 @@ def parse_when(text, base=None, max_days=60, grace_min=0):
             ahead = dt.timedelta(days=n)
     # 2) время суток; «20.30» без другого времени — это время, а не дата
     tm, hh, mm = take(_CLOCK), None, 0
+    if not tm and (tm := _CLOCK_LOOSE.search(s)):  # слово дня («завтра 20 00») оставляем — оно ещё нужно
+        s = s[:tm.start(1)] + " | " + s[tm.end():]
     if tm:
         i = s.find(" | ", tm.start()) + 3
+        clock = True
         if till := _TILL.match(s[i:]):
             s = s[:i] + s[i + till.end():]
     date = _DATE.search(s)
@@ -206,11 +226,13 @@ def parse_when(text, base=None, max_days=60, grace_min=0):
     wd = _weekday(s)
     if wd is not None:
         for rx, n in WEEKDAY_RX:
-            if n == wd:
-                take(rx)
+            if n == wd and (m := take(rx)) and not day and (d := _WD_DAY.match(s[m.start() + 3:])):
+                day = (None, None, int(d.group(1)))
+                s = s[:m.start() + 3] + s[m.start() + 3 + d.end():]
+                wd_day = True
     cal_week = bool(take(r"\bна\s+следующ\w*\s+недел\w*"))
     take(r"\bследующ\w*") if next_wd and wd is not None else None
-    if _SUSPECT.search(s) or _weekday(s) is not None or len(words) > 1 or (cal_week and wd is None):
+    if (_ALSO if clock else _SUSPECT).search(s) or _weekday(s) is not None or len(words) > 1 or (cal_week and wd is None):
         return None
     if exact is not None:  # «через 2 часа» — остальное (день, время) противоречит
         if hh is not None or day or wd is not None or words:
@@ -228,6 +250,8 @@ def parse_when(text, base=None, max_days=60, grace_min=0):
                 if ahead or weeks or months:
                     return None
                 t = _on_date(day, hh, mm, base, grace)
+                if wd_day and (t - dt.timedelta(days=hh // 24)).weekday() != wd:
+                    return None  # «в понедельник 27», а 27-е — воскресенье
             elif wd is not None:
                 if ahead or months or (words and (base + dt.timedelta(days=_DAY_WORDS[words[0]])).weekday() != wd):
                     return None

@@ -403,6 +403,7 @@ class Pages(unittest.TestCase):
         async def fn(c, bot, cog):
             m = MagicMock()
             m.id, m.display_name, m.display_avatar.url = LEAD, "Глава", "https://cdn/x.png"
+            bot.db.set("web:url", "https://site")  # ссылки выпускаются для действующего адреса сайта
             link = w.magic_link("https://site", m)
             path = link.replace("https://site", "")
             r = await c.get(path, allow_redirects=False)
