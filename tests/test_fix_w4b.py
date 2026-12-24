@@ -16,6 +16,7 @@ import launcher  # noqa: E402
 from core import config, secret  # noqa: E402
 from core.botcore import FamilyBot  # noqa: E402
 from core.db import DB  # noqa: E402
+from tests import test_fix_w2a as W2  # noqa: E402
 
 GID = 5
 AI_KEY, GH_KEY = "gsk_" + "a1B2" * 12, "github_pat_" + "Zz9" * 20
@@ -110,6 +111,72 @@ class SealAfterAlive(OldBase):
         self.assertEqual(as_old_version(bot.db), (AI_KEY, GH_KEY))
         secret.write(bot.db, "ai:gemini", "AIzaNEW", GID)
         self.assertEqual(bot.db.gget(GID, "ai:gemini"), "AIzaNEW")
+
+
+class Issues(unittest.IsolatedAsyncioTestCase):
+    """Задачи GitHub об ошибках. Маленький GitHub в памяти и сама ошибка — из test_fix_w2a."""
+    asyncSetUp, make, boom = W2.ErrorIssues.asyncSetUp, W2.ErrorIssues.make, W2.ErrorIssues.boom
+    later, close = W2.ErrorIssues.later, W2.ErrorIssues.close
+    read_only = False
+
+    async def gh(self, method, path, token, payload=None):
+        if self.read_only and method != "GET":  # токен без Issues: write в публичном репозитории
+            self.calls.append((method, path))
+            return 403, {}
+        return await W2.ErrorIssues.gh(self, method, path, token, payload)
+
+    def told(self):
+        return [c.args[0] for c in self.dev.send.await_args_list if c.args]
+
+    async def closed_and_back(self):
+        """Задачу закрыли, ошибка повторилась на новой версии, а токен умеет только читать."""
+        await self.boom()
+        self.later()
+        self.close(5, 3600)
+        self.ver, self.read_only = "2", True
+        self.calls.clear()
+
+    async def test_read_only_token_tells_once(self):
+        """П-2: чтение разрешено, запись нет — одно ЛС, а не каждые 10 минут; GitHub спрашиваем раз в час."""
+        await self.closed_and_back()
+        for _ in range(6):
+            await self.boom()
+        self.assertEqual(len(self.told()), 1)
+        self.assertEqual([m for m, _ in self.calls], ["GET", "PATCH"])
+        for _ in range(3):  # прошли часы
+            self.cog.gh_denied -= 3601
+            await self.cog.report()
+        self.assertEqual((len(self.told()), len(self.calls)), (1, 8))
+
+    async def test_read_only_token_new_errors(self):
+        """П-2: рядом сверяется другая задача — её удачное чтение не снимает отметку об отказе."""
+        await self.closed_and_back()
+        self.db.q("INSERT INTO bot_errors(sig, title, sample, first_ts, last_ts, reported, gh, checked, version, pub) "
+                  "VALUES('new', 'Новая', '', 1, 1, 0, 1, 0, '2', 'Новая')")
+        for _ in range(3):
+            self.cog.gh_denied = 0
+            await self.boom()
+        self.assertEqual(len(self.told()), 1)
+
+    async def test_reopened_when_access_is_back(self):
+        """П-2: отказ повтор ошибки не теряет — дали права, задача открылась, даже если больше она не повторялась."""
+        await self.closed_and_back()
+        await self.boom()
+        self.assertEqual(self.issues[5]["state"], "closed")
+        self.read_only = False
+        self.cog.gh_denied -= 3601
+        await self.cog.report()
+        self.assertEqual(self.issues[5]["state"], "open")
+        self.assertFalse(self.db.get("dev:gh_fail"))
+
+    async def test_new_token_at_once(self):
+        """П-2: разработчик ввёл новый токен — час не ждём."""
+        await self.closed_and_back()
+        await self.boom()
+        self.read_only = False
+        self.db.set("dev:gh_fail", "")  # это делает окно /разработчик github
+        await self.cog.report()
+        self.assertEqual(self.issues[5]["state"], "open")
 
 
 if __name__ == "__main__":
