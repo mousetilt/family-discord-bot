@@ -93,6 +93,11 @@ class LauncherGit(LauncherCase):
         launcher.mark_alive()
         self.asked.clear()
 
+    def crash(self):
+        """Старт, после которого бот упал из-за кода."""
+        launcher.sync_git()
+        launcher.mark_crash("ValueError: x")
+
     def g(self, cwd, *a):
         return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false",
                                "-c", "core.autocrlf=false", *a],
@@ -167,8 +172,8 @@ class LauncherGit(LauncherCase):
 
     def test_two_crashes_roll_back(self):
         v2 = self.push("2")
-        launcher.sync_git()  # поставили, запуск 1 — упал
-        launcher.sync_git()  # запуск 2 — упал
+        self.crash()  # поставили, запуск 1
+        self.crash()  # запуск 2
         self.assertEqual(self.code(), "2")
         launcher.sync_git()
         self.assertEqual(self.code(), "1")
@@ -186,16 +191,16 @@ class LauncherGit(LauncherCase):
 
     def test_roll_back_without_network(self):
         self.push("2")
-        launcher.sync_git()
-        launcher.sync_git()
+        self.crash()
+        self.crash()
         self.g(self.root, "remote", "set-url", "origin", os.path.join(self.dir, "нет-такого"))
         launcher.sync_git()
         self.assertEqual(self.code(), "1")
 
     def test_crashed_code_replaced_by_fix(self):
         self.push("2")
-        launcher.sync_git()
-        launcher.sync_git()
+        self.crash()
+        self.crash()
         self.push("3")
         launcher.sync_git()
         self.assertEqual(self.code(), "3")
@@ -213,8 +218,8 @@ class LauncherGit(LauncherCase):
         launcher.git("fetch", "-q", "origin", "main")
         launcher.git("reset", "-q", "--hard", "origin/main")
         shutil.rmtree(os.path.join(self.root, ".local"))
-        launcher.sync_git()
-        launcher.sync_git()
+        self.crash()
+        self.crash()
         self.assertEqual(self.code(), "2")
         launcher.sync_git()
         self.assertEqual(self.code(), "1")
@@ -276,7 +281,9 @@ class LauncherZip(LauncherCase):
         launcher.mark_alive()
         self.head = "b" * 40
         launcher.sync_zip()
+        launcher.mark_crash("ValueError: x")
         launcher.sync_zip()
+        launcher.mark_crash("ValueError: x")
         self.assertEqual((self.code(), len(self.urls)), ("b", 2))
         launcher.sync_zip()
         self.assertEqual(self.code(), "a")

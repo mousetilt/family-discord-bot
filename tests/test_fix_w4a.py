@@ -239,17 +239,209 @@ class FirstUpdate(Host):
         self.clone()
         self.assertEqual(self.start()[1], ["OLD"])
         bad = self.push(core=fake_bot("BAD", CRASH))
-        for _ in range(8):
-            if self.start()[1][-1:] == ["OLD"]:
-                break
+        self.assertEqual(self.start(), (0, ["BAD", "BAD", "OLD"]), self.log)  # одного нажатия Start хватает
         self.assertEqual(self.head(), old, self.log)
-        for _ in range(3):
+        for _ in range(2):
             self.assertEqual(self.start()[1], ["OLD"], self.log)
         self.assertEqual((self.disk("launcher.py"), self.disk("bot.py")), (w2b.read("launcher.py"), OLD_BOT))
         self.assertEqual((self.state()["good"], self.state()["bad"]), (old, bad))
         self.push(core=fake_bot("FIXED", WORKS))
         self.assertEqual(self.start()[1], ["FIXED"], self.log)
         self.assertEqual(self.state()["good"], self.g(self.src, "rev-parse", "HEAD"))
+
+
+HEALTHY = "if os.path.exists('broken'): raise RuntimeError('не та база')\n        " + WORKS
+
+
+class CrashChain(Host):
+    """П-8: откат не ждёт третьего старта от хостинга — упавший бот сам зовёт загрузчик."""
+
+    def live(self):
+        """На хостинге стоит рабочий код с нынешним загрузчиком."""
+        sha = self.push(core=fake_bot("GOOD", HEALTHY))
+        self.clone()
+        self.assertEqual(self.start(), (0, ["GOOD"]), self.log)
+        return sha
+
+    def test_one_start_is_enough(self):
+        good = self.live()
+        bad = self.push(core=fake_bot("BAD", CRASH))
+        self.assertEqual(self.start(), (0, ["BAD", "BAD", "GOOD"]), self.log)
+        st = self.state()
+        self.assertEqual((st["good"], st["bad"], st["last"]["result"], self.head()), (good, bad, "back", good))
+        self.assertIn("RuntimeError: не та база", st["last"]["why"])
+        self.assertEqual(self.start(), (0, ["GOOD"]), self.log)
+
+    def test_crash_on_import(self):
+        self.live()
+        self.push(core="raise ImportError('нет модуля')\n")
+        self.assertEqual(self.start(), (0, ["GOOD"]), self.log)
+        self.assertIn("ImportError: нет модуля", self.state()["last"]["why"])
+
+    def test_nowhere_to_return(self):
+        self.push(core=fake_bot("BAD", CRASH))
+        self.clone()
+        self.assertEqual(self.start(), (1, ["BAD", "BAD"]), self.log)
+        self.assertEqual(self.start(), (1, ["BAD"]), self.log)  # нажали Start ещё раз — попробовал и остановился
+
+    def test_live_code_is_not_replaced(self):
+        """Рабочий код упал из-за базы: менять его не на что, по кругу не ходим; база починена — поднялся."""
+        good = self.live()
+        flag = os.path.join(self.root, "broken")
+        open(flag, "w").close()
+        self.assertEqual(self.start(), (1, ["GOOD", "GOOD"]), self.log)
+        self.assertEqual((self.head(), self.state()["bad"]), (good, ""))
+        os.remove(flag)
+        self.assertEqual(self.start(), (0, ["GOOD"]), self.log)
+        self.assertEqual(self.state()["crash"], {})
+
+    def test_not_code(self):
+        self.live()
+        new = self.push(core=fake_bot("BAD", "raise ConnectionError('Discord лежит')"))
+        for _ in range(2):
+            self.assertEqual(self.start(), (1, ["BAD"]), self.log)
+        self.assertEqual((self.head(), self.state()["n"], self.state()["crash"]), (new, 0, {}))
+
+    def test_stopped_during_import(self):
+        self.live()
+        new = self.push(core="raise KeyboardInterrupt\n")
+        self.start()
+        self.assertEqual((self.head(), self.state()["n"], self.state()["crash"]), (new, 0, {}))
+
+    def test_pc_is_run_by_run_pc(self):
+        self.push(core=fake_bot("BAD", CRASH))
+        self.clone()
+        self.assertEqual(self.start("bot.py", {"SHVEICAR_PC": "1"}), (1, ["BAD"]), self.log)
+        self.assertEqual(self.state()["crash"]["n"], 1)
+
+
+class Relaunch(w2b.LauncherCase):
+    def run_it(self, env):
+        with patch.dict(os.environ, env), patch.object(launcher.os, "execv") as ex:
+            for k in ("SHVEICAR_PC", launcher.TURN):
+                if k not in env:
+                    os.environ.pop(k, None)
+            launcher.relaunch()
+            return ex.called
+
+    def test_only_where_launcher_rules(self):
+        self.assertFalse(self.run_it({}))  # start.bat: папку разработчика загрузчик трогать не должен
+        self.assertTrue(self.run_it({launcher.TURN: "0"}))
+        self.assertFalse(self.run_it({launcher.TURN: "0", "SHVEICAR_PC": "1"}))
+        self.assertFalse(self.run_it({launcher.TURN: "5"}))  # память не пишется, падений не посчитать — всё равно не круг
+        with patch.object(launcher, "HOME", self.root):  # бота запустил прежний загрузчик
+            self.assertTrue(self.run_it({}))
+
+
+class NotProven(GitCase):
+    """П-11: остановили руками или перезапустили контейнер — это не падение."""
+
+    def test_two_kills_keep_code(self):
+        self.push("2")
+        for _ in range(5):
+            launcher.sync_git()
+            self.assertEqual(self.read(), "2")
+        launcher.sync_git()  # пять стартов подряд ни разу не доработал — всё-таки возвращаем
+        self.assertEqual(self.read(), "1")
+        self.assertIn("ни разу не доработал", launcher.load_state()["last"]["why"])
+
+    def test_crash_does_not_count_as_kill(self):
+        self.push("2")
+        launcher.sync_git()
+        launcher.mark_crash("ValueError: x")
+        st = launcher.load_state()
+        self.assertEqual((st["n"], st["crash"]["n"]), (0, 1))
+        launcher.mark_alive()
+        self.assertEqual(launcher.load_state()["crash"], {})
+
+
+class NotCode(w2b.LauncherCase):
+    def test_what_is_not_code(self):
+        import bot
+        import errno
+        import sqlite3
+        for e, want in ((KeyboardInterrupt(), True), (TimeoutError(), True), (OSError(errno.ENOSPC, "нет места"), True),
+                        (sqlite3.OperationalError("database or disk is full"), True),
+                        (sqlite3.OperationalError("no such column: x"), False), (OSError(errno.ENOENT, "нет файла"), False),
+                        (KeyError("x"), False)):
+            self.assertEqual(bot.not_code(e), want, repr(e))
+
+    def test_own_restart_is_forgiven(self):
+        mt = w2b.importlib.import_module("cogs.maintenance")
+        for env, via, n in (({"SHVEICAR_PC": "1"}, False, 0), ({"SHVEICAR_PC": ""}, True, 0), ({"SHVEICAR_PC": ""}, False, 1)):
+            self.state_file(json.dumps({"tried": "c" * 40, "n": 1}))
+            with patch.dict(os.environ, env), patch.object(mt.os, "execv"), patch.object(mt.os, "_exit", side_effect=SystemExit), \
+                    patch.object(mt.logging, "shutdown"):
+                try:
+                    mt._restart_in_place(via_launcher=via)
+                except SystemExit:
+                    self.assertTrue(env["SHVEICAR_PC"])
+            self.assertEqual(launcher.load_state()["n"], n, (env, via))
+
+
+class Unban(GitCase):
+    """П-11: повторное «/бот обновить» на запрещённый код спрашивает и снимает запрет."""
+
+    def setUp(self):
+        super().setUp()
+        self.mt = w2b.importlib.import_module("cogs.maintenance")
+        self.cog = self.mt.Maintenance.__new__(self.mt.Maintenance)
+        self.v2 = self.push("2")
+        self.state_file(json.dumps({"good": self.v1, "bad": self.v2}))
+        run = self.mt._run
+        for p in (patch.object(self.mt, "ROOT", self.root), patch.object(self.mt, "_run", lambda c: run(c, cwd=self.root)),
+                  patch.object(self.cog, "restart_updated", AsyncMock(), create=True),
+                  patch.object(self.cog, "home", lambda: None, create=True),
+                  patch.object(self.cog, "_allowed", lambda i: True, create=True)):
+            p.start()
+            self.addCleanup(p.stop)
+        self.inter = w2b.MagicMock()
+        self.inter.user.id = 5
+        self.inter.response.defer = self.inter.followup.send = self.inter.response.edit_message = AsyncMock()
+
+    def ask(self):
+        async def go():
+            await self.cog.do_update(self.inter)
+            return self.inter.followup.send.await_args.kwargs.get("view")
+        return asyncio.run(go())
+
+    def press(self, name):
+        async def go():
+            view = self.mt.RetryBanned(self.cog, 5, self.v2)
+            await getattr(view, name).callback(self.inter)
+        asyncio.run(go())
+
+    def test_confirm(self):
+        self.api = [RED]
+        self.press("yes")
+        self.assertEqual(launcher.load_state()["bad"], self.v2)  # не прошедший проверку не ставим и по просьбе
+        self.api = [GREEN]
+        view = self.ask()
+        self.assertIsInstance(view, self.mt.RetryBanned)
+        self.assertEqual(view.sha, self.v2)
+        self.cog.restart_updated.assert_not_awaited()
+        self.press("no")
+        self.assertEqual(launcher.load_state()["bad"], self.v2)
+        self.press("yes")
+        self.cog.restart_updated.assert_awaited_once()
+        self.assertEqual(launcher.load_state()["bad"], "")
+        launcher.sync_git()
+        self.assertEqual(self.read(), "2")
+
+    def test_other_code_and_no_git(self):
+        self.push("3")
+        self.assertIsNone(self.ask())  # другой код ставим без вопросов
+        self.cog.restart_updated.assert_awaited_once()
+        shutil.copy(os.path.join(w2b.ROOT, "launcher.py"), self.root)
+        with patch.object(self.mt.shutil, "which", return_value=None):
+            with patch.object(launcher, "zip_latest", return_value=self.v2):
+                self.assertIsInstance(self.ask(), self.mt.RetryBanned)
+                self.assertTrue(asyncio.run(self.cog.fetch_update(allow=self.v2))[0])
+            with patch.object(launcher, "zip_latest", return_value="f" * 40):
+                self.assertTrue(asyncio.run(self.cog.fetch_update())[0])
+            with patch.object(launcher, "zip_latest", side_effect=OSError("нет сети")), \
+                    self.assertLogs("family-bot.maintenance", "WARNING"):
+                self.assertTrue(asyncio.run(self.cog.fetch_update())[0])
 
 
 if __name__ == "__main__":
