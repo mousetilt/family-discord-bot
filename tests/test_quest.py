@@ -829,7 +829,7 @@ class Site(unittest.TestCase):
         self.run_as(OWNER, fn)
 
         async def stranger(x):
-            self.assertEqual(await x.post("quest", q0="x"), "/")
+            self.assertEqual(await x.post("quest", q0="x"), "/?no=family")
             self.assertIsNone(x.db.gget(5, quest.KEY))
         self.run_as(99, stranger)
 

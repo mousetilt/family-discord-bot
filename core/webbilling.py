@@ -478,9 +478,11 @@ class BillingPages:
             raise ValueError("Неизвестный способ оплаты")
         a = data.get("a")
         if a == "del":
+            left = sum(1 for o in P.open_orders(db, waiting=True) if o["provider"] == name)
             P.set_conf(db, name, None)
             db.set(f"bill:{name}:on", "0")
-            return f"{cls.title}: ключи удалены"
+            return f"{cls.title}: ключи удалены" + (f". ⚠️ Неоплаченных счетов: {left} — если их оплатят, бот не узнает, "
+                                                    "зачисли вручную" if left else "")
         if a == "off":
             db.set(f"bill:{name}:on", "0")
             return f"{cls.title}: выключено"

@@ -413,9 +413,25 @@ def page(title, body, user=None, bot_name="Швейцар", invite=None):
 function(){{x.closest('.card').classList.toggle('off',!x.checked)}})}})</script><script>{webstyle.JS}</script></body></html>"""
 
 
+# страницы, где без списка серверов и людей ответить нечего
+PRIVATE = ("/g/", "/me/", "/team/", "/voice/", "/exam/", "/setup/", "/admin", "/api/")
+
+
 def switch(name, on, extra=""):
     return (f'<label class="sw"><input type="checkbox" name="{esc(name)}" value="1"{" checked" if on else ""}'
             f'{extra}><span></span></label>')
+
+
+def was(name, value):
+    """Скрытое поле «каким это было, когда открыли форму»."""
+    return f'<input type="hidden" name="was:{esc(name)}" value="{esc(str(value))}">'
+
+
+def flipped(data, name):
+    """Переключатель формы: новое положение, если человек его повернул, иначе None. Прежнего положения в форме нет —
+    переключателя на ней не было (бот обновился, пока страница была открыта)."""
+    old, new = data.get(f"was:{name}"), data.get(name) == "1"
+    return None if old is None or new == (old == "1") else new
 
 
 def guild_icon(g, cls="gi"):
@@ -722,8 +738,21 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
                               '<a class="btn ghost" href="/">На главную</a></div></div>', self.session(request),
                               self.bot_name()), status)
 
+    def waking(self, request):
+        """Бот ещё подключается к Discord и не знает ни серверов, ни людей: говорим об этом, а не «у тебя нет семей»."""
+        if self.bot.is_ready() or not (request.path.startswith(PRIVATE) or request.path == "/" and self.session(request)):
+            return None
+        resp = self.oops(request, "Бот запускается", "Подключаюсь к Discord — обычно это занимает минуту-две. " + (
+            "Страница откроется сама." if request.method == "GET" else "Вернись назад и нажми ещё раз: то, что ты набрал, цело."), 503)
+        resp.headers["Retry-After"] = "10"
+        if request.method == "GET":
+            resp.headers["Refresh"] = "10"
+        return resp
+
     @web.middleware
     async def guard(self, request, handler):
+        if (wait := self.waking(request)) is not None:
+            return wait
         try:
             resp = await handler(request)
         except web.HTTPNotFound:
@@ -783,6 +812,9 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         home_g = next((x for x in self.bot.home_guilds if x.get_member(uid)), None)
         body = [self.hello_card(home_g, sess) if home_g else
                 f'<h1>Привет, {esc(sess.get("n") or "друг")} 👋</h1><p class="muted">Выбери сервер.</p>']
+        if request.query.get("no") == "family":
+            body.insert(0, '<div class="flash err">❌ Та страница не открылась: такой семьи у бота нет или у тебя нет прав ей '
+                           'управлять. Права — у владельца сервера, Главы и заместителя.</div>')
         if uid in self.owner_ids():
             body.append(self.update_card(sess))
         if cards:
@@ -991,7 +1023,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         except (ValueError, KeyError):
             g = None
         if not g or g not in self.bot.home_guilds or not self.can_manage(g, sess["u"]):
-            raise web.HTTPFound("/")
+            raise web.HTTPFound("/?no=family")
         return g
 
     async def h_guild(self, request):
@@ -1134,7 +1166,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
                         f'<a class="btn sm" href="/g/{g.id}?tab=ai">Открыть «ИИ»</a>'))
         sug = self.role_suggestions(g, sess["u"])
         if sug:
-            names = ", ".join(f"{r.name} → {self.role_label(k)}" for k, r in list(sug.items())[:6])
+            names = ", ".join(f"{r.name} → {self.role_label(k)}" for k, r in sug.items())  # все: кнопка привяжет все
             out.append((f"🎭 Похоже, у вас уже есть подходящие роли: {names}. Привязать их?",
                         f'<form method="post" action="/g/{g.id}/suggest"><input type="hidden" name="csrf" '
                         f'value="{csrf_of(sess)}"><button class="btn sm" type="submit">✨ Привязать</button></form>'))
@@ -1599,11 +1631,16 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         return self.html(page("Мой профиль", body, sess, self.bot_name(), self.invite()))
 
     def log_text(self, g, text):
+        def clock(m):
+            try:
+                return time.strftime("%H:%M", time.gmtime(int(m.group(1)) + 10800))
+            except (ValueError, OverflowError, OSError):
+                return m.group(0)  # такого времени не бывает (метку мог написать кто угодно) — показываем как есть
         t = esc(text)
         t = re.sub(r"(&lt;@!?\d+&gt;)\s*`[^`]*`", lambda m: m.group(1), t)
         t = re.sub(r"&lt;@!?(\d+)&gt;", lambda m: "<b>" + esc(self.name_of(g, int(m.group(1)))) + "</b>", t)
         t = re.sub(r"&lt;#(\d+)&gt;", lambda m: "#" + esc(getattr(g.get_channel(int(m.group(1))), "name", "канал")), t)
-        t = re.sub(r"&lt;t:(\d+)(:\w)?&gt;", lambda m: time.strftime("%H:%M", time.gmtime(int(m.group(1)) + 10800)), t)
+        t = re.sub(r"&lt;t:(\d+)(:\w)?&gt;", clock, t)
         t = re.sub(r"`([^`]*)`", r"<span class='muted'>(\1)</span>", t)
         return t.replace("**", "")
 
@@ -1818,14 +1855,16 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         sess = self.need(request)
         g = self.guild_for(request, sess)
         data = await read_form(request)
-        if hmac.compare_digest(str(data.get("csrf", "")).encode(), csrf_of(sess).encode()):
-            sid = as_id(request.match_info.get("sid"))
-            if sid:
-                r = self.bot.db.one("SELECT * FROM scheduled WHERE id=? AND guild_id=? AND status='wait'", sid, g.id)
-                if r:
-                    self.bot.db.q("UPDATE scheduled SET status='cancel' WHERE id=?", r["id"])
-                    uploads.drop_post(g.id, r["image"] if "image" in r.keys() else None)
-        raise web.HTTPFound(f"/g/{g.id}?tab=post&saved=" + urllib.parse.quote("Отменено"))
+        back = f"/g/{g.id}?tab=post"
+        if not hmac.compare_digest(str(data.get("csrf", "")).encode(), csrf_of(sess).encode()):
+            raise web.HTTPFound(back + "&err=" + urllib.parse.quote("Форма устарела — нажми «Отменить» ещё раз"))
+        r = self.bot.db.one("SELECT * FROM scheduled WHERE id=? AND guild_id=? AND status='wait'",
+                            as_id(request.match_info.get("sid")) or 0, g.id)
+        if not r:
+            raise web.HTTPFound(back + "&err=" + urllib.parse.quote("Отменять нечего: объявление уже вышло или его отменили раньше"))
+        self.bot.db.q("UPDATE scheduled SET status='cancel' WHERE id=?", r["id"])
+        uploads.drop_post(g.id, r["image"] if "image" in r.keys() else None)
+        raise web.HTTPFound(back + "&saved=" + urllib.parse.quote("Отменено"))
 
     # ---------- «Ещё»: работы, ник, взносы, зарплаты, рекрутёры ----------
     def t_more(self, g, sess):
@@ -1935,16 +1974,18 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         cards = []
         for m, (title, acts) in MODULES.items():
             on = module_on(db, g.id, m)
-            rows = "".join(f'<div class="act"><div>{esc(label)}</div>{switch(f"a:{m}:{a}", action_on(db, g.id, m, a))}'
-                           f'</div>' for a, label in acts.items())
+            state = {a: action_on(db, g.id, m, a) for a in acts}
+            rows = "".join(f'<div class="act"><div>{esc(label)}</div>{switch(f"a:{m}:{a}", state[a])}</div>'
+                           for a, label in acts.items())
+            old = was(f"m:{m}", int(on)) + "".join(was(f"a:{m}:{a}", int(v)) for a, v in state.items())
             nums = "".join(
                 f'<div class="act"><div>{esc(NUMBERS[k][0])}<div class="muted small">{NUMBERS[k][2]}–{NUMBERS[k][3]}, '
                 f'по умолчанию {NUMBERS[k][1]}</div></div><input class="num" type="number" name="n:{k}" '
-                f'min="{NUMBERS[k][2]}" max="{NUMBERS[k][3]}" value="{self.bot.num(g, k)}"></div>'
+                f'min="{NUMBERS[k][2]}" max="{NUMBERS[k][3]}" value="{self.bot.num(g, k)}">{was(f"n:{k}", self.bot.num(g, k))}</div>'
                 for k in MOD_NUMBERS.get(m, ()) if k in NUMBERS)
             cards.append(f'<div class="card mod{"" if on else " off"}" id="mod-{m}" '
                          f'data-q="{esc((title + " " + " ".join(acts.values())).lower())}">'
-                         f'<div class="mod-h"><h2>{esc(title)}</h2>{switch(f"m:{m}", on)}</div><div class="acts">'
+                         f'<div class="mod-h"><h2>{esc(title)}</h2>{switch(f"m:{m}", on)}</div>{old}<div class="acts">'
                          f'{rows}{nums}<div class="btns"><button type="button" class="btn ghost sm" '
                          f'onclick="allm(this,1)">Все действия вкл</button><button type="button" class="btn ghost sm" '
                          f'onclick="allm(this,0)">Все выкл</button></div></div></div>')
@@ -1960,7 +2001,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         parts = []
         for _, (title, keys) in NUMBER_GROUPS.items():
             f = "".join(f'<label class="f">{esc(NUMBERS[k][0])}</label><input type="number" name="n:{k}" '
-                        f'min="{NUMBERS[k][2]}" max="{NUMBERS[k][3]}" value="{self.bot.num(g, k)}">'
+                        f'min="{NUMBERS[k][2]}" max="{NUMBERS[k][3]}" value="{self.bot.num(g, k)}">{was(f"n:{k}", self.bot.num(g, k))}'
                         f'<div class="muted small">{NUMBERS[k][2]}–{NUMBERS[k][3]}, по умолчанию {NUMBERS[k][1]}</div>'
                         for k in keys)
             parts.append(f'<div class="card"><h2>{esc(title)}</h2>{f}</div>')
@@ -2058,7 +2099,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         do = str(data.get("do") or "upload")
         mode = str(data.get("mode") or "")
         title = uploads.KINDS[key][0]
-        changes = []
+        changes, was = [], self.bot.db.gget(g.id, f"img:{key}:mode")
         if mode in ("image", "thumb") and mode != uploads.mode(self.bot.db, g.id, key):
             self.bot.db.gset(g.id, f"img:{key}:mode", mode)
             changes.append(f"{title}: {'большая' if mode == 'image' else 'значок'}")
@@ -2074,7 +2115,11 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
             raw = f.file.read(uploads.MAX_BYTES + 1) if getattr(f, "file", None) else b""
             if raw:
                 err = uploads.save(self.bot.db, g.id, key, raw)
-                if err:
+                if err:  # картинка не подошла — и вид не меняем (размер проверяли уже для нового)
+                    if was is None:
+                        self.bot.db.gdel(g.id, f"img:{key}:mode")
+                    else:
+                        self.bot.db.gset(g.id, f"img:{key}:mode", was)
                     raise web.HTTPFound(back + "&err=" + urllib.parse.quote(f"{title}: {err}"))
                 changes.append(f"{title}: новая")
                 note = uploads.advice(raw, uploads.mode(self.bot.db, g.id, key))
@@ -2226,13 +2271,11 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         if not fn:
             raise web.HTTPFound(f"/g/{g.id}")
         data, refused = self.role_guard(g, sess["u"], what, data)
-        res = fn(g, data)
-        if inspect.isawaitable(res):
-            res = await res
-        changes, err = res
+        if inspect.iscoroutinefunction(fn):  # ключи, роли и каналы ждут чужих ответов: сделанное до ошибки остаётся
+            changes, err = await fn(g, data)
+        else:
+            changes, err = self.all_or_nothing(fn, g, data)
         tab = {"rolemap": "roles", "chanmap": "channels"}.get(what, what)
-        if err:
-            raise web.HTTPFound(f"/g/{g.id}?tab={tab}&err=" + urllib.parse.quote(err))
         if changes:
             log.warning("Сайт «%s»: %s → %s", g.name, sess["u"], "; ".join(changes)[:300])
             self.bot.spawn(self.announce(g, sess, changes), name="web-announce")
@@ -2244,6 +2287,10 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
                 self.bot.spawn(refresh_brand(self.bot, g), name="web-refresh")
             elif what in ("roles", "rolemap"):  # другая роль стала рангом или подпиской — состав и кнопки уже не те
                 livepanel.touch(self.bot, g, "roster", "selfroles")
+        if err:
+            done = "&saved=" + urllib.parse.quote(f"Сохранено: {'; '.join(changes)[:300]}") if changes else ""
+            raise web.HTTPFound(f"/g/{g.id}?tab={tab}{done}&err=" + urllib.parse.quote(
+                ("Остальное не сохранено. " if changes else "Ничего не сохранено. ") + err))
         msg = f"Сохранено: {len(changes)} изм." if changes else "Ничего не поменялось"
         tail = ("" if refused and not changes else "&saved=" + urllib.parse.quote(msg)) + (
             "&err=" + urllib.parse.quote("Не изменено: " + "; ".join(refused)) if refused else "")
@@ -2251,6 +2298,20 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         if nxt.startswith(f"/g/{g.id}?tab=setup&step="):
             raise web.HTTPFound(safe_path(nxt) + tail)
         raise web.HTTPFound(f"/g/{g.id}?tab={tab}{tail}")
+
+    def all_or_nothing(self, fn, g, data):
+        """Ошибка в одном поле — не записано ни одно: иначе часть настроек поменялась бы молча. → (изменения, ошибка)."""
+        class Undo(Exception):
+            pass
+        err = None
+        try:
+            with self.bot.db.tx():
+                changes, err = fn(g, data)
+                if err:
+                    raise Undo
+        except Undo:
+            return [], err
+        return changes, None
 
     def save_modules(self, g, data):
         from cogs.control import module_changed
@@ -2264,13 +2325,13 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
                 module_changed(self.bot, g, "hr")  # числа экзамена и вопросов о себе видны на панели «Подать заявку»
         for m, (title, acts) in MODULES.items():
             before = len(out)
-            want = data.get(f"m:{m}") == "1"
-            if want != module_on(db, g.id, m):
+            want = flipped(data, f"m:{m}")
+            if want is not None and want != module_on(db, g.id, m):
                 set_module(db, g.id, m, want)
                 out.append(f"{title}: {'вкл' if want else 'выкл'}")
             for a, label in acts.items():
-                w = data.get(f"a:{m}:{a}") == "1"
-                if w != action_on(db, g.id, m, a):
+                w = flipped(data, f"a:{m}:{a}")
+                if w is not None and w != action_on(db, g.id, m, a):
                     set_action(db, g.id, m, a, w)
                     out.append(f"{title} → {label.split(' (')[0][:60]}: {'вкл' if w else 'выкл'}")
             if len(out) > before:
@@ -2281,7 +2342,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         out = []
         for k, (label, _, lo, hi) in NUMBERS.items():
             raw = str(data.get(f"n:{k}", "")).strip()
-            if not raw:
+            if not raw or raw == data.get(f"was:n:{k}"):  # не трогали: пока форма была открыта, число мог поменять другой
                 continue
             try:
                 v = max(lo, min(hi, int(raw)))

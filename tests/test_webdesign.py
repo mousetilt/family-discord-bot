@@ -383,13 +383,13 @@ class Tab(Base):
             self.assertNotEqual(r.content_type, "image/jpeg")
             for url in ("/g/5/design/file/..%2f..%2fbot.py", "/g/5/design/style/nope", "/g/5/design/draft/99", "/g/5/design/draft/9999999999999999999999999"):
                 self.assertEqual((await c.get(url)).status, 404, url)
-            self.assertEqual((await post("/g/6/design", do="reset")).headers["Location"], "/")  # чужой сервер
+            self.assertEqual((await post("/g/6/design", do="reset")).headers["Location"], "/?no=family")  # чужой сервер
         self.run_as(fn)
 
         async def stranger(c, post):
             for r in (await post("/g/5/design", do="apply", bg="#000000"), await post("/g/5/design/preview"), await post("/g/5/design/say", text="а"),
                       await c.get("/g/5/design/see", allow_redirects=False), await c.get("/admin/design", allow_redirects=False)):
-                self.assertEqual((r.status, r.headers["Location"]), (302, "/"))
+                self.assertIn((r.status, r.headers["Location"]), ((302, "/"), (302, "/?no=family")))
         self.run_as(stranger, STRANGER)
         self.assertEqual(design.saved(self.db, 5), {"radius": 32})
 

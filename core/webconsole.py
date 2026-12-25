@@ -156,7 +156,6 @@ class ConsolePages(DmLog, EarPages):
         sess = self.need(request)
         if sess["u"] not in self.owner_ids():
             raise web.HTTPFound("/")
-        self.dm_scan_start()
         html = await asyncio.to_thread((config.ASSETS / "console.html").read_text, "utf-8")
         return self.html(html.replace("__CSRF__", csrf_of(sess)).replace("__FILES__", f"{FILES_MAX},{SEND_MAX}"))
 
@@ -192,12 +191,16 @@ class ConsolePages(DmLog, EarPages):
     async def api_get_boot(self, request, uid):
         u = self.bot.user
         return {"me": {"id": str(u.id), "name": u.display_name, "avatar": avatar_of(u)}, "dms": self.con_dms(),
-                "fmax": file_max(), "scan": self.scan, "guilds": [{"id": str(g.id), "name": g.name,
+                "fmax": file_max(), "scan": self.dm_scan_state(), "guilds": [{"id": str(g.id), "name": g.name,
                                                "icon": str(g.icon.with_size(64).url) if g.icon else ""}
                                               for g in self.con_guilds(uid)]}
 
     async def api_get_dms(self, request, uid):
-        return {"dms": self.con_dms(), "scan": self.scan}
+        return {"dms": self.con_dms(), "scan": self.dm_scan_state()}
+
+    async def api_post_scan(self, request, uid):
+        self.dm_scan_start()
+        return {"scan": self.dm_scan_state()}
 
     async def api_get_find(self, request, uid):
         """Написать первым: люди с серверов бота по нику или ID."""

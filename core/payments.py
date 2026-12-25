@@ -22,7 +22,9 @@ import aiohttp
 from core import billing as B
 from core import secret
 
-ORDER_TTL = 24 * 3600  # открытый заказ проверяем сутки
+# открытый заказ закрывает только ответ сервиса: первые сутки спрашиваем каждую минуту, потом раз в час (бот мог лежать,
+# когда семья заплатила), через месяц перестаём — столько счета не живут
+ORDER_TTL, ORDER_SLOW, ORDER_KEEP = 24 * 3600, 3600, 30 * 86400
 REUSE_SEC, MAX_OPEN = 50 * 60, 3  # счёт у сервиса живёт час: тот же заказ — та же ссылка; неоплаченных на семью — не больше
 SCHEMA = """CREATE TABLE IF NOT EXISTS pay_orders(
     id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, user_id INTEGER, tier TEXT, months INTEGER,
@@ -92,9 +94,13 @@ def order(db, oid):
     return db.one("SELECT * FROM pay_orders WHERE id=?", int(oid))
 
 
-def open_orders(db, at=None):
+def open_orders(db, at=None, waiting=False):
+    """Кого пора спросить у сервиса; waiting — все, кто ещё ждёт оплаты."""
     at = at or int(time.time())
-    return db.all("SELECT * FROM pay_orders WHERE status='open' AND created>?", at - ORDER_TTL)
+    if waiting:
+        return db.all("SELECT * FROM pay_orders WHERE status='open' AND created>?", at - ORDER_KEEP)
+    return db.all("SELECT * FROM pay_orders WHERE status='open' AND created>? AND (created>? OR COALESCE(checked,0)<=?)",
+                  at - ORDER_KEEP, at - ORDER_TTL, at - ORDER_SLOW)
 
 
 def settle(db, o, res, home=None):
@@ -249,6 +255,12 @@ def provider(db, name):
     return cls(conf(db, name)) if cls and enabled(db, name) else None
 
 
+def checker(db, name):
+    """Для проверки уже выставленных счетов: «Выключить» запрещает новые заказы, а оплаченные надо зачислить."""
+    cls, c = PROVIDERS.get(name), conf(db, name)
+    return cls(c) if cls and c else None
+
+
 def available(db, currency=None, test=False):
     """Включённые провайдеры (для кнопок «Оплатить»). test — нужны те, что в тестовом режиме (иначе их не показываем)."""
     return [p for n, p in PROVIDERS.items() if enabled(db, n) and (currency is None or currency in p.currencies)
@@ -256,12 +268,12 @@ def available(db, currency=None, test=False):
 
 
 def _askable(db, o):
-    """Спрашивать сервис об этом заказе есть смысл: способ включён и в том же режиме, в каком выставляли счёт."""
-    return o["ext_id"] and enabled(db, o["provider"]) and (o["test"] is None or bool(o["test"]) == is_test(db, o["provider"]))
+    """Спрашивать сервис об этом заказе есть смысл: ключ есть и в том же режиме, в каком выставляли счёт."""
+    return o["ext_id"] and conf(db, o["provider"]) and (o["test"] is None or bool(o["test"]) == is_test(db, o["provider"]))
 
 
 async def check_order(db, o, home=None):
-    p = provider(db, o["provider"])
+    p = checker(db, o["provider"])
     if not p or not _askable(db, o):
         return None
     return settle(db, o, await p.check(o["ext_id"]), home)
@@ -278,7 +290,7 @@ async def check_all(db, orders):
             except Exception as e:  # noqa: BLE001 — разберёт цикл
                 return o, e
     for name in {o["provider"] for o in orders}:
-        p = provider(db, name)
+        p = checker(db, name)
         mine = [o for o in orders if o["provider"] == name and _askable(db, o)]
         if not p or not mine:
             continue
