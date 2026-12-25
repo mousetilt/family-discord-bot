@@ -1,9 +1,11 @@
 # -*- coding: utf-8 -*-
 """Компания семьи: счёт контрактов, перерывы, рейтинг (core/company)."""
+import datetime as dt
 import unittest
 
 from core import company as co
 from core.db import DB
+from core.parse import parse_left, parse_span
 
 T = 1_798_200_000
 
@@ -81,6 +83,129 @@ class Core(unittest.TestCase):
         self.assertEqual((s["xp"], s["cls"], s["next"], s["left"], s["today"], s["pace"]), (56, "C−", "C", 56, 1, None))
         self.assertEqual([(c["key"], bool(c["ready"]), c["mates"]) for c in s["contracts"][:2]], [("fish", True, [10]), ("herbs", False, [])])
         self.assertEqual(s["contracts"][1]["offer"], ("Травы", 699, 25_815))
+
+    # ---------- перерыв, поставленный руками ----------
+    def ready(self, at, key="fish"):
+        return co.ready_at(self.db, 1, key, at)
+
+    def test_rest_of_a_marked_contract(self):
+        """Перерыв шёл: новое время — к той же сдаче, кто нажмёт следом — участник; новая сдача считает 8 часов заново."""
+        a = co.done(self.db, 1, "fish", 10, now=T + 100)
+        co.set_rest(self.db, 1, "fish", T + 5000, now=T + 200)
+        self.assertEqual((self.ready(T + 201), self.ready(T + 4999), self.ready(T + 5000)), (T + 5000, T + 5000, 0))
+        b = co.done(self.db, 1, "fish", 11, now=T + 300)
+        self.assertEqual((b["what"], b["id"], b["ready"], b["xp"]), ("mate", a["id"], T + 5000, 56))
+        c = co.done(self.db, 1, "fish", 11, now=T + 5001)  # по расчёту перерыв ещё шёл бы
+        self.assertEqual((c["what"], c["ready"], c["xp"]), ("new", T + 5001 + co.REST, 64))
+        self.assertEqual(co.state(self.db, 1, T + 5002)["contracts"][0]["ready"], T + 5001 + co.REST)
+        # ошибся: вернулось то, что было до нажатия, — «можно брать», а не старый расчёт
+        co.undo(self.db, 1, c["id"], 11)
+        self.assertEqual(self.ready(T + 5002), 0)
+        # дольше восьми часов — тоже к той же сдаче
+        d = co.done(self.db, 1, "city", 10, now=T + 100)
+        co.set_rest(self.db, 1, "city", T + 100 + 10 * 3600, now=T + 200)
+        self.assertEqual(co.done(self.db, 1, "city", 11, now=T + 100 + 9 * 3600)["id"], d["id"])
+
+    def test_rest_of_a_forgotten_contract(self):
+        """Кнопку забыли: первый нажавший записывает сдачу, время руководства остаётся, остальные — участники."""
+        co.set_rest(self.db, 1, "fish", T + 9000, now=T + 100)
+        self.assertEqual((self.ready(T + 101), co.xp(self.db, 1), co.recent(self.db, 1)), (T + 9000, 48, []))
+        self.assertEqual(self.ready(T + 101, "herbs"), 0)
+        a = co.done(self.db, 1, "fish", 10, now=T + 200)
+        self.assertEqual((a["what"], a["ready"], a["xp"]), ("new", T + 9000, 56))
+        self.assertEqual(co.done(self.db, 1, "fish", 10, now=T + 201)["what"], "same")
+        b = co.done(self.db, 1, "fish", 11, now=T + 300)
+        self.assertEqual((b["what"], b["id"], b["ready"]), ("mate", a["id"], T + 9000))
+        co.undo(self.db, 1, a["id"], 10)
+        self.assertEqual(self.ready(T + 301), T + 9000)  # второй участник остался — остаётся и время
+        co.undo(self.db, 1, a["id"], 11)
+        self.assertEqual((self.ready(T + 301), self.db.gget(1, "company:rest:fish")), (0, None))
+
+    def test_rest_right_after_the_end(self):
+        """Перерыв только что кончился, контракт снова сдали и забыли нажать: это новая сдача, а не участие в прошлой."""
+        a = co.done(self.db, 1, "fish", 10, now=T + 1)
+        end = T + 1 + co.REST
+        co.set_rest(self.db, 1, "fish", end + 7000, now=end)
+        b = co.done(self.db, 1, "fish", 11, now=end + 5)
+        self.assertEqual((b["what"], b["ready"], b["xp"]), ("new", end + 7000, 64))
+        self.assertTrue(co.drop(self.db, 1, b["id"]))
+        self.assertEqual(self.ready(end + 6), 0)
+        self.assertEqual(co.last(self.db, 1, "fish")["id"], a["id"])
+
+    def test_rest_now(self):
+        co.set_rest(self.db, 1, "fish", T, now=T + 5)  # перерыва и не было
+        self.assertIsNone(self.db.gget(1, "company:rest:fish"))
+        co.done(self.db, 1, "fish", 10, now=T + 10)
+        for at in (T + 20, T + 30):  # второе «сейчас» не возвращает расчётный перерыв
+            co.set_rest(self.db, 1, "fish", at, now=at)
+            self.assertEqual(self.ready(at + 1), 0)
+        co.set_rest(self.db, 1, "fish", T + 4000, now=T + 40)  # потом сдали и забыли
+        self.assertEqual(self.ready(T + 41), T + 4000)
+        self.assertEqual(co.done(self.db, 1, "fish", 10, now=T + 50)["what"], "new")
+        co.set_rest(self.db, 1, "herbs", T + 4000, now=T + 40)
+        co.set_rest(self.db, 1, "herbs", T + 60, now=T + 60)
+        self.assertEqual((self.ready(T + 61, "herbs"), co.done(self.db, 1, "herbs", 10, now=T + 70)["ready"]), (0, T + 70 + co.REST))
+
+    def test_rest_and_once_more(self):
+        a = co.done(self.db, 1, "fish", 10, now=T + 1)
+        co.set_rest(self.db, 1, "fish", T + 9000, now=T + 2)
+        b = co.done(self.db, 1, "fish", 10, again=True, now=T + 700)
+        self.assertEqual((b["what"], b["ready"]), ("new", T + 700 + co.REST))
+        co.undo(self.db, 1, b["id"], 10)
+        self.assertEqual(self.ready(T + 701), T + 9000)  # прошлая сдача и её время на месте
+        co.drop(self.db, 1, a["id"])
+        self.assertEqual((self.ready(T + 701), self.db.gget(1, "company:rest:fish")), (0, None))
+
+    def test_rest_limits_and_other_family(self):
+        self.assertRaises(ValueError, co.set_rest, self.db, 1, "fish", T + co.REST_MAX + 1, T)
+        self.assertRaises(ValueError, co.set_rest, self.db, 1, "нет", T + 1, T)
+        co.set_rest(self.db, 1, "fish", T + co.REST_MAX, T)
+        self.assertEqual((self.ready(T + 1), co.ready_at(self.db, 2, "fish", T + 1)), (T + co.REST_MAX, 0))
+        for bad in ("мусор", "5", "", "1:2:3:x", "9999999999:77"):
+            self.db.gset(2, "company:rest:fish", bad)
+            self.assertEqual(co.ready_at(self.db, 2, "fish", T + 1), 0, bad)
+
+    def test_rest_after_the_old_version(self):
+        """Откатились на прежнюю версию (она о настройке не знает), там сдали, вернулись: верен расчёт по новой сдаче."""
+        for did in (0, 1):
+            db = DB(":memory:")
+            co.ensure(db)
+            if did:
+                co.done(db, 1, "fish", 10, now=T)
+            co.set_rest(db, 1, "fish", T + 9000, now=T + 1)
+            db.q("INSERT INTO company_done(guild_id, contract, ts, by_id) VALUES(1,'fish',?,10)", T + 100)
+            self.assertEqual(co.ready_at(db, 1, "fish", T + 101), T + 100 + co.REST)
+            db.c.close()
+
+    def test_shift(self):
+        a = co.done(self.db, 1, "fish", 10, now=T + 40_000)
+        self.assertEqual([co.shift(self.db, *x) for x in ((1, a["id"], 11, 5), (2, a["id"], 10, 5), (1, 99, 10, 5), (1, a["id"], 10, 0),
+                                                          (1, a["id"], 10, 721))], ["gone", "gone", "gone", "range", "range"])
+        self.assertEqual(co.shift(self.db, 1, a["id"], 10, 40), "")
+        self.assertEqual((co.last(self.db, 1, "fish")["ts"], self.ready(T + 40_001)), (T + 37_600, T + 37_600 + co.REST))
+        b = co.done(self.db, 1, "fish", 11, again=True, now=T + 41_000)
+        self.assertEqual((co.shift(self.db, 1, a["id"], 10, 5), co.shift(self.db, 1, b["id"], 11, 60)), ("old", "before"))
+        self.assertEqual(co.shift(self.db, 1, b["id"], 11, 50), "")
+        self.assertEqual(co.last(self.db, 1, "fish")["id"], b["id"])
+        co.set_rest(self.db, 1, "fish", T + 60_000, now=T + 41_001)  # руководство поставило точно — участник не сбивает
+        co.shift(self.db, 1, b["id"], 11, 3)
+        self.assertEqual(self.ready(T + 41_002), T + 60_000)
+
+    def test_span_and_text(self):
+        self.assertEqual([co.span(x) for x in (1, 60, 2400, 3600, 7830)], ["1 мин", "1 мин", "40 мин", "1 ч", "2 ч 11 мин"])
+        self.assertEqual(co.rest_text("fish", T + 7800, T), f"⏳ «Дары реки»: снова можно брать в <t:{T + 7800}:t>, через 2 ч 10 мин.")
+        self.assertIn("можно брать сейчас", co.rest_text("fish", T, T))
+
+    def test_through_how_long(self):
+        base = dt.datetime(2026, 12, 25, 16, 0, tzinfo=dt.timezone.utc)  # 19:00 МСК
+        for text, minutes in (("3 часа 20 минут", 200), ("3ч 20м", 200), ("3:20", 200), ("40", 40), ("40 мин", 40), ("1.5 часа", 90), ("1,5 ч", 90),
+                              ("в 21:30", 150), ("до 21:30", 150), ("сейчас", 0), ("0", 0), ("полчаса", 30), ("полтора часа", 90), ("час 20", 80),
+                              ("через 2 часа", 120), ("ещё двадцать пять минут", 25), ("3 с половиной часа", 210), ("02:15:00", 135), ("в 18:50", 0),
+                              ("завтра в 9:00", 840), ("25 часов", 1500),
+                              ("3", None), ("21:30", None), ("рыба", None), ("", None), ("-5", None), ("3-4 часа", None), ("скоро", None), ("завтра", None)):
+            sec = parse_left(text, base)
+            self.assertEqual(None if sec is None else sec / 60, minutes, text)
+        self.assertIsNone(parse_span("в 21:30"))
 
     def test_pace(self):
         for i, k in enumerate(("fish", "herbs", "city", "build")):
