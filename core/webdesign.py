@@ -367,7 +367,7 @@ class DesignPages:
                     f'<a href="/g/{g.id}?tab=design">общей странице оформления</a>.</p></details>')
         opts = "".join(f'<option value="{n}">{design.ICONS[n]}</option>' for n in sorted(design.ICONS, key=design.ICONS.get))
         return (f'<details{" open" if self.dz_own(g) else ""}><summary>Свои значки</summary><p class="muted small">Вместо любого значка можно поставить свою '
-                f'картинку. Она появится на панелях и на кнопках сразу, без «Применить». Лучше всего PNG с прозрачным фоном. Можно заменить до {design.OWN_MAX}.</p>'
+                f'картинку. Она появится на панелях и на кнопках сразу, без «Применить». Лучше всего PNG с прозрачным фоном. Можно заменить до {design.OWN_MAX}. «Вернуть прошлый» отменяет сразу все замены, сделанные подряд.</p>'
                 f'<label class="f small" for="dzo-n">Какой значок</label><select id="dzo-n" name="ic" form="dzg-icon">{opts}</select>'
                 f'<label class="f small" for="dzo-f">Своя картинка</label><input type="file" id="dzo-f" name="f_icon" form="dzg-icon" accept="image/png,image/webp,image/jpeg">'
                 f'<div class="btns"><button class="btn sm" form="dzg-icon" name="do" value="icon" data-icon>Заменить</button></div>'

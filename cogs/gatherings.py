@@ -75,6 +75,12 @@ def event_embed(bot, d, guild):
     return e
 
 
+def live_rows(db, after, gid=None):
+    """Сборы, которые начинаются позже after (unix). Смотрим на время сбора, а не на день создания: его могли перенести далеко вперёд."""
+    return db.all("SELECT message_id, guild_id, data FROM events WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.ts') END > ? "
+                  "AND (? IS NULL OR guild_id=?)", after, gid, gid)
+
+
 class RsvpButton(discord.ui.DynamicItem[discord.ui.Button], template=r"rsvp:(?P<k>yes|maybe|no)"):
     def __init__(self, k):
         label, emoji, style = RSVP[k]
@@ -335,13 +341,13 @@ class Gatherings(commands.Cog):
             try:
                 ev = g.get_scheduled_event(d["event_id"]) or await g.fetch_scheduled_event(d["event_id"])
                 await ev.delete()
-            except discord.HTTPException as e:
+            except livepanel.NET as e:
                 log.info("Отмена сбора %s: событие сервера не удалено — %s", mid, e)
         ch = card_channel(self.bot, g, d)
         if ch and not deleted:
             try:
                 await ch.get_partial_message(mid).edit(embed=event_embed(self.bot, d, g), view=None)
-            except discord.HTTPException as e:
+            except livepanel.NET as e:
                 log.info("Отмена сбора %s: карточка не обновлена — %s", mid, e)
         if fresh:
             skip = by.id if by else d.get("author")
@@ -363,28 +369,16 @@ class Gatherings(commands.Cog):
             return "Этот сбор уже прошёл или отменён."
         was = d.get("ts")
         if was == ts:
-            return "Сбор и так на это время."
+            if not d.get("stale"):
+                return "Сбор и так на это время."
+            bad = await self.show_time(g, mid, d, start)  # прошлый раз Discord не ответил — доводим до конца, людей второй раз не спрашиваем
+            return "✅ Время то же, а карточку и событие обновил." if not bad else self.half(ts, bad)
         # до первого await: напоминания (tick) сразу считают от нового времени и придут заново
         d.update(when=str(when)[:100], ts=ts, made=int(now().timestamp()), reminded=False, dm_reminded=False, moved=was)
         db.q("UPDATE events SET data=? WHERE message_id=?", json.dumps(d), mid)
         livepanel.touch(self.bot, g, "hub_member", "hub_lead")
-        if d.get("reminder") and was:  # «напомнить через …» отсчитывали от прежнего времени
-            db.q("UPDATE reminders SET run_at=run_at+? WHERE id=? AND guild_id=? AND status='wait' AND run_at+?>?", ts - was, d["reminder"], g.id,
-                 ts - was, now().timestamp())
-        if d.get("event_id"):
-            try:
-                ev = g.get_scheduled_event(d["event_id"]) or await g.fetch_scheduled_event(d["event_id"])
-                await ev.edit(start_time=start, end_time=start + dt.timedelta(seconds=EVENT_LEN))
-            except (discord.HTTPException, ValueError, TypeError) as e:
-                log.info("Перенос сбора %s: событие сервера не изменено — %s", mid, e)
-        elif start > now() + dt.timedelta(minutes=2):
-            await self.add_event(g, mid, start)
-        ch = card_channel(self.bot, g, d)
-        if ch:
-            try:
-                await ch.get_partial_message(mid).edit(embed=event_embed(self.bot, self.data(mid), g))
-            except discord.HTTPException as e:
-                log.info("Перенос сбора %s: карточка не обновлена — %s", mid, e)
+        self.move_voice(g.id, mid, d, was)
+        bad = await self.show_time(g, mid, d, start)
         people = [m for u in dict.fromkeys((d.get("yes") or []) + (d.get("maybe") or [])) if u != by.id and (m := g.get_member(u)) and not m.bot]
         if people:
             text = self.bot.brand(g, f"🕒 Сбор семьи {config.FAMILY} **{d['what']}** перенесли"
@@ -397,7 +391,75 @@ class Gatherings(commands.Cog):
                 return m.send(text, view=v)
             self.bot.spawn(mail_out(people, ask), name="gather-move")
         await self.bot.log(g, f"🕒 Сбор «{d['what']}» перенесён на <t:{ts}:f> ({by.mention})")
-        return f"✅ Перенёс на <t:{ts}:f>." + (f" Записавшихся ({len(people)}) спрошу в личке, придут ли." if people else "")
+        return (self.half(ts, bad) if bad else f"✅ Перенёс на <t:{ts}:f>.") + (f" Записавшихся ({len(people)}) спрошу в личке, придут ли." if people else "")
+
+    @staticmethod
+    def half(ts, bad):
+        return (f"⚠️ Перенёс на <t:{ts}:f>, но Discord не дал обновить: {' и '.join(bad)} — там осталось старое. "
+                "Нажми «Перенести» ещё раз с тем же временем, и я попробую снова.")
+
+    def move_voice(self, gid, mid, d, was):
+        """Голосовой призыв — за столько же до нового начала (d["lead"]). Так уже не успеть, время появилось впервые или призыв
+        прозвучал к прежнему времени — на само начало."""
+        db, ts = self.bot.db, d["ts"]
+        r = db.one("SELECT run_at, status FROM reminders WHERE id=? AND guild_id=?", d.get("reminder") or 0, gid)
+        if not r or r["status"] not in ("wait", "done"):
+            return
+        lead = d["lead"] if "lead" in d else max(0, was - r["run_at"]) if was else 0
+        run = ts - lead
+        if r["status"] == "done" or run <= now().timestamp():
+            run = ts
+        db.q("UPDATE reminders SET run_at=?, status='wait' WHERE id=? AND guild_id=?", run, d["reminder"], gid)
+        self.patch(mid, lead=lead)
+
+    def voice_ok(self, r):
+        """Перед голосовым призывом (Automation): сбор не отменён и не уехал на другое время. → False — сейчас не звать."""
+        t = now().timestamp()
+        for row in self.bot.db.all("SELECT data FROM events WHERE guild_id=?", r["guild_id"]):
+            try:
+                d = json.loads(row["data"])
+            except ValueError:
+                continue
+            if d.get("reminder") != r["id"]:
+                continue
+            if d.get("checked") == "cancelled":
+                return False
+            ts = d.get("ts")
+            if not ts or "moved" not in d:
+                return True
+            due = ts - d.get("lead", 0)
+            if due > t + 60:  # перенесли, а призыв остался на старом времени
+                self.bot.db.q("UPDATE reminders SET run_at=?, status='wait' WHERE id=? AND guild_id=?", due, r["id"], r["guild_id"])
+                return False
+            return t <= ts + CHECK_AFTER
+        return True
+
+    async def show_time(self, g, mid, d, start):
+        """Новое время — в событии Discord и на карточке. → что обновить не вышло (пусто — всё на месте)."""
+        bad, lost = [], not d.get("event_id")
+        if not lost:
+            try:
+                ev = g.get_scheduled_event(d["event_id"]) or await g.fetch_scheduled_event(d["event_id"])
+                await ev.edit(start_time=start, end_time=start + dt.timedelta(seconds=EVENT_LEN))
+            except discord.NotFound:  # удалили руками — заведём новое
+                lost = True
+                self.patch(mid, event_id=None)
+            except (*livepanel.NET, TypeError) as e:
+                bad.append("событие сервера")
+                log.info("Перенос сбора %s: событие сервера не изменено — %s", mid, e)
+        if lost and start > now() + dt.timedelta(minutes=2) and self.may_event(g):
+            await self.add_event(g, mid, start)
+            if not self.data(mid).get("event_id"):
+                bad.append("событие сервера")
+        ch = card_channel(self.bot, g, d)
+        if ch:
+            try:
+                await ch.get_partial_message(mid).edit(embed=event_embed(self.bot, self.data(mid), g))
+            except livepanel.NET as e:
+                bad.append("карточку")
+                log.info("Перенос сбора %s: карточка не обновлена — %s", mid, e)
+        self.patch(mid, stale=bool(bad))
+        return bad
 
     @commands.Cog.listener()
     async def on_raw_message_delete(self, payload):
@@ -429,8 +491,7 @@ class Gatherings(commands.Cog):
     async def tick(self):
         """Напоминание за 15 минут тем, кто идёт, и отметка явки через 10 минут после начала."""
         db, t = self.bot.db, now().timestamp()
-        border = (now() - dt.timedelta(days=31)).isoformat()
-        for row in db.all("SELECT message_id, guild_id, data FROM events WHERE created_at>?", border):
+        for row in live_rows(db, t - 31 * 86400):
             try:
                 d = json.loads(row["data"])
             except ValueError:
@@ -447,6 +508,9 @@ class Gatherings(commands.Cog):
                         await self.cancel(g, row["message_id"], deleted=True)
                         break
                     msg = None  # старая запись без канала: карточка, возможно, в прежнем канале сборов — сбор в силе
+                d = self.data(row["message_id"])  # пока проверяли карточку, сбор могли перенести, отменить или отметиться в нём
+                if d.get("ts") != ts or d.get("checked"):
+                    break
                 if not d.get("dm_reminded") and t >= ts - DM_BEFORE:
                     d["dm_reminded"], changed = True, True
                     if t < ts - REMIND_BEFORE and ts - d.get("made", 0) > DM_BEFORE + 120 and \
@@ -496,6 +560,9 @@ class Gatherings(commands.Cog):
             m = g.get_member(uid)
             if not m or m.bot:
                 continue
+            cur = self.data(mid)
+            if cur.get("ts") != d["ts"] or cur.get("checked"):
+                return  # перенесли или отменили, пока писали: об этом людям придёт отдельно
             await safe_dm(m, f"⏰ Через час сбор семьи {config.FAMILY}: **{d['what']}** — <t:{d['ts']}:t>"
                              f"{(', ' + d['where']) if d.get('where') else ''}. Будешь?{link}", view=v)
             await asyncio.sleep(0.5)
@@ -536,8 +603,11 @@ class Gatherings(commands.Cog):
             pass
 
     # ---------- событие сервера Discord ----------
+    def may_event(self, guild):
+        return self.bot.feature(guild, "events:discord") and guild.me.guild_permissions.manage_events
+
     async def make_event(self, guild, d, start, where):
-        if not self.bot.feature(guild, "events:discord") or not guild.me.guild_permissions.manage_events:
+        if not self.may_event(guild):
             return None
         try:
             ev = await guild.create_scheduled_event(
@@ -546,7 +616,7 @@ class Gatherings(commands.Cog):
                 privacy_level=discord.PrivacyLevel.guild_only,
                 description="Сбор семьи. Отметься «Интересно» — бот запишет тебя в «Иду».")
             return ev.id
-        except (discord.HTTPException, ValueError, TypeError) as e:
+        except (*livepanel.NET, TypeError) as e:
             log.info("Событие сервера для сбора не создано: %s", e)
             return None
 
@@ -675,9 +745,9 @@ class Gatherings(commands.Cog):
             elif remind:
                 async def later():
                     await asyncio.sleep(remind * 60)
-                    r = self.bot.db.one("SELECT data FROM events WHERE message_id=?", msg.id)
-                    if r and json.loads(r["data"]).get("checked") == "cancelled":
-                        return
+                    r = self.data(msg.id)
+                    if r.get("checked") == "cancelled" or r.get("ts") != d.get("ts"):
+                        return  # отменили или перенесли
                     targets = [c.id for c in music.voice_targets(guild)]
                     await music.announce(guild, targets, siren=False,
                                          text=f"Сбор семьи начинается! {what}.{place} Все, кто отметился, — на выход!")

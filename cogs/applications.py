@@ -239,13 +239,14 @@ class WithdrawView(discord.ui.View):
     async def b_withdraw(self, inter: discord.Interaction, button):
         if not self.sure:
             self.sure, button.label, button.style = True, "Да, отозвать", discord.ButtonStyle.danger
-            return await inter.response.edit_message(content="Точно отозвать заявку? Рекрутёры её закроют, а подать новую можно в любой момент.", view=self)
+            return await inter.response.edit_message(content=f"Точно отозвать заявку? Рекрутёры её закроют, а новую можно будет подать через {WITHDRAW_PAUSE} минут.", view=self)
         self.stop()
         await inter.response.defer()
         said = await inter.client.get_cog("Applications").withdraw(inter.guild, inter.user)
         await inter.edit_original_response(content=said, view=None)
 
 
+WITHDRAW_PAUSE = 30  # минут после отзыва до новой заявки
 FORM_KEY = "apply:form"   # вопросы анкеты семьи: {поле: [вопрос, подсказка]}, пустой вопрос — не спрашивать
 FORM_FIELDS = {"age_exp": ("Возраст (реальный) и сколько играешь", "19 лет, играю 4 месяца", 100),
                "reason": ("Почему именно мы? Где состоял раньше?", "", 800),
@@ -541,7 +542,14 @@ class Applications(commands.Cog):
             await safe_dm(rev, f"↩️ Заявка №{a['id']} от {user.mention}: кандидат её отозвал. Делать ничего не нужно.")
         self.next_interview(g)
         self.refresh_panel(g)
-        return f"↩️ Заявка №{a['id']} отозвана. Передумаешь — жми «📨 Подать заявку»."
+        return f"↩️ Заявка №{a['id']} отозвана. Передумаешь — через {WITHDRAW_PAUSE} минут жми «📨 Подать заявку»."
+
+    def withdraw_pause(self, gid, uid):
+        """Только что отозвал — новую не сразу: иначе «подать → отозвать» по кругу зовёт рекрутёров без конца. → отказ или None."""
+        a = self.bot.db.one("SELECT decided_at, created_at FROM applications WHERE guild_id=? AND user_id=? AND status='withdrawn' ORDER BY id DESC LIMIT 1",
+                            gid, uid)
+        left = (parse_dt(a["decided_at"] or a["created_at"]) + dt.timedelta(minutes=WITHDRAW_PAUSE) - now()).total_seconds() if a else 0
+        return f"⏳ Ты недавно отозвал заявку. Новую можно подать через **{int(left // 60) + 1} мин**." if left > 0 else None
 
     def status_text(self, g, user):
         """Ответ кандидату: что с его последней заявкой и что делать дальше."""
@@ -586,6 +594,8 @@ class Applications(commands.Cog):
                            + " Подать снова можно позже — кнопка «📨 Подать заявку» сама скажет, когда.")
         if st == "blacklisted":
             return head + "Заявку принять нельзя."
+        if st == "withdrawn" and (wait := self.withdraw_pause(g.id, user.id)):
+            return head + wait
         return head + "Эта заявка закрыта. Можно подать новую — «📨 Подать заявку»."
 
     # ---------- присмотр за заявками ----------
@@ -815,6 +825,8 @@ class Applications(commands.Cog):
         if last_deny and now() - parse_dt(last_deny["decided_at"] or last_deny["created_at"]) < dt.timedelta(hours=24):
             return await inter.response.send_message("⏳ После отказа повторно подать заявку можно через 24 часа.",
                                                      ephemeral=True)
+        if wait_text := self.withdraw_pause(gid, u.id):
+            return await inter.response.send_message(wait_text, ephemeral=True)
         await inter.response.send_modal(ApplicationModal(form_fields(db, gid)))
 
     @commands.Cog.listener()
@@ -858,6 +870,8 @@ class Applications(commands.Cog):
         if not static.isdigit():
             return await inter.response.send_message("❌ Static ID должен состоять только из цифр.", ephemeral=True)
         gid = inter.guild.id
+        if wait_text := self.withdraw_pause(gid, u.id):  # окно анкеты могло остаться открытым с прошлого раза
+            return await inter.response.send_message(wait_text, ephemeral=True)
         bl = bot.blacklist_find(inter.guild, discord_id=u.id, static=static, nick=m.nick.value)
         db.q("UPDATE applications SET status='abandoned' WHERE guild_id=? AND user_id=? AND status='exam'", gid, u.id)
         cur = db.q("INSERT INTO applications(guild_id,user_id,nick,static_id,age_exp,reason,online,status,created_at) "

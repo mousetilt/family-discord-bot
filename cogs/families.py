@@ -180,7 +180,8 @@ class ImportConfirm(discord.ui.View):
         bad = n.bad
         log.warning("Импорт настроек семьи «%s»: %d ключей (%s), не взято: %s", inter.guild.name, n, inter.user, bad)
         skipped = ("\n⚠️ Не взял: " + "; ".join(bad[:12]) + (f" и ещё {len(bad) - 12}" if len(bad) > 12 else "")) if bad else ""
-        await inter.response.edit_message(content=f"✅ Применено настроек: **{n}**. Панели обновляю. Проверить, всё ли "
+        look = " Прежнее оформление вернёт сайт → «Оформление» → «Вернуть прошлый»." if n.look else ""
+        await inter.response.edit_message(content=f"✅ Применено настроек: **{n}**.{look} Панели обновляю. Проверить, всё ли "
                                                   f"на месте: `/семья проверка`.{skipped}"[:1990], view=None)
         try:
             from cogs.control import refresh_after_settings

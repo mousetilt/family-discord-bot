@@ -91,14 +91,17 @@ class Interviews(commands.Cog):
             return False
         db = self.bot.db
         rec = self.bot.get_cog("Recruit")
+        gone = app and not db.one("SELECT 1 FROM applications WHERE id=? AND status IN ('new','taken','interview')", app["id"])
+        if gone:  # пока переносили, кандидат отозвал заявку или её решили — закрытую не открываем и обзвоном не считаем
+            app = None
         if rec and app:  # перенос на собеседование = обзвон в статистику рекрутёра
             rec.record(cand.guild, app["id"], recruiter.id, "interview")
         if app and not app["reviewer_id"]:
-            db.q("UPDATE applications SET reviewer_id=?, status='interview' WHERE id=?", recruiter.id, app["id"])
+            db.q("UPDATE applications SET reviewer_id=?, status='interview' WHERE id=? AND status IN ('new','taken','interview')", recruiter.id, app["id"])
         elif app and app["status"] == "new":
-            db.q("UPDATE applications SET status='interview' WHERE id=?", app["id"])
+            db.q("UPDATE applications SET status='interview' WHERE id=? AND status IN ('new','taken','interview')", app["id"])
         hr = self.bot.ch(cand.guild, "hr_chat") or self.bot.ch(cand.guild, "review")
-        num = f" · заявка №{app['id']}" if app else ""
+        num = f" · заявка №{app['id']}" if app else " · заявка уже закрыта" if gone else ""
         if hr:  # вдогонку: сообщение кадрам не должно держать очередь
             self.bot.spawn(self.tell(hr, f"🔀 {cand.mention} перенесён на собеседование к {recruiter.mention} в {room.mention}{num}."))
         return True
