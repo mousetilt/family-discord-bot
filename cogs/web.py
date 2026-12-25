@@ -13,6 +13,7 @@
 фиксированных действий над настройками (как и панель maintenance.py)."""
 import asyncio
 import base64
+import collections
 import hashlib
 import hmac
 import html
@@ -48,8 +49,9 @@ from core.websetup import SetupPages
 from core.webpeople import PeoplePages
 from core.webbilling import BillingPages
 from core.webapi import ApiPages, DraftButton
+from core.webmcp import McpPages
 from core.webface import FacePages
-from core import webapi
+from core import webapi, webmcp
 from core.webpersona import PersonaPages
 from core.webhelp import HelpPages
 from core.webmanage import ManagePages
@@ -456,7 +458,7 @@ class SecretView(discord.ui.View):
 
 class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, SetupPages, PeoplePages, BillingPages,
           PersonaPages, HelpPages, ManagePages, RecruitPages, VerifyPages, ConsolePages, GamePages,
-          ApiPages, DesignPages, FacePages):
+          ApiPages, McpPages, DesignPages, FacePages):
     def __init__(self, bot):
         self.bot = bot
         self.runner = None
@@ -473,12 +475,15 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         self.con_ver, self.con_typing = {}, {}  # пульт: канал → версия; канал → кто печатает
         self.ears, self.ear_notes = {}, {}  # кто слушает войс с пульта; предупреждения людям в войсе
         self.rec_ts = {}  # сервер → когда ИИ придумывал вопросы (вкладка «Набор»)
+        self.dz_think = {}  # оформление: сервер → просьба к ИИ придумать варианты
         self.dz_jobs, self.dz_next, self.dz_style = {}, {}, asyncio.Lock()  # оформление: сервер → рисование картинки; человек → когда можно следующий просмотр
+        self.mcp, self.mcp_calls, self.mcp_chat = webmcp.Shelf(bot), collections.deque(), asyncio.Lock()  # бот в Claude владельца (core/webmcp)
         self.updating = None  # задача «обновиться и перезапуститься» (кнопка на главной)
         self.scan = {"on": False, "done": 0, "total": 0, "found": 0}  # поиск старых переписок
         if getattr(bot, "db", None) is not None:
             dm_ensure(bot.db)
             webapi.ensure(bot.db)
+            webmcp.ensure(bot.db)
             from core import stats
             stats.ensure(bot.db)
             webform.ensure(bot.db)
@@ -550,6 +555,8 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         r.add_get("/admin", self.h_admin)
         r.add_get("/admin/billing", self.h_billing)
         r.add_post("/admin/apikey", self.h_apikey)
+        r.add_post("/admin/mcpkey", self.h_mcpkey)
+        r.add_route("*", "/mcp", self.h_mcp)
         for pat in ("/api/v1/{what}", "/api/v1/{what}/{did:\\d+}", "/api/v1/{what}/{did:\\d+}/{act}",
                     "/api/v1/{what}/{did:\\d+}/{act}/{name}"):
             r.add_get(pat, self.h_api)
@@ -610,6 +617,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         if self.runner:
             await self.runner.cleanup()
             self.runner = None
+        await self.mcp.clear()
 
     # ---------- настройки ----------
     def owner_ids(self):
@@ -2615,7 +2623,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
                 f'<h2 class="section">Серверы</h2><div class="grid">{"".join(cards)}</div>'
                 f'<div class="card" style="margin-top:16px"><h2>Последние ошибки</h2><table><tr>'
                 f'<th>Ошибка</th><th>Раз</th><th>Когда (МСК)</th></tr>{er}</table></div>'
-                + self.api_block(sess) + self.pending_block(sess) + self.famauto_block(sess) + self.erase_block(sess)
+                + self.mcp_block(sess) + self.api_block(sess) + self.pending_block(sess) + self.famauto_block(sess) + self.erase_block(sess)
                 + self.tickets_block(sess, as_id(request.query.get("tp")) or 1)
                 + '<a class="btn ghost" href="/">↩️ Назад</a>')
         return self.html(page("Бот", body, sess, self.bot_name(), self.invite()))

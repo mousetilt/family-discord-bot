@@ -72,6 +72,11 @@ async def avatars(members):
     return dict(await asyncio.gather(*(one(m) for m in {m.id: m for m in members}.values())))
 
 
+def own_icons(gid, theme):
+    """Свои значки семьи из темы: имя → байты картинки. Файла нет — останется обычный значок."""
+    return {k: data for k, name in (theme.get("own") or {}).items() if (data := uploads.read_design(gid, name))}
+
+
 async def look(bot, guild, panel=None):
     """Оформление семьи для panelart: своя тема (core/design, сайт → «Оформление») с её картинками. Хохлома с гербом — только у главного
     сервера. panel — ключ панели из design_demo.PANELS: у неё может быть своё оформление и свой заголовок."""
@@ -81,6 +86,7 @@ async def look(bot, guild, panel=None):
     if panel in design_demo.PANELS and not design_demo.PANELS[panel][3]:  # там в заголовке имя человека или комнаты
         theme.pop("title", None), theme.pop("sub", None)
     pics = {k: await asyncio.to_thread(uploads.read_design, guild.id, theme[k]) if theme.get(k) else None for k in ("image", "emblem")}
+    pics["own"] = await asyncio.to_thread(own_icons, guild.id, theme)
     icon = None if home and theme["crest"] == "own" else await _read(guild.icon, ("icon", guild.id, getattr(guild.icon, "key", None)))
     return {"name": name, "accent": accent, "home": home, "crest": icon, "design": theme, **pics}
 

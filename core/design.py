@@ -23,8 +23,19 @@ CHOICES = {
 }
 LIMITS = {"strength": (0.0, 1.0, 0.5), "dark": (0.0, 0.9, 0.5), "blur": (0, 20, 6), "radius": (0, 32, 20), "alpha": (0.3, 1.0, 0.78)}
 FLAGS = {"icons": True}
+LOOK = (*COLORS, "ornament", "strength", "font", "frame", "tile", "fill", "glyph", "radius", "alpha")  # что меняет готовый стиль и вариант от ИИ
 TEXTS = {"title": 40, "sub": 90}  # только у отдельной панели
 HOME_ONLY = "flora"  # роспись главного сервера другим не отдаём
+ICONS = {  # значок (assets/glyphs, appemoji.LIST) → как назвать его человеку; семья может заменить любой своей картинкой — поле own общей темы
+    "shveicar": "Швейцар", "home": "Главная", "help": "Помощь", "apps": "Заявки", "staff": "Кадры", "stats": "Статистика", "shield": "Защита",
+    "diplo": "Дипломатия", "treasury": "Казна", "salary": "Зарплаты", "fine": "Штрафы", "books": "База знаний", "car": "Автопарк",
+    "settings": "Настройки", "me": "Человек", "vacation": "Отпуск", "room": "Войс", "market": "Рынок", "learn": "Обучение", "lawyer": "Юрист",
+    "voice": "Микрофон", "news": "Объявления", "events": "Сборы", "jobs": "Работа", "ai": "ИИ", "search": "Поиск", "site": "Сайт", "crown": "Корона",
+    "star": "Звезда", "newbie": "Новичок", "music": "Музыка", "gift": "Подарок", "premium": "Премиум", "bell": "Напоминание", "scroll": "Свиток",
+    "ok": "Галочка", "good": "Зелёный кружок", "no": "Крестик", "bad": "Красный кружок", "live": "Прямой эфир", "warn": "Предупреждение",
+    "neutral": "Жёлтый кружок", "wait": "Ожидание", "lock": "Замок"}
+OWN_MAX = 20  # своих значков у семьи: каждый — ещё и эмодзи приложения, а их у бота 2000 на все семьи
+OWN_RX = re.compile(r"ic-[0-9a-f]{16}\.png")  # такие имена даёт uploads.save_design
 KEEP = 10  # столько прошлых оформлений можно вернуть
 _HEX = re.compile(r"#?([0-9a-fA-F]{6})")
 
@@ -125,6 +136,10 @@ def clean(raw, panel=False, home=False):
             out[k] = str(raw[k])
         elif k in raw and not raw[k]:
             out[k] = ""
+    if not panel and isinstance(raw.get("own"), dict):  # свои значки — одни на все панели: они же стоят на кнопках
+        own = {k: v for k, v in raw["own"].items() if k in ICONS and isinstance(v, str) and OWN_RX.fullmatch(v)}
+        if own:
+            out["own"] = dict(list(own.items())[:OWN_MAX])
     if panel:
         for k, n in TEXTS.items():
             t = " ".join(str(raw.get(k) or "").split())[:n]
@@ -155,7 +170,7 @@ def default(home, accent=None):
 
 def full(home, accent, *layers):
     """Основа + слои → полная тема, готовая для рисования."""
-    t = {**{k: v[2] for k, v in LIMITS.items()}, **FLAGS, "image": "", "emblem": "", **default(home, accent)}
+    t = {**{k: v[2] for k, v in LIMITS.items()}, **FLAGS, "image": "", "emblem": "", "own": {}, **default(home, accent)}
     for x in layers:
         t.update(x or {})
     return readable(t)
@@ -182,12 +197,33 @@ def _snapshot(db, gid):
     return {r["key"]: r["value"] for r in db.all("SELECT key, value FROM guild_settings WHERE guild_id=? AND (key=? OR key LIKE ?)", gid, BASE, PANEL + "%")}
 
 
+def _no_icons(snap):
+    """Снимок без своих значков: по нему видно, что поменялись только они."""
+    out = {}
+    for k, v in snap.items():
+        t = json.loads(v)
+        if t := {x: y for x, y in t.items() if x != "own"} if k == BASE else t:
+            out[k] = t
+    return out
+
+
+def _only_icons(a, b):
+    try:
+        return _no_icons(a) == _no_icons(b)
+    except (TypeError, ValueError, AttributeError):
+        return False
+
+
 def save(db, gid, theme, panel=None, home=False):
     """Применить тему (пустая — вернуть стандартную). Прошлое оформление — в историю."""
     hist = history(db, gid)
     now = _snapshot(db, gid)
     key, new = (PANEL + panel if panel else BASE), clean(theme, bool(panel), home)
-    if not hist or hist[-1] != now:
+    after = {k: v for k, v in now.items() if k != key} | ({key: json.dumps(new, ensure_ascii=False)} if new else {})
+    # значки меняют по одному и подряд: вся серия — один шаг, иначе десяток значков вытеснил бы прошлое оформление.
+    # Убрали все свои значки разом (сброс) — шаг отдельный: их ещё можно вернуть
+    series = '"own"' in after.get(BASE, "") and bool(hist) and _only_icons(hist[-1], now) and _only_icons(now, after)
+    if not hist or hist[-1] != now and not series:
         hist.append(now)
     db.gset(gid, HIST, json.dumps(hist[-KEEP:], ensure_ascii=False))
     if new:
@@ -195,6 +231,21 @@ def save(db, gid, theme, panel=None, home=False):
     else:
         db.gdel(gid, key)
     return new
+
+
+def load_file(db, gid, themes):
+    """Темы из файла настроек {ключ: тема}: свои фон, герб и значки семьи остаются (в файле их не бывает), всё вместе — один шаг истории."""
+    past, now = history(db, gid), _snapshot(db, gid)
+    for key, t in themes.items():
+        panel = key[len(PANEL):] if key.startswith(PANEL) else None
+        mine = saved(db, gid, panel, True)
+        keep = {k: mine[k] for k in ("image", "emblem", "own") if k in mine}
+        if mine.get("emblem") and mine.get("crest"):
+            keep["crest"] = mine["crest"]  # иначе свой герб остался бы в базе, но не на панелях
+        save(db, gid, {**t, **keep}, panel)
+    if _snapshot(db, gid) != now and (not past or past[-1] != now):
+        past.append(now)
+    db.gset(gid, HIST, json.dumps(past[-KEEP:], ensure_ascii=False))
 
 
 def history(db, gid):

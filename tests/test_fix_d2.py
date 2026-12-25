@@ -4,6 +4,7 @@ import asyncio
 import datetime as dt
 import json
 import os
+import time
 import types
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -679,6 +680,22 @@ class InterviewQueue(unittest.TestCase):
         self.go((self.b, None))
         self.assertIs(self.c.at, self.r1)
 
+    def test_withdrawn_on_the_way(self):
+        """Заявку отозвали, пока бот переносил кандидата: закрытая не открывается, обзвон не засчитан."""
+        db, rec, hr = self.f.bot.db, MagicMock(), MagicMock(send=AsyncMock())
+        self.f.bot.get_cog = MagicMock(side_effect=lambda n: rec if n == "Recruit" else None)
+        ch = self.f.bot.ch.side_effect
+        self.f.bot.ch.side_effect = lambda g, k: hr if k == "hr_chat" else ch(g, k)
+
+        async def to(room, reason=None):
+            db.q("UPDATE applications SET status='withdrawn' WHERE user_id=2")
+            await self.put(self.a, room)
+        self.a.move_to = AsyncMock(side_effect=to)
+        self.go((self.a, self.wait), (self.rec, self.r1))
+        self.assertEqual(tuple(db.one("SELECT status, reviewer_id FROM applications WHERE user_id=2")), ("withdrawn", None))
+        rec.record.assert_not_called()
+        self.assertIn("уже закрыта", hr.send.await_args.args[0])
+
     def test_dropped_connection(self):
         """Кандидат вылетел и сразу вернулся — его место не занимаем."""
         self.go((self.rec, self.r1), (self.a, self.wait), (self.b, self.wait))
@@ -859,6 +876,135 @@ class GatherCancel(unittest.TestCase):
         self.assertEqual(asyncio.run(self.cog.move(self.f.g, 50, "x", start, self.author)), "Сбор и так на это время.")
         asyncio.run(self.cog.cancel(self.f.g, 50, self.author))
         self.assertIn("отменён", asyncio.run(self.cog.move(self.f.g, 50, "x", start + dt.timedelta(hours=1), self.author)))
+
+    def mv(self, hours):
+        start = discord.utils.utcnow() + dt.timedelta(hours=hours)
+        return asyncio.run(self.cog.move(self.f.g, 50, "x", start, self.author)), int(start.timestamp())
+
+    def voice(self):
+        return tuple(self.f.bot.db.one("SELECT run_at, status FROM reminders"))
+
+    def tick_at(self, ts):
+        with patch.object(self.gm, "now", lambda: dt.datetime.fromtimestamp(ts, dt.timezone.utc)):
+            asyncio.run(type(self.cog).tick.coro(self.cog))
+
+    def test_move_voice(self):
+        """Голос после переноса зовёт к новому началу, а не к старому: сбор раньше призыва, времени раньше не было, призыв уже прозвучал."""
+        self.ds.edit = AsyncMock()
+        db = self.f.bot.db
+        ts = self.mv(0.25)[1]
+        self.assertEqual(self.voice(), (ts, "wait"))
+        ts = self.mv(6)[1]
+        self.assertAlmostEqual(ts - self.voice()[0], 1800, delta=3)  # просили за полчаса — так и осталось
+        db.q("UPDATE reminders SET status='done'")
+        ts = self.mv(30)[1]
+        self.assertEqual(self.voice(), (ts, "wait"))
+        self.finish()
+
+    def test_voice_without_time(self):
+        self.ds.edit = AsyncMock()
+        self.gm.Gatherings.patch(self.cog, 50, ts=None, when="как соберёмся")
+        ts = self.mv(24)[1]
+        self.assertEqual(self.voice(), (ts, "wait"))
+        self.finish()
+
+    def test_voice_checks_gather(self):
+        """Перед озвучкой сверяемся со сбором: отменён — молчим, уехал — зовём в новое время."""
+        self.ds.edit = AsyncMock()
+        db, auto, music = self.f.bot.db, self.f.bot.get_cog("Automation"), self.f.bot.get_cog("Music")
+        self.f.bot.is_family = MagicMock(return_value=True)
+        self.f.bot.get_cog.side_effect = {"Music": music, "Gatherings": self.cog}.get
+        music.announce = AsyncMock()
+
+        def fire():
+            music.announce.reset_mock()
+            db.q("UPDATE reminders SET run_at=?, status='wait'", int(time.time()) - 1)
+            asyncio.run(auto.sched_loop.coro(auto))
+            return music.announce.await_count
+        self.assertEqual(fire(), 1)
+        _, ts = self.mv(24)
+        self.assertEqual((fire(), self.voice()[1]), (0, "wait"))
+        self.assertEqual(self.voice()[0], ts - self.data()["lead"])
+        self.gm.Gatherings.patch(self.cog, 50, ts=int(time.time()) - 3600)
+        self.assertEqual(fire(), 0)
+        self.gm.Gatherings.patch(self.cog, 50, ts=int(time.time()))
+        self.assertEqual(fire(), 1)
+        self.gm.Gatherings.patch(self.cog, 50, checked="cancelled")
+        self.assertEqual(fire(), 0)
+        self.finish()
+
+    def test_moved_while_other_voice(self):
+        """Пока звучал призыв на другой сбор, этот перенесли — его напоминание не теряется."""
+        db, auto = self.f.bot.db, self.f.bot.get_cog("Automation")
+        t = int(time.time())
+        db.q("UPDATE reminders SET run_at=?", t - 5)
+        auto.remind_later(self.f.g, "gather", t - 5, text="второй")
+
+        async def fire(r):
+            db.q("UPDATE reminders SET run_at=? WHERE id<>?", t + 9000, r["id"])
+        auto.fire_reminder = AsyncMock(side_effect=fire)
+        asyncio.run(auto.sched_loop.coro(auto))
+        self.assertEqual((auto.fire_reminder.await_count, db.one("SELECT COUNT(*) n FROM reminders WHERE status='wait'")["n"]), (1, 1))
+
+    def test_moved_far(self):
+        """Сбор создан давно и перенесён ещё на две недели: напоминания, явка и панель его не теряют."""
+        from core import boards
+        self.ds.edit = AsyncMock()
+        self.f.bot.db.q("UPDATE events SET created_at=?", (discord.utils.utcnow() - dt.timedelta(days=40)).isoformat())
+        _, ts = self.mv(24 * 14)
+        self.assertEqual([x[0] for x in boards.gathers(self.f.bot, self.f.g)], [ts])
+        self.tick_at(ts - 600)
+        self.card.reply.assert_awaited_once()
+        self.tick_at(ts + 700)
+        self.assertIs(self.data()["checked"], True)
+        self.finish()
+
+    def test_moved_while_checking(self):
+        """Перенесли в ту минуту, когда бот собирался напомнить: старое время никому не уходит — ни в канал, ни в личку."""
+        self.ds.edit = AsyncMock()
+        ts, d = self.data()["ts"], self.data()
+
+        async def fetch():
+            await self.cog.move(self.f.g, 50, "x", dt.datetime.fromtimestamp(ts + 86400, dt.timezone.utc), self.author)
+        self.card.fetch = AsyncMock(side_effect=fetch)
+        self.tick_at(ts - 600)
+        self.card.reply.assert_not_awaited()
+        self.assertFalse(self.data()["reminded"])
+        self.finish()
+        self.a.send.reset_mock()
+        self.tasks.append(self.cog.dm_remind(self.f.g, 50, d, None))
+        self.finish()
+        self.a.send.assert_not_awaited()
+
+    def test_event_deleted_by_hand(self):
+        self.f.g.get_scheduled_event.return_value = None
+        self.f.g.fetch_scheduled_event = AsyncMock(side_effect=discord.NotFound(MagicMock(status=404), "x"))
+        self.f.g.create_scheduled_event = AsyncMock(return_value=MagicMock(id=71))
+        said, _ = self.mv(5)
+        self.assertEqual((self.data()["event_id"], said[0]), (71, "✅"))
+        self.f.g.create_scheduled_event.side_effect = discord.HTTPException(MagicMock(status=500), "x")
+        self.assertIn("событие сервера", self.mv(6)[0])
+        self.finish()
+
+    def test_move_offline(self):
+        """Обрыв связи на полпути: людям написали, нажавшему сказали, что не обновилось, повтор с тем же временем доделывает."""
+        import aiohttp
+        self.ds.edit = AsyncMock(side_effect=aiohttp.ServerDisconnectedError())
+        self.card.edit.side_effect = aiohttp.ServerDisconnectedError()
+        start = discord.utils.utcnow() + dt.timedelta(hours=5)
+
+        def go():
+            return asyncio.run(self.cog.move(self.f.g, 50, "x", start, self.author))
+        said = go()
+        for part in ("событие сервера и карточку", "Записавшихся (2)"):
+            self.assertIn(part, said)
+        self.finish()
+        self.assertIn("не дал обновить", go())
+        self.ds.edit.side_effect = self.card.edit.side_effect = None
+        self.assertIn("обновил", go())
+        self.assertIn("и так", go())
+        self.finish()
+        self.a.send.assert_awaited_once()
 
     def test_move_rights_and_time(self):
         def inter(who, **kw):

@@ -4,6 +4,7 @@
 Настройки слева, справа просмотр на выдуманных данных (core/design_demo). Правила темы — core/design, картинки — uploads/<семья>/design.
 Сохраняем только отличия: у общей темы — от стандартной, у отдельной панели — от общей. Так цвет семьи и общая тема продолжают
 действовать там, где их не меняли. Без скриптов работает всё, кроме просмотра на лету.
+Варианты от ИИ семьи — core/designai (просьба в фоне, `dz_think`). Свои значки — поле own общей темы: меняются сразу, мимо «Применить».
 Заказ: `design_req` (запрос) и `design_msg` (переписка; заготовка — theme JSON {"theme", "panels"}). Отвечает владелец бота на
 /admin/design или Claude через /api/v1/design (tools/design.py). Подмешивается в Web."""
 import asyncio
@@ -19,7 +20,8 @@ from collections import OrderedDict
 import discord
 from aiohttp import web
 
-from core import appemoji, design, design_demo, imagine, livepanel, newsart, uploads
+from core import appemoji, design, design_demo, designai, imagine, livepanel, newsart, uploads
+from core.ai import AIUnavailable
 from core.botcore import safe_dm
 from core.parse import as_id
 from core.webform import form as read_form
@@ -39,7 +41,6 @@ JOB_KEEP = 600       # столько помним, чем кончилось р
 STATUS = {"new": ("🆕 Ждёт дизайнера", "warn"), "draft": ("🎨 Готова заготовка", "ok"), "fix": ("✏️ Правим", "warn"),
           "human": ("💬 Дизайнер ответил", "ok"), "done": ("✅ Готово", "")}
 OWN = {"image": "bg", "emblem": "em"}  # поле темы → вид картинки в uploads
-LOOK = (*design.COLORS, "ornament", "strength", "font", "frame", "tile", "fill", "glyph", "radius", "alpha")  # что меняет готовый стиль
 SHOW = ("hub_member", "ch_review", "ch_treasury_log")  # на чём показываем заготовку, если она для всех панелей
 NAMES = {"strength": "Насколько виден узор", "dark": "Затемнить свой фон", "blur": "Размыть свой фон", "radius": "Скругление плашек",
          "alpha": "Плотность плашек"}
@@ -61,7 +62,7 @@ def _js(data):
 
 def flat(home, accent, *layers):
     """Тема как в форме: без подстройки читаемости, чтобы показать и сохранить ровно то, что выбрали."""
-    t = {**{k: v[2] for k, v in design.LIMITS.items()}, **design.FLAGS, "image": "", "emblem": "", **design.default(home, accent)}
+    t = {**{k: v[2] for k, v in design.LIMITS.items()}, **design.FLAGS, "image": "", "emblem": "", "own": {}, **design.default(home, accent)}
     for x in layers:
         t.update(x or {})
     return t
@@ -72,7 +73,7 @@ def preset(key, accent, home=False):
     if key and key not in design.PRESETS:
         return None
     t = flat(home, accent) if not key else flat(False, accent, design.PRESETS[key][1])
-    return {k: t[k] for k in LOOK}
+    return {k: t[k] for k in design.LOOK}
 
 
 def presets(home):
@@ -92,7 +93,8 @@ def changed(theme, base):
 
 def used(db, gid):
     """Все картинки, которые ещё нужны: стоят в теме, лежат в истории или в переписке, которая не закрыта давным-давно."""
-    texts = [r["value"] for r in db.all("SELECT value FROM guild_settings WHERE guild_id=? AND key LIKE 'design:%'", gid)]
+    texts = [r["value"] for r in db.all("SELECT value FROM guild_settings WHERE guild_id=? AND (key IN (?,?) OR key LIKE ?)", gid, design.BASE,
+                                        design.HIST, design.PANEL + "%")]
     for r in db.all("SELECT m.files, m.theme FROM design_msg m JOIN design_req r ON r.id=m.req_id WHERE m.guild_id=? AND (r.status<>'done' OR r.upd>?)",
                     gid, int(time.time()) - TALK_DAYS * 86400):
         texts += [r["files"] or "", r["theme"] or ""]
@@ -124,6 +126,11 @@ CSS = """<style>.wrap{max-width:1480px}.dz{display:grid;grid-template-columns:mi
 .dzp{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-top:10px}
 .dzp button{padding:0;border:2px solid var(--line);border-radius:10px;overflow:hidden;background:var(--panel2);color:var(--text);font:inherit;font-size:13px;cursor:pointer;text-align:left}
 .dzp button.on,.dzp button:hover{border-color:var(--gold)}.dzp img{display:block;width:100%;aspect-ratio:2/1;object-fit:cover}.dzp span{display:block;padding:5px 9px}
+.dzp.idea{grid-template-columns:1fr;margin:8px 0 0}.dzp.idea button{display:grid;grid-template-columns:46% minmax(0,1fr);align-items:center}
+.dzp.idea small{display:block;color:var(--muted);margin-top:2px;overflow-wrap:anywhere}#dzil{margin-bottom:18px}#dzis,#dzos{margin-top:8px}
+.dzo{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:8px;margin-top:10px}.dzo>div{display:flex;align-items:center;gap:10px;padding:8px;
+ border:1px solid var(--line);border-radius:10px;background:var(--panel2);min-width:0}.dzo img{width:44px;height:44px;object-fit:contain;flex:none}
+.dzo span{min-width:0;font-size:13px;overflow-wrap:anywhere}.dzo .btn{display:block;margin-top:4px;padding:4px 9px;font-size:12px}
 .dzc{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-top:8px}.dzc label{font-size:12px;color:var(--muted)}.dzc input{height:38px;margin-top:3px}
 .dzi{display:flex;flex-wrap:wrap;gap:8px;margin:8px 0}.dzi label{cursor:pointer;position:relative}.dzi input{position:absolute;opacity:0}
 .dzi img,.dzi b{display:grid;place-items:center;width:92px;height:52px;object-fit:cover;border-radius:8px;border:2px solid var(--line);font-size:12px;font-weight:600;background:var(--panel2)}
@@ -153,27 +160,48 @@ function draw(){timer=null;if(busy){again=true;return}busy=true;again=false;box.
  .catch(function(){say('Нет связи с сайтом')}).then(function(){busy=false;box.classList.remove('wait');if(again)plan(500)})}
 function plan(ms){if(timer)return; // тянут ползунок — рисуем по ходу, а не когда отпустят
  timer=setTimeout(draw,ms||250)}
-f.addEventListener('input',function(e){if(e.target.type==='file'||e.target.name==='wish')return;dirty=true;nums();plan()});
+f.addEventListener('input',function(e){if(e.target.type==='file'||e.target===show||e.target.form!==f)return;dirty=true;nums();plan()});
 if(show)show.addEventListener('change',function(){plan(1)});
 function nums(){f.querySelectorAll('output').forEach(function(o){var x=f.elements[o.getAttribute('data-for')];if(x)o.textContent=x.value})}
 function set(t){Object.keys(t).forEach(function(k){var x=f.elements[k];if(!x)return;if(x.type==='checkbox')x.checked=!!t[k];else x.value=t[k]});nums()}
-f.querySelectorAll('[data-style]').forEach(function(b){b.addEventListener('click',function(e){e.preventDefault();
- set(D.styles[b.getAttribute('data-style')]);f.querySelectorAll('[data-style]').forEach(function(x){x.classList.toggle('on',x===b)});dirty=true;plan(1)})});
+f.addEventListener('click',function(e){var b=e.target.closest('[data-style],[data-icon]');if(!b)return;e.preventDefault();
+ if(b.hasAttribute('data-icon'))return icon(b);
+ set(D.styles[b.getAttribute('data-style')]);f.querySelectorAll('[data-style]').forEach(function(x){x.classList.toggle('on',x===b)});dirty=true;plan(1)});
 var pick=document.getElementById('dzw');if(pick)pick.addEventListener('change',function(){
  if(dirty&&!confirm('Изменения не применены и пропадут. Перейти?')){pick.value=D.panel;return}dirty=false;location.href=D.tab+(pick.value?'&p='+pick.value:'')});
 function add(kind,name){var list=f.querySelector('[data-list="'+kind+'"]'),l=document.createElement('label'),r=document.createElement('input'),i=document.createElement('img');
  r.type='radio';r.name=kind;r.value=name;r.checked=true;i.src=D.url+'/file/'+name;i.alt='Своя картинка';l.appendChild(r);l.appendChild(i);
  list.insertBefore(l,list.children[1]||null);if(kind==='emblem')f.elements.crest.value='own';dirty=true;plan(1)}
-function send(kind,act,b,extra){var d=new FormData(),st=f.querySelector('[data-state="'+kind+'"]');d.append('csrf',f.elements.csrf.value);d.append('do',act+':'+kind);extra(d);
+function poll(job,slow,ok,end){(function wait(n){setTimeout(function(){fetch(D.url+'/job?j='+job,{credentials:'same-origin'}).then(function(r){return r.json()})
+ .then(function(k){if(k.err)return end(k.err);if(ok(k))return;if(n>80)return end(slow);wait(n+1)}).catch(function(){n>80?end('Нет связи с сайтом'):wait(n+1)})},2500)})(0)}
+function post(d){d.append('csrf',f.elements.csrf.value);return fetch(D.url,{method:'POST',body:d,credentials:'same-origin',headers:{'X-Design':'1'}}).then(function(r){return r.json()})}
+var ib=f.querySelector('[data-idea]'),is=document.getElementById('dzis');
+function idle(t){ib.disabled=false;is.textContent=t||''}
+function think(job){ib.disabled=true;is.textContent='Придумываю, это до минуты. Можно пока менять остальное';
+ poll(job,'Придумываю дольше обычного. Обнови страницу позже — варианты появятся здесь',function(k){if(!k.html)return false;
+  document.getElementById('dzil').innerHTML=k.html;Object.keys(k.styles).forEach(function(x){D.styles[x]=k.styles[x]});
+  idle('Готово. Нажми на вариант — увидишь его в просмотре');return true},idle)}
+if(ib){ib.addEventListener('click',function(e){e.preventDefault();var t=document.getElementById('dzt-idea'),d=new FormData();if(!t.value.trim()){t.focus();return}
+ d.append('do','ideas');d.append('wish',t.value);ib.disabled=true;is.textContent='Отправляю…';
+ post(d).then(function(j){if(j.err)return idle(j.err);think(j.job)}).catch(function(){idle('Не получилось — обнови страницу и попробуй ещё раз')})});
+ if(D.job)think(D.job)}
+function icon(b){var d=new FormData(),st=document.getElementById('dzos'),x=document.getElementById('dzo-f');d.append('do',b.value);
+ if(b.value==='icon'){if(!x.files.length){st.textContent='Сначала выбери картинку';x.focus();return}
+  if(x.files[0].size>8*1048576){st.textContent='Файл больше 8 МБ — выбери поменьше';return}
+  d.append('ic',document.getElementById('dzo-n').value);d.append('f_icon',x.files[0])}
+ b.disabled=true;st.textContent='Меняю…';
+ post(d).then(function(j){b.disabled=false;st.textContent=j.err||j.saved||'';if(!j.html)return;document.getElementById('dzol').innerHTML=j.html;x.value='';
+  f.querySelector('[value=undo]').disabled=false;plan(1)})
+ .catch(function(){b.disabled=false;st.textContent='Не получилось — обнови страницу и попробуй ещё раз'})}
+function send(kind,act,b,extra){var d=new FormData(),st=f.querySelector('[data-state="'+kind+'"]');d.append('do',act+':'+kind);extra(d);
  b.disabled=true;st.textContent=act==='up'?'Загружаю…':'Рисую, это до минуты…';
  function end(t){b.disabled=false;st.textContent=t||''}
- fetch(D.url,{method:'POST',body:d,credentials:'same-origin',headers:{'X-Design':'1'}}).then(function(r){return r.json()}).then(function(j){
+ post(d).then(function(j){
   if(j.err)return end(j.err);if(j.name){add(kind,j.name);return end('Готово, осталось «Применить»')}
-  (function wait(n){setTimeout(function(){fetch(D.url+'/job?j='+j.job,{credentials:'same-origin'}).then(function(r){return r.json()}).then(function(k){
-   if(k.err)return end(k.err);if(k.name){add(kind,k.name);return end('Готово, осталось «Применить»')}
-   if(n>80)return end('Рисую дольше обычного. Обнови страницу позже — картинка появится в списке');wait(n+1)}).catch(function(){n>80?end('Нет связи с сайтом'):wait(n+1)})},2500)})(0)})
+  poll(j.job,'Рисую дольше обычного. Обнови страницу позже — картинка появится в списке',
+   function(k){if(!k.name)return false;add(kind,k.name);end('Готово, осталось «Применить»');return true},end)})
  .catch(function(){end('Не получилось — обнови страницу и попробуй ещё раз')})}
-f.querySelectorAll('input[type=file]').forEach(function(x){x.addEventListener('change',function(){if(!x.files.length)return;
+f.querySelectorAll('input[data-kind]').forEach(function(x){x.addEventListener('change',function(){if(!x.files.length)return;
  if(x.files[0].size>8*1048576){alert('Файл больше 8 МБ — выбери поменьше.');x.value='';return}
  send(x.getAttribute('data-kind'),'up',x,function(d){d.append('file',x.files[0])});x.value=''})});
 f.querySelectorAll('[data-draw]').forEach(function(b){b.addEventListener('click',function(e){e.preventDefault();var k=b.getAttribute('data-draw'),t=document.getElementById('dzt-'+k);
@@ -202,22 +230,30 @@ class DesignPages:
         for k in OWN:
             if theme.get(k) and uploads.read_design(g.id, theme[k]) is None:
                 theme[k] = ""
+        if theme.get("own"):
+            theme["own"] = {k: n for k, n in theme["own"].items() if uploads.has_design(g.id, n)}
         return theme
+
+    def dz_own(self, g):
+        """Свои значки семьи {значок: файл}. Меняются отдельно от остальной темы, поэтому в форме их нет."""
+        return design.saved(self.bot.db, g.id, home=self.dz_home(g)).get("own") or {}
 
     async def dz_shot(self, g, theme, panel, mini=False):
         """Пример панели в этой теме (design.full) → JPEG. Рисуем по одной, в потоке — той же очередью, что живые панели."""
         crest = await livepanel._read(g.icon, ("icon", g.id, getattr(g.icon, "key", None)))
         pics = [uploads.read_design(g.id, theme.get(k)) for k in OWN]
 
+        own = livepanel.own_icons(g.id, theme)
+
         def work():
-            jpg = design_demo.render(theme, panel, self.dz_home(g), crest, *pics)
+            jpg = design_demo.render(theme, panel, self.dz_home(g), crest, *pics, own=own)
             return small(jpg) if mini else jpg
         async with livepanel._draw.setdefault(id(asyncio.get_running_loop()), asyncio.Lock()):
             return await asyncio.to_thread(work)
 
     @staticmethod
     def dz_jpg(jpg, keep=0):
-        return web.Response(body=jpg, content_type="image/jpeg", headers={"Cache-Control": f"private, max-age={keep}" if keep else "no-store"})
+        return web.Response(body=jpg, content_type="image/png" if jpg[:4] == b"\x89PNG" else "image/jpeg", headers={"Cache-Control": f"private, max-age={keep}" if keep else "no-store"})
 
     async def dz_post(self, request):
         """Вход, сервер и форма. Подпись не сошлась — отказ (скрипту — данными, странице — обратно на вкладку)."""
@@ -243,6 +279,125 @@ class DesignPages:
         livepanel.repaint(self.bot, g)
         self.bot.spawn(self.announce(g, sess, [f"Оформление панелей: {what}"]), name="web-announce")
         return "" if livepanel.on(self.bot, g) else ". Живые картинки у семьи выключены: включи их во вкладке «Модули», иначе в Discord ничего не изменится"
+
+    # ---------- варианты от ИИ ----------
+    def dz_thinking(self, g):
+        """Просьба, которую ИИ ещё выполняет, или None."""
+        j = self.dz_think.get(g.id)
+        return j if j and not j.get("done") and not j.get("err") and time.time() - j["t"] < JOB_KEEP else None
+
+    def dz_ideas(self, g):
+        """Последние варианты: (карточки, {ключ: поля темы}). Ключ — «idea:<время>-<номер>»: старая страница не применит чужой вариант."""
+        from cogs.web import esc
+        d = designai.load(self.bot.db, g.id, self.dz_home(g))
+        styles = {f"idea:{d['ts']}-{i}": x["theme"] for i, x in enumerate(d["list"])}
+        if not styles:
+            return "", {}
+        cards = "".join(f'<button type="submit" name="do" value="{k}" data-style="{k}"><img src="/g/{g.id}/design/idea/{k[5:]}" alt="" loading="lazy">'
+                        f'<span><b>{esc(x["name"])}</b><small>{esc(x["why"])}</small></span></button>' for k, x in zip(styles, d["list"], strict=True))
+        return (f'<p class="muted small">По просьбе «{esc(d["wish"])}». На сегодня осталось просьб: {designai.left(self.bot.db, g.id)}.</p>'
+                f'<div class="dzp idea">{cards}</div>'), styles
+
+    def dz_idea_block(self, g, cards):
+        if not getattr(self.bot.ai_for(g), "on", False):
+            ask = (f'<p class="muted">Нужен ИИ семьи, а он не подключён. Вставь бесплатный ключ во вкладке <a href="/g/{g.id}?tab=ai">«ИИ»</a> — '
+                   f'и здесь можно будет попросить дизайн словами.</p>')
+        else:
+            now = self.dz_thinking(g)
+            ask = (f'<label class="f small" for="dzt-idea">Чего хочется</label><textarea class="plain" id="dzt-idea" name="wish" form="dzg-idea" rows="2" '
+                   f'maxlength="{designai.WISH_MAX}" style="min-height:62px" placeholder="Зимняя ночь, синий с серебром, строго и дорого"></textarea>'
+                   f'<div class="btns"><button class="btn sm" form="dzg-idea" name="do" value="ideas" data-idea>✨ Придумать {designai.COUNT} варианта</button></div>'
+                   f'<div class="muted small" id="dzis" role="status">{"Придумываю, обнови страницу через минуту" if now else ""}</div>')
+        return f'<h2>✨ Придумать с ИИ</h2>{ask}<div id="dzil">{cards}</div>'
+
+    async def dz_idea_shot(self, g, key):
+        """Карточка варианта — та же панель, что у готовых стилей."""
+        d = designai.load(self.bot.db, g.id, self.dz_home(g))
+        ts, _, n = key.partition("-")
+        if ts != str(d["ts"]) or n not in map(str, range(len(d["list"]))):
+            raise web.HTTPNotFound()
+        theme, seen = design.full(False, self.dz_accent(g), d["list"][int(n)]["theme"]), ("idea", g.id, key)
+        async with self.dz_style:
+            jpg = _seen.get(seen) or keep_seen(seen, await asyncio.to_thread(lambda: small(design_demo.render(theme, "ch_review"))))
+        return self.dz_jpg(jpg, 86400)
+
+    def dz_ask_ideas(self, request, g, data, panel):
+        """Попросить ИИ семьи придумать варианты: в фоне, одна просьба за раз."""
+        wish = " ".join(str(data.get("wish") or "").split())[:designai.WISH_MAX]
+        ai, err = self.bot.ai_for(g), ""
+        if not getattr(ai, "on", False):
+            err = "ИИ у семьи не подключён. Вставь бесплатный ключ во вкладке «ИИ»"
+        elif not wish:
+            err = "Опиши, чего хочется"
+        elif self.dz_thinking(g):
+            err = "Ещё придумываю прошлую просьбу — дождись её"
+        elif not designai.left(self.bot.db, g.id):
+            err = f"На сегодня хватит: не больше {designai.DAY_MAX} просьб в день. Завтра можно снова"
+        if err:
+            return self.dz_end(request, g, panel, err=err)
+        self.dz_think[g.id] = job = {"id": f"i{time.time_ns()}", "t": time.time()}
+        self.bot.spawn(self.dz_invent(g, ai, job, wish), name="design-ideas")
+        return self.dz_end(request, g, panel, saved="Придумываю. Обнови страницу через минуту: варианты появятся над готовыми стилями", job=job["id"])
+
+    async def dz_invent(self, g, ai, job, wish):
+        db, home = self.bot.db, self.dz_home(g)
+        try:
+            found = await designai.ask(ai, wish, self.dz_accent(g), home)
+            designai.save(db, g.id, wish, found)
+            designai.spend(db, g.id)  # неудачные просьбы не считаем
+            job["done"] = True
+        except designai.IdeasError as e:
+            job["err"] = str(e)
+        except AIUnavailable as e:
+            job["err"] = f"ИИ не ответил: {str(e)[:200]}"
+        except Exception:  # noqa: BLE001 — человек ждёт ответа на странице
+            log.exception("Оформление: варианты не придумались")
+            job["err"] = "Что-то сломалось, вариантов не будет. Попробуй ещё раз"
+
+    # ---------- свои значки ----------
+    def dz_icon_list(self, g):
+        own, url = self.dz_own(g), f"/g/{g.id}/design"
+        rows = "".join(f'<div><img src="{url}/file/{f}" alt="" loading="lazy"><span>{design.ICONS[n]}<button class="btn ghost" form="dzg-icon" name="do" '
+                       f'value="noicon:{n}" data-icon>↩️ Вернуть обычный</button></span></div>' for n, f in own.items())
+        return f'<div class="dzo">{rows}</div>' if rows else '<p class="muted small">Пока все значки обычные.</p>'
+
+    def dz_icon_block(self, g, panel):
+        if panel:
+            return (f'<details><summary>Свои значки</summary><p class="muted small">Они одни на все панели и кнопки. Меняются на '
+                    f'<a href="/g/{g.id}?tab=design">общей странице оформления</a>.</p></details>')
+        opts = "".join(f'<option value="{n}">{design.ICONS[n]}</option>' for n in sorted(design.ICONS, key=design.ICONS.get))
+        return (f'<details{" open" if self.dz_own(g) else ""}><summary>Свои значки</summary><p class="muted small">Вместо любого значка можно поставить свою '
+                f'картинку. Она появится на панелях и на кнопках сразу, без «Применить». Лучше всего PNG с прозрачным фоном. Можно заменить до {design.OWN_MAX}. «Вернуть прошлый» отменяет сразу все замены, сделанные подряд.</p>'
+                f'<label class="f small" for="dzo-n">Какой значок</label><select id="dzo-n" name="ic" form="dzg-icon">{opts}</select>'
+                f'<label class="f small" for="dzo-f">Своя картинка</label><input type="file" id="dzo-f" name="f_icon" form="dzg-icon" accept="image/png,image/webp,image/jpeg">'
+                f'<div class="btns"><button class="btn sm" form="dzg-icon" name="do" value="icon" data-icon>Заменить</button></div>'
+                f'<div class="muted small" id="dzos" role="status"></div><div id="dzol">{self.dz_icon_list(g)}</div></details>')
+
+    async def dz_icon(self, request, sess, g, data, name, back):
+        """Заменить значок своей картинкой (back — вернуть обычный). Сохраняется сразу и отменяется кнопкой «Вернуть прошлый»."""
+        db, home, title = self.bot.db, self.dz_home(g), design.ICONS.get(name)
+        if not title:
+            raise self.dz_end(request, g, err="Такого значка нет")
+        if back:
+            if name not in self.dz_own(g):
+                raise self.dz_end(request, g, saved=f"Значок «{title}» и так обычный", html=self.dz_icon_list(g))
+            file = None
+        else:
+            if name not in self.dz_own(g) and len(self.dz_own(g)) >= design.OWN_MAX:
+                raise self.dz_end(request, g, err=f"Своих значков уже {design.OWN_MAX}. Верни обычный вместо одного из них")
+            raw = await self.dz_file(data.get("f_icon"))
+            if not raw:
+                raise self.dz_end(request, g, err="Выбери картинку")
+            file, err = await self.dz_store(g, "ic", raw)
+            if err:
+                raise self.dz_end(request, g, err=err[:1].upper() + err[1:])
+        own = {**{k: v for k, v in self.dz_own(g).items() if k != name}, **({name: file} if file else {})}  # читаем заново: пока сохраняли, мог смениться другой
+        if len(own) > design.OWN_MAX:
+            raise self.dz_end(request, g, err=f"Своих значков уже {design.OWN_MAX}. Верни обычный вместо одного из них")
+        design.save(db, g.id, {**design.saved(db, g.id, home=home), "own": own}, None, home)
+        more = self.dz_repaint(g, sess, f"значок «{title}» — {'своя картинка' if file else 'обычный'}")
+        raise self.dz_end(request, g, saved=f"{'Заменил' if file else 'Вернул обычный'} значок «{title}». Панели и кнопки обновятся в течение пары минут{more}",
+                          html=self.dz_icon_list(g))
 
     # ---------- вкладка ----------
     def t_design(self, g, sess):
@@ -299,6 +454,11 @@ class DesignPages:
                f'<a href="/g/{g.id}?tab=modules">«Модули»</a>, иначе оформление в Discord не появится.</div>')
         see = ("" if panel else f'<label class="f small" for="dzs">Показать на панели</label><select id="dzs">{options(names.items(), "ch_review")}</select>')
         state = {"url": url, "tab": f"/g/{g.id}?tab=design", "panel": panel or "", "styles": {k: preset(k, accent, home) for k, _ in presets(home)}}
+        cards_ai, styles_ai = self.dz_ideas(g)
+        state["styles"].update(styles_ai)
+        now = self.dz_thinking(g)
+        if now:
+            state["job"] = now["id"]
         avatar = getattr(self, "avatar_block", None)
         return f"""{CSS}{off}<div class="card"><h2>🎨 Оформление панелей</h2><p class="muted">Так выглядят картинки, которые бот держит в каналах:
 заявки, казна, состав и другие. Выбери стиль, поправь под себя и нажми «Применить». Панели в Discord перерисуются сами, в течение минуты.
@@ -307,16 +467,17 @@ class DesignPages:
 <noscript><button class="btn ghost">Открыть</button></noscript></form>
 {f'<p class="muted small">Своё оформление есть у панелей: {links}. Общие изменения их не трогают.</p>' if mine and not panel else ''}
 {'<p class="muted small">Меняется только эта панель. Что не трогаешь, остаётся как у всех.</p>' if panel else ''}</div>
-{''.join(f'<form method="post" action="{url}" id="dzg-{k}">{csrf}</form>' for k in OWN)}
+{''.join(f'<form method="post" action="{url}" id="dzg-{k}">{csrf}</form>' for k in (*OWN, "idea"))}
+<form method="post" action="{url}" id="dzg-icon" enctype="multipart/form-data">{csrf}</form>
 <form method="post" action="{url}" enctype="multipart/form-data" class="dz" id="dz">{csrf}<input type="hidden" name="p" value="{panel or ''}">
 <button class="hid" name="do" value="apply" tabindex="-1" aria-hidden="true">Применить</button>
-<div class="card"><h2>Готовые стили</h2><div class="dzp">{cards}</div>
+<div class="card">{self.dz_idea_block(g, cards_ai)}<h2>Готовые стили</h2><div class="dzp">{cards}</div>
 <details open><summary>Цвета</summary><div class="dzc">{colors}</div><p class="muted small">Если текст станет плохо видно, бот сам его чуть подправит.</p></details>
 <details><summary>Узор и рамка</summary>{choice("ornament")}{slider("strength")}{choice("frame")}{slider("radius")}{slider("alpha")}</details>
 <details><summary>Шрифт и значки</summary>{choice("font")}<label class="act" style="border:0"><span>Значок у заголовка</span><span class="sw">
 <input type="checkbox" name="icons" value="1"{" checked" if t["icons"] else ""}><span></span></span></label>{choice("tile")}{choice("fill")}{choice("glyph")}</details>
 <details{" open" if t["image"] else ""}><summary>Свой фон</summary>{own("image", "Картинка на фоне")}{slider("dark")}{slider("blur")}</details>
-<details{" open" if t["crest"] == "own" and t["emblem"] else ""}><summary>Значок семьи</summary>{choice("crest")}{own("emblem", "Своя картинка")}</details>{text}</div>
+<details{" open" if t["crest"] == "own" and t["emblem"] else ""}><summary>Значок семьи</summary>{choice("crest")}{own("emblem", "Своя картинка")}</details>{self.dz_icon_block(g, panel)}{text}</div>
 <div class="see"><img id="dzv" src="{url}/see?p={panel or "ch_review"}&v={int(time.time())}" alt="Просмотр панели"><p class="muted small" id="dzn" role="status"></p>
 <div class="btns"><button class="btn" name="do" value="apply">✅ Применить</button>
 <button class="btn ghost" name="do" value="undo"{"" if design.history(db, g.id) else " disabled"}>↩️ Вернуть прошлый</button>
@@ -326,7 +487,7 @@ class DesignPages:
 
     # ---------- картинки вкладки ----------
     async def h_design_get(self, request):
-        """GET /g/<id>/design/<see · style · file · draft · job>[/<что>]"""
+        """GET /g/<id>/design/<see · style · idea · file · draft · job>[/<что>]"""
         sess = self.need(request)
         g = self.guild_for(request, sess)
         what, name = request.match_info["what"], request.match_info.get("name", "")
@@ -343,6 +504,8 @@ class DesignPages:
                 jpg = _seen.get(key) or keep_seen(key, await asyncio.to_thread(
                     lambda: small(design_demo.render(design.full(home and name == "std", accent, fields), "ch_review", home and name == "std"))))
             return self.dz_jpg(jpg, 86400)
+        if what == "idea":
+            return await self.dz_idea_shot(g, name)
         if what == "file":
             jpg = uploads.read_design(g.id, name)
             if jpg is None:
@@ -350,6 +513,12 @@ class DesignPages:
             return self.dz_jpg(jpg, 86400)
         if what == "draft":
             return await self.dz_draft_jpg(g, as_id(name), request.query.get("p"))
+        if what == "job" and request.query.get("j", "").startswith("i"):
+            j = self.dz_think.get(g.id) or {}
+            if j.get("id") != request.query["j"]:
+                return web.json_response({"err": "Не вышло: бот перезапускался. Попробуй ещё раз"})
+            html, styles = self.dz_ideas(g) if j.get("done") else ("", {})
+            return web.json_response({"err": j["err"]} if j.get("err") else {"html": html, "styles": styles} if html else {})
         if what == "job":
             j = self.dz_jobs.get(g.id) or {}
             if str(j.get("id")) != request.query.get("j"):
@@ -366,11 +535,11 @@ class DesignPages:
         return self.dz_jpg(await self.dz_draft_shot(g, m["id"], d, panel), 3600)
 
     async def dz_draft_shot(self, g, mid, d, panel):
-        key = ("draft", mid, panel)
+        key = ("draft", mid, panel, *self.dz_own(g).items())
         if key in _seen:
             return _seen[key]
         home = self.dz_home(g)
-        base = design.saved(self.bot.db, g.id, home=home) if d["panels"] else None
+        base = design.saved(self.bot.db, g.id, home=home) if d["panels"] else {"own": self.dz_own(g)}
         theme = design.full(home, self.dz_accent(g), base, design.clean(d["theme"], True, home))
         return keep_seen(key, await self.dz_shot(g, theme, panel))
 
@@ -383,7 +552,7 @@ class DesignPages:
         home = self.dz_home(g)
         panel = data.get("p") if data.get("p") in design_demo.PANELS else None
         shown = panel or (data.get("show") if data.get("show") in design_demo.PANELS else "ch_review")
-        theme = design.full(home, self.dz_accent(g), self.dz_mine(g, taken(data, bool(panel), home)))
+        theme = design.full(home, self.dz_accent(g), self.dz_mine(g, {**taken(data, bool(panel), home), "own": self.dz_own(g)}))
         self.dz_next[uid] = float("inf")  # пока рисуем — вторую не начинаем
         try:
             return self.dz_jpg(await self.dz_shot(g, theme, shown))
@@ -400,6 +569,10 @@ class DesignPages:
         where = f"панель «{design_demo.names()[panel]}»" if panel else "все панели"
         if do in ("up", "gen") and arg in OWN:
             return await (self.dz_upload if do == "up" else self.dz_generate)(request, sess, g, data, arg, panel)
+        if do == "ideas":
+            raise self.dz_ask_ideas(request, g, data, panel)
+        if do in ("icon", "noicon"):
+            return await self.dz_icon(request, sess, g, data, str(arg if do == "noicon" else data.get("ic") or ""), do == "noicon")
         if do == "undo":
             if not design.undo(db, g.id):
                 raise self.dz_end(request, g, panel, err="Возвращать нечего: оформление ещё не меняли")
@@ -411,13 +584,13 @@ class DesignPages:
                     db.q("DELETE FROM guild_settings WHERE guild_id=? AND key LIKE ?", g.id, design.PANEL + "%")
             raise self.dz_end(request, g, panel, saved="Готово, оформление обычное" + self.dz_repaint(g, sess, where + " — обычное"))
         base = self.dz_base(g) if panel else flat(home, accent)
-        if do == "preset":  # без скриптов: нажали карточку — стиль применяется сразу
-            fields = preset(arg, accent, home)
+        if do in ("preset", "idea"):  # без скриптов: нажали карточку — стиль применяется сразу
+            fields = preset(arg, accent, home) if do == "preset" else self.dz_ideas(g)[1].get(f"idea:{arg}")
             if fields is None:
-                raise self.dz_end(request, g, panel, err="Такого стиля нет")
+                raise self.dz_end(request, g, panel, err="Такого стиля нет" if do == "preset" else "Этого варианта уже нет: ИИ придумал новые")
             theme = {**flat(home, accent, self.dz_base(g), design.saved(db, g.id, panel, home) if panel else None), **fields}
         else:
-            theme = taken(data, bool(panel), home)
+            theme = {**taken(data, bool(panel), home), **({} if panel else {"own": self.dz_own(g)})}
             for k in OWN:  # без скриптов файл приходит вместе с формой
                 raw = await self.dz_file(data.get(f"f_{k}"))
                 if raw:
@@ -604,7 +777,8 @@ class DesignPages:
         past, now = design.history(db, g.id), design._snapshot(db, g.id)
         with db.tx():
             for p in d["panels"] or [None]:
-                design.save(db, g.id, self.dz_mine(g, design.clean(d["theme"], bool(p), home)), p, home)
+                keep = {} if p else {"own": self.dz_own(g)}  # заготовка меняет вид панелей, а свои значки семья выбрала сама
+                design.save(db, g.id, self.dz_mine(g, {**keep, **design.clean(d["theme"], bool(p), home)}), p, home)
             db.gset(g.id, design.HIST, json.dumps([*past, now][-design.KEEP:], ensure_ascii=False))
             db.q("UPDATE design_req SET status='done', upd=? WHERE id=?", int(time.time()), m["req_id"])
         raise self.dz_end(request, g, saved="Применил. Панели в Discord перерисуются в течение минуты"

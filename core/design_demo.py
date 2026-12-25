@@ -88,10 +88,10 @@ def names():
     return {k: v[0] for k, v in PANELS.items()}
 
 
-def render(theme, panel="ch_review", home=False, crest=None, image=None, emblem=None):
-    """Пример панели в этой теме → JPEG. theme — полная (design.full); crest, image, emblem — байты картинок."""
+def render(theme, panel="ch_review", home=False, crest=None, image=None, emblem=None, own=None):
+    """Пример панели в этой теме → JPEG. theme — полная (design.full); crest, image, emblem — байты картинок, own — свои значки {имя: байты}."""
     _, draw, data, _ = PANELS[panel]
-    return draw({"home": home, "design": theme, "crest": crest, "image": image, "emblem": emblem}, {"key": panel, "updated": int(time.time()), **data})
+    return draw({"home": home, "design": theme, "crest": crest, "image": image, "emblem": emblem, "own": own}, {"key": panel, "updated": int(time.time()), **data})
 
 
 def check(theme, home=False):

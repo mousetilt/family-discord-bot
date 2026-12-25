@@ -160,8 +160,9 @@ DATED = {"voice": "start", "messages": "day", "applications": "created", "recrui
 class Space:
     """Временная база на один вопрос: только разрешённые данные одной семьи."""
 
-    def __init__(self, bot, guild, member):
-        self.bot, self.g, self.me, self.db = bot, guild, member, bot.db
+    def __init__(self, bot, guild, member, still=False):
+        """still — для чтения снаружи (core/webmcp): ничего не дописываем в базу бота и не показываем скрытые пункты анкет."""
+        self.bot, self.g, self.me, self.db, self.still = bot, guild, member, bot.db, still
         self.boss = bool(bot.has(member, STAFF))
         self.names, self.loaded, self.since, self.chans = {}, set(), {}, {}
         self.room, self.twins = QUESTION_ROOM, None
@@ -356,7 +357,7 @@ class Space:
         return out
 
     def l_voice(self):
-        act = self.bot.get_cog("Activity")
+        act = None if self.still else self.bot.get_cog("Activity")
         if act:
             try:
                 act.flush_all(self.g)  # дописать тех, кто сидит прямо сейчас
@@ -365,10 +366,15 @@ class Space:
         # даты считает база: в Python это вдесятеро дольше
         return ({"person": self.name(r["user_id"]), "channel": self.chan(r["channel_id"]), "start": r["a"], "finish": r["b"],
                  "minutes": round((r["end"] - r["start"]) / 60, 1), "day": r["a"] and r["a"][:10]}
-                for r in self.pages("SELECT rowid AS rid, user_id, channel_id, start, end, "
+                for r in itertools.chain(self.sitting() if self.still else (), self.pages("SELECT rowid AS rid, user_id, channel_id, start, end, "
                                     "strftime('%Y-%m-%d %H:%M', start, 'unixepoch', '+3 hours') a, "
                                     "strftime('%Y-%m-%d %H:%M', end, 'unixepoch', '+3 hours') b FROM voice_sess "
-                                    "WHERE guild_id=? AND (?=0 OR user_id=?)", *self.whose()))
+                                    "WHERE guild_id=? AND (?=0 OR user_id=?)", *self.whose())))
+
+    def sitting(self):
+        """Кто сидит в войсе прямо сейчас — теми же строками, но без записи в базу бота."""
+        from . import stats
+        return [{**r, "a": msk(r["start"]), "b": msk(r["end"])} for r in stats.live_sessions(self.bot, self.g, 0, 0) if self.mine(r["user_id"])]
 
     def l_messages(self):
         return ({"person": self.name(r["user_id"]), "day": r["day"], "channel": self.chan(r["channel_id"]), "count": r["n"]}
@@ -395,10 +401,10 @@ class Space:
 
     def l_newbie_form(self):
         from . import quest
-        items, full = {t["id"]: t for t in quest.tasks(self.db, self.g.id)}, quest.sees_all(self.bot, self.me)
+        items, full = {t["id"]: t for t in quest.tasks(self.db, self.g.id)}, not self.still and quest.sees_all(self.bot, self.me)
         return [{"person": self.name(r["user_id"]), "question": items[r["task"]]["q"], "answer": r["value"], "confirmed": r["ok"],
                  "date": msk(r["ts"])} for r in self.rows("SELECT * FROM quest_answers WHERE guild_id=?", self.g.id)
-                if r["task"] in items and (items[r["task"]]["open"] or full or r["user_id"] == self.me.id)]
+                if r["task"] in items and (items[r["task"]]["open"] or full or not self.still and r["user_id"] == self.me.id)]
 
     def l_mentoring(self):
         return [{"newbie": self.name(r["newbie_id"]), "mentor": self.name(r["mentor_id"]), "started": msk(r["started_at"]),
