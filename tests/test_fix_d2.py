@@ -836,6 +836,49 @@ class GatherCancel(unittest.TestCase):
         self.assertEqual(self.cog.upcoming(self.f.g), [])
         self.assertEqual(self.cog.attendance(self.a), (0, 0))
 
+    def test_moved(self):
+        """Опечатку во времени можно исправить: новое время на карточке, в событии и в голосовом напоминании, записавшихся переспросили."""
+        self.ds.edit = AsyncMock()
+        was, run = self.data()["ts"], self.f.bot.db.one("SELECT run_at FROM reminders")["run_at"]
+        self.gm.Gatherings.patch(self.cog, 50, reminded=True, dm_reminded=True)
+        start = self.gm.parse_when("через 5 часов")
+        ts = int(start.timestamp())
+        said = asyncio.run(self.cog.move(self.f.g, 50, "через 5 часов", start, self.author))
+        self.assertIn("Записавшихся (2)", said)
+        self.finish()
+        d = self.data()
+        self.assertEqual((d["ts"], d["moved"], d["reminded"], d["dm_reminded"], d["yes"]), (ts, was, False, False, [1, 2]))
+        self.assertEqual(self.f.bot.db.one("SELECT run_at FROM reminders")["run_at"], run + ts - was)
+        self.assertEqual(self.ds.edit.await_args.kwargs["start_time"], start)
+        self.assertIn(f"было <t:{was}:f>", self.card.edit.await_args.kwargs["embed"].description)
+        for m in (self.a, self.b):
+            m.send.assert_awaited_once()
+            self.assertIn(f"на <t:{ts}:f>", m.send.await_args.args[0])
+            self.assertEqual([c.custom_id for c in m.send.await_args.kwargs["view"].children], ["gdm:50:yes", "gdm:50:no"])
+        self.author.send.assert_not_awaited()
+        self.assertEqual(asyncio.run(self.cog.move(self.f.g, 50, "x", start, self.author)), "Сбор и так на это время.")
+        asyncio.run(self.cog.cancel(self.f.g, 50, self.author))
+        self.assertIn("отменён", asyncio.run(self.cog.move(self.f.g, 50, "x", start + dt.timedelta(hours=1), self.author)))
+
+    def test_move_rights_and_time(self):
+        def inter(who, **kw):
+            return MagicMock(user=who, guild=self.f.g, client=self.f.bot, response=AsyncMock(), followup=AsyncMock(), message=MagicMock(id=50), **kw)
+        self.f.bot.get_cog = MagicMock(side_effect=lambda n: self.cog if n == "Gatherings" else None)
+        i = inter(self.a)
+        asyncio.run(self.gm.MoveGather().callback(i))
+        self.assertIn("организатор или руководство", i.response.send_message.await_args.args[0])
+        i = inter(self.author)
+        asyncio.run(self.gm.MoveGather().callback(i))
+        i.response.send_modal.assert_awaited_once()
+        was = self.data()
+        for text, why in (("когда-нибудь", "Не понял время"), ("вчера 20:00", "")):
+            modal = self.gm.MoveModal(50, was)
+            modal.when._value = text
+            i = inter(self.author)
+            asyncio.run(modal.on_submit(i))
+            self.assertIn(why, i.response.send_message.await_args.args[0])
+        self.assertEqual(self.data(), was)
+
     def test_deleted_card(self):
         ev = MagicMock(guild_id=GID, message_id=50)
         asyncio.run(self.cog.on_raw_message_delete(ev))

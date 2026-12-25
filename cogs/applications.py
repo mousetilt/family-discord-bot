@@ -27,7 +27,7 @@ STATUS = {
     "new": ("🟡 Новая", 0xFDD835), "taken": ("🔵 На рассмотрении", 0x1E88E5),
     "interview": ("🟣 Собеседование", 0x8E24AA), "accepted": ("🟢 Принята", 0x43A047),
     "denied": ("🔴 Отклонена", 0xE53935), "blacklisted": ("⛔ Чёрный список", 0x212121),
-    "abandoned": ("⚪ Брошена", 0x9E9E9E),
+    "abandoned": ("⚪ Брошена", 0x9E9E9E), "withdrawn": ("⚪ Отозвана кандидатом", 0x9E9E9E),
 }
 OPEN = ("new", "taken", "interview")
 TOPIC_BY_CAT = {"ooc": "проект", "laws": "законы", "family": "семья"}
@@ -224,8 +224,26 @@ class ApplyPanel(discord.ui.View):
     async def status(self, inter: discord.Interaction, _):
         cog = inter.client.get_cog("Applications")
         a = cog.waiting_verify(inter.guild.id, inter.user.id)
-        await inter.response.send_message(cog.status_text(inter.guild, inter.user), ephemeral=True,
-                                          view=(cog.verify_view(inter.guild, a) if a else None) or discord.utils.MISSING)
+        view = cog.verify_view(inter.guild, a) if a else WithdrawView() if cog.open_app(inter.guild, inter.user) else None
+        await inter.response.send_message(cog.status_text(inter.guild, inter.user), ephemeral=True, view=view or discord.utils.MISSING)
+
+
+class WithdrawView(discord.ui.View):
+    """Под ответом «Где моя заявка?»: передумал — отозвать. Со второго нажатия: первое могло быть случайным."""
+
+    def __init__(self):
+        super().__init__(timeout=600)
+        self.sure = False
+
+    @discord.ui.button(label="Отозвать заявку", emoji="↩️", style=discord.ButtonStyle.secondary)
+    async def b_withdraw(self, inter: discord.Interaction, button):
+        if not self.sure:
+            self.sure, button.label, button.style = True, "Да, отозвать", discord.ButtonStyle.danger
+            return await inter.response.edit_message(content="Точно отозвать заявку? Рекрутёры её закроют, а подать новую можно в любой момент.", view=self)
+        self.stop()
+        await inter.response.defer()
+        said = await inter.client.get_cog("Applications").withdraw(inter.guild, inter.user)
+        await inter.edit_original_response(content=said, view=None)
 
 
 FORM_KEY = "apply:form"   # вопросы анкеты семьи: {поле: [вопрос, подсказка]}, пустой вопрос — не спрашивать
@@ -501,6 +519,30 @@ class Applications(commands.Cog):
         self.watch_loop.cancel()
 
     # ---------- «где моя заявка?» ----------
+    def open_app(self, g, user):
+        return self.bot.db.one("SELECT * FROM applications WHERE guild_id=? AND user_id=? AND status IN ('new','taken','interview') "
+                               "ORDER BY id DESC LIMIT 1", g.id, user.id)
+
+    async def withdraw(self, g, user):
+        """Кандидат передумал: заявка закрыта, карточка уходит в архив, рекрутёру, который её взял, — строка. → ответ кандидату."""
+        db, a = self.bot.db, self.open_app(g, user)
+        if not a or not db.q("UPDATE applications SET status='withdrawn', decided_at=? WHERE id=? AND status=?", now_iso(), a["id"], a["status"]).rowcount:
+            return "Отзывать нечего: открытой заявки у тебя уже нет."
+        db.gdel(g, f"app:taken:{a['id']}")
+        review = self.bot.ch(g, "review")
+        if review and a["message_id"] and not await self.archive(g, a["id"]):  # архива нет — карточка остаётся, но без кнопок
+            try:
+                fresh = db.one("SELECT * FROM applications WHERE id=?", a["id"])
+                await review.get_partial_message(a["message_id"]).edit(embed=app_embed(self.bot, fresh, g.get_member(user.id), g), view=None)
+            except discord.HTTPException:
+                pass
+        rev = g.get_member(a["reviewer_id"] or 0)
+        if rev:
+            await safe_dm(rev, f"↩️ Заявка №{a['id']} от {user.mention}: кандидат её отозвал. Делать ничего не нужно.")
+        self.next_interview(g)
+        self.refresh_panel(g)
+        return f"↩️ Заявка №{a['id']} отозвана. Передумаешь — жми «📨 Подать заявку»."
+
     def status_text(self, g, user):
         """Ответ кандидату: что с его последней заявкой и что делать дальше."""
         a = self.bot.db.one("SELECT * FROM applications WHERE guild_id=? AND user_id=? ORDER BY id DESC LIMIT 1",

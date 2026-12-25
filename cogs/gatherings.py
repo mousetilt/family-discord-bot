@@ -7,6 +7,8 @@
 • events:dm — за час до начала: ЛС отметившимся «Иду»/«Возможно» с кнопками «Приду» / «Не смогу» (меняют карточку).
 • Отмена (cancel): кнопка «Отменить сбор» (автор, руководство) или удаление карточки. checked="cancelled", ts=None (был в
   was) — поэтому напоминания, сводки и явка такой сбор не видят; записавшимся — одно ЛС «отменён».
+• Перенос (move): кнопка «Перенести» (автор, руководство) — новое время на карточке, в событии Discord и в голосовом напоминании, записавшимся — ЛС с
+  кнопками «Приду / Не смогу»: их «Иду» было про старое время.
 • upcoming() — ближайшие сборы строками (речь «какие сборы на неделе», утренняя сводка)."""
 import asyncio
 import datetime as dt
@@ -59,7 +61,7 @@ def event_embed(bot, d, guild):
     ts = d.get("ts") or d.get("was")
     exact = f" — <t:{ts}:F> (<t:{ts}:R>)" if ts else ""
     e = bot.embed(f"❌ СБОР ОТМЕНЁН: {d['what']}" if off else f"📣 СБОР: {d['what']}",
-                  f"🕐 **Когда:** {d['when']}{exact}\n📍 **Где:** {d.get('where') or 'уточнится'}\n"
+                  f"🕐 **Когда:** {d['when']}{exact}" + (f" · было <t:{d['moved']}:f>" if d.get("moved") and not off else "") + f"\n📍 **Где:** {d.get('where') or 'уточнится'}\n"
                   f"👤 **Организатор:** <@{d['author']}>", config.COLOR, guild)
     lim = d.get("limit") or 0
     for k, (label, emoji, _) in RSVP.items():
@@ -187,6 +189,48 @@ class CancelConfirm(discord.ui.View):
         await inter.edit_original_response(content="🗑 Сбор отменён." if done else "Этот сбор уже прошёл или отменён.")
 
 
+class MoveGather(discord.ui.DynamicItem[discord.ui.Button], template=r"gmove"):
+    """На карточке: перенести сбор на другое время (организатор и руководство)."""
+
+    def __init__(self):
+        super().__init__(discord.ui.Button(label="Перенести", emoji="🕒", style=discord.ButtonStyle.secondary, custom_id="gmove"))
+
+    @classmethod
+    async def from_custom_id(cls, inter, item, match):
+        return cls()
+
+    async def callback(self, inter: discord.Interaction):
+        bot: Any = inter.client
+        mid = inter.message.id if inter.message else 0
+        row = bot.db.one("SELECT data FROM events WHERE message_id=?", mid)
+        d = json.loads(row["data"]) if row else {}
+        if inter.user.id != d.get("author") and not bot.has(inter.user, config.LEAD):
+            return await inter.response.send_message("⛔ Перенести сбор может организатор или руководство.", ephemeral=True)
+        if not row or d.get("checked"):
+            return await inter.response.send_message("Этот сбор уже прошёл или отменён.", ephemeral=True)
+        await inter.response.send_modal(MoveModal(mid, d))
+
+
+class MoveModal(discord.ui.Modal, title="Перенести сбор"):
+    when: discord.ui.TextInput = discord.ui.TextInput(label="Новое время, по Москве", placeholder="завтра 21:00", max_length=100)
+
+    def __init__(self, mid, d):
+        super().__init__(timeout=600)
+        self.mid = mid
+        self.when.default = str(d.get("when") or "")[:100]
+
+    async def on_submit(self, inter: discord.Interaction):
+        bot: Any = inter.client
+        when = self.when.value.strip()
+        start = parse_when(when)
+        if not start or start < now():
+            why = "Это время уже прошло" if start else f"Не понял время «{when[:60]}»"
+            return await inter.response.send_message(f"❌ {why}. Напиши, например: «завтра 20:00», «суббота 21:00», «через 2 часа».", ephemeral=True)
+        await inter.response.defer(ephemeral=True)
+        said = await bot.get_cog("Gatherings").move(inter.guild, self.mid, when, start, inter.user)
+        await inter.followup.send(said, ephemeral=True)
+
+
 class BonusButton(discord.ui.DynamicItem[discord.ui.Button], template=r"gbonus:(?P<mid>\d+)"):
     """Под итогами сбора: премия всем пришедшим из казны."""
     def __init__(self, mid):
@@ -310,6 +354,51 @@ class Gatherings(commands.Cog):
         await self.bot.log(g, f"🗑 Сбор «{d['what']}» отменён ({by.mention if by else 'карточка удалена'})")
         return True
 
+    async def move(self, g, mid, when, start, by):
+        """Перенести сбор: новое время везде, где оно стоит, записавшимся — переспросить. → ответ нажавшему."""
+        db, ts = self.bot.db, int(start.timestamp())
+        row = db.one("SELECT data FROM events WHERE message_id=? AND guild_id=?", mid, g.id)
+        d = json.loads(row["data"]) if row else {}
+        if not row or d.get("checked"):
+            return "Этот сбор уже прошёл или отменён."
+        was = d.get("ts")
+        if was == ts:
+            return "Сбор и так на это время."
+        # до первого await: напоминания (tick) сразу считают от нового времени и придут заново
+        d.update(when=str(when)[:100], ts=ts, made=int(now().timestamp()), reminded=False, dm_reminded=False, moved=was)
+        db.q("UPDATE events SET data=? WHERE message_id=?", json.dumps(d), mid)
+        livepanel.touch(self.bot, g, "hub_member", "hub_lead")
+        if d.get("reminder") and was:  # «напомнить через …» отсчитывали от прежнего времени
+            db.q("UPDATE reminders SET run_at=run_at+? WHERE id=? AND guild_id=? AND status='wait' AND run_at+?>?", ts - was, d["reminder"], g.id,
+                 ts - was, now().timestamp())
+        if d.get("event_id"):
+            try:
+                ev = g.get_scheduled_event(d["event_id"]) or await g.fetch_scheduled_event(d["event_id"])
+                await ev.edit(start_time=start, end_time=start + dt.timedelta(seconds=EVENT_LEN))
+            except (discord.HTTPException, ValueError, TypeError) as e:
+                log.info("Перенос сбора %s: событие сервера не изменено — %s", mid, e)
+        elif start > now() + dt.timedelta(minutes=2):
+            await self.add_event(g, mid, start)
+        ch = card_channel(self.bot, g, d)
+        if ch:
+            try:
+                await ch.get_partial_message(mid).edit(embed=event_embed(self.bot, self.data(mid), g))
+            except discord.HTTPException as e:
+                log.info("Перенос сбора %s: карточка не обновлена — %s", mid, e)
+        people = [m for u in dict.fromkeys((d.get("yes") or []) + (d.get("maybe") or [])) if u != by.id and (m := g.get_member(u)) and not m.bot]
+        if people:
+            text = self.bot.brand(g, f"🕒 Сбор семьи {config.FAMILY} **{d['what']}** перенесли"
+                                     + (f" с <t:{was}:f>" if was else "") + f" на <t:{ts}:f>. Будешь?")
+
+            def ask(m):
+                v = discord.ui.View(timeout=None)
+                v.add_item(DmRsvp(mid, "yes"))
+                v.add_item(DmRsvp(mid, "no"))
+                return m.send(text, view=v)
+            self.bot.spawn(mail_out(people, ask), name="gather-move")
+        await self.bot.log(g, f"🕒 Сбор «{d['what']}» перенесён на <t:{ts}:f> ({by.mention})")
+        return f"✅ Перенёс на <t:{ts}:f>." + (f" Записавшихся ({len(people)}) спрошу в личке, придут ли." if people else "")
+
     @commands.Cog.listener()
     async def on_raw_message_delete(self, payload):
         g = self.bot.get_guild(payload.guild_id or 0)
@@ -390,8 +479,8 @@ class Gatherings(commands.Cog):
             if changed:
                 # кнопки могли поменять списки, пока мы работали — обновляем только свои поля
                 fresh = json.loads(db.one("SELECT data FROM events WHERE message_id=?", row["message_id"])["data"])
-                if fresh.get("checked") == "cancelled":
-                    continue  # отменили, пока напоминали
+                if fresh.get("checked") == "cancelled" or fresh.get("ts") != ts:
+                    continue  # отменили или перенесли, пока напоминали
                 for k in ("reminded", "dm_reminded", "checked", "came"):
                     if k in d:
                         fresh[k] = d[k]
@@ -560,6 +649,7 @@ class Gatherings(commands.Cog):
         v = discord.ui.View(timeout=None)
         for k in RSVP:
             v.add_item(RsvpButton(k))
+        v.add_item(MoveGather())
         v.add_item(CancelGather())
         ping = self.bot.role(guild, "n_gather")
         msg = await c.send(content=ping.mention if ping else None, embed=event_embed(self.bot, d, guild), view=v,
@@ -596,5 +686,5 @@ class Gatherings(commands.Cog):
 
 
 async def setup(bot):
-    bot.add_dynamic_items(RsvpButton, BonusButton, DmRsvp, CancelGather)
+    bot.add_dynamic_items(RsvpButton, BonusButton, DmRsvp, CancelGather, MoveGather)
     await bot.add_cog(Gatherings(bot))
