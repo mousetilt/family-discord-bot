@@ -324,7 +324,7 @@ class Diplomacy(commands.Cog):
             return await inter.response.send_message("Канал уже закрыт.", ephemeral=True)
         await inter.response.send_message("🔒 Сохраняю протокол и закрываю переговоры…")
         lines = []
-        async for m in ch.history(limit=800, oldest_first=True):
+        async for m in ch.history(limit=None, oldest_first=True):
             if m.content or m.attachments:
                 att = " ".join(a.url for a in m.attachments)
                 lines.append(f"[{m.created_at:%d.%m.%Y %H:%M}] {m.author.display_name}: {m.content} {att}".strip())
@@ -340,20 +340,52 @@ class Diplomacy(commands.Cog):
                 log.warning("Резюме переговоров: %s", e)
         bot.db.q("UPDATE negotiations SET status='closed' WHERE channel_id=?", cid)
         livepanel.touch(bot, g, PANEL)
-        arch = bot.ch(g, "diplo_archive")
-        if arch:
-            e = bot.embed(f"🗄 Переговоры: {quote(row['family'])}",
-                          f"**Представитель:** <@{row['requester_id']}>\n**Цель:** {quote(row['purpose'][:500])}\n\n"
-                          f"**Итог** ({inter.user.mention}):\n{quote(outcome)}", 0x00ACC1, g)
-            if summary:
-                e.add_field(name="🤖 Резюме ИИ", value=summary[:1024], inline=False)
-            await arch.send(embed=e, file=discord.File(io.BytesIO(transcript.encode("utf-8")),
-                                                       filename=f"переговоры-{slug(row['family'])}.txt"))
+        e = bot.embed(f"🗄 Переговоры: {quote(row['family'])}",
+                      f"**Представитель:** <@{row['requester_id']}>\n**Цель:** {quote((row['purpose'] or '')[:500])}\n\n"
+                      f"**Итог** ({inter.user.mention}):\n{quote(outcome)}", 0x00ACC1, g)
+        if summary:
+            e.add_field(name="🤖 Резюме ИИ", value=summary[:1024], inline=False)
+        saved = await self.save_protocol(g, inter.user, e, transcript, f"переговоры-{slug(row['family'])}.txt")
+        if not saved:  # протокола нет нигде — канал и есть единственная запись: не удаляем
+            return await self.lock_room(ch)
+        if saved != "архив":
+            await self.tell(ch, f"🗄 Архива переговоров нет или он мне закрыт — протокол отправил {saved}.")
         await asyncio.sleep(5)
         try:
             await ch.delete(reason="Переговоры завершены")
         except discord.HTTPException:
             pass
+
+    async def save_protocol(self, g, by, e, transcript, name):
+        """Протокол — в архив; нет его или закрыт — в ЛС закрывшему, потом в чат совета. → куда ушло или None."""
+        for where, to in (("архив", self.bot.ch(g, "diplo_archive")), (f"в ЛС {by.mention}", by),
+                          ("в чат совета", self.bot.ch(g, "council_chat"))):
+            if to is None:
+                continue
+            try:
+                await to.send(embed=e, file=discord.File(io.BytesIO(transcript.encode("utf-8")), filename=name))
+                return where
+            except livepanel.NET as ex:
+                log.warning("Протокол переговоров не ушёл (%s): %s", where, str(ex)[:150])
+        return None
+
+    async def tell(self, ch, text):
+        try:
+            await ch.send(text, allowed_mentions=discord.AllowedMentions.none())
+        except livepanel.NET as ex:
+            log.info("Переговоры: %s", str(ex)[:150])
+
+    async def lock_room(self, ch):
+        """Сохранить протокол не вышло: канал остаётся только для чтения."""
+        await self.tell(ch, "⚠️ Протокол сохранить некуда: архива нет, личка закрыта. Канал **не удаляю**, только закрываю для записи. "
+                            "Верните канал архива (или откройте личку) и нажмите «Завершить переговоры» ещё раз.")
+        try:
+            for who, ow in list(ch.overwrites.items()):
+                if who != ch.guild.me and ow.send_messages is not False:
+                    ow.send_messages = False
+                    await ch.set_permissions(who, overwrite=ow, reason="Переговоры завершены")
+        except livepanel.NET as ex:
+            log.info("Переговоры: канал не закрылся для записи — %s", str(ex)[:150])
 
     @nego.command(name="пригласить", description="Добавить участника в текущий канал переговоров")
     @app_commands.rename(member="участник")

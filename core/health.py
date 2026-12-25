@@ -42,7 +42,8 @@ def check(bot, guild):
         out.append(Item(WARN, "Профиль семьи не заполнен (название, игровой сервер, проект)", "profile"))
 
     # 4. роли семьи
-    miss = [config.ROLE_NAMES.get(k, k) for k, *_ in config.ROLES if not bot.role(guild, k)]
+    miss = [config.ROLE_NAMES.get(k, k) for k, *_ in config.ROLES
+            if not bot.role(guild, k) and not layout.role_off(db, guild, k)]  # «не нужна» — не пропажа
     if miss:
         out.append(Item(WARN, f"Нет ролей ({len(miss)}): " + ", ".join(miss[:6]) + ("…" if len(miss) > 6 else ""),
                         "roles"))
@@ -61,7 +62,7 @@ def check(bot, guild):
         for _, key, name, _ in cat["channels"]:
             if key in OPTIONAL_CHANNELS and not feat(OPTIONAL_CHANNELS[key]):
                 continue
-            if not bot.ch(guild, key):
+            if not bot.ch(guild, key) and not layout.chan_off(db, guild, key):
                 lost.append(name)
     if lost:
         out.append(Item(WARN, f"Нет каналов ({len(lost)}): " + ", ".join(lost[:5]) + ("…" if len(lost) > 5 else ""),

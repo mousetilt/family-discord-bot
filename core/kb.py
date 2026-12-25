@@ -49,6 +49,9 @@ FAMILY_MAX = 30_000_000   # знаков во всей базе подключё
 WARM_BATCH = 400    # фоновая доиндексация за один заход (эмбеддинги Gemini бесплатны, но с лимитом в минуту)
 
 
+SENTENCE_END = re.compile(r"(?<!\bст)(?<!\bп)[.!?;…]\s+")
+
+
 def chunk_hash(ch):
     return hashlib.md5((ch["title"] + "\n" + ch["text"]).encode("utf-8")).hexdigest()
 
@@ -86,9 +89,21 @@ def tokens(text):
     return [stem(t) for t in WORD.findall(text or "") if t.lower() not in STOP]
 
 
+def split_line(ln, size):
+    """Строка длиннее size → части по предложениям (нет их — по словам): иначе весь абзац стал бы одним куском и не влез в запрос."""
+    out = []
+    while len(ln) > size:
+        head = ln[:size]
+        ends = [m.end() for m in SENTENCE_END.finditer(head)]
+        cut = ends[-1] if ends and ends[-1] > size // 3 else head.rfind(" ") + 1 or size
+        out.append(ln[:cut].rstrip())
+        ln = ln[cut:].lstrip()
+    return [*out, ln]
+
+
 def chunk_text(text, size=1400):
     """Режем документ на куски, стараясь начинать новый кусок со статьи/пункта."""
-    lines = [ln.rstrip() for ln in (text or "").splitlines()]
+    lines = [part for ln in (text or "").splitlines() for part in split_line(ln.rstrip(), size)]
     chunks, cur = [], []
     cur_len = 0
     for ln in lines:
@@ -138,6 +153,9 @@ class KnowledgeBase:
     def __init__(self, db):
         self.db = db
         self._chunks = {}  # guild_id -> (chunks, df, avg)
+        self._parsed = {}  # (guild_id, id документа) -> (примета текста, куски): поменялся один закон — разбираем только его
+        self._gen = 0      # растёт с каждой правкой базы: собранное по старым документам не сохраняем
+        self._making = {}  # guild_id -> замок: два вопроса сразу собирают куски один раз
         self._seen = {}    # guild_id -> чьи документы вошли в куски (gids)
         self._vec = {}     # (guild_id куска, hash) -> вектор (array): кэш смыслового поиска
         self._rest = {}    # ключ Gemini -> до какого времени (monotonic) не индексируем: на этом ключе был отказ
@@ -235,29 +253,59 @@ class KnowledgeBase:
         return bool(self.db.one("SELECT 1 FROM kb_skip WHERE guild_id=? AND thread_id=?", gid, tid))
 
     def invalidate(self):
-        self._chunks = {}  # guild_id -> (chunks, df, avg)
+        self._chunks = {}  # соберётся заново из готовых кусков (_parsed)
+        self._gen += 1
         self._pruned = set()  # база поменялась — при следующем индексе почистить векторы исчезнувших кусков
 
     def total_chars(self, gid, cats=None):
         return sum(len(d["content"] or "") for d in self.docs(gid, cats))
 
     # ---------- поиск ----------
-    def _build(self, gid):
-        chunks = []
-        for d in self.docs(gid, actual=True):
-            for i, c in enumerate(chunk_text(d["content"])):
-                toks = tokens(d["title"] + " " + c)
-                ch = {"doc_id": d["id"], "title": d["title"], "url": d["url"], "category": d["category"],
-                      "text": c, "tf": Counter(toks), "len": len(toks) or 1, "n": i, "gid": d.get("guild_id", gid)}
-                ch["hash"] = chunk_hash(ch)
-                chunks.append(ch)
+    def _parse(self, d):
+        """Документ → его куски. Уже разобранный и не менявшийся — готовые (общие законы у всех семей одни)."""
+        key, sig = (d["guild_id"], d["id"]), (d["title"], d["url"], d["category"], len(d["content"] or ""), hash(d["content"]))
+        if (old := self._parsed.get(key)) and old[0] == sig:
+            return old[1]
+        out = []
+        for i, c in enumerate(chunk_text(d["content"])):
+            toks = tokens(d["title"] + " " + c)
+            ch = {"doc_id": d["id"], "title": d["title"], "url": d["url"], "category": d["category"],
+                  "text": c, "tf": Counter(toks), "len": len(toks) or 1, "n": i, "gid": d["guild_id"]}
+            ch["hash"] = chunk_hash(ch)
+            out.append(ch)
+        self._parsed[key] = (sig, out)
+        return out
+
+    def _collect(self, docs):
+        """Куски всех документов и их счётчики. К базе не обращается — можно в потоке."""
+        chunks = [ch for d in docs for ch in self._parse(d)]
         df = Counter()
         for ch in chunks:
-            df.update(set(ch["tf"]))
-        avg = sum(c["len"] for c in chunks) / max(len(chunks), 1)
-        self._chunks[gid] = (chunks, df, avg)
-        self._seen[gid] = self.gids(gid)
-        return self._chunks[gid]
+            df.update(ch["tf"].keys())
+        return chunks, df, sum(c["len"] for c in chunks) / max(len(chunks), 1)
+
+    def _keep(self, gid, docs, built):
+        alive = {(d["guild_id"], d["id"]) for d in docs}
+        for key in [k for k in list(self._parsed) if k[0] in self.gids(gid) and k not in alive]:
+            self._parsed.pop(key, None)  # документ удалили
+        self._chunks[gid], self._seen[gid] = built, self.gids(gid)
+        return built
+
+    def _build(self, gid):
+        docs = self.docs(gid, actual=True)
+        return self._keep(gid, docs, self._collect(docs))
+
+    async def prepare(self, gid):
+        """Собрать куски базы семьи заранее, в потоке: разбор всех законов — секунды, и бот на это время замирал бы для всех."""
+        async with self._making.setdefault(gid, asyncio.Lock()):
+            for _ in range(3):
+                if gid in self._chunks and self._seen.get(gid) == self.gids(gid):
+                    return
+                gen, docs = self._gen, self.docs(gid, actual=True)
+                built = await asyncio.to_thread(self._collect, docs)
+                if gen == self._gen:  # пока собирали, базу не меняли
+                    self._keep(gid, docs, built)
+                    return
 
     def _ready(self, gid):
         """Куски базы семьи — из памяти; семья сменила проект (общие документы появились или ушли) — собрать заново."""
@@ -311,8 +359,10 @@ class KnowledgeBase:
         used = 0
         for ch in self.search(gid, query, k=40, cats=cats):
             block = f"=== {ch['title']} [{config.KB_CATEGORIES.get(ch['category'], ch['category'])}] ===\n{ch['text']}"
+            if not parts:
+                block = block[:max_chars]
             if used + len(block) > max_chars:
-                break
+                continue
             parts.append(block)
             used += len(block)
             if (ch["title"], ch["url"]) not in sources:
@@ -352,6 +402,7 @@ class KnowledgeBase:
         Без ключа Gemini — ничего (поиск по словам). → сколько кусков проиндексировано."""
         if ai is None or not getattr(ai, "keys", {}).get("gemini"):
             return 0
+        await self.prepare(gid)
         if gid not in self._pruned:
             self.prune(gid)
         chunks = self._ready(gid)[0]
@@ -397,6 +448,7 @@ class KnowledgeBase:
         """Ближайшие по смыслу куски. Нет ключа Gemini / ошибка — None (тогда работает поиск по словам)."""
         if ai is None or not getattr(ai, "keys", {}).get("gemini"):
             return None
+        await self.prepare(gid)
         chunks = self._ready(gid)[0]
         if cats:
             chunks = [c for c in chunks if c["category"] in cats]
@@ -451,6 +503,7 @@ class KnowledgeBase:
         docs = self.docs(gid, cats, actual=True)
         if sum(len(d["content"] or "") for d in docs) <= self.FULL_LIMIT:
             return self.context(gid, query, cats)
+        await self.prepare(gid)
         big = getattr(ai, "is_claude", False)
         sem = await self.semantic(gid, query, ai, k=24 if big else 12, cats=cats)
         extra = [str(x) for x in extra or [] if str(x).strip()][:7]
@@ -470,8 +523,10 @@ class KnowledgeBase:
             if (ch["doc_id"], ch["n"]) in taken:
                 continue
             block = f"=== {ch['title']} [{config.KB_CATEGORIES.get(ch['category'], ch['category'])}] ===\n{ch['text']}"
+            if not used:
+                block = block[:cap]
             if used + len(block) > cap:
-                break
+                continue
             parts.append(block)
             used += len(block)
             if (ch["title"], ch["url"]) not in sources:

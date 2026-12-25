@@ -65,7 +65,7 @@ def clean_question(q, options, right, topic):
 class RecruitPages:
     # ---------- вкладка ----------
     def t_recruit(self, g, sess):
-        from cogs.web import csrf_of, esc, switch
+        from cogs.web import csrf_of, esc, switch, was
         db = self.bot.db
         csrf = f'<input type="hidden" name="csrf" value="{csrf_of(sess)}">'
 
@@ -86,9 +86,9 @@ class RecruitPages:
             ["Член семьи"]
         road = " <span class=\"muted\">→</span> ".join(f"<b>{esc(p)}</b>" for p in path)
         toggles = "".join(f'<div class="item"><div class="mod-h"><div><b>{t}</b><div class="muted small">{esc(d)}</div></div>'
-                          f'{switch(f"s:{k}", on(k))}</div></div>' for k, t, d in STAGES)
+                          f'{switch(f"s:{k}", on(k))}{was(f"s:{k}", int(bool(on(k))))}</div></div>' for k, t, d in STAGES)
         nums = "".join(f'<div><label class="f">{esc(NUMBERS[k][0])}</label><input type="number" name="n:{k}" min="{NUMBERS[k][2]}" '
-                       f'max="{NUMBERS[k][3]}" value="{num(k)}"></div>' for k in NUMS)
+                       f'max="{NUMBERS[k][3]}" value="{num(k)}">{was(f"n:{k}", num(k))}</div>' for k in NUMS)
         out = [form("stages", f'<h2>Как человек попадает в семью</h2><p>{road}</p><p class="muted small">Выключи лишние этапы — путь '
                               f'станет короче. Собеседование проводят люди, его бот не убирает.</p>{toggles}<div class="grid">{nums}'
                               '</div>')]
@@ -330,15 +330,16 @@ class RecruitPages:
         go("saved", "; ".join(done) or "Изменений нет")
 
     async def rs_stages(self, g, data, _):
+        from cogs.web import flipped
         out = []
-        for k, title, _d in STAGES:
-            want = data.get(f"s:{k}") == "1"
-            if want != bool(self.bot.feature(g, f"hr:{k}")):
+        for k, title, _d in STAGES:  # только то, что повернули в этой вкладке: остальное мог тем временем поменять другой
+            want = flipped(data, f"s:{k}")
+            if want is not None and want != bool(self.bot.feature(g, f"hr:{k}")):
                 if want and not self.bot.feature(g, "hr"):
                     return out, "Модуль «Кадры» выключен — включи его во вкладке «Модули»"
                 set_action(self.bot.db, g.id, "hr", k, want)
                 out.append(f"{title}: {'включён' if want else 'выключен'}")
-        nums, err = self.save_numbers(g, {f"n:{k}": data.get(f"n:{k}", "") for k in NUMS})
+        nums, err = self.save_numbers(g, {x: data.get(x, "") for k in NUMS for x in (f"n:{k}", f"was:n:{k}")})
         self.rec_panels(g)
         return out + nums, err
 
@@ -453,6 +454,7 @@ class RecruitPages:
         if src == "family":
             text = str(self.bot.rules_text(g) or "")[:9000]
         elif src in ("ooc", "laws"):
+            await self.bot.kb.prepare(g.id)
             text = self.bot.kb.sample(g.id, [src], max_chars=16000)
             if len(text) < 300:
                 raise ValueError("В этом разделе базы пока пусто: добавь документы командой /база")

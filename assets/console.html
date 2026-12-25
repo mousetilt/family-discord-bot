@@ -225,7 +225,11 @@ else if(!found&&$("find").value.trim())return;
 var l=$("list"),top=l.scrollTop,rows=found||S.dms;l.textContent="";l.append(el("div","cat",found?"Люди":"Личные сообщения"));
 rows.forEach(function(d){var b=el("button","row dm"+(d.new?" new":"")+(S.cur&&S.cur.id===d.id?" on":""),ava(d)+'<span class="nm">'+esc(d.name)+"<small>"+esc(d.where||(d.ts?when(new Date(d.ts*1000)):""))+"</small></span>"+(d.new?'<i class="dotnew"></i>':""));b.onclick=function(){open({id:d.id,name:d.name,avatar:d.avatar,type:"dm",w:true})};l.append(b)});
 if(!rows.length)l.append(el("div","void",found?"Никого не нашёл":"Переписок пока нет"));l.scrollTop=top;scan()}
-function scan(s){if(s)S.scan=s;var e=$("scan"),x=S.scan||{};e.hidden=!x.on||!!S.g;if(x.on)e.innerHTML="Ищу старые переписки: "+x.done+" из "+x.total+", найдено "+x.found+'<div><i style="width:'+Math.round(100*x.done/Math.max(1,x.total))+'%"></i></div>'}
+function scan(s){if(s)S.scan=Object.assign({},S.scan,s);var e=$("scan"),x=S.scan||{};e.hidden=!(x.on||x.left)||!!S.g;
+if(!x.on&&x.left){if(!x.today){e.textContent="Старые переписки: не проверено "+x.left+". На сегодня хватит — Discord не любит, когда бот открывает много ЛС";return}
+var b=el("button","row","🔎 Поискать старые переписки ("+Math.min(x.left,x.today)+" из "+x.left+")");b.title="Бот откроет ЛС с людьми, с которыми мог переписываться. Никому ничего не напишет";
+b.onclick=function(){b.disabled=true;api("scan",{}).then(function(j){scan(j.scan)}).catch(function(e){b.disabled=false;toast(e.message)})};e.textContent="";e.append(b);return}
+if(x.on)e.innerHTML="Ищу старые переписки: "+x.done+" из "+x.total+", найдено "+x.found+'<div><i style="width:'+Math.round(100*x.done/Math.max(1,x.total))+'%"></i></div>'}
 /* ── каналы ── */
 function guild(id,then){api("guild?"+q({id:id})).then(function(g){S.g=g;Object.keys(g.ver).forEach(function(k){if(!(k in S.seen))S.seen[k]=g.ver[k]});S.ver=g.ver;rail();$("shead").innerHTML="<b>"+esc(g.name)+"</b>";chans();voicebar();if(then)then(g)}).catch(function(e){toast(e.message)})}
 function chans(){var l=$("list"),g=S.g,top=l.scrollTop;l.textContent="";$("scan").hidden=true;

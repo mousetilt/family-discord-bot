@@ -196,13 +196,17 @@ class Activity(commands.Cog):
         self.bot.voice_sessions[(member.guild.id, member.id)] = now()
         self.chan[(member.guild.id, member.id)] = channel.id
 
+    def keep(self, member):
+        """Записать накопленное и считать дальше: человек остался в войсе."""
+        self.flush(member)
+        if member.voice and self.counted(member.guild, member.voice.channel):
+            self.begin(member, member.voice.channel)
+
     def flush_all(self, guild):
         for gid, uid in list(self.bot.voice_sessions):
             m = guild.get_member(uid) if gid == guild.id else None  # только сессии ЭТОЙ семьи
             if m:
-                self.flush(m)
-                if m.voice and self.counted(guild, m.voice.channel):
-                    self.begin(m, m.voice.channel)
+                self.keep(m)
 
     @commands.Cog.listener()
     async def on_disconnect(self):
@@ -270,9 +274,7 @@ class Activity(commands.Cog):
         """Карточка участника: ранг, в семье с, наставник, войс, сообщения, выговоры, сборы, эфиры, буст.
         Её же показывает «👤 Карточка» в меню по правому клику (там руководство видит ещё и досье)."""
         bot, db, g = self.bot, self.bot.db, member.guild
-        self.flush(member)
-        if member.voice and self.counted(g, member.voice.channel):
-            self.begin(member, member.voice.channel)
+        self.keep(member)
         a = db.one("SELECT * FROM activity WHERE guild_id=? AND user_id=?", g.id, member.id)
         w = db.one("SELECT COUNT(*) n FROM warns WHERE guild_id=? AND user_id=? AND active=1", g.id, member.id)["n"]
         app = db.one("SELECT * FROM applications WHERE guild_id=? AND user_id=? AND status='accepted' ORDER BY id DESC",
@@ -439,23 +441,43 @@ class Activity(commands.Cog):
     @guarded
     async def weekly(self):
         t = now()
-        if t.weekday() != 6 or t.hour < 18:  # воскресенье вечером (UTC)
+        due = (t - dt.timedelta(days=(t.weekday() + 1) % 7)).replace(hour=18, minute=0, second=0, microsecond=0)
+        if due > t:
+            due -= dt.timedelta(days=7)
+        for g in list(self.bot.home_guilds):
+            try:
+                await self.close_week(g, due, t)
+            except Exception:  # noqa: BLE001 — одна семья не мешает остальным; повторим через час
+                log.exception("Неделя «%s» не закрыта", g.name)
+
+    async def close_week(self, g, due, t):
+        """Отчёт, газета и новая неделя. due — последнее воскресенье 18:00 (UTC): пропустили его (бот лежал) — закрываем, как только можем."""
+        db, key = self.bot.db, f"report:{due.date()}"
+        if db.gget(g, key):
             return
-        key = f"report:{t.date()}"
-        for g in self.bot.home_guilds:
-            if self.bot.db.gget(g, key):
-                continue
-            c = self.bot.ch(g, "reports")
-            if c and self.bot.feature(g, "reports:weekly"):  # отчёт можно выключить, а неделю обнулять надо всегда
-                text = await self.build_report(g)
-                await c.send(embed=self.bot.embed("📊 Отчёт за неделю", text[:4000], config.GOLD, g))
-            if self.bot.feature(g, "reports:newspaper"):  # газета — до обнуления недели (там топ за неделю)
-                try:
-                    await self.post_paper(g)
-                except Exception:
-                    log.exception("Газета недели")
-            self.bot.db.gset(g, key, 1)
-            self.bot.db.q("UPDATE activity SET week_voice=0, week_messages=0 WHERE guild_id=?", g.id)
+        if t.date() != due.date() and not db.one("SELECT 1 FROM guild_settings WHERE guild_id=? AND key LIKE 'report:2%' LIMIT 1", g.id):
+            return  # семья подключилась посреди недели — первый отчёт в её первое воскресенье
+        prev = db.one("SELECT MAX(key) k FROM guild_settings WHERE guild_id=? AND key LIKE 'report:2%'", g.id)["k"]
+        title = "📊 Отчёт за неделю"
+        if prev and (since := dt.date.fromisoformat(prev.removeprefix("report:"))) < due.date() - dt.timedelta(days=7):
+            title = f"📊 Отчёт с {since:%d.%m}"  # прошлые недели не закрывались — в счётчиках накопилось больше
+        c = self.bot.ch(g, "reports")
+        if c and self.bot.feature(g, "reports:weekly"):  # отчёт можно выключить, а неделю обнулять надо всегда
+            text = await self.build_report(g)
+            try:
+                await c.send(embed=self.bot.embed(title, text[:4000], config.GOLD, g))
+            except discord.DiscordServerError:
+                raise  # сбой на стороне Discord — через час ещё раз
+            except discord.HTTPException as e:  # нет прав писать: ждать нечего, неделю всё равно закрываем
+                log.warning("Отчёт за неделю «%s» не отправлен — %s", g.name, e)
+        if self.bot.feature(g, "reports:newspaper"):  # газета — до обнуления недели (там топ за неделю)
+            try:
+                await self.post_paper(g)
+            except Exception:
+                log.exception("Газета недели")
+        with db.tx():
+            db.gset(g, key, 1)
+            db.q("UPDATE activity SET week_voice=0, week_messages=0 WHERE guild_id=?", g.id)
 
     @weekly.before_loop
     async def _before(self):

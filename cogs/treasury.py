@@ -165,8 +165,9 @@ class RecountView(discord.ui.View):
 class PayView(discord.ui.View):
     """Подтверждение выплаты зарплат (показывает список и сумму)."""
 
-    def __init__(self, cog, author_id, pairs, reason, ranks=False):
+    def __init__(self, cog, author_id, pairs, reason, ranks=False, seen=None):
         super().__init__(timeout=300)
+        self.seen = seen  # отметки «уже платили» на момент расчёта (Treasury.marks)
         self.cog, self.author_id, self.pairs, self.reason, self.ranks = cog, author_id, pairs, reason, ranks
 
     async def interaction_check(self, inter):
@@ -179,7 +180,7 @@ class PayView(discord.ui.View):
     async def yes(self, inter, _):
         self.stop()
         await inter.response.edit_message(content="💸 Выплачиваю…", view=None)
-        text = await self.cog.payout(inter.guild, inter.user, self.pairs, self.reason, self.ranks)
+        text = await self.cog.payout(inter.guild, inter.user, self.pairs, self.reason, self.ranks, seen=self.seen)
         await inter.edit_original_response(content=text)
 
     @discord.ui.button(label="Отмена", style=discord.ButtonStyle.secondary)
@@ -860,7 +861,7 @@ class Treasury(commands.Cog):
             if r["kind"] == "payout":
                 pairs = [(g.get_member(uid), a) for uid, a in p.get("pairs", [])]
                 text = await self.payout(g, actor, pairs, f"{p.get('reason', 'выплата')} (подтвердил {inter.user.display_name})",
-                                         p.get("ranks", False), confirmed=True, after=p.get("after"))
+                                         p.get("ranks", False), confirmed=True, after=p.get("after"), seen=p.get("seen"))
                 if event and text.startswith("❌"):
                     self.bonus_mark(g.id, event, None)
             elif r["kind"] == "fine_cancel":
@@ -891,18 +892,40 @@ class Treasury(commands.Cog):
         except NET:  # ответить на кнопку уже нельзя — итог сообщением в тот же канал
             await self.bot.log(g, text[:1900], "treasury_log" if self.bot.ch(g, "treasury_log") else "hrlog", config.GOLD)
 
-    async def payout(self, guild, actor, pairs, reason, ranks=False, confirmed=False, after=None, event=None):
+    def marks(self, guild, ranks=False, after=None):
+        """Отметки «до какого времени уже заплачено», которые сдвинет такая выплата: {ключ: значение сейчас}."""
+        return {k: int(self.bot.db.gget(guild, k) or 0) for k in (["salary:last"] if ranks else []) + list(after or {})}
+
+    def paid_twice(self, guild, marks, seen, confirmed):
+        """Почему эту выплату проводить нельзя: за тот же период уже заплатили или такая же ждёт подтверждения. → текст или None."""
+        for k, at in marks.items():
+            if k in (seen or {}) and seen[k] != at:
+                return f"❌ Эту выплату уже провели <t:{at}:R>, пока твоя ждала. Казна не тронута — посчитай заново, если нужно ещё."
+        if not marks or confirmed:
+            return None
+        for r in self.bot.db.all("SELECT id, payload FROM treasury_pending WHERE guild_id=? AND kind='payout' AND status='wait' AND ts>=?",
+                                 guild.id, int(now().timestamp()) - PENDING_TTL):
+            p = json.loads(r["payload"] or "{}")
+            if marks.keys() & self.marks(guild, p.get("ranks"), p.get("after")).keys():
+                return (f"❌ Такая выплата уже ждёт второго подтверждения (№{r['id']}, канал казны). Подтвердите её или отклоните — "
+                        "вторую не провожу.")
+        return None
+
+    async def payout(self, guild, actor, pairs, reason, ranks=False, confirmed=False, after=None, event=None, seen=None):
         """Выплаты из казны: каждому — расход с пометкой «зарплата», уведомление в ЛС, одна запись в журнал.
         Если среди получателей сам проводящий — сначала второе подтверждение (confirmed=True — уже подтверждено).
-        event — номер сбора, за который премия: не подтвердят — отметка «выдана» снимется."""
+        event — номер сбора, за который премия: не подтвердят — отметка «выдана» снимется. seen — marks() на момент расчёта."""
         reason = clean(reason, 120) or "зарплата"
         pairs = [(m, int(a)) for m, a in pairs if m and a and a > 0]
         if not pairs:
             return "❌ Некому платить: никого не нашёл или ставки не заданы."
+        marks = self.marks(guild, ranks, after)
+        if why := self.paid_twice(guild, marks, seen, confirmed):
+            return why
         if not confirmed and any(m.id == actor.id for m, _ in pairs):
             return await self.second_confirm(guild, actor, "payout",
                                              {"pairs": [[m.id, a] for m, a in pairs], "reason": reason, "ranks": ranks,
-                                              "after": after or {}, "event": event},
+                                              "after": after or {}, "event": event, "seen": marks},
                                              self.pay_preview(guild, pairs, reason))
         total = sum(a for _, a in pairs)
         with self.bot.db.tx():  # либо выплата всем, либо никому: иначе повтор заплатил бы части людей дважды
@@ -1152,7 +1175,7 @@ class Treasury(commands.Cog):
         amount = parse_amount(a.get("amount"))
         if t == "salary_ranks":
             return await self.payout(guild, actor, self.payroll(guild), clean(a.get("reason"), 80) or "по ставкам",
-                                     ranks=True)
+                                     ranks=True, seen=a.get("_seen"))
         if t == "salary_rate_set":
             if a.get("role") not in RATE_ROLES:
                 return "❌ Не понял, для какой роли ставка."
@@ -1410,7 +1433,7 @@ class Treasury(commands.Cog):
         last = self.bot.db.gget(inter.guild, "salary:last")
         if last and int(now().timestamp()) - int(last) < 6 * 86400:
             text += f"\n⚠️ По ставкам уже платили <t:{last}:R> — не задвоить бы."
-        await inter.response.send_message(text[:1900], view=PayView(self, inter.user.id, pairs, "по ставкам", True),
+        await inter.response.send_message(text[:1900], view=PayView(self, inter.user.id, pairs, "по ставкам", True, self.marks(inter.guild, True)),
                                           ephemeral=True)
 
     @group.command(name="выплатить", description="Разовая выплата участнику: за ивент, за работу…")

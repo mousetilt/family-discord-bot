@@ -119,8 +119,8 @@ def find_category(bot, guild, cat):
 # Каналы, добавленные после первой сборки сервера: при старте бот создаёт их сам (один раз, без «Собрать сервер»).
 # Значение — модуль, без которого канал не нужен. Удалили канал руками — второй раз не создаём (флаг auto:<key>).
 AUTO_CHANNELS = {"panel": None, "lead_panel": None, "app_archive": None, "treasury_log": "treasury", "garage": "garage", "jobs": "jobs", "audit": "journal", "voice_log": "journal",
-                 "forumwatch": "forum", "friends_voice": None, "stream_creator": None, "meeting": None, "quest": "hr:quest", "game": "game"}
-OPTIONAL_CHANNELS = {"forumwatch": "forum", "quest": "hr:quest", "game": "game"}  # при сборке сервера — только если модуль включён
+                 "forumwatch": "forum", "friends_voice": None, "stream_creator": None, "meeting": None, "quest": "hr:quest", "game": "game", "company": "company:board"}
+OPTIONAL_CHANNELS = {"forumwatch": "forum", "quest": "hr:quest", "game": "game", "company": "company:board"}  # при сборке сервера — только если модуль включён
 
 
 async def ensure_new_channels(bot, guild):
@@ -488,7 +488,8 @@ def render_chmap(bot, guild, ci):
         elif c:
             lines.append(f"🤖 {name} — канал бота {c.mention}")
         else:
-            lines.append(f"▫️ {name} — бот создаст")
+            lines.append(f"▫️ {name} — " + ("бот создаст" if _needs(bot, guild, key) else "не нужен: бот не создаст" if
+                         layout.chan_off(bot.db, guild, key) else "появится, когда включите модуль"))
     return "\n".join(lines)[:1900]
 
 
@@ -521,10 +522,12 @@ class ChanMapSelect(discord.ui.ChannelSelect):
             c = self.values[0]
             bot.db.gset(g, f"ch:{self.key}", c.id)
             bot.db.gset(g, f"chmap:{self.key}", 1)
+            bot.db.gdel(g, f"choff:{self.key}")
             msg = f"✅ {self.name} → <#{c.id}>"
         else:
             bot.db.gdel(g, f"chmap:{self.key}")
             bot.db.gdel(g, f"ch:{self.key}")
+            bot.db.gdel(g, f"choff:{self.key}")
             msg = f"↩️ {self.name}: привязка снята — `/настройка` создаст свой канал"
         log.warning("Каналы «%s»: %s (%s)", g.name, msg, inter.user)
         await inter.response.send_message(msg, ephemeral=True)
@@ -547,6 +550,20 @@ class ChanMapView(discord.ui.View):
             prev.callback, nxt.callback = self._go(page - 1), self._go(page + 1)
             self.add_item(prev)
             self.add_item(nxt)
+        if off := [key for _, key, *_ in chans if layout.chan_off(bot.db, guild, key) and not bot.ch(guild, key)]:
+            back = discord.ui.Button(label=f"Вернуть ненужные ({len(off)})", emoji="↩️", style=discord.ButtonStyle.secondary, row=4)
+            back.callback = self._back(off)
+            self.add_item(back)
+
+    def _back(self, keys):
+        async def cb(inter: discord.Interaction):
+            if not can_manage(inter.client, inter):
+                return await deny(inter)
+            for key in keys:
+                inter.client.db.gdel(inter.guild, f"choff:{key}")
+            await inter.response.edit_message(content=render_chmap(inter.client, inter.guild, self.ci),
+                                              view=ChanMapView(inter.client, inter.guild, self.ci, self.page))
+        return cb
 
     def _go(self, page):
         async def cb(inter: discord.Interaction):
@@ -611,7 +628,7 @@ def wizard_embed(bot, guild):
     nroles = sum(1 for k, *_ in config.ROLES if db.gget(guild, f"rolemap:{k}"))
     nchan = sum(1 for cat in CH_CATS for _, key, *_ in cat["channels"] if db.gget(guild, f"chmap:{key}"))
     built = sum(1 for cat in CH_CATS for _, key, *_ in cat["channels"] if bot.ch(guild, key))
-    total = sum(len(cat["channels"]) for cat in CH_CATS)
+    total = built + sum(1 for cat in CH_CATS for _, key, *_ in cat["channels"] if _needs(bot, guild, key))
     from core.family import MODULES, module_on
     mods = sum(module_on(db, guild.id, m) for m in MODULES)
     ai = bot.ai_for(guild)
@@ -1045,23 +1062,27 @@ class ServerSetup(commands.Cog):
                 await member.add_roles(guest)
             except discord.HTTPException:
                 pass
+        days = (discord.utils.utcnow() - member.created_at).days
+        await bot.log(member.guild, f"📥 {member.mention} зашёл на сервер (аккаунту {days} дн."
+                                    f"{' ⚠️' if days < 7 else ''})", color=config.GREEN)
         c = bot.ch(member.guild, "guest_q")
         apply = bot.ch(member.guild, "apply")
-        if c:
+        guard = bot.get_cog("Security")
+        if c and not (guard and guard.raid_active(member.guild) is True):  # в рейд фейков не встречаем: ни карточек, ни упоминаний
             try:
                 avatar = await member.display_avatar.replace(size=256, static_format="png").read()
-            except discord.HTTPException:
+            except livepanel.NET:
                 avatar = None
             card = await asyncio.to_thread(images.welcome_card, avatar, "Добро пожаловать", member.display_name,
                                            f"Гость №{member.guild.member_count} · семья "
                                            f"{self.bot.family(member.guild)['name']}",
                                            uploads.card_bg(bot.db, member.guild.id))
-            await c.send(content=f"👋 {member.mention}, рады видеть! Хочешь к нам — жми кнопку в "
-                                 f"{apply.mention if apply else '#подать-заявку'}. Вопросы — пиши сюда.",
-                         file=discord.File(card, filename="welcome.png"))
-        days = (discord.utils.utcnow() - member.created_at).days
-        await bot.log(member.guild, f"📥 {member.mention} зашёл на сервер (аккаунту {days} дн."
-                                    f"{' ⚠️' if days < 7 else ''})", color=config.GREEN)
+            try:
+                await c.send(content=f"👋 {member.mention}, рады видеть! Хочешь к нам — жми кнопку в "
+                                     f"{apply.mention if apply else '#подать-заявку'}. Вопросы — пиши сюда.",
+                             file=discord.File(card, filename="welcome.png"))
+            except livepanel.NET as e:
+                log.info("Приветствие новичка не ушло: %s", str(e)[:150])
 
 
 async def setup(bot):

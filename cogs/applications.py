@@ -475,6 +475,19 @@ class BlacklistConfirm(discord.ui.View):
         await self.cog.accept_listed(inter, self.app_id, self.card)
 
 
+class TakeConfirm(discord.ui.View):
+    """Заявку уже ведёт другой рекрутёр: забрать её можно только вторым нажатием."""
+
+    def __init__(self, cog, app_id, reviewer_id):
+        super().__init__(timeout=180)
+        self.cog, self.app_id, self.reviewer_id = cog, app_id, reviewer_id
+
+    @discord.ui.button(label="Забрать себе", emoji="🙋", style=discord.ButtonStyle.primary)
+    async def yes(self, inter: discord.Interaction, _):
+        self.stop()
+        await self.cog.take_over(inter, self.app_id, self.reviewer_id)
+
+
 class DenyModal(discord.ui.Modal, title="Отклонить заявку"):
     reason = discord.ui.TextInput(label="Причина отказа", style=discord.TextStyle.paragraph, max_length=400)
 
@@ -1232,7 +1245,7 @@ class Applications(commands.Cog):
         return "✅ Попросил в личке. Подтвердит — итог сам появится в карточке заявки."
 
     async def redraw(self, g, app_id):
-        """Обновить карточку открытой заявки (человек подтвердил Discord)."""
+        """Обновить карточку открытой заявки (человек подтвердил Discord, сменился рекрутёр или статус)."""
         a, review = self.bot.db.one("SELECT * FROM applications WHERE id=? AND guild_id=?", app_id, g.id), self.bot.ch(g, "review")
         if a and review and a["message_id"] and a["status"] in OPEN:
             try:
@@ -1303,11 +1316,17 @@ class Applications(commands.Cog):
             return await sensor.show(inter, a["user_id"], a["nick"] or f"Заявка №{app_id}", a)
         if not a or a["status"] not in OPEN:
             return await inter.response.send_message("Заявка уже закрыта.", ephemeral=True)
-        member = inter.guild.get_member(a["user_id"])
+        find = inter.guild.get_member
+        member = find(a["user_id"])
         if action == "deny":
             return await inter.response.send_modal(DenyModal(self, app_id))
         if action == "take":
-            db.q("UPDATE applications SET status='taken', reviewer_id=? WHERE id=?", inter.user.id, app_id)
+            other = find(a["reviewer_id"]) if a["reviewer_id"] and a["reviewer_id"] != inter.user.id else None
+            if other:
+                return await inter.response.send_message(
+                    f"Заявку №{app_id} уже ведёт {other.mention}{' — идёт собеседование' if a['status'] == 'interview' else ''}. Забрать себе?",
+                    view=TakeConfirm(self, app_id, other.id), ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+            self.take(inter.user, app_id)
         elif action == "interview":
             db.q("UPDATE applications SET status='interview', reviewer_id=? WHERE id=?", inter.user.id, app_id)
             self.stat(inter.guild, app_id, inter.user.id, "called")  # обзвон засчитает перенос в комнату собеседования
@@ -1343,6 +1362,22 @@ class Applications(commands.Cog):
                                   f" — тебя заберёт {inter.user.display_name}.")
         self.refresh_panel(inter.guild)
         self.next_interview(inter.guild)
+
+    def take(self, by, app_id):
+        """Закрепить открытую заявку за рекрутёром; вызванного на собеседование назад в «на рассмотрении» не возвращаем. → вышло ли."""
+        return bool(self.bot.db.q("UPDATE applications SET status=CASE status WHEN 'interview' THEN status ELSE 'taken' END, reviewer_id=? "
+                                  "WHERE id=? AND status IN ('new','taken','interview')", by.id, app_id).rowcount)
+
+    async def take_over(self, inter, app_id, was):
+        """«Забрать себе» чужую заявку (was — кто её вёл, когда спрашивали)."""
+        g = inter.guild
+        a = self.bot.db.one("SELECT * FROM applications WHERE id=? AND guild_id=?", app_id, g.id)
+        if not a or not self.bot.has(inter.user, config.HR) or a["reviewer_id"] != was or not self.take(inter.user, app_id):
+            return await inter.response.edit_message(content="Заявка уже закрыта или её ведёт другой человек — посмотри карточку.", view=None)
+        await inter.response.edit_message(content=f"✅ Заявка №{app_id} теперь твоя.", view=None)
+        await self.redraw(g, app_id)
+        self.refresh_panel(g)
+        self.next_interview(g)
 
     async def accept_listed(self, inter, app_id, card):
         """Второе подтверждение: принять человека из чёрного списка (только руководство)."""
@@ -1738,11 +1773,13 @@ class Applications(commands.Cog):
         ai = bot.ai_for(inter.guild)
         if not ai.on:
             return await inter.response.send_message("ИИ не подключён — бесплатный ключ: `/ии ключ`.", ephemeral=True)
-        text = bot.kb.sample(inter.guild.id, [cat.value], max_chars=22000)
-        if len(text) < 300:
-            return await inter.response.send_message("В этом разделе базы знаний пока пусто. Добавь документы: "
-                                                     "`/база ссылка` или `/база правила-проекта`.", ephemeral=True)
         await inter.response.defer(ephemeral=True, thinking=True)
+        gid = inter.guild_id or 0
+        await bot.kb.prepare(gid)
+        text = bot.kb.sample(gid, [cat.value], max_chars=22000)
+        if len(text) < 300:
+            return await inter.followup.send("В этом разделе базы знаний пока пусто. Добавь документы: "
+                                             "`/база ссылка` или `/база правила-проекта`.", ephemeral=True)
         system = ("Ты составляешь экзамен для вступления в RP-семью на проекте «Россия Онлайн». По тексту ниже составь "
                   f"{count} вопросов с 4 вариантами ответа, ровно один верный. Вопросы однозначные, проверяют знание "
                   "правил, на русском; вопрос до 200 символов, варианты до 90. Не выдумывай того, чего нет в тексте. "

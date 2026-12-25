@@ -2,6 +2,7 @@
 """Публичные страницы сайта-панели (как у больших ботов): команды с поиском, частые вопросы, «что нового», статус,
 поддержка (обращение → владельцу бота в ЛС, ответ — с сайта, приходит человеку в ЛС), конфиденциальность и условия.
 Подмешивается в ког Web (cogs/web.py): методы используют self.bot, self.html, self.session, page()."""
+import asyncio
 import html
 import logging
 import time
@@ -15,6 +16,10 @@ from core.webform import form as read_form
 log = logging.getLogger("family-bot.webpub")
 TICKETS = 20  # обращений на странице админки
 
+DM_MAX = 1950  # знаков в личном сообщении: у Discord предел 2000
+NOTIFY_PAUSES = (0, 60, 600)  # обращение не дошло до разработчика — ещё две попытки, через минуту и через 10
+DM_CLOSED = "у человека закрыта личка или нет общего сервера с ботом"
+
 SUPPORT_GAP = 600  # одно обращение от человека — не чаще раза в 10 минут
 SUPPORT_SCHEMA = """CREATE TABLE IF NOT EXISTS web_tickets(
     id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, user_name TEXT, guild_id INTEGER, topic TEXT,
@@ -25,7 +30,8 @@ TOPICS = {"bug": "🐞 Ошибка / не работает", "idea": "💡 Ид
 FAQ = [
     ("Бот бесплатный?",
      "Да. ИИ работает на бесплатных ключах Groq и Google Gemini — их семья получает сама за минуту (ссылки — во "
-     "вкладке «ИИ» панели). Платный Claude — только по желанию и на ключе семьи."),
+     "вкладке «ИИ» панели). Платное — только по желанию: тариф «Плюс» (ИИ без своих ключей), тариф «Про» (ещё и Claude) "
+     "или свой ключ Claude."),
     ("Как добавить бота на сервер?",
      "Нажми «➕ Добавить на сервер» вверху или войди через Discord — на главной будут серверы, где ты владелец или "
      "администратор, с кнопкой «Добавить». Discord спросит, какие права дать боту."),
@@ -49,6 +55,9 @@ FAQ = [
      "Whisper (нужен ключ Groq). Обращение — «Швейцар, …»."),
     ("Можно поменять тексты, правила, вопросы анкеты?",
      "Да — вкладка «Тексты». Сроки, лимиты и пороги — «Числа». Любую функцию можно выключить — «Модули»."),
+    ("Как отмечать контракты компании?",
+     "Сдали контракт — нажми его кнопку на панели компании или напиши Швейцару «мы сдали рыбу». Он посчитает рейтинг и перерыв, а на "
+     "«что по контрактам?» ответит, какие уже можно брать и почём закупать товар."),
     ("Что бот хранит обо мне?",
      "Активность (войс, сообщения), выговоры, заявки, заметки Швейцара, а если включены журнал, модерация и протоколы "
      "собраний — ещё и тексты оттуда. Что, зачем и сколько дней — на странице «Конфиденциальность». Свои заметки можно стереть: <code>/помощник забудь_меня</code>."),
@@ -61,6 +70,12 @@ FAQ = [
     ("Нашёл ошибку или есть идея",
      "Страница «Поддержка» — обращение сразу приходит разработчику, ответ придёт тебе в ЛС от бота."),
 ]
+
+
+def clip(text, n, end="…"):
+    """Текст не длиннее n знаков; обрезанный — с пометкой."""
+    text = str(text or "")
+    return text if len(text) <= n else text[:max(0, n - len(end))] + end
 
 
 def esc(x):
@@ -154,7 +169,8 @@ class PublicPages:
     def ensure_tickets(self):
         self.bot.db.c.executescript(SUPPORT_SCHEMA)
         have = self.bot.db._cols("web_tickets")
-        for col in ("ai_answer", "status"):  # status: ai (ответил ИИ) · human (ждёт разработчика) · closed (помогло)
+        # status: ai (ответил ИИ) · human (ждёт разработчика) · closed (помогло); delivered — ответ в ЛС: ok или почему не дошёл
+        for col in ("ai_answer", "status", "delivered"):
             if col not in have:
                 self.bot.db.c.execute(f"ALTER TABLE web_tickets ADD COLUMN {col} TEXT")
 
@@ -213,6 +229,9 @@ class PublicPages:
         topic = str(data.get("topic") or "other")
         topic = topic if topic in TOPICS else "other"
         gid = as_id(data.get("guild"))
+        g = self.bot.get_guild(gid) if gid else None
+        if not (g and self.bot.is_family(g) and g.get_member(sess["u"])):  # номер чужого сервера можно вписать в форму руками
+            gid = g = None
         self.ensure_tickets()
         tid = self.bot.db.q("INSERT INTO web_tickets(user_id, user_name, guild_id, topic, text, ts, status) "
                             "VALUES(?,?,?,?,?,?,?)", sess["u"], sess.get("n") or "", gid, topic, text,
@@ -222,10 +241,9 @@ class PublicPages:
         res = None
         if ai is not None:
             from core import helpdesk
-            g = self.bot.get_guild(gid) if gid else None
-            state = helpdesk.family_state(self.bot, g) if g and self.bot.is_family(g) else ""
+            state = helpdesk.family_state(self.bot, g) if g and self.can_manage(g, sess["u"]) else ""  # тариф и проблемы — руководству
             res = await helpdesk.answer(ai, f"[{TOPICS[topic]}] {text}",
-                                        helpdesk.knowledge(self.bot, self.command_list()), state)
+                                        helpdesk.knowledge(self.bot, self.command_list(), text), state)
         if res and not res["human"]:
             self.bot.db.q("UPDATE web_tickets SET ai_answer=?, status='ai' WHERE id=?", res["answer"], tid)
             raise web.HTTPFound(f"/support/t/{tid}")
@@ -290,16 +308,33 @@ class PublicPages:
         if not r:
             return
         g = self.bot.get_guild(r["guild_id"]) if r["guild_id"] else None
-        text = (f"🛟 **Обращение №{tid}** с сайта — {TOPICS.get(r['topic'], r['topic'])}\nОт: <@{r['user_id']}> "
-                f"({r['user_name']})" + (f" · сервер «{g.name}»" if g else "") + f"\n\n{r['text'][:1500]}\n\n"
-                + (f"🤖 ИИ отвечал (не помогло): {str(r['ai_answer'])[:400]}\n\n" if r["ai_answer"] else "")
-                + f"Ответить: {self.base_url()}/admin#t{tid}")
-        for uid in self.owner_ids():
-            try:
-                u = self.bot.get_user(uid) or await self.bot.fetch_user(uid)
-                await u.send(text, allowed_mentions=discord.AllowedMentions.none())
-            except Exception:  # noqa: BLE001
-                pass
+        head = (f"🛟 **Обращение №{tid}** с сайта — {TOPICS.get(r['topic'], r['topic'])}\nОт: <@{r['user_id']}> "
+                f"({r['user_name']})" + (f" · сервер «{g.name}»" if g else "") + "\n\n")
+        tail = ((f"\n\n🤖 ИИ отвечал (не помогло): {str(r['ai_answer'])[:400]}" if r["ai_answer"] else "")
+                + f"\n\nОтветить: {self.base_url()}/admin#t{tid}")
+        text = head + clip(r["text"], DM_MAX - len(head) - len(tail), "… (целиком — на сайте)") + tail
+        left = list(self.owner_ids())
+        for pause in NOTIFY_PAUSES:  # сначала всем по разу, потом повторы только тем, кому не дошло
+            if not left:
+                break
+            await asyncio.sleep(pause)
+            for uid in list(left):
+                if why := await self.dm(uid, text):
+                    log.warning("Обращение №%s: разработчику %s не дошло — %s", tid, uid, why)
+                if why in (None, DM_CLOSED):  # дошло или закрыта личка — повторять незачем
+                    left.remove(uid)
+
+    async def dm(self, uid, text):
+        """Личное сообщение → None или почему не дошло (словами для человека)."""
+        try:
+            u = self.bot.get_user(uid) or await self.bot.fetch_user(uid)
+            await u.send(text, allowed_mentions=discord.AllowedMentions.none())
+        except (discord.Forbidden, discord.NotFound):
+            return DM_CLOSED
+        except Exception as e:  # noqa: BLE001 — сеть, сбой Discord
+            log.info("Поддержка: ЛС %s — %s", uid, str(e)[:150])
+            return "Discord не принял сообщение"
+        return None
 
     def tickets_block(self, sess, p=1):
         """Ждут ответа — от старых к новым, по TICKETS на страницу; ниже — последние отвеченные."""
@@ -327,6 +362,11 @@ class PublicPages:
                        f'{esc(r["ai_answer"])}</p>' if r["ai_answer"] else ""))
             if r["answer"]:
                 tail = f'<div class="muted small">Ответ:</div><p style="white-space:pre-wrap">{esc(r["answer"])}</p>'
+                if r["delivered"] and r["delivered"] != "ok":
+                    tail += (f'<form method="post" action="/admin/ticket/{r["id"]}"><input type="hidden" name="csrf" '
+                             f'value="{csrf_of(sess)}"><p class="small">⚠️ В ЛС не дошло: {esc(r["delivered"])}. На сайте, на странице '
+                             'обращения, ответ виден.</p><button class="btn ghost sm" type="submit" name="do" value="resend">'
+                             'Отправить ещё раз</button></form>')
             else:
                 tail = (f'<form method="post" action="/admin/ticket/{r["id"]}"><input type="hidden" name="csrf" '
                         f'value="{csrf_of(sess)}"><textarea name="answer" maxlength="1800" style="min-height:90px" '
@@ -360,19 +400,24 @@ class PublicPages:
             self.bot.db.q("UPDATE web_tickets SET status='closed', answered_by=?, answered_ts=? WHERE id=?", sess["u"],
                           int(time.time()), tid)
             raise web.HTTPFound("/admin#tickets")
-        if not r or not ans:
+        if r and r["answer"] and data.get("do") == "resend":
+            ans = r["answer"]
+            mine = self.bot.db.q("UPDATE web_tickets SET delivered=NULL WHERE id=? AND delivered<>'ok'", tid).rowcount
+        elif not r or not ans:
             raise web.HTTPFound("/admin#tickets")
-        self.bot.db.q("UPDATE web_tickets SET answer=?, answered_by=?, answered_ts=? WHERE id=?", ans, sess["u"],
-                      int(time.time()), tid)
-        self.bot.spawn(self.send_answer(r["user_id"], tid, r["text"], ans), name="web-ticket-answer")
+        else:  # отвечаем один раз: второе нажатие не перепишет ответ и не пришлёт его снова
+            mine = self.bot.db.q("UPDATE web_tickets SET answer=?, answered_by=?, answered_ts=? WHERE id=? AND answer IS NULL", ans,
+                                 sess["u"], int(time.time()), tid).rowcount
+        if mine:
+            self.bot.spawn(self.send_answer(r["user_id"], tid, r["text"], ans), name="web-ticket-answer")
         raise web.HTTPFound(f"/admin#t{tid}")
 
     async def send_answer(self, uid, tid, question, answer):
-        try:
-            u = self.bot.get_user(uid) or await self.bot.fetch_user(uid)
-            await u.send(f"🛟 **Ответ поддержки на обращение №{tid}**\n> {question[:300]}\n\n{answer}")
-        except Exception:  # noqa: BLE001 — закрыты ЛС: ответ виден на сайте владельцу, человеку не дошёл
-            pass
+        """Ответ человеку в ЛС; дошёл ли — в web_tickets.delivered (видно в /admin)."""
+        head = f"🛟 **Ответ поддержки на обращение №{tid}**\n> "
+        room = min(300, DM_MAX - len(head) - len(answer) - 2)
+        why = await self.dm(uid, f"{head}{clip(' '.join(question.split()), room)}\n\n{answer}")
+        self.bot.db.q("UPDATE web_tickets SET delivered=? WHERE id=?", why or "ok", tid)
 
     # ---------- правовое ----------
     async def h_privacy(self, request):

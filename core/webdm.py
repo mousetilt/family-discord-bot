@@ -7,9 +7,10 @@
 Честность: человек один раз получает предупреждение, что переписку может читать разработчик (`NOTICE`), это же — в
 «Конфиденциальности». Написал владелец — ИИ в этой личке молчит HUMAN_SEC, чтобы не влезать в разговор (`dm_human`).
 
-Discord не отдаёт боту список его переписок. Поэтому старые ищем сами (`dm_scan`): по одному открываем ЛС с людьми с
-серверов бота и из базы и смотрим, есть ли там сообщения. Никому ничего не пишем; идём медленно (SCAN_GAP), Discord
-попросил притормозить — ждём."""
+Discord не отдаёт боту список его переписок. Поэтому старые ищем сами (`dm_scan`) — только по кнопке на пульте: по одному
+открываем ЛС с людьми из KNOWN (с ними бот мог переписываться) и смотрим, есть ли там сообщения. Никому ничего не пишем.
+Массовое открытие ЛС Discord считает спамом и наказывает бота, поэтому не больше SCAN_DAY человек в сутки, медленно
+(SCAN_GAP); попросил притормозить — до завтра не продолжаем. Остальные появятся в списке, когда напишут сами."""
 import asyncio
 import logging
 import re
@@ -26,15 +27,16 @@ SCHEMA = """CREATE TABLE IF NOT EXISTS dm_peers(
 CREATE TABLE IF NOT EXISTS dm_scan(user_id INTEGER PRIMARY KEY, ts INTEGER);"""
 HUMAN_SEC = 30 * 60
 SCAN_GAP = 4          # секунд между проверками старых переписок
-SCAN_PAUSE = 15 * 60  # Discord сказал «слишком часто»
+SCAN_DAY = 40         # человек за сутки
+SCAN_WAIT = "dm:scan_wait"  # до какого времени не продолжаем: Discord сказал «слишком часто»
 NOTICE = ("-# 🔒 Эту переписку с ботом может читать и отвечать в ней разработчик бота. Не пиши сюда пароли и личные "
           "данные. Анонимно написать руководству можно кнопкой в канале обращений.")
 ANON = re.compile(r"^✉️ Ответ руководства на твоё обращение №")  # cogs/appeals.ReplyModal
 LOGIN = re.compile(r"\S*/magic\?t=\S+")
-# где ещё есть люди, с которыми бот мог переписываться (ушли с серверов)
+# с кем бот мог переписываться — от самых вероятных
 KNOWN = ("SELECT DISTINCT recipient_id u FROM dm_relay", "SELECT DISTINCT user_id u FROM dm_ask_answers",
-         "SELECT DISTINCT user_id u FROM applications", "SELECT DISTINCT user_id u FROM activity",
-         "SELECT DISTINCT user_id u FROM fines", "SELECT DISTINCT user_id u FROM web_tickets")
+         "SELECT DISTINCT user_id u FROM applications", "SELECT DISTINCT user_id u FROM web_tickets",
+         "SELECT DISTINCT user_id u FROM fines", "SELECT DISTINCT user_id u FROM activity")
 
 
 def ensure(db):
@@ -136,7 +138,7 @@ class DmLog:
     def dm_left(self):
         """Кого ещё не проверили."""
         db = self.bot.db
-        ids = {m.id: None for g in self.bot.guilds for m in g.members if not m.bot}
+        ids = {}
         for sql in KNOWN:
             try:
                 ids.update({int(r["u"]): None for r in db.all(sql) if r["u"]})
@@ -146,11 +148,22 @@ class DmLog:
                                              "WHERE name IS NOT NULL")}
         return [u for u in ids if u not in done and u != self.bot.user.id]
 
+    def dm_quota(self):
+        """Скольких ещё можно проверить сегодня."""
+        now = time.time()
+        if now < float(self.bot.db.get(SCAN_WAIT) or 0):
+            return 0
+        return max(0, SCAN_DAY - self.bot.db.one("SELECT COUNT(*) n FROM dm_scan WHERE ts>?", int(now) - 86400)["n"])
+
+    def dm_scan_state(self):
+        """Для пульта: ход поиска, сколько людей не проверено и можно ли продолжить сегодня."""
+        return {**self.scan, "left": len(self.dm_left()), "today": self.dm_quota()}
+
     def dm_scan_start(self):
-        """Запустить поиск старых переписок, если он не идёт и есть кого проверять."""
+        """Запустить поиск старых переписок (кнопка на пульте), если он не идёт и есть кого проверять."""
         if self.scan.get("on"):
             return
-        left = self.dm_left()
+        left = self.dm_left()[:self.dm_quota()]
         if left:
             self.scan = {"on": True, "done": 0, "total": len(left), "found": 0}
             self.bot.spawn(self.dm_scan(left))
@@ -159,18 +172,15 @@ class DmLog:
         st = self.scan
         try:
             for uid in ids:
-                for _ in range(4):
-                    try:
-                        st["found"] += await self.dm_probe(uid)
-                        self.bot.db.q("INSERT OR REPLACE INTO dm_scan VALUES(?,?)", uid, int(time.time()))
-                        break
-                    except discord.HTTPException as e:
-                        if e.code == 40003 or e.status == 429:  # «открываешь ЛС слишком часто»
-                            log.info("Поиск переписок: Discord просит подождать")
-                            await asyncio.sleep(SCAN_PAUSE)
-                            continue
-                        self.bot.db.q("INSERT OR REPLACE INTO dm_scan VALUES(?,?)", uid, int(time.time()))
-                        break  # аккаунт удалён или недоступен
+                try:
+                    st["found"] += await self.dm_probe(uid)
+                except discord.HTTPException as e:
+                    if e.code == 40003 or e.status == 429:  # «открываешь ЛС слишком часто»
+                        log.info("Поиск переписок: Discord просит подождать — продолжим не раньше завтрашнего дня")
+                        self.bot.db.set(SCAN_WAIT, int(time.time()) + 86400)
+                        return
+                    # иначе аккаунт удалён или недоступен — больше его не проверяем
+                self.bot.db.q("INSERT OR REPLACE INTO dm_scan VALUES(?,?)", uid, int(time.time()))
                 st["done"] += 1
                 await asyncio.sleep(SCAN_GAP)
         finally:

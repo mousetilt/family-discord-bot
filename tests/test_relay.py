@@ -2,6 +2,7 @@
 """Ретранслятор новостей: фиксы — тоже новость, сбой ИИ не теряет пост, пропуск виден руководству."""
 import asyncio
 import datetime as dt
+import time
 import types
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -18,7 +19,7 @@ class Relay(unittest.TestCase):
     def setUp(self):
         self.db = DB(":memory:")
         self.db.c.executescript(au.SCHEMA)
-        for c in ("image", "cover", "raw", "source", "reason", "tries"):
+        for c in ("image", "cover", "raw", "source", "reason", "tries", "shown"):
             self.db.c.execute(f"ALTER TABLE relay_posts ADD COLUMN {c}")
         self.cmd, self.news = MagicMock(send=AsyncMock()), MagicMock(send=AsyncMock())
         self.ai = types.SimpleNamespace(on=True, ask_json=AsyncMock(return_value={"title": "Фиксы", "text": "• бак"}))
@@ -41,6 +42,36 @@ class Relay(unittest.TestCase):
 
     def row(self):
         return self.db.one("SELECT * FROM relay_posts WHERE message_id=77")
+
+    def test_unseen_draft_is_sent_from_base(self):
+        """Находка 6: черновик не дошёл, а в источнике новости уже нет — досылаем из базы (не старше недели)."""
+        self.g.owner = MagicMock(send=AsyncMock())
+        self.cmd.send.side_effect = discord.HTTPException(MagicMock(status=403, reason="x"), "нет прав")
+        self.assertEqual(self.go(), "lost")
+        self.cmd.send.side_effect = None
+        self.cmd.send.reset_mock()
+
+        def family():
+            asyncio.run(self.cog.relay_family(self.g))
+            return self.cmd.send.await_count
+        for change in ("shown=NULL", f"shown=-1, ts={int(time.time()) - au.RELAY_RESEND - 60}"):
+            self.db.q(f"UPDATE relay_posts SET {change}")
+            self.assertEqual(family(), 0, change)  # черновики прежних версий и старше недели не трогаем
+        self.db.q("UPDATE relay_posts SET ts=?", int(time.time()) - 3 * 86400)
+        self.assertEqual((family(), family()), (1, 1))
+        self.assertEqual(self.row()["shown"], 1)
+        self.assertEqual(self.ai.ask_json.await_count, 1)
+
+    def test_resend_is_one_try_per_pass(self):
+        """Новость ещё видна в источнике — за один проход черновик пробуем один раз, а не дважды."""
+        self.g.owner = MagicMock(send=AsyncMock())
+        self.cmd.send.side_effect = discord.HTTPException(MagicMock(status=403, reason="x"), "нет прав")
+        msg = MagicMock(id=77, attachments=[], embeds=[], content=FIX, clean_content=FIX)
+        self.cog.relay_recent = AsyncMock(return_value=[msg])
+        asyncio.run(self.cog.relay_family(self.g))
+        self.assertEqual((self.row()["shown"], self.cmd.send.await_count), (-1, 1))
+        asyncio.run(self.cog.relay_family(self.g))
+        self.assertEqual((self.row()["shown"], self.cmd.send.await_count), (-2, 2))
 
     def test_draft_and_auto(self):
         self.assertEqual(self.go(), "draft")

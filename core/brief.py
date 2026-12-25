@@ -6,6 +6,7 @@ collect() аккуратно собирает релевантное — дел�
 (юрист: законы, практика, формы), профиль и числа семьи — в пределах бюджета символов, и отдаёт ИИ одним
 контекстом. С Claude бюджет большой (длинный контекст, сильная модель, smart=True); на бесплатных — короткий,
 чтобы не упереться в их лимит токенов в минуту. Данные — только из базы, ИИ запрещено достраивать."""
+import asyncio
 import logging
 import re
 
@@ -163,7 +164,7 @@ async def answer(bot, guild, question, focus=None, member=None):
     text = (text or "").strip() or "ИИ не дал ответа."
     try:  # самопроверка: статьи, которых нет в базе, помечаются (как у юриста)
         from core.legal import verify
-        text, missing = verify(text, bot.kb.docs(guild.id))
+        text, missing = await asyncio.to_thread(verify, text, bot.kb.docs(guild.id))
         if missing:
             text += "\n⚠️ Не нашёл в базе: " + ", ".join(missing[:5]) + " — сверь с первоисточником."
     except Exception:  # noqa: BLE001

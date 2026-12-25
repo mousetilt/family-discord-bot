@@ -7,6 +7,7 @@
 Помощник запускается при первом запросе (`python -m core.ytworker`), выходит после IDLE секунд тишины или вместе с
 ботом (stdin закрылся). Ключей бота в его окружении нет, внутренние адреса ему закрыты."""
 import asyncio
+import http.client
 import importlib
 import ipaddress
 import json
@@ -19,6 +20,7 @@ import socket
 import subprocess
 import sys
 import threading
+import urllib.request
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -99,12 +101,24 @@ def slim(info):
     return {**one(info), "entries": [one(x) for x in info["entries"] if x]}
 
 
+def follow(url):
+    """Пройти перенаправления ссылки: ведут на внутренний адрес — отказ. Прочие сбои не наши: не откроется — скажет плеер
+    (старые радиосерверы отвечают не по правилам HTTP, но играют)."""
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"}), timeout=8):  # noqa: S310
+            pass
+    except (OSError, ValueError, http.client.HTTPException) as e:
+        if INNER in str(e):
+            raise YtError(INNER) from e
+
+
 def handle(req, local=False):
     op, q = req["op"], str(req["q"])
     if re.match(r"https?://", q, re.I) and not local:
         host = check_literal(q)
         if op == "host":
             socket.getaddrinfo(host, 80)
+            follow(q)
     if op == "host":
         return {}
     import yt_dlp

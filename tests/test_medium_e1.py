@@ -474,7 +474,7 @@ class Helper(unittest.TestCase):
         async def go():
             started = []
 
-            async def run(message, plan):
+            async def run(message, plan, **_):
                 started.append(1)
                 await asyncio.sleep(0)
                 return ["⚖️ Выговор Пете (1/3).", "❌ Штраф не выписан."]

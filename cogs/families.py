@@ -43,6 +43,8 @@ HINTS = {
     "guest": ["гост", "guest"],
     "live": ["эфир", "стрим", "live"],
 }
+# подсказка — это начало слова; а эти — слово целиком: «Замужем», «Главарь квеста», «Советник по моде» — не руководство
+WHOLE = {"зам": r"зам(ы|глав\w*|ест\w*)?$", "глава": r"глава( семьи)?$", "совет": r"совет(а|ы)?( семьи)?$"}
 MAP_KEYS = [k for k, *_ in config.ROLES if not k.startswith("n_")]  # роли-уведомления привязывать незачем
 PAGE = 4
 
@@ -51,18 +53,13 @@ def _clean(s, n):
     return " ".join(str(s or "").split())[:n]
 
 
-def norm(s):
-    return re.sub(r"[^a-zа-я0-9 ]", "", (s or "").lower().replace("ё", "е")).strip()
-
-
 def suggest(guild, key, taken):
     """Существующая роль сервера, похожая на роль бота key (или None)."""
-    words = HINTS.get(key, [])
+    start = re.compile("|".join(WHOLE.get(w, w) for w in HINTS.get(key, [])) or r"(?!)")
     for r in sorted(guild.roles, key=lambda r: -r.position):
         if r.is_default() or r.managed or r.id in taken:
             continue
-        n = norm(r.name)
-        if any(w in n for w in words):
+        if any(start.match(w) for w in re.findall(r"[a-zа-я]+(?: семьи)?", (r.name or "").lower().replace("ё", "е"))):
             return r
     return None
 
@@ -278,8 +275,13 @@ def mapped(bot, guild):
 
 
 def suggestions(bot, guild):
-    """Подсказки для ещё не привязанных ролей."""
+    """Подсказки для ещё не привязанных ролей. Роль, которую бот создал сам, рабочая: замену ей не предлагаем."""
     have = mapped(bot, guild)
+    for key in MAP_KEYS:
+        rid = str(bot.db.gget(guild, f"role:{key}") or "")
+        r = guild.get_role(int(rid)) if rid.isdigit() and not layout.role_off(bot.db, guild, key) else None
+        if r and key not in have:
+            have[key] = r
     taken = {r.id for r in have.values()}
     out = {}
     for key in MAP_KEYS:

@@ -18,7 +18,7 @@ from core import config, projects
 from core.ai import AIUnavailable
 from core.kb import (SHARED_PROJECT, outdated, FetchBlocked, LoginRequired, NoAccess, fetch_url, forum_rest, new_session,
                      read_file)
-from core.forum import SECTIONS, thread_id
+from core.forum import SECTIONS, LoginError, thread_id
 from core.family import text as family_text
 from core.vision import read_images
 from core.legal import SECTION_TEMPLATE, TEMPLATES, change_report, pick_template, topic_hints, topic_words, verify
@@ -32,6 +32,7 @@ AUTO_BATCH = 40      # авто-проверка базы: документов 
 BROKEN_BATCH = 5     # повреждённой практики за заход: чинится понемногу, места законов не занимает
 RETRY_H = (6, 24, 72, 168)  # документ не скачался — следующая попытка через столько часов (дальше — раз в неделю)
 HOST_REFUSALS = 3    # столько отказов подряд от одного сайта — остальное с него в другой раз
+REPORT_ROOM = 5800   # знаков в отчёте об изменениях базы: у Discord предел 6000 на всё сообщение вместе с названиями полей
 PRACTICE_BROKEN = "(category='practice' AND content NOT LIKE 'Раздел:%')"
 CHANGES_SCHEMA = """CREATE TABLE IF NOT EXISTS kb_changes(
     id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, doc_id INTEGER, title TEXT, url TEXT,
@@ -318,7 +319,7 @@ class Lawyer(commands.Cog):
             if not (fw and tid):
                 raise ValueError("практику обновляет форум-монитор")
             return await fw.practice_doc(g, tid)
-        got = await fw.fetch_doc(g, r["url"]) if acct and fw and tid else None
+        got = await fw.fetch_doc(g, r["url"]) if acct and fw and tid and fw.can_login(g) else None
         got = got or await self.fetch(g, r["url"], session=session)
         return got[1]
 
@@ -447,21 +448,33 @@ class Lawyer(commands.Cog):
             docs[r["doc_id"]] = r
         e = self.bot.embed(f"📚 Обновилась база юриста — изменено документов: {len(docs)}",
                            "Юрист уже отвечает по новой редакции. Что поменялось:", config.COLOR, g)
-        full, budget = [], 5000
+        full, cut = [], False
         for r in docs.values():
             name = f"[{r['title'][:80]}]({r['url']})" if r["url"] else r["title"][:80]
             body = r["report"]
             full.append(f"{r['title']}\n{r['url'] or ''}\n{body}\n")
-            if len(e.fields) < 20 and budget > 200:
-                val = (name + "\n" + body)[:min(1024, budget)]
-                e.add_field(name=f"📄 {r['title'][:240]}", value=val, inline=False)
-                budget -= len(val)
+            head, val = f"📄 {r['title'][:240]}", name + "\n" + body
+            room = min(1024, REPORT_ROOM - len(e) - len(head))  # Discord считает всё: и названия полей, и заголовок
+            if len(e.fields) >= 20 or room < 200:
+                cut = True
+                continue
+            cut = cut or len(val) > room
+            e.add_field(name=head, value=val[:room], inline=False)
+
+        def file():
+            return discord.File(io.BytesIO("\n".join(full).encode("utf-8")), filename="изменения-базы.txt")
         kw = {}
-        if len(e.fields) < len(docs) or budget <= 200:
+        if cut:
             e.set_footer(text="Полный список изменений — в файле")
-            kw["file"] = discord.File(io.BytesIO("\n".join(full).encode("utf-8")), filename="изменения-базы.txt")
+            kw["file"] = file()
         try:
-            await ch.send(embed=e, **kw)
+            try:
+                await ch.send(embed=e, **kw)
+            except discord.HTTPException as ex:
+                if ex.status != 400:
+                    raise
+                log.warning("Юрист: Discord не принял отчёт об изменениях базы (%s) — отправляю файлом", ex)
+                await ch.send(f"📚 Обновилась база юриста — изменено документов: {len(docs)}. Что поменялось — в файле.", file=file())
         except discord.HTTPException as ex:
             log.warning("Юрист: отчёт об изменениях базы не ушёл — %s", ex)
             return
@@ -573,6 +586,7 @@ class Lawyer(commands.Cog):
         ai = bot.ai_for(gid)
         res = {"text": "", "sources": [], "ai": False, "mode": mode, "questions": []}
         if not ai.on:
+            await bot.kb.prepare(gid)
             hits = bot.kb.search(gid, question, k=3)
             if not hits:
                 res["text"] = ("В базе знаний ничего не нашлось по этому вопросу. Руководство может добавить документы: "
@@ -611,6 +625,7 @@ class Lawyer(commands.Cog):
         more = await self.plan_queries(gid, ai, query)
         # смысл + слова; без Gemini — по словам
         # маленькая база идёт в запрос целиком; из большой правила проекта достаём отдельно: среди сотен статей законов они теряются
+        await bot.kb.prepare(gid)
         lead = bot.kb.rules(gid, [query, *topic_words(query), *more]) if bot.kb.big(gid) else None
         context, sources, _ = await bot.kb.context_smart(gid, query, ai, **({"extra": more} if more else {}), **({"lead": lead} if lead and lead[0] else {}))
         own = family_text(bot.db, gid, "lawyer")
@@ -627,7 +642,8 @@ class Lawyer(commands.Cog):
         # Claude пишет документ целиком (дороже, но это и есть его работа); бесплатным — прежний объём
         tokens = (3500 if getattr(ai, "is_claude", False) else 1600) if long else 1400
         reply = await ai.ask(system, question, max_tokens=tokens, smart=True, cache=True, images=images)
-        text, missing = verify(reply or "ИИ не дал ответа, попробуй переформулировать.", bot.kb.docs(gid, actual=True))
+        text, missing = await asyncio.to_thread(verify, reply or "ИИ не дал ответа, попробуй переформулировать.",
+                                                bot.kb.docs(gid, actual=True))
         if missing:  # самопроверка: ссылок, которых нет в базе, ИИ мог выдумать
             text += ("\n\n⚠️ Не нашёл в базе: " + ", ".join(missing[:6]) +
                      " — эти ссылки могут быть неточными, сверь с первоисточником.")
@@ -847,13 +863,16 @@ class Lawyer(commands.Cog):
     async def kb_find(self, inter: discord.Interaction, query: str):
         if not self.may_ask(inter.user):
             return await inter.response.send_message(GUEST_NO, ephemeral=True)
-        hits = self.bot.kb.search(inter.guild.id, query, k=4)
+        await inter.response.defer(ephemeral=True)  # после обновления законов поиск собирается несколько секунд
+        gid = inter.guild_id or 0
+        await self.bot.kb.prepare(gid)
+        hits = self.bot.kb.search(gid, query, k=4)
         if not hits:
-            return await inter.response.send_message("Ничего не нашлось.", ephemeral=True)
+            return await inter.followup.send("Ничего не нашлось.", ephemeral=True)
         e = self.bot.embed(f"🔎 {query[:200]}", None, config.COLOR, inter.guild)
         for h in hits:
             e.add_field(name=f"📄 {h['title'][:240]}", value=quote(h["text"], 900)[:1024], inline=False)
-        await inter.response.send_message(embed=e, ephemeral=True)
+        await inter.followup.send(embed=e, ephemeral=True)
 
     @kb.command(name="квиз", description="Запустить квиз по законам и правилам прямо сейчас (итоги через 3 дня)")
     async def kb_quiz(self, inter: discord.Interaction):
@@ -1035,6 +1054,9 @@ class Lawyer(commands.Cog):
                                 await asyncio.sleep(max(60, forum_rest() + 5))
                                 continue
                             errs.setdefault("⏳ форум не пустил (анти-флуд) — повтори позже", []).append(r)
+                        except LoginError:
+                            errs.setdefault("🔑 вход на форум не работает — владелец сервера: `/форум вход`", []).append(r)
+                            break
                         except LoginRequired:
                             errs.setdefault("🔒 тема закрыта, аккаунта форума нет (`/форум вход`)", []).append(r)
                             break

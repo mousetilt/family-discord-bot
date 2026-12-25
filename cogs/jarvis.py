@@ -1110,6 +1110,7 @@ def howto_view():
 
 
 class Jarvis(commands.Cog):
+    sending: "set[int]" = set()  # собрания, отчёт по которым отправляется прямо сейчас
     closing: "set[int]" = set()  # собрания, у которых дораспознаём конец: их отчёт ещё впереди
     key_fail: "dict[str, tuple]" = {}  # ключ Groq → (с какого времени распознавание не работает, почему)
     broken: "dict[int, list]" = {}  # id собрания → [когда оборвалась запись (None — идёт), сколько раз возвращались]
@@ -1138,6 +1139,8 @@ class Jarvis(commands.Cog):
         self.meet_checking = set()  # guild_id — уже ждём, чтобы проверить «📋 Собрание»
         self.meet_fail = {}         # guild_id -> когда не смогли включить запись (не повторяем 10 минут)
         self.meet_paused = set()    # guild_id — запись на собрании закончили руками: не включаем, пока не разойдутся
+        # живёт у бота, а не у модуля: перезагрузка модуля посреди отправки не должна дать второй такой же отчёт
+        self.sending = bot.__dict__.setdefault("meet_sending", set())
         self.closing, self.key_fail, self.broken, self.limit_told, self.late_said = set(), {}, {}, {}, {}
         self.meet_starting, self.kicks = {}, {}
         self.resumed = False
@@ -1938,9 +1941,47 @@ class Jarvis(commands.Cog):
         row = db.one("SELECT * FROM meetings WHERE id=?", mid) if mid else None
         if not row or row["status"] != "open":
             return "Протокол сейчас не ведётся."
-        db.q("UPDATE meetings SET status='done', ended_at=?, skipped=skipped+? WHERE id=?",
+        # «done» — только когда отчёт ушёл: перезапустят бота, пока ИИ его пишет, — meet_tick дошлёт
+        db.q("UPDATE meetings SET status='closing', ended_at=?, skipped=skipped+? WHERE id=?",
              int(ended or time.time()), int(skipped or 0), mid)
-        row = db.one("SELECT * FROM meetings WHERE id=?", mid)
+        self.sending.add(mid)
+        try:
+            row = db.one("SELECT * FROM meetings WHERE id=?", mid)
+            return await self._finish(guild, row, why, diag)
+        finally:
+            self.sending.discard(mid)
+
+    def unsent(self, guild):
+        """Собрания, которые закончились, а отчёт по ним так и не ушёл (бота перезапустили на полпути)."""
+        return [r for r in self.bot.db.all("SELECT * FROM meetings WHERE guild_id=? AND status='closing' ORDER BY id", guild.id)
+                if r["id"] not in self.sending]
+
+    async def resend(self, guild, row, why="бот перезапускался"):
+        # список собран заранее: пока писали отчёт по прошлому собранию, этот мог уйти по «/собрание отчёт».
+        # Между проверкой и отметкой — никаких await, иначе оба отправят его
+        now_row = self.bot.db.one("SELECT * FROM meetings WHERE id=? AND guild_id=?", row["id"], guild.id)
+        if not now_row or now_row["status"] != "closing" or row["id"] in self.sending:
+            return "Отчёт по этому собранию уже отправлен или отправляется."
+        row = now_row
+        self.sending.add(row["id"])
+        try:
+            return await self.close_report(guild, row, why)
+        finally:
+            self.sending.discard(row["id"])
+
+    async def close_report(self, guild, row, why="", diag=""):
+        """Отправить отчёт и отметить, что собрание закончено. Ошибка в самом отчёте повтором не лечится — его можно взять
+        командой «/собрание отчёт»; прервали на полпути (CancelledError) — отметки нет, дошлём."""
+        try:
+            res = await self.deliver(guild, row, why, diag)
+        except Exception:  # noqa: BLE001
+            log.exception("Протокол собрания %s: отчёт не ушёл", row["id"])
+            res = "❌ Отчёт отправить не вышло. Забрать его: `/собрание отчёт`."
+        self.bot.db.q("UPDATE meetings SET status='done' WHERE id=?", row["id"])
+        return res
+
+    async def _finish(self, guild, row, why, diag):
+        db = self.bot.db
         try:
             mins.cleanup(db, self.closing | {li.meeting_id for li in self.listeners.values()})
         except Exception:  # noqa: BLE001
@@ -1951,7 +1992,7 @@ class Jarvis(commands.Cog):
                 await vch.send("⏹ Запись собрания закончена. Протокол — у руководства.")
         except (discord.HTTPException, AttributeError):
             pass
-        return await self.deliver(guild, row, why, diag)
+        return await self.close_report(guild, row, why, diag)
 
     def diagnose(self, guild, li=None):
         """Почему могло ничего не записаться — для отчёта (по-человечески, без кода)."""
@@ -2059,6 +2100,10 @@ class Jarvis(commands.Cog):
             res = [await self.finish(guild, r["id"], "закрыл вручную " + member.display_name, diag=self.diagnose(guild))
                    for r in stuck]
             return "\n".join(res)
+        if lost := self.unsent(guild):
+            return "\n".join([await self.resend(guild, r) for r in lost])
+        if self.bot.db.one("SELECT 1 FROM meetings WHERE guild_id=? AND status='closing'", guild.id):
+            return "⏳ Отчёт по собранию как раз пишется — придёт через пару минут."
         if still:
             return "⏳ Дораспознаю последние фразы собрания — отчёт придёт через пару минут, как обычно."
         row = self.bot.db.one("SELECT * FROM meetings WHERE guild_id=? AND status='done' ORDER BY id DESC LIMIT 1",
@@ -2173,6 +2218,8 @@ class Jarvis(commands.Cog):
         def recording():
             li = self.listeners.get(guild.id)
             return li if li and li.minutes is not None else None
+        for row in self.unsent(guild):
+            await self.resend(guild, row)
         if guild.id in self.meet_starting:
             return
         for row in self.orphans(guild):

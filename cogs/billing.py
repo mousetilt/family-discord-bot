@@ -71,16 +71,27 @@ class Billing(commands.Cog):
             if not g or self.is_home(g) or db.gget(g.id, "bill:warned") == str(r["until"]):
                 continue
             db.gset(g.id, "bill:warned", r["until"])
-            grace = (f" Если не продлить, ещё {billing.GRACE_DAYS} дн. всё будет работать, потом — бесплатный тариф."
-                     if r["source"] == "pay" else "")
+            then = f"снова {billing.tier_name(r['base'])} (он у вас навсегда)" if r["base"] else "бесплатный тариф"
+            grace = (f" Если не продлить, ещё {billing.GRACE_DAYS} дн. всё будет работать, потом — {then}."
+                     if r["source"] == "pay" else f" Потом — {then}." if r["base"] else "")
             await self.tell(g, f"🎩 Тариф {billing.tier_name(r['tier'])} закончится "
                                f"{billing.fmt_until(r['until'])}.{grace}")
-        for r in billing.ended(db):
-            billing.revoke(db, r["guild_id"], note="срок кончился")
+        # снимаем все сразу, без ожиданий: пока пишем одной семье, другая может продлить — её подписку не трогаем
+        gone = [(r, billing.expire(db, r["guild_id"])) for r in billing.ended(db)]
+        for r, _ in gone:
             self.bot._ai_cache.pop(r["guild_id"], None)
-            g = self.bot.get_guild(r["guild_id"])
             log.info("Подписка %s кончилась: %s", r["guild_id"], r["tier"])
-            if g and not self.is_home(g):
+        for r, back in gone:
+            g = self.bot.get_guild(r["guild_id"])
+            if not g or self.is_home(g):
+                continue
+            cur = billing.row(db, g.id)
+            if (cur["until"] or cur["tier"] != back) if cur else back:
+                continue  # пока писали другим, семья оплатила заново — «закончился» уже неправда
+            if back:
+                await self.tell(g, f"🎩 Тариф {billing.tier_name(r['tier'])} закончился — снова действует ваш "
+                                   f"{billing.tier_name(back)}, он навсегда.")
+            else:
                 await self.tell(g, f"🎩 Тариф {billing.tier_name(r['tier'])} закончился — семья на бесплатном. "
                                    "Все данные и настройки на месте; ИИ работает на ваших ключах (/ии ключ), "
                                    "если они есть.")
@@ -125,11 +136,19 @@ class Billing(commands.Cog):
                                "не проверяются. Введи ключ заново: сайт → «Бот» → «Подписки» → «Способы оплаты».")
 
     async def tell_mismatch(self):
-        """Заплатили не ту сумму: владельцу бота — один раз на заказ."""
+        """Оплата пришла, а тариф не выдан (не та сумма или уже отмечена вручную): владельцу бота — один раз на заказ."""
         db = self.bot.db
-        for o in db.all("SELECT * FROM pay_orders WHERE status='mismatch' AND told IS NULL"):
+        for o in db.all("SELECT * FROM pay_orders WHERE status IN ('mismatch','byhand') AND told IS NULL"):
             db.q("UPDATE pay_orders SET told=1 WHERE id=?", o["id"])
             g = self.bot.get_guild(o["guild_id"])
+            if o["status"] == "byhand":
+                log.warning("Заказ %s оплачен, но у семьи уже есть оплата вручную — не зачислил", o["id"])
+                await self.tell_owners(
+                    f"⚠️ Заказ №{o['id']} («{g.name if g else o['guild_id']}», {billing.tier_name(o['tier'])}, "
+                    f"{billing.fmt_money(o['amount'], o['currency'])}) оплачен, но после его выставления ты уже отметил оплату "
+                    "этого тарифа вручную. Второй раз НЕ выдал. Если это другие деньги — сайт → «Бот» → «Подписки» → "
+                    "«Заказы» → «Зачесть».")
+                continue
             got = billing.fmt_money(o["got"], o["got_cur"] or o["currency"]) if o["got"] is not None else "другая сумма"
             log.warning("Заказ %s: не та сумма (%s вместо %s %s)", o["id"], got, o["amount"], o["currency"])
             await self.tell_owners(

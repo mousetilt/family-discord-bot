@@ -9,7 +9,8 @@ from urllib.parse import urlsplit
 
 from bs4 import BeautifulSoup
 
-from .kb import FORUM_HOST, LoginRequired, _clean_block, _get, _headers, forum_turn, new_session, parse_thread, stem
+from .kb import (FORUM_HOST, FetchBlocked, LoginRequired, _clean_block, _get, _headers, forum_turn, new_session, parse_thread,
+                 stem)
 
 BASE = "https://forum.russia.online"
 
@@ -43,6 +44,10 @@ KIND_ICON = {"жалоба": "📝", "иск": "⚖️", "апелляция": "
 
 class LoginError(Exception):
     """Не удалось войти на форум (неверные данные, двухфакторка, капча) — без смены данных не повторяем."""
+
+
+class NotNow(ConnectionError):
+    """Форум не впустил, но данные ни при чём (техработы, перегрузка, страница без формы входа) — попробуем в следующий раз."""
 
 
 class Stopped(LoginError):
@@ -267,14 +272,30 @@ def titles_rx(titles):
 
 
 # метки в строке «Ник нарушителя: …» / «Ответчик: …» и слова перед именем — кто есть кто
-DEF_LABEL = re.compile(r"ответчик|обвиняем|нарушител|на кого|в отношении|подозреваем|ник сотрудника|"
-                       r"ник игрока, на|ник лидера|ник администратора|обжалу|чьи действия|лицо, на|кого обвиня", re.I)
+DEF_LABEL = re.compile(r"ответчик|обвиняем|нарушител|на кого|в отношении|подозреваем|ник сотрудника(?!.*помощ)|"
+                       r"ник игрока, на|ник лидера(?!\s+семь)|ник администратора|обжалу|чьи действия|лицо, на|кого обвиня", re.I)
 PLA_LABEL = re.compile(r"истец|заявител|ваш ник|ваш игровой|ваш ста|ваш id|ваше имя|от кого|податель|потерпевш", re.I)
 WIT_LABEL = re.compile(r"свидетел|очевид|третьи лица|присутствовал", re.I)
 DEF_WORDS = re.compile(r"(?<!\w)(?:против|vs\.?|в отношении|обвиня\w*|обжал\w*|действия|иск к|сотрудника|игрока|"
                        r"проверить|привлечь|наказать|на)(?!\w)", re.I)
 PLA_WORDS = re.compile(r"(?<!\w)(?:от|я,|истец|заявитель)(?!\w)", re.I)
 WIT_WORDS = re.compile(r"(?<!\w)(?:свидетел\w*|очевид\w*|присутствовал\w*|вместе с|с ним был\w*)(?!\w)", re.I)
+# «по делу Ульянова», «приговора Ульянова», «нападение на Ваню Ульянова [1]» — это про него, но жалоба не на него
+NOT_DEF = re.compile(r"(?<!\w)(?i:по\s+(?:делу|иску)|приговора|нападени[еия]\s+на|напал\w*\s+на|задержавш\w+|в\s+интересах)\s+"
+                     r"(?:[A-ZА-Я][\w\-]*\s+){0,3}[\[(]?\s*(?:\d+\s*)?$")
+# где ответчик назван однозначно: такая метка, «vs» или такие слова в заголовке — и сразу имя
+SURE_LABEL = re.compile(r"ответчик|обвиняем|нарушител|на кого|подозреваем|ник игрока, на|лицо, на|кого обвиня|"
+                        r"ник (?:сотрудника|лидера|администратора)\s*(?:$|[(/]|,?\s*на\s)", re.I)
+# кто помогает сторонам или решает дело: «Адвокат ответчика», «Свидетели нарушения» — это не сам ответчик
+_AIDE = r"(?:адвокат|представител|защитник|свидетел|очевид|суд(?:ья|ьи|ье|ью|ей)|прокурор|секретар|доверенн|рядом|помощ|помог)\w*"
+AIDE_OF = re.compile(rf"(?<!\w){_AIDE}(?:\s+(?!на\s)\w+){{0,2}}?\s+"
+                     r"(?:ответчик|обвиняем|нарушител|нарушени|подозреваем|ист(?:ец|ц)|заявител|потерпевш)", re.I)
+AIDE_ONLY = re.compile(rf"\W*{_AIDE}(?:\s+по\s+делу)?\s*$", re.I)
+AIDE_NEXT = re.compile(rf"[^\W\d_][^\n]*?(?<!\w)({_AIDE})(?!\w)[^.,;]*$", re.I)  # «Петров. Судья Ульянов», но не «судья Ульянов»
+_SENTENCE = re.compile(r"(?<!\w)(?!(?:сотр|гос|адм|зам|гражд)\.)\w{3,}[\])]?\.\s")
+SURE_TITLE = re.compile(r"(?<!\w)(?:жалоб[аыу]\s+на|(?:иск|исковое заявление|заявление)\s+к|(?<!действия )(?<!действий )против)"
+                        r"(?!\w)\s*:?", re.I)
+_ROLE_WORD = re.compile(r"(?:граждан|гр$|сотрудник|игрок|лидер|id$|static$|статик$)", re.I)
 
 
 def _nearest(near):
@@ -287,26 +308,80 @@ def _nearest(near):
     return best
 
 
+def _aide(words):
+    return "witness" if WIT_LABEL.search(words) else "mention"
+
+
+def _label_role(before):
+    """Метка строки перед именем: «1. Ник нарушителя: », «Ответчик: Петров. Судья: » → (роль или None, метка, что после неё)."""
+    cuts = [m.start() for m in re.finditer(":", before)]
+    for i in range(len(cuts) - 1, -1, -1):
+        label = before[cuts[i - 1] + 1 if i else 0:cuts[i]]
+        if i:  # после первой метки идёт чьё-то имя: сама новая метка — за точкой или словом о роли
+            label = re.split(rf"[.;]\s+|,\s+(?={_AIDE}|ист|ответчик)", label, flags=re.I)[-1]
+        value = before[cuts[i] + 1:]
+        if AIDE_OF.search(label) or AIDE_ONLY.match(label):
+            return _aide(label), label, value
+        for rx, role in ((DEF_LABEL, "defendant"), (PLA_LABEL, "plaintiff"), (WIT_LABEL, "witness")):
+            if rx.search(label):
+                m = AIDE_NEXT.match(value.strip())  # «Ответчик: Петров, адвокат Ульянов»
+                # «ФСБ, прокурор Ульянов», «гос. адвокат Ульянов»: перед должностью ведомство или сокращение, а не ответчик
+                if m and not all(w.strip(",;—-").isupper() or w.endswith(".") for w in value.strip()[:m.start(1)].split()):
+                    role = _aide(m[1])
+                return role, label, value
+    return None, "", ""
+
+
+def _after_vs(before):
+    """Что стоит между последним «vs» и именем; None — «vs» нет или после него уже началось другое предложение."""
+    parts = re.split(r"(?<!\w)vs(?!\w)\.?", before, flags=re.I)
+    return parts[-1] if len(parts) > 1 and not _SENTENCE.search(parts[-1]) else None
+
+
 def _role_at(text, start, end):
     line_start = text.rfind("\n", 0, start) + 1
     line_end = text.find("\n", end)
     line = text[line_start:line_end if line_end >= 0 else len(text)]
     before_in_line = text[line_start:start]
-    if ":" in before_in_line:
-        label = before_in_line.split(":")[0]
-        if DEF_LABEL.search(label):
-            return "defendant"
-        if PLA_LABEL.search(label):
-            return "plaintiff"
-        if WIT_LABEL.search(label):
-            return "witness"
+    if role := _label_role(before_in_line)[0]:
+        return role
     near = before_in_line[-60:]
-    if re.search(r"\bvs\.?\s*$", near, re.I) or (re.search(r"\bvs\b", line, re.I) and
-                                                re.search(r"\bvs\b", before_in_line, re.I)):
+    versus = re.search(r"\bvs\b", line, re.I)
+    if versus and (m := AIDE_NEXT.match(before_in_line) or re.match(rf"\W*({_AIDE})\s+(?:\w+\s+)?$", before_in_line, re.I)) \
+            and not re.search(r"\bvs\b", before_in_line[m.start(1):], re.I) \
+            and not re.search(rf"\bvs\b\.?\s*{_AIDE}\W[^.,;]*$", before_in_line, re.I):
+        return _aide(m[1])  # «Иванов vs Петров. Судья Ульянов» — но «Иванов vs судья Ульянов» против него
+    if _after_vs(before_in_line) is not None:
         return "defendant"  # «Мавроди vs Ульянов» — после vs ответчик
     if re.search(r"\bvs\b", line[len(before_in_line):], re.I):
         return "plaintiff"  # «Ульянов vs Мавроди» — до vs истец
+    if NOT_DEF.search(before_in_line):
+        return "mention"
     return _nearest(near) or "mention"
+
+
+def _only_name(gap, title=False):
+    """Между меткой и фамилией — только имя (или список имён через запятую и «и»): «Ответчик: Ваня [1], Ульянов».
+    В заголовке строже: не больше двух слов и без чужих фамилий."""
+    words = [w for w in re.findall(r"[A-Za-zА-Яа-я]+", gap) if not _ROLE_WORD.match(w) and not (w.isupper() and 1 < len(w) <= 5)]
+    if title:
+        return len(words) <= 2 and all(_namelike(w) and not _surnamelike(w) for w in words)
+    return all(w.lower() == "и" or _namelike(w) for w in words)
+
+
+def _named_defendant(full, start, title_len):
+    """Ответчик назван однозначно: строка «Ответчик:», имя сразу после «vs» или вплотную за «жалоба на» в заголовке."""
+    before = full[full.rfind("\n", 0, start) + 1:start]
+    role, label, value = _label_role(before)
+    if role == "defendant" and SURE_LABEL.search(label) and _only_name(value):
+        return True
+    vs = _after_vs(before)
+    if vs is not None and _only_name(vs):
+        return True
+    if start >= title_len:
+        return False
+    heads = list(SURE_TITLE.finditer(before))
+    return bool(heads) and _only_name(before[heads[-1].end():], title=True)
 
 
 ROLE_RANK = {"defendant": 3, "plaintiff": 2, "witness": 1, "mention": 0}
@@ -527,7 +602,8 @@ def find_person(people, text, rx=None):
 
 def analyze(title, text, author, rx, people=(), head_rx=None, ignore=()):
     """Есть ли в теме член семьи и в какой роли. → None (нет) или {role, who (запись из people или None), name (как написано),
-    head (дело против Главы по должности/имени), unsure (под имя подходят несколько — надо уточнить)}."""
+    head (дело против Главы по должности/имени), unsure (под имя подходят несколько — надо уточнить), sure (ответчик назван
+    однозначно, см. _named_defendant, и тему подал не наш — мнение ИИ это не отменяет)}."""
     full = norm(title) + "\n" + norm(text)
     low = full.lower()
     if any(w and norm(w).lower() in low for w in ignore):
@@ -544,6 +620,7 @@ def analyze(title, text, author, rx, people=(), head_rx=None, ignore=()):
                 hits.append((m.start(), m.end(), False, p))
     if not hits:
         return None
+    ours = bool(author and (rx and rx.search(norm(author)) or _by_static(people, norm(author))))
     cands = []
     for s, e, by_title, preset in hits:
         near = [] if by_title or preset else beside(full, s, e)
@@ -555,22 +632,26 @@ def analyze(title, text, author, rx, people=(), head_rx=None, ignore=()):
         name = full[max(0, s - 25):e].split("\n")[-1].split(":")[-1].strip()
         if near and near[-1][:1].isupper() and full[e:].lstrip(" ,-(«[\"“„'").startswith(near[-1]):
             name += " " + near[-1]  # «Ульянов Сергей»
-        cands.append({"role": _role_at(full, s, e), "who": who, "name": name, "head": by_title or bool(who and who.get("head")),
+        role = _role_at(full, s, e)
+        direct = role == "defendant" and _named_defendant(full, s, len(norm(title)))
+        cands.append({"role": role, "direct": direct, "who": who, "name": name, "head": by_title or bool(who and who.get("head")),
                       "unsure": unsure and not who, "static": bool(preset),
                       "named": not who and any(w[:1].isupper() for w in near)})  # рядом чьё-то имя, но не из наших
     rank = max(ROLE_RANK[c["role"]] for c in cands)
     top = [c for c in cands if ROLE_RANK[c["role"]] == rank]
     # точнее всего статик, потом узнанное имя, потом — первое упоминание
     best = next((c for c in top if c["static"]), None) or next((c for c in top if c["who"]), None) or top[0]
-    if best["role"] != "defendant" and author and rx and rx.search(norm(author)):
-        best["role"] = "plaintiff" if best["role"] == "mention" else best["role"]  # тему подал сам член семьи
+    direct = any(c["direct"] for c in top)
+    best["sure"] = direct and not ours
+    if ours and (best["role"] == "mention" or best["role"] == "defendant" and not direct):
+        best["role"] = "plaintiff"  # тему подал сам член семьи: «на судью по делу Ульянова» — жалуется он, а не на него
     if best["who"] is None and not best["head"]:
         # «Мавроди vs Ульянов», а в тексте просто «Ваня Ульянов»: он там один — значит, о нём и речь
         others = [c["who"] for c in cands if c["who"] and c["role"] == "mention" and (c["static"] or not best["named"])]
         others = [p for i, p in enumerate(others) if p not in others[:i]]
         if len(others) == 1:
             best.update(who=others[0], head=bool(others[0].get("head")), unsure=False)
-    return {k: best[k] for k in ("role", "who", "name", "head", "unsure")}
+    return {k: best[k] for k in ("role", "who", "name", "head", "unsure", "sure")}
 
 
 SELF_WORDS = {"я", "меня", "мне", "себя", "самого себя"}
@@ -699,15 +780,19 @@ class ForumClient:
             return
         tok = BeautifulSoup(html, "html.parser").select_one("input[name=_xfToken]")
         if not tok or not tok.get("value"):
-            raise LoginError("форум не отдал форму входа — попробую позже")
+            raise NotNow("форум не отдал форму входа — попробую позже")
         await self._pause()
         data = {"login": self.login, "password": self.password, "remember": "1", "_xfToken": tok["value"],
                 "_xfRedirect": f"{BASE}/"}
         async with self.session.post(f"{BASE}/login/login", data=data, allow_redirects=True,
                                      headers={**_headers(f"{BASE}/login/"), "Origin": BASE}) as r:
             body = await r.text(errors="replace")
-            where = str(r.url)
+            where, status = str(r.url), r.status
         self._alive()
+        if status == 429:
+            raise FetchBlocked(status)
+        if status >= 500:  # форум споткнулся, а не отверг пароль
+            raise NotNow(f"форум ответил на вход ошибкой {status} — попробую позже")
         if 'data-logged-in="true"' in body[:3000]:
             self.logged_in = True
             self.cookies = self.export_cookies()
@@ -723,7 +808,9 @@ class ForumClient:
         if "captcha" in low or "turnstile" in low:
             raise LoginError("форум попросил капчу — войди этим аккаунтом в браузере один раз и попробуй снова")
         err = BeautifulSoup(body, "html.parser").select_one(".blockMessage--error, .formRow-explain--error")
-        raise LoginError((err.get_text(" ", strip=True)[:200] if err else "") or "неверный логин или пароль")
+        if not err:  # отказа нет — значит, пароль никто и не проверял
+            raise NotNow("форум не ответил на вход — попробую позже")
+        raise LoginError(err.get_text(" ", strip=True)[:200] or "неверный логин или пароль")
 
     async def get(self, url):
         """Страница форума под аккаунтом (или гостем); вылетела сессия — один раз заходим заново паролем."""

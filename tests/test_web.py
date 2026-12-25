@@ -56,6 +56,12 @@ def make_bot():
     return bot, g
 
 
+def form_state(db):
+    """Скрытые поля вкладки «Модули»: каким всё было, когда форму открыли."""
+    return {**{f"was:m:{m}": str(int(fam.module_on(db, 5, m))) for m in fam.MODULES},
+            **{f"was:a:{m}:{a}": str(int(fam.action_on(db, 5, m, a))) for m, (_, acts) in fam.MODULES.items() for a in acts}}
+
+
 def module_default(m):
     return f"{m}" not in fam.DEFAULT_OFF
 
@@ -184,13 +190,13 @@ class Logic(unittest.TestCase):
                      if f"{m}:{a}" not in fam.DEFAULT_OFF})
         data.pop("m:jobs")
         data.pop("a:persona:tease")
-        out, err = self.cog.save_modules(self.g, data)
+        out, err = self.cog.save_modules(self.g, {**form_state(self.bot.db), **data})
         self.assertIsNone(err)
         self.assertFalse(fam.module_on(self.bot.db, 5, "jobs"))
         self.assertFalse(fam.action_on(self.bot.db, 5, "persona", "tease"))
         self.assertTrue(fam.module_on(self.bot.db, 5, "forum"))  # был выкл по умолчанию — включили
-        self.assertEqual(len(out), 4)  # jobs, tease, forum, game
-        self.assertEqual(self.cog.save_modules(self.g, data)[0], [])  # повтор — без изменений
+        self.assertEqual(len(out), 5)  # jobs, tease, forum, game, company
+        self.assertEqual(self.cog.save_modules(self.g, {**form_state(self.bot.db), **data})[0], [])  # повтор — без изменений
 
     def test_jobs_family_only(self):
         """Сайт → «Модули»: выключили показ людей не из семьи — настройка в базе, таблица перерисована сразу."""
@@ -200,10 +206,10 @@ class Logic(unittest.TestCase):
         data.update({f"a:{m}:{a}": "1" for m, (_, acts) in fam.MODULES.items() for a in acts
                      if fam.action_on(self.bot.db, 5, m, a)})
         self.assertIn('name="a:jobs:guests"', self.cog.t_modules(self.g, {"k": "s", "u": LEAD, "e": 9e9}))
-        self.assertEqual(self.cog.save_modules(self.g, data)[0], [])
+        self.assertEqual(self.cog.save_modules(self.g, {**form_state(self.bot.db), **data})[0], [])
         jobs.refresh.assert_not_called()  # ничего не поменяли — лишний раз Discord не дёргаем
         data.pop("a:jobs:guests")
-        out, err = self.cog.save_modules(self.g, data)
+        out, err = self.cog.save_modules(self.g, {**form_state(self.bot.db), **data})
         self.assertIsNone(err)
         self.assertEqual(len(out), 1, out)
         self.assertFalse(fam.action_on(self.bot.db, 5, "jobs", "guests"))
@@ -218,12 +224,12 @@ class Logic(unittest.TestCase):
         data["n:alone_min"] = "45"
         apps = MagicMock()
         self.bot.get_cog.side_effect = {"Applications": apps}.get
-        out, err = self.cog.save_modules(self.g, data)
+        out, err = self.cog.save_modules(self.g, {**form_state(self.bot.db), **data})
         self.assertIsNone(err)
         self.assertEqual(fam.number(self.bot.db, 5, "alone_min"), 45)
         self.assertEqual(len(out), 1)
         apps.refresh_apply.assert_called_once_with(self.g)  # С-176: там же числа экзамена, а они — на панели заявки
-        self.assertEqual(self.cog.save_modules(self.g, data)[0], [])
+        self.assertEqual(self.cog.save_modules(self.g, {**form_state(self.bot.db), **data})[0], [])
         apps.refresh_apply.assert_called_once()  # ничего не поменяли — панель не трогаем
 
     def test_apply_picture_can_return_to_live(self):

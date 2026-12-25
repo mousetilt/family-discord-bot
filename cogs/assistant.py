@@ -20,7 +20,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from core import addressing, agent, alive, analyst, anything, character, config, family, imagine, listed, musicwords, plots, pricechat, quest, steps, vision, warnlist
+from core import addressing, agent, alive, analyst, anything, character, company, companytalk, config, family, imagine, listed, livepanel, musicwords, plots, pricechat, quest, steps, vision, warnlist
 from core.forum import forum_intent
 
 # «дай ссылку на сайт», «скинь мой кабинет» — без ИИ: личная ссылка в ЛС (форум — не сюда). «Дай / скинь … сайт» — наш с любым
@@ -37,7 +37,7 @@ SITE_RX = re.compile(r"(?:\b(?:дай|дайте|дать|скинь|скинь�
 def site_intent(text):
     t = str(text or "")
     return bool(SITE_RX.search(t)) and "форум" not in t.lower()
-from core.names import forms, similarity
+from core.names import alike, forms, short_names, similarity, TRANSLIT
 from core.webmanage import more_power, no_new_power
 from core.botcore import (MAIL_MAX, MAIL_NOW, ONLY_USERS, RoleError, fmt_hours, mail_out, not_reached, now, present,
                           parse_dt, role_why, safe_dm, warn_note)
@@ -51,7 +51,7 @@ INFO = "\u200b"   # пометка «это ответ-справка»: пок�
 GAME_ACTS = ("game_price", "game_market", "game_rating", "game_orgs", "game_zones", "game_changes", "game_wars",
              "game_arena")  # данные из игры — cogs/game.py
 ASK = {"law", "profile", "top", "inactive", "people", "warns", "bl_check", "market", "digest", "queue", "roll", "recruit_stats",
-       "car_list", "events", "jobs", "data", *GAME_ACTS,
+       "car_list", "events", "jobs", "company", "data", *GAME_ACTS,
        "web_search", "missed", "draft", "chat_find",
        "treasury_balance", "treasury_debtors", "salary_rates", "fine_list", "forum_check", "law_doc", "brief", "insights"}
 # казна (cogs/treasury.py): запись — после «Выполнить», справки — сразу
@@ -66,9 +66,10 @@ BY_DATA = (alive.TYPES - {"queue", "bl_check"}) | {"data"}
 TREASURY_ACTS = {"treasury_in", "treasury_out", "treasury_due", "treasury_balance", "treasury_debtors", "dues_set",
                  "salary_rates", "salary_rate_set", "salary_ranks", "salary_role", "salary_pay",
                  "fine_add", "fine_list", "fine_paid"}
+COMPANY = {"contract_done", "company_set"}  # учёт контрактов компании: одно нажатие без «Выполнить», ошибку откатывает «отмени»
 SAFE = {"move", "disconnect", "say", "ask_voice", "music_play", "music_skip", "music_stop", "music_volume", "listen",
         "listen_stop", "leave", "music_pause", "music_resume", "voice_mute", "voice_unmute", "remind", "invite",
-        "forget", "paid_claim", "undo", "vacation", "vacation_end", "room", "image", "image_edit"} | ASK  # paid_claim только создаёт заявку казначею — проводит человек
+        "forget", "paid_claim", "undo", "vacation", "vacation_end", "room", "image", "image_edit", *COMPANY} | ASK  # paid_claim только создаёт заявку казначею — проводит человек
 LEADS = ["leader", "deputy"]
 GARAGE_BY = config.LEAD + ["senior", "treasurer"]  # ведут автопарк (cogs/garage.py)
 CHANNEL_ONLY = {"purge", "slowmode", "poll"}  # работают с текущим каналом — в ЛС их не выполняем
@@ -98,6 +99,8 @@ VOICE_MSG_SEC = 120  # голосовые сообщения длиннее не
 ANSWER_SEC = 120   # сколько ждём ответ на свой вопрос без обращения «Швейцар»
 RELAY_SEC = 24 * 3600  # ответ на ЛС «от руководства» пересылаем отправителю, если пришёл за это время
 RELAY_SOFT = 15 * 60   # …без вопросов — только в первые 15 минут (или ответом на то самое письмо)
+RELAY_BYTES = 8 * 1024 * 1024  # столько файлов прикладываем к пересланному ответу, остальное — ссылками
+PIC_ASK = "Что на картинке? Разбери и предложи, что с этим сделать."
 RELAY_CHARS = 300      # длиннее — уже не «короткий ответ»
 # похоже на просьбу или вопрос Швейцару, а не на ответ человеку: пересылать молча нельзя — спросим. Просьба — только повелительное
 # («скинь», а не «скинул») или явный вопрос с «?»
@@ -109,6 +112,8 @@ CROWD = 3
 MANY = 8    # дел за один раз, не считая перечня людей (там — listed.MAX)
 # не найден человек — «Выполнить» не предлагаем
 NEED_PERSON = {"warn", "unwarn", "rank", "post", "expel", "kick", "ban", "nick", "mute", "unmute", "accept", "mentor_assign"}
+# без имени — это автор (отпуск) или «общее» (машина, список машин); имя назвали, а человека нет — не делаем ничего
+OR_ELSE = {"vacation", "vacation_end", "car_add", "car_give", "car_list"}
 # «отмени последнее»: откатить не умеем, но помним — иначе отменилось бы что-то более раннее над другим человеком.
 # Дела о себе самом (напоминание, комната, заявка в казну, свой отпуск) сюда не входят: из-за них чужой выговор не застревает
 NO_UNDO = {"expel", "kick", "ban", "bl_add", "announce", "alarm", "dm", "ask_yesno", "gather", "accept", "promote_newbies", "mentor_assign",
@@ -140,6 +145,7 @@ PERMS = {**{t: config.FAMILY_PLUS for t in GAME_ACTS}, "image": config.FAMILY_PL
          "vacation_end": config.FAMILY_RANKS, "room": config.FAMILY_PLUS, "mentor_assign": config.MENTORS,
          "relation_set": config.DIPLO, "protocol": config.LEAD, "bot_request": ["leader", "deputy"], "ask_yesno": config.LEAD,
          "law_doc": USERS, "brief": USERS, "insights": USERS, "case_add": config.LEAD + ["senior"],
+         "company": config.FAMILY_RANKS, "contract_done": config.FAMILY_RANKS, "company_set": config.LEAD,
          "forum_check": config.FAMILY_RANKS}  # себя — любой из семьи; другого — руководство и старший состав (проверка внутри)
 LABEL = {"game_price": "💵 Цена в игре", "game_rating": "🏆 Рейтинг семей", "game_zones": "⚔️ ПСН и капты",
          "game_market": "🛒 Маркетплейс", "game_orgs": "🏛 Организации", "game_changes": "🔄 История точек",
@@ -169,6 +175,7 @@ LABEL = {"game_price": "💵 Цена в игре", "game_rating": "🏆 Рей�
          "mentor_assign": "🧑‍🏫 Наставник", "relation_set": "🤝 Отношения с семьёй", "protocol": "📝 Протокол собрания",
          "bot_request": "🛠 Заказ доработки бота", "ask_yesno": "❓ Вопрос «да/нет» в ЛС",
          "forum_check": "🔎 Проверка по форуму", "law_doc": "📄 Черновик документа",
+         "company": "🏢 Компания", "contract_done": "✅ Контракт сдан", "company_set": "🏢 Рейтинг компании",
          "brief": "🧠 Сквозной разбор", "case_add": "⚖️ Завести дело", "insights": "📊 Разбор по цифрам"}
 
 # как каналы называют в разговоре (ключ канала из настроек → слова)
@@ -192,14 +199,9 @@ def norm(s):
     return "".join(ch for ch in str(s or "").lower().replace("ё", "е") if ch.isalnum() or ch == " ").strip()
 
 
-_LAT = {"а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ж": "zh", "з": "z", "и": "i", "й": "y", "к": "k",
-        "л": "l", "м": "m", "н": "n", "о": "o", "п": "p", "р": "r", "с": "s", "т": "t", "у": "u", "ф": "f", "х": "h",
-        "ц": "ts", "ч": "ch", "ш": "sh", "щ": "sch", "ъ": "", "ы": "y", "ь": "", "э": "e", "ю": "yu", "я": "ya"}
-
-
 def lat(s):
     """Кириллица → латиница, чтобы «Толик» находил ник «Tolik», а «Анатолий» — «Anatoliy»."""
-    return "".join(_LAT.get(ch, ch) for ch in norm(s)).replace("iy", "y").replace("ii", "y")
+    return "".join(TRANSLIT.get(ch, ch) for ch in norm(s)).replace("iy", "y").replace("ii", "y")
 
 
 def uid_of(x):
@@ -487,6 +489,13 @@ ACT_TREASURY = """КАЗНА семьи (внутриигровые вирты; 
 ACT_TREASURY += "Роли: " + ", ".join(f"{k} — {config.ROLE_NAMES[k]}" for k in config.ROSTER_ORDER) + "\n"
 ACT_TREASURY += """Сумму пиши как сказал автор («50к», «1.5кк», «200000»). Для справок "reply" оставь пустым.
 """
+# контракты компании: семье, у которой включён модуль (короткая строка — и для бесплатных ИИ)
+ACT_COMPANY = """КОМПАНИЯ СЕМЬИ В ИГРЕ (её контракты: рыба, травы, перевозки, стройка, вторсырьё, урожай, грибы, руда, лес, доставка, службы):
+company {contract или null,about:class|top или null} — справка: рейтинг и класс, что можно брать, когда кончится перерыв, почём закупать
+товар, кто сколько сдал; contract_done {contract,again} — «мы сдали рыбу», «закрыли перевозки»: отметить сданный (это не рынок и не казна;
+again:true — только если настаивают, что сдали ещё раз); undo — «ошибся, не сдавали». "reply" оставь пустым.
+"""
+ACT_COMPANY_SET = "company_set {xp} — «у компании 120 XP»: записать рейтинг из игры.\n"
 SYSTEM = CORE + ACT_ALL + ACT_MGMT + TAIL        # для тех, у кого есть права
 SYSTEM_LITE = CORE + ACT_ALL + TAIL              # для рядовых: вдвое короче
 # Первый ИИ семьи — Groq (8000 токенов в минуту вместе с ответом): те же действия коротко, без примеров
@@ -517,6 +526,7 @@ car_status {{plate или model,status:ok|repair,cost}}; car_remove {{plate ил
 Канал и человека понимай по смыслу и с ошибками; добавляй "names" — как автор назвал.
 """
 TIGHT = {True: CORE + ACT_ALL_SHORT + ACT_MGMT_SHORT + TAIL, False: CORE + ACT_ALL_SHORT + TAIL}  # есть ли права помощника
+COMPANY_RX = re.compile(r"контракт|компани|\bсдал|\bзакрыл|\bxp\b|класс", re.I)
 TREASURY_RX = re.compile(r"казн|взнос|штраф|зарплат|выплат|выдай|ставк|долж|\d\s*к\b|вирт|деньг|оплат", re.I)
 GAME_RX = re.compile(r"игр|цен|поч[её]м|сто(?:ит|ят)|маркет|рейтинг|псн|капт|зон|войн|арен|организац|семь", re.I)
 
@@ -619,7 +629,10 @@ class RelayAsk(discord.ui.View):
         self.stop()
         self.cog.not_relay |= {self.row["msg_id"]}  # про это письмо больше не спрашиваем: ответить можно на него самого
         await settle(inter, self.sent, content="🎩 Понял, это мне.")
-        await self.cog.dm_talk(self.message, self.text, False)
+        voice = not self.text and self.cog.voice_attachment(self.message) is not None
+        if not self.text and not voice and not vision.has_images(self.message):
+            return await self.message.channel.send("Файл вижу, а что с ним сделать — напиши словами.")
+        await self.cog.dm_talk(self.message, self.text or ("" if voice else PIC_ASK), voice)
 
 
 class Confirm(discord.ui.View):
@@ -646,7 +659,8 @@ class Confirm(discord.ui.View):
             return await inter.response.defer()
         self.stop()  # до первого await — иначе план выполнился бы дважды
         await settle(inter, self.sent)
-        res = await self.cog.run(self.message, self.plan, **self.opts)
+        extra = OnlyPics()  # графики и продолжение длинных справок: раньше после «Выполнить» они терялись
+        res = await self.cog.run(self.message, self.plan, **{"extra": extra, **self.opts})
         if any(a.get("type") == "purge" for a in self.plan):
             try:
                 await inter.delete_original_response()  # просили почистить чат — и само окно убираем
@@ -660,6 +674,13 @@ class Confirm(discord.ui.View):
                 part = ""
             part += line[:1900] + "\n"
         await report(inter, self.sent, ch, part.strip() or "Готово.")
+        for e in extra[:2]:
+            if ch is None:
+                break
+            try:
+                await ch.send(**{"allowed_mentions": ONLY_USERS, **e})
+            except NET as ex:
+                log.info("Помощник: приложение к справке не ушло — %s", str(ex)[:150])
         if self.after:
             await self.after(res)
 
@@ -700,6 +721,7 @@ class Assistant(commands.Cog):
         self.invited = {}   # кто когда звал людей в войс через бота
         self.jobs = {}      # (канал, человек) → просьбы, которые сейчас идут по шагам или ждут кнопки (core/steps)
         if getattr(bot, "db", None) is not None:
+            company.ensure(bot.db)
             bot.db.c.executescript(RELAY_SCHEMA)  # ЛС от имени человека → чей ответ кому переслать
 
     # ---------- память разговора ----------
@@ -757,7 +779,15 @@ class Assistant(commands.Cog):
         """Можно ли этому человеку такое действие."""
         if action in FOR_ALL and self.bot.has(member, EVERYONE):
             return True
+        if action == "undo" and self.own_mark(member) and self.bot.has(member, config.FAMILY_RANKS):
+            return True  # свою ошибочную отметку контракта отменяет и рядовой
         return self.bot.has(member, PERMS[action])
+
+    def own_mark(self, member):
+        """Последнее, что человек сделал через помощника, — отметка контракта (и ничего больше)."""
+        st = getattr(self, "undo", {}).get((getattr(getattr(member, "guild", None), "id", 0), member.id)) or []
+        return bool(st and time.monotonic() - st[-1][0] <= self.UNDO_SEC and st[-1][1]
+                    and all(isinstance(fn, companytalk.Back) for _, fn in st[-1][1]))
 
     def can_enter(self, member, channel, connect=True):
         """Мог бы человек сам зайти в этот войс (connect=False — хотя бы видит его). Руководству открыто всё:
@@ -953,14 +983,26 @@ class Assistant(commands.Cog):
         if rare := {q for w in norm(raw).split() if not ({lat(f) for f in forms(w)} & surname)
                     for q in (lat(f) for f in forms(w)) if len(q) >= 3}:
             qs = rare | ({lat(raw)} if len(lat(raw)) >= 3 else set())
+        by_word = {}
+        words = [w for w in [[lat(f) for f in forms(w) if len(lat(f)) >= 3] for w in norm(raw).split()] if w]
         for m in pool:
             labels = [m.display_name.split("[")[0], m.name] + (self.bot.db.gget(g, f"alias:{m.id}") or "").split(",")
-            best = 0.0
-            for lab in labels:
-                for part in [lat(lab)] + lat(lab).split():
-                    if part:
-                        best = max(best, max(1.0 if part == q else similarity(q, part) for q in qs))
-            out[m.id] = best
+            parts = {p for lab in labels for p in [lat(lab), *lat(lab).split()] if p}
+            out[m.id] = max((alike(q, p) for q in qs for p in parts), default=0.0)
+            if len(words) > 1:
+                near = [max((alike(q, p) for q in w for p in parts), default=0.0) for w in words]
+                by_word[m.id] = [x if x >= 0.8 else 0.0 for x in near]  # слово не подошло — чуть похожий логин человека не выбирает
+        # «Саня Ульянов» при Саше Ульянове: фамилия подошла обоим, но у Сани каждое слово не хуже, а имя — точнее
+        for uid, mine in by_word.items():
+            if any(his != mine and all(h >= x for h, x in zip(his, mine, strict=True)) for his in by_word.values()):
+                out[uid] = min(out[uid], 0.97)
+        # статик без скобок («Саша 140841») выбирает из тех, кому подошло имя; число само по себе может быть суммой или датой
+        bare = re.search(r"(?<![\w.,/:-])\d{4,7}(?![.,/:-]?\w)", str(raw))
+        mine = {m.id for m in pool if listed.static_of(m.display_name) == bare[0]} if bare else set()
+        if re.search(r"[^\W\d_]", str(raw)):
+            mine = {i for i in mine if out[i] >= 0.8}
+        if mine:
+            return {m.id: float(m.id in mine) for m in pool}
         return out
 
     @staticmethod
@@ -1168,7 +1210,8 @@ class Assistant(commands.Cog):
         if not getattr(message, "reference", None):
             if addressing.called(text, self.names(g)) or r["msg_id"] in self.not_relay:
                 return False  # «Швейцар, …» — это уже ему, а не ответ на вопрос
-            if time.time() - r["ts"] > RELAY_SOFT or len(text) > RELAY_CHARS or REQUEST_RX.search(text):
+            voice = not text and self.voice_attachment(message) is not None  # не слушали — не знаем, кому оно
+            if voice or time.time() - r["ts"] > RELAY_SOFT or len(text) > RELAY_CHARS or REQUEST_RX.search(text):
                 q = " ".join(str(r["question"] or "").split())
                 v = RelayAsk(self, message, text, r, sender.display_name)
                 v.sent = await message.channel.send(
@@ -1178,19 +1221,33 @@ class Assistant(commands.Cog):
         return await self.relay_send(message, text, r)
 
     async def relay_send(self, message, text, r):
-        """Переслать ответ отправителю письма r (строка dm_relay)."""
+        """Переслать ответ отправителю письма r (строка dm_relay): слова, файлы, голосовое — с расшифровкой."""
         g = self.bot.get_guild(r["guild_id"])
         sender = g.get_member(r["sender_id"]) if g else None
         if not sender:
             await message.channel.send("⚠️ Передать некому: этого человека уже нет на сервере.")
             return True
         self.bot.db.q("UPDATE dm_relay SET answered=1 WHERE msg_id=?", r["msg_id"])
+        if not text and self.voice_attachment(message):  # расшифровка — только к первому ответу: лимит распознавания общий
+            heard = None if r["answered"] else await self.voice_text(message, g)
+            text = f"🎙 {heard}" if heard else "🎙 голосовое сообщение — в файле"
+        files, links, room = [], [], RELAY_BYTES
+        for a in getattr(message, "attachments", None) or []:
+            try:
+                if a.size <= room:
+                    files.append(await a.to_file())
+                    room -= a.size
+                    continue
+            except NET as ex:
+                log.info("Ответ на письмо: файл не скачался — %s", str(ex)[:150])
+            links.append(f"[{a.filename}]({a.url})")
+        text = (text or "без слов — см. файл")[:1500] + ("\n📎 Ссылки (скоро перестанут открываться): " + " · ".join(links) if links else "")
         q = " ".join(str(r["question"] or "").split())
         e = self.bot.embed(f"💬 Ответ от {message.author.display_name}",
                            f"**Ты спрашивал:** {q[:300]}{'…' if len(q) > 300 else ''}\n\n"
-                           f"**Ответ:** {text[:1500]}", config.COLOR, g)
+                           f"**Ответ:** {text}"[:3700], config.COLOR, g)
         e.set_footer(text=f"{message.author} · ответить — напиши ему в ЛС или «Швейцар, напиши …»")
-        ok = await safe_dm(sender, content=message.author.mention, embed=e)
+        ok = await safe_dm(sender, content=message.author.mention, embed=e, **({"files": files} if files else {}))
         await message.channel.send(f"✅ Передал {sender.display_name}." if ok else
                                    f"⚠️ Не смог передать {sender.display_name} — у него закрыта личка.")
         return True
@@ -1200,19 +1257,22 @@ class Assistant(commands.Cog):
         Голосовое сообщение в ЛС распознаётся (Whisper) и идёт помощнику как текст."""
         text = (message.content or "").strip()
         voice = not text and self.voice_attachment(message) is not None
-        if not text and not voice:
+        if not text and not getattr(message, "attachments", None):
             return
         nick = self.bot.get_cog("NickCheck")
         if text and nick and nick.waiting(message.author.id, message):
             return  # это ответ ником на просьбу контроля ника — его разбирает cogs/nickcheck.py
         site = self.bot.get_cog("Web")
-        if site and not getattr(message, "reference", None) and site.dm_paused(message.author.id) is True:
-            return  # разговор ведёт владелец бота с сайта (core/webdm) — не влезаем
+        paused = bool(site) and not getattr(message, "reference", None) and site.dm_paused(message.author.id) is True
+        if paused and not ((r := self.relay_for(message)) and r["ts"] > site.dm_human.get(message.author.id, 0)):
+            return  # разговор ведёт владелец бота с сайта (core/webdm) — не влезаем; но письмо руководства, пришедшее позже, ждёт ответа
         appeals = self.bot.get_cog("Appeals")
         if text and appeals and await appeals.dm_answer(message, text):
             return  # автор анонимного обращения — передали без имени или объяснили, как
-        if text and await self.relay_answer(message, text):
+        if await self.relay_answer(message, text):
             return  # это ответ на сообщение «от руководства» — переслали отправителю или спросили, кому он
+        if paused or not (text or voice):
+            return
         await self.dm_talk(message, text, voice)
 
     async def my_turn(self, message, uid, boss):
@@ -1292,17 +1352,10 @@ class Assistant(commands.Cog):
             return
         request = addressing.strip_call(text, self.names(message.guild))
         request = request.replace(self.bot.user.mention, "").replace(f"<@!{self.bot.user.id}>", "").strip()
-        if not request and self.voice_attachment(message):
-            # голосовое ответом на сообщение бота (или на его вопрос) — распознаём; просто так голосовые
-            # в каналах не слушаем: это чужие разговоры и лишний расход лимита
-            heard = await self.heard(message, message.guild,
-                                     lambda **kw: message.reply(mention_author=False, **kw))
-            if not heard:
-                return
-            request = addressing.strip_call(heard, self.names(message.guild)) or heard
-        if not request and vision.has_images(message) and self.bot.ai_for(message.guild).on:
-            request = "Что на картинке? Разбери и предложи, что с этим сделать."
-        if not request:
+        voice = not request and self.voice_attachment(message) is not None
+        if not request and not voice and vision.has_images(message) and self.bot.ai_for(message.guild).on:
+            request = PIC_ASK
+        if not request and not voice:
             return await message.reply("Слушаю 🎩 Например: «Швейцар, перенеси нас всех в балкон».",
                                        mention_author=False)
         boss = self.bot.has(message.author, USERS)
@@ -1312,6 +1365,13 @@ class Assistant(commands.Cog):
             if self.spend(message.author.id, warn=True):
                 await message.reply("Всё, на сегодня я с тобой наговорился. Завтра приходи.", mention_author=False)
             return
+        if voice:
+            # голосовое ответом на сообщение бота (или на его вопрос) — распознаём, но только после паузы и суточного лимита:
+            # каждое тратит лимит распознавания. Просто так голосовые в каналах не слушаем: это чужие разговоры
+            heard = await self.heard(message, message.guild, lambda **kw: message.reply(mention_author=False, **kw))
+            if not heard:
+                return
+            request = addressing.strip_call(heard, self.names(message.guild)) or heard
 
         async def send(**kw):  # просьбу могли удалить («удали 3 сообщения» убирает и её) — тогда просто пишем в канал
             sent = await message.channel.send(reference=message.to_reference(fail_if_not_exists=False), mention_author=False,
@@ -1364,6 +1424,19 @@ class Assistant(commands.Cog):
                 log.info("Швейцар: не смог сказать о сбое — %s", e)
             return text
 
+    def contracts(self, ctx, request):
+        """Фраза о контрактах компании — без ИИ («сдали рыбу», «что по контрактам?»). → план или None."""
+        g, me = ctx.author.guild, ctx.author
+        if not self.bot.has(me, config.FAMILY_RANKS):
+            return None
+        text = addressing.strip_call(request or "", self.names(g))
+        plan = companytalk.intent(text, voice=getattr(ctx, "voice", False) is True)
+        if plan is None and self.awaiting(ctx.channel.id, me.id) and companytalk.WHICH in self.talk[(ctx.channel.id, me.id)]["turns"][-1][1]:
+            plan = [{"type": "contract_done", "contract": k} for k in companytalk.answer(text)] or None  # ответ на «какой именно?»
+        if plan is None and companytalk.undo_words(text) and self.own_mark(me):
+            plan = [{"type": "undo"}]
+        return plan if plan and self.bot.feature(g, "company") is True else None
+
     async def handle(self, ctx, request, send):
         """ctx — сообщение или похожий объект (guild, author, channel, content, mentions). Возвращает короткий
         итог для озвучки."""
@@ -1381,6 +1454,8 @@ class Assistant(commands.Cog):
             return await self.site_link(ctx, send)
         if (said := await self.song(ctx, request, send)) is not None:
             return said
+        if plan := self.contracts(ctx, request):
+            return await self.deny(ctx, send, plan) or await self.resume(ctx, request, send, plan, "")
         ai = self.bot.ai_for(ctx.author.guild)
         fi = forum_intent(request)  # «проверь меня по форуму» понятно и без ИИ — и не уйдёт к юристу
         if fi is not None and ai.is_claude and agent.multi_step(request):
@@ -1426,6 +1501,9 @@ class Assistant(commands.Cog):
                 game = self.bot.get_cog("Game")
                 if game and game.ready(ctx.author.guild) and (not tight or GAME_RX.search(about)):
                     system = system[:-len(TAIL)] + ACT_GAME + TAIL
+                if self.bot.feature(ctx.author.guild, "company") is True and self.may(ctx.author, "company") \
+                        and (not tight or COMPANY_RX.search(about)):
+                    system = system[:-len(TAIL)] + ACT_COMPANY + (ACT_COMPANY_SET if self.may(ctx.author, "company_set") else "") + TAIL
                 if ai.is_claude:  # многошаговые цепочки и зрение — только на Claude (бесплатным промпт прежний)
                     system = system[:-len(TAIL)] + agent.PROMPT + vision.PROMPT + TAIL
                 nsfw = bool(getattr(getattr(ctx, "channel", None), "is_nsfw", lambda: False)())
@@ -1477,6 +1555,18 @@ class Assistant(commands.Cog):
                 await send(content=f"🙅 {what} — это делается в канале сервера, а не в личке. Напиши там.")
                 return "Это только в канале сервера"
         send = self.brief(ctx, send, plan)
+        if no := await self.deny(ctx, send, plan):
+            return no
+        if not self.bot.has(ctx.author, USERS):
+            for a in plan:  # чужие профили — только тем, у кого есть права
+                if a["type"] == "profile":
+                    a.pop("names", None)
+                    a.pop("users", None)
+                    a["user"] = ctx.author.id
+        return await self.resume(ctx, request, send, plan, reply)
+
+    async def deny(self, ctx, send, plan):
+        """Чего-то из плана человеку нельзя — сказать об этом. → текст отказа или None (всё можно)."""
         denied = [a for a in plan if not self.may(ctx.author, a["type"])]
         if denied:
             what = ", ".join(dict.fromkeys(LABEL[a["type"]] for a in denied))
@@ -1487,23 +1577,22 @@ class Assistant(commands.Cog):
                 extra["view"] = cando_view(ctx.author.guild)  # кнопка «Что я могу?»
             await send(content="⛔ " + text, **extra)
             return re.sub(r"[^\w\s,.!?:—-]", "", text)
-        if not self.bot.has(ctx.author, USERS):
-            for a in plan:  # чужие профили — только тем, у кого есть права
-                if a["type"] == "profile":
-                    a.pop("names", None)
-                    a.pop("users", None)
-                    a["user"] = ctx.author.id
-        return await self.resume(ctx, request, send, plan, reply)
+        return None
 
     async def resume(self, ctx, request, send, plan, reply):
         """«Дима» — а Дим двое: спросить кнопками про каждое такое имя по очереди, потом выполнять с выбранными."""
-        if not getattr(ctx, "voice", False):
-            amb = next(((a, raw, cands) for a in plan for raw, cands in self.ambiguous(ctx.guild, a)), None)
-            if amb:
-                a, raw, cands = amb
-                view = WhoView(self, ctx, request, send, plan, reply, a, cands, raw)
-                view.sent = await send(content=f"🤔 «{raw}» — это кто из них?", view=view)
-                return "Уточни кнопкой, кого ты имел в виду"
+        amb = next(((a, raw, cands) for a in plan for raw, cands in self.ambiguous(ctx.guild, a)), None)
+        if amb:
+            a, raw, cands = amb
+            if getattr(ctx, "voice", False):  # кнопок в голосе нет: спрашиваем вслух и ничего не делаем, ответ ждём без имени бота
+                short = short_names(cands, self.bot.family(ctx.guild)["name"])
+                text = " или ".join(short[m.id] for m in cands) + "?"
+                self.remember(ctx, request, text, ask=True)
+                await send(content=f"🤔 {text}")
+                return text
+            view = WhoView(self, ctx, request, send, plan, reply, a, cands, raw)
+            view.sent = await send(content=f"🤔 «{raw}» — это кто из них?", view=view)
+            return "Уточни кнопкой, кого ты имел в виду"
         for a in plan:
             if picked := a.pop("_picked", None):  # выбранные кнопками + остальные из перечня, кого узнали по имени
                 rest = self.find_members(ctx.guild, {"names": a.pop("names", None)})
@@ -1632,6 +1721,8 @@ class Assistant(commands.Cog):
             facts = [r[1:] for r in res if r.startswith(INFO)]
             acts = [r for r in res if not r.startswith(INFO)] + missed
             failed = any(r.startswith(("❌", "⛔", "⚠️")) for r in acts)
+            if any(a["type"] in COMPANY for a in plan):
+                reply = ""  # рейтинг и время перерыва — словами бота, а не модели
             # получилось — отвечаем живым словом, а не протоколом; не получилось — показываем, что именно
             if facts and alive.suits(plan) and self.bot.feature(ctx.guild, "assistant:alive"):
                 # справка — это факты; отвечаем на сам вопрос своими словами (не вышло — показываем справку)
@@ -1645,7 +1736,7 @@ class Assistant(commands.Cog):
                 text = "\n".join(acts)
             else:
                 text = reply + "\n-# " + " · ".join(acts)[:300]
-            said = (text if facts or failed else reply or "Готово")
+            said = (text if facts or failed or not reply else reply) or "Готово"
             # справка закончилась вопросом («кто ты по игре?») — следующий ответ автора без «Швейцар» тоже наш
             self.remember(ctx, request, said[:1200], ask=str(said).rstrip().endswith("?"))
             kw = {}
@@ -1657,6 +1748,8 @@ class Assistant(commands.Cog):
                 await (send(**e) if isinstance(e, dict) else send(embed=e))
             if facts:  # в голосе зачитываем сам ответ, без разметки и ссылок
                 return re.sub(r"<[^>]+>|[*_`#>]|\[[^\]]*\]\([^)]*\)", "", " ".join(facts))[:380]
+            if not failed and any(a["type"] in COMPANY for a in plan):
+                return re.sub(r"[*✅🤝🏢]", "", " ".join(acts)).strip()[:380]
             return ("Не вышло. " + " ".join(r.lstrip("❌⛔⚠️ ") for r in acts if r.startswith(("❌", "⛔", "⚠️"))))[:200] \
                 if failed else (reply or "Готово")
         bad = {i: why for i, a in enumerate(plan) if (why := self.problem(ctx, a))}
@@ -1683,8 +1776,12 @@ class Assistant(commands.Cog):
         return "Подтверди кнопкой в чате"
 
     def pin(self, g, plan):
-        """Имена → найденные люди: кнопка сработает ровно над теми, кого показали, даже если кто-то успел взять такой же ник."""
+        """Имена → найденные люди: кнопка сработает ровно над теми, кого показали, даже если кто-то успел взять такой же ник.
+        Зарплате по ставкам — отметка «когда платили» на этот момент (`_seen`): заплатят раньше нажатия — второй раз не уйдёт."""
+        tr = self.bot.get_cog("Treasury")
         for a in plan:
+            if a["type"] == "salary_ranks" and tr:
+                a["_seen"] = tr.marks(g, True)
             if a.get("names") and a["type"] not in ASK and (found := self.find_members(g, a)):
                 a.pop("names")
                 a.pop("_mixed", None)
@@ -1719,6 +1816,8 @@ class Assistant(commands.Cog):
         named = ", ".join(map(str, as_list(a.get("names"))))[:100]
         if t in NEED_PERSON and not found:
             return f"{what}: не нашёл, кто такой «{named}», — назови ник точнее." if named else f"{what}: не понял, кому. Назови ник."
+        if t in OR_ELSE and not found and self.called(a):
+            return self.stranger(what, a)
         if t == "bl_add" and not (found or a.get("nick") or a.get("static")):
             return f"{what}: не понял, кого, — нужен человек, ник или Static ID."
         if t == "dm":
@@ -1739,9 +1838,15 @@ class Assistant(commands.Cog):
             gar = self.bot.get_cog("Garage")
             if gar and not gar.find(g, a.get("plate") or a.get("car") or a.get("model")):
                 return f"{what}: не нашёл такую машину — назови номер или «№» из списка."
+        if t in COMPANY:
+            return self.no_company(g, a)
         if t in TREASURY_ACTS and self.bot.get_cog("Treasury") and "❓" in (line := str(self.describe(g, {**a, "_author": ctx.author}))):
             return f"{line} — не хватает того, что под «❓». Скажи точнее."
         return None
+
+    def no_company(self, g, a):
+        """Почему контракт или рейтинг компании не записать (или None)."""
+        return companytalk.refuse(self.bot.db, g.id, a) if self.bot.feature(g, "company") else companytalk.OFF
 
     def link_group(self, ctx, request, plan):
         """«Напиши тем, кто неактивен 3+ дней»: отбор людей → получатели ЛС/вопроса (`_ids`, ещё до «Выполнить»: кого
@@ -1890,7 +1995,7 @@ class Assistant(commands.Cog):
         """Почему действие не вышло — словами. Отказ Discord — понятной фразой; сбой в нашем коде — в журнал ошибок со стеком."""
         if isinstance(e, (RoleError, discord.Forbidden)) and t in ("rank", "post", "expel", "accept", "promote_newbies", "undo"):
             return role_why(e)
-        if isinstance(e, RoleError):
+        if isinstance(e, (RoleError, companytalk.Gone)):
             return str(e)[:300]
         if isinstance(e, discord.Forbidden):
             return "Discord не дал: у меня нет на это права или роль человека выше моей"
@@ -1911,6 +2016,10 @@ class Assistant(commands.Cog):
         tr = self.bot.get_cog("Treasury")
         if t in TREASURY_ACTS and tr:
             return tr.describe(g, {**a, "_members": self.find_members(g, a)}, self.one(g, a))
+        if t in COMPANY:
+            key = companytalk.key_of(a.get("contract"))
+            return f"{LABEL[t]}: " + (str(a.get("xp")) if t == "company_set" else (company.CONTRACTS[key].name if key else "?")
+                                      + (" — ещё раз" if a.get("again") is True else ""))
         who = ", ".join(m.display_name for m in self.find_members(g, a))
         if t in ("move", "disconnect", "voice_mute", "voice_unmute"):
             crowd = self.targets(types.SimpleNamespace(guild=g, author=a.get("_author") or g.me), a)
@@ -2123,6 +2232,17 @@ class Assistant(commands.Cog):
         bot.spawn(later(), name="dm-group")
         return f"✉️ Отправляю в ЛС {len(people)} чел. — примерно {max(1, round(len(people) / 60))} мин.{cut} Итог пришлю тебе в ЛС."
 
+    @staticmethod
+    def stranger(what, a):
+        """Назвали человека, а найти не вышло: себя или «общее» вместо него не подставляем."""
+        who = ", ".join(map(str, as_list(a.get("names"))))[:100]
+        return f"{what}: не нашёл, кто такой «{who}», — назови ник точнее." if who else f"{what}: не нашёл этого человека — назови ник."
+
+    @staticmethod
+    def called(a):
+        """Назван ли в действии хоть кто-то (неважно, нашёлся ли)."""
+        return any(as_list(a.get(k)) for k in ("user", "users", "names"))
+
     def one(self, g, a):
         return next(iter(self.find_members(g, a)), None)
 
@@ -2268,7 +2388,7 @@ class Assistant(commands.Cog):
                 return f"**{m.display_name}** — активных выговоров: {len(rows)}/{bot.num(g, 'warn_limit')}" + (f"\n{wl}" if wl else "")
             act = bot.get_cog("Activity")
             if act:
-                act.flush(m)
+                act.keep(m)
             r = db.one("SELECT * FROM activity WHERE guild_id=? AND user_id=?", g.id, m.id)
             gat = bot.get_cog("Gatherings")
             came, total = gat.attendance(m) if gat else (0, 0)
@@ -2336,6 +2456,8 @@ class Assistant(commands.Cog):
                 return "Модуль автоматизации не загружен."
             if t == "web_search":
                 first, *rest = anything.chunks(await auto.search_answer(g, me.id, str(a.get("query") or ""), message, self.history(message, 1200)))
+                if extra is None:  # складывать некуда (голос) — обрывать ответ молча нельзя
+                    return "\n".join([first, *rest])
                 extra += [{"content": x} for x in rest]
                 return first
             if t == "missed":
@@ -2385,6 +2507,15 @@ class Assistant(commands.Cog):
                 return "Модуль «кто где работает» не загружен."
             who = self.one(g, a) if (a.get("user") or a.get("names")) else None
             return jb.speech(g, str(a.get("place") or "").strip() or None, who)
+        if t == "company":
+            if not bot.feature(g, "company"):
+                return companytalk.OFF
+            voice, key = getattr(message, "voice", False) is True, companytalk.key_of(a.get("contract"))
+
+            def who(uid):  # ушедшие в списках не нужны
+                m = g.get_member(uid)
+                return (m.display_name if voice else m.mention) if m and bot.in_family(m) else None
+            return companytalk.contract(db, g.id, key, who, voice) if key else companytalk.board(db, g.id, who, voice, a.get("about"))
         if t in GAME_ACTS:
             game = bot.get_cog("Game")
             if not game:
@@ -2434,6 +2565,8 @@ class Assistant(commands.Cog):
             try:
                 if not self.may(me, t):  # между просьбой и «Выполнить» права могли снять
                     out.append(f"⛔ {LABEL.get(t, t)}: у тебя на это уже нет прав.")
+                elif t in OR_ELSE and self.called(a) and self.one(g, a) is None:
+                    out.append((INFO if t in ASK else "❌ ") + self.stranger(LABEL[t], a))
                 elif t in TREASURY_ACTS and t not in ASK:
                     tr = bot.get_cog("Treasury")
                     a2 = {**a, "_members": self.find_members(g, a)}
@@ -2460,6 +2593,29 @@ class Assistant(commands.Cog):
                     out.append(said if ok else f"❌ {said}")
                     if ok:
                         await music.update_panel(g)
+                elif t in COMPANY:
+                    if why := self.no_company(g, a):
+                        out.append("❌ " + why)
+                    elif t == "contract_done":
+                        key = companytalk.key_of(a.get("contract"))
+                        more = a.get("again") is True
+                        res = company.done(bot.db, g.id, key, me.id, more and company.may_again(bot.db, g.id, key, me.id))
+                        if res["what"] != "same":
+                            mark(f"отметку «{company.CONTRACTS[key].name}»", companytalk.Back(
+                                bot.db, g.id, res["id"], me.id, functools.partial(livepanel.touch, bot, g, "company")))
+                            livepanel.touch(bot, g, "company", delay=2)
+                        said = company.done_text(res, key, stamp=getattr(message, "voice", False) is not True)
+                        out.append(said + (" Если это правда новая сдача — нажми «Сдали ещё раз» на панели компании."
+                                           if more and res["what"] != "new" else ""))
+                    else:
+                        said, undo_xp = companytalk.set_xp(bot.db, g.id, companytalk.number(a.get("xp")))
+
+                        async def old_xp(back=undo_xp):
+                            back()
+                            livepanel.touch(bot, g, "company")
+                        mark("рейтинг компании", old_xp)
+                        livepanel.touch(bot, g, "company", delay=2)
+                        out.append(said)
                 elif t in ("voice_mute", "voice_unmute"):
                     people = [m for m in self.targets(message, a) if m.voice and m.id != me.id]
                     skipped = 0
@@ -2742,8 +2898,9 @@ class Assistant(commands.Cog):
                         except Exception as e:  # noqa: BLE001 — объявление уже вышло, об этом и говорим
                             out.append(f"⚠️ Прочитать голосом не вышло: {self.trouble('say', e)}")
                 elif t == "alarm" and music:
-                    await music.alarm(g, str(a.get("text", "Тревога!"))[:300])
-                    out.append("🚨 Тревога поднята.")
+                    report = {}
+                    ok = await music.alarm(g, str(a.get("text", "Тревога!"))[:300], report)
+                    out.append(("🚨 Тревога поднята. " + music.alarm_gaps(report)).strip() if ok else "❌ Тревогу голосом поднять не вышло.")
                 elif t in ("mute", "unmute"):
                     mins, _note = self.mute_minutes(a)
                     found = self.find_members(message.guild, a)
@@ -2830,11 +2987,8 @@ class Assistant(commands.Cog):
                     out.append(f"⛔ Я сейчас занят — меня позвал {self.name(g, li.owner)}.")
                 elif t in ("vacation", "vacation_end"):
                     st = bot.get_cog("Staff")
-                    named = a.get("user") or a.get("names")
-                    who = self.one(g, a) if named else me
-                    if who is None:  # названного не нашли — себя вместо него в отпуск не отправляем
-                        out.append(f"❌ {LABEL[t]}: не нашёл, кто такой «{', '.join(map(str, as_list(named)))[:100]}», — назови ник точнее.")
-                    elif st and t == "vacation":
+                    who = self.one(g, a) or me  # названного, но не найденного отсеяли выше (OR_ELSE)
+                    if st and t == "vacation":
                         out.append(await st.start_vacation(g, who, a.get("days"), a.get("reason"), a.get("until"),
                                                            by=me))
                     elif st:

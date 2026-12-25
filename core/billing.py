@@ -37,7 +37,7 @@ PERKS = {
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS subs(
     guild_id INTEGER PRIMARY KEY, tier TEXT NOT NULL, until INTEGER NOT NULL DEFAULT 0, source TEXT,
-    note TEXT, updated INTEGER);
+    note TEXT, updated INTEGER, base TEXT);
 CREATE TABLE IF NOT EXISTS sub_log(
     id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, tier TEXT, days INTEGER, kind TEXT,
     source TEXT, by_id INTEGER, note TEXT, ts INTEGER NOT NULL);
@@ -59,6 +59,8 @@ CREATE TABLE IF NOT EXISTS bill_once(key TEXT PRIMARY KEY, ts INTEGER NOT NULL);
 
 def ensure(db):
     db.c.executescript(SCHEMA)
+    if "base" not in {r["name"] for r in db.c.execute("PRAGMA table_info(subs)")}:
+        db.c.execute("ALTER TABLE subs ADD COLUMN base TEXT")
     db.c.commit()
 
 
@@ -150,15 +152,14 @@ def row(db, gid):
     return db.one("SELECT * FROM subs WHERE guild_id=?", int(gid))
 
 
-def active_row(db, gid, at=None):
+def active_row(db, gid, at=None, grace=True):
+    """Что действует сейчас. base — тариф «навсегда», поверх которого купили старший на срок: срок кончился — снова он."""
     r = row(db, gid)
     if not r or r["tier"] not in PAID:
         return None
-    at = at or now()
-    if not r["until"]:
+    if not r["until"] or (at or now()) < r["until"] + (GRACE_DAYS * DAY if grace and r["source"] == "pay" else 0):
         return r
-    end = r["until"] + (GRACE_DAYS * DAY if r["source"] == "pay" else 0)
-    return r if at < end else None
+    return {**dict(r), "tier": r["base"], "until": 0, "base": None} if r["base"] in PAID else None
 
 
 def tier_of(db, gid, home=False, at=None):
@@ -170,13 +171,14 @@ def tier_of(db, gid, home=False, at=None):
 
 def in_the_way(db, gid, tier, at=None):
     """Почему покупка или код тарифа tier семье сейчас не нужны: тариф выше ещё действует или такой уже навсегда. None — можно."""
-    r = row(db, gid)
-    if not r or r["tier"] not in PAID or (r["until"] and r["until"] <= (at or now())):
+    r = active_row(db, gid, at, grace=False)
+    if not r:
         return None
     if rank(r["tier"]) > rank(tier):
         till = f"до {fmt_until(r['until'])}" if r["until"] else "навсегда"
         return (f"Сейчас у вас {tier_name(r['tier'])} {till} — {tier_name(tier)} его бы понизил. "
-                + ("Вернись к этому, когда он кончится" if r["until"] else "Он больше не понадобится"))
+                + ("Вернись к этому, когда он кончится" if r["until"] and rank(r["base"]) < rank(tier) else
+                   f"А {tier_name(tier)} у вас уже навсегда" if r["until"] else "Он больше не понадобится"))
     if not r["until"] and r["tier"] == tier:
         return f"{tier_name(tier)} у вас уже навсегда"
     return None
@@ -187,7 +189,8 @@ def state_text(db, gid):
     r = row(db, gid)
     if not r:
         return tier_name("free")
-    return f"{tier_name(r['tier'])} " + (f"до {fmt_until(r['until'])}" if r["until"] else "навсегда")
+    return (f"{tier_name(r['tier'])} " + (f"до {fmt_until(r['until'])}" if r["until"] else "навсегда")
+            + (f", потом снова {tier_name(r['base'])} навсегда" if r["until"] and r["base"] else ""))
 
 
 def log(db, gid, tier, days, kind, source, by=None, note=None):
@@ -209,8 +212,7 @@ def grant(db, gid, tier, days, source="gift", by=None, note=None, at=None, keep=
 def _grant(db, gid, tier, days, source, by, note, at, keep):
     at = at or now()
     days = max(0, int(days))
-    cur = row(db, gid)
-    left = 0
+    cur, left, base = active_row(db, gid, at, grace=False) or row(db, gid), 0, None
     if keep and cur and cur["until"] > at and rank(cur["tier"]) > rank(tier) and days:
         add = max(1, round(days * ratio(db, tier, cur["tier"])))
         note = f"{note or ''} · {days} дн. {tier_name(tier)} = {add} дн. {tier_name(cur['tier'])}"
@@ -220,16 +222,35 @@ def _grant(db, gid, tier, days, source, by, note, at, keep):
             if cur["tier"] == tier or rank(cur["tier"]) > rank(tier):
                 log(db, gid, tier, days, "skip", source, by, (note or "") + " (уже навсегда)")
                 return 0  # навсегда уже есть — ничего не портим
+            if days:
+                base = cur["tier"]  # «навсегда» не сгорает: кончится старший тариф — вернётся
         else:
+            base = cur["base"]
+            if base and rank(base) >= rank(tier):
+                log(db, gid, tier, days, "skip", source, by, (note or "") + " (уже навсегда)")
+                return cur["until"]
             left = max(0, cur["until"] - at)
             if left and cur["tier"] != tier:
                 left = int(left * ratio(db, cur["tier"], tier))
     until = 0 if days == 0 else at + left + days * DAY
-    db.q("INSERT INTO subs(guild_id, tier, until, source, note, updated) VALUES(?,?,?,?,?,?) ON CONFLICT(guild_id) "
+    db.q("INSERT INTO subs(guild_id, tier, until, source, note, updated, base) VALUES(?,?,?,?,?,?,?) ON CONFLICT(guild_id) "
          "DO UPDATE SET tier=excluded.tier, until=excluded.until, source=excluded.source, note=excluded.note, "
-         "updated=excluded.updated", int(gid), tier, until, source, (note or "")[:300], at)
+         "updated=excluded.updated, base=excluded.base", int(gid), tier, until, source, (note or "")[:300], at,
+         base if until else None)
     log(db, gid, tier, days, "grant", source, by, note)
     return until
+
+
+def expire(db, gid):
+    """Срок тарифа кончился → тариф «навсегда», который был под ним, или None (бесплатный)."""
+    r = row(db, gid)
+    if not r or r["base"] not in PAID:
+        revoke(db, gid, note="срок кончился")
+        return None
+    with db.tx():
+        db.q("UPDATE subs SET tier=base, until=0, base=NULL, source='gift', updated=? WHERE guild_id=?", now(), int(gid))
+        log(db, gid, r["base"], 0, "back", r["source"], None, f"{tier_name(r['tier'])} кончился")
+    return r["base"]
 
 
 def revoke(db, gid, by=None, note=None):
@@ -293,6 +314,8 @@ def create_promo(db, code, kind, value, *, currency=None, tier=None, min_months=
             raise ValueError("Подарочный код — укажи тариф")
         if value < 0:
             raise ValueError("Дней не может быть меньше нуля")
+        if value != int(value):
+            raise ValueError("Подарок — целое число дней")
     if tier and tier not in PAID:
         tier = None
     if db.one("SELECT 1 FROM promos WHERE code=?", code):
