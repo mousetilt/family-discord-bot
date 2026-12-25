@@ -43,6 +43,12 @@ def runs(text, guild, pool):
     return [r for r in out if r]
 
 
+def missed(plan, text, guild, pool):
+    """Кто ещё назван в перечнях сообщения рядом с теми, над кем действие из FILL, но в план не попал: [id, …]."""
+    named = {a["user"] for a in plan if a.get("type") in FILL and a.get("user")}
+    return list(dict.fromkeys(i for r in runs(text, guild, pool) if named & set(r) for i in r if i not in named))
+
+
 def expand(plan, text, guild, pool, find):
     """План, где у каждого действия «на одного» ровно один человек. find(action) → [Member]."""
     lists = [r for r in runs(text, guild, pool) if len(r) > 1]

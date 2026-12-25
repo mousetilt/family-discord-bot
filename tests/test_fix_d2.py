@@ -71,7 +71,7 @@ class Mentions(unittest.TestCase):
             await send(content="@everyone <@&7> в войс")
         cog, m = self.cog(handle), self.message(MagicMock(id=GID))
         asyncio.run(cog.on_message(m))
-        self.assertEqual(wire(self.bot, m.reply.await_args.kwargs), {"users"})
+        self.assertEqual(wire(self.bot, m.channel.send.await_args.kwargs), {"users"})
         m = self.message(None)
         cog.last.clear()
         cog.dm_home = MagicMock(return_value=m.author)
@@ -221,7 +221,7 @@ class ExtraRoles(unittest.TestCase):
         cog = Assistant(self.f.bot)
         for have in (("member", "recruiter", "extra"), ("member", "extra")):
             m = self.f.member(2, *have)
-            self.f.g.get_member.side_effect = {2: m}.get
+            self.f.g.get_member.side_effect = {1: self.boss, 2: m}.get
             self.f.bot.get_cog = MagicMock(return_value=None)
             ctx = MagicMock(guild=self.f.g, author=self.boss)
             res = asyncio.run(cog.run(ctx, [{"type": "post", "user": 2, "post": "recruiter", "add": False}]))

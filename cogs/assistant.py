@@ -39,7 +39,7 @@ def site_intent(text):
     return bool(SITE_RX.search(t)) and "форум" not in t.lower()
 from core.names import forms, similarity
 from core.webmanage import more_power, no_new_power
-from core.botcore import (MAIL_MAX, MAIL_NOW, ONLY_USERS, RoleError, fmt_hours, fresh, mail_out, not_reached, now,
+from core.botcore import (MAIL_MAX, MAIL_NOW, ONLY_USERS, RoleError, fmt_hours, mail_out, not_reached, now, present,
                           parse_dt, role_why, safe_dm, warn_note)
 from core.parse import parse_when
 
@@ -106,6 +106,7 @@ REQUEST_RX = re.compile(r"\?[\s)!.]*$|^\W*(?:(?:а|ну|пожалуйста|п�
 SELF_WORDS = {"я", "меня", "мне", "мной", "себя", "себе", "автор", "автора", "me", "author"}
 # действия над голосовыми каналами: многим сразу — только после «Выполнить»
 CROWD = 3
+MANY = 8    # дел за один раз, не считая перечня людей (там — listed.MAX)
 # не найден человек — «Выполнить» не предлагаем
 NEED_PERSON = {"warn", "unwarn", "rank", "post", "expel", "kick", "ban", "nick", "mute", "unmute", "accept", "mentor_assign"}
 # «отмени последнее»: откатить не умеем, но помним — иначе отменилось бы что-то более раннее над другим человеком.
@@ -266,11 +267,21 @@ def tick(r):
     return r if r.startswith(BAD) or r.startswith("✅") else "✅ " + r
 
 
+def clip(text, size):
+    """Не длиннее size знаков: обрезанное не прячем — говорим, сколько ещё осталось."""
+    if len(text) <= size:
+        return text
+    keep = max(0, size - 24)
+    return f"{text[:keep]}…и ещё {len(text) - keep} знаков"
+
+
 def card_text(reply, lines, limit=4000):
     """Описание окна «Подтверди»: сначала место — действиям, реплике — остаток; что не влезло, названо числом."""
-    body, n = "", 0
+    body, n, size = "", 0, 3000
+    if sum(len(x) + 3 for x in lines) > limit - 60:  # всё целиком не влезает — длинные тексты ужимаем поровну
+        size = min(size, max(200, (limit - 60) // len(lines) - 3))
     for n, x in enumerate(lines, 1):
-        x = x if len(x) <= 3000 else x[:2999] + "…"
+        x = clip(x, size)
         if len(body) + len(x) + 3 > limit - 60:
             body += f"…и ещё {len(lines) - n + 1} — в окно не влезли, но тоже выполнятся"
             break
@@ -660,6 +671,14 @@ class Confirm(discord.ui.View):
         await settle(inter, self.sent, content="Отменено.", embed=None)
         if self.after:
             await self.after(None)
+
+
+class Results(list):
+    """Строки итога run. got — вышло ли каждое действие плана по порядку: True, False или None (очередь не дошла)."""
+
+    def __init__(self, n=0):
+        super().__init__()
+        self.got = [None] * n
 
 
 class OnlyPics(list):
@@ -1294,8 +1313,9 @@ class Assistant(commands.Cog):
                 await message.reply("Всё, на сегодня я с тобой наговорился. Завтра приходи.", mention_author=False)
             return
 
-        async def send(**kw):
-            sent = await message.reply(mention_author=False, **{"allowed_mentions": ONLY_USERS, **kw})
+        async def send(**kw):  # просьбу могли удалить («удали 3 сообщения» убирает и её) — тогда просто пишем в канал
+            sent = await message.channel.send(reference=message.to_reference(fail_if_not_exists=False), mention_author=False,
+                                              **{"allowed_mentions": ONLY_USERS, **kw})
             self.mine[sent.id] = message.author.id
             while len(self.mine) > 300:
                 self.mine.pop(next(iter(self.mine)))
@@ -1650,6 +1670,7 @@ class Assistant(commands.Cog):
             men = self.bot.get_cog("Mentorship") if a["type"] == "promote_newbies" else None
             if men:  # переведём ровно тех, кого показали
                 a["_ids"] = men.bulk_ids(ctx.guild, ctx.author, a.get("only_active") is not False, a.get("min_days"))
+        self.pin(ctx.guild, plan)
         lines = [str(self.describe(ctx.guild, {**a, "_author": ctx.author})) for a in plan]
         e = discord.Embed(title="🎩 Подтверди", description=card_text("\n".join([reply, *stop] if reply else stop), lines), color=config.COLOR)
         self.remember(ctx, request, "Попросил подтвердить: " + (reply or "действие"))
@@ -1661,16 +1682,35 @@ class Assistant(commands.Cog):
         view.sent = await send(embed=e, view=view)
         return "Подтверди кнопкой в чате"
 
+    def pin(self, g, plan):
+        """Имена → найденные люди: кнопка сработает ровно над теми, кого показали, даже если кто-то успел взять такой же ник."""
+        for a in plan:
+            if a.get("names") and a["type"] not in ASK and (found := self.find_members(g, a)):
+                a.pop("names")
+                a.pop("_mixed", None)
+                a["users"] = [m.id for m in found]
+                a["user"] = found[0].id
+        return plan
+
     def heavy(self, ctx, a):
         """Действие с войсом сразу над многими: подсунуть его ИИ чужим текстом легко — сначала показываем и ждём «Выполнить».
-        «Перенеси нас» (войс самого автора) — как было, сразу."""
+        «Перенеси нас» (войс самого автора) — как было, сразу. Отпуск другому — тоже через кнопку: ему уходит письмо."""
         t = a["type"]
+        if t in ("vacation", "vacation_end"):
+            return any(m.id != ctx.author.id for m in self.find_members(ctx.guild, a))
         if t == "say":
             return len(self.say_channel(ctx.guild, ctx.author, a)[0]) > 1
         if t not in ("move", "disconnect", "voice_mute"):
             return False
-        own = t == "move" and a.get("source") == "my" and not (a.get("users") or a.get("names"))
-        return a.get("source") == "all" or (not own and len(self.targets(ctx, a)) > CROWD)
+        return a.get("source") == "all" or len(self.crowd(ctx, a)) > CROWD
+
+    def crowd(self, ctx, a):
+        """id людей, над которыми действие с войсом; «перенеси нас» не считается."""
+        t = a["type"]
+        if t not in ("move", "disconnect", "voice_mute") or \
+                (t == "move" and a.get("source") == "my" and not (a.get("users") or a.get("names"))):
+            return set()
+        return {m.id for m in self.targets(ctx, a)}
 
     def problem(self, ctx, a):
         """Почему действие выполнить нельзя (тогда «Выполнить» под ним не даём) или None."""
@@ -1686,6 +1726,10 @@ class Assistant(commands.Cog):
                 return f"{what}: не понял, что написать."
             if not (found or a.get("_ids") or a.get("source") == "family"):
                 return f"{what}: не нашёл, кто такой «{named}», — назови точный ник." if named else f"{what}: не понял, кому. Назови точный ник."
+        if t == "ask_yesno" and not (found or a.get("_ids") or a.get("group")):
+            return f"{what}: не нашёл, кто такой «{named}», — назови точный ник." if named else f"{what}: не понял, кого спросить."
+        if t in ("vacation", "vacation_end") and (st := self.bot.get_cog("Staff")) and not all(st.may_vacation(ctx.author, m) for m in found):
+            return f"{what}: другому это оформляет только руководство или кадры."
         if t == "announce":
             if not (a.get("text") or a.get("title")):
                 return f"{what}: не понял, что объявить."
@@ -1702,6 +1746,7 @@ class Assistant(commands.Cog):
     def link_group(self, ctx, request, plan):
         """«Напиши тем, кто неактивен 3+ дней»: отбор людей → получатели ЛС/вопроса (`_ids`, ещё до «Выполнить»: кого
         показали, тем и уйдёт). → (план, None) или (план, что сказать человеку) — сомневаемся, кому, — не шлём никому."""
+        from cogs import asks
         from core import people
         for a in plan:
             for k in ("_ids", "_group"):
@@ -1711,29 +1756,41 @@ class Assistant(commands.Cog):
         for a in plan:
             if a["type"] not in ("dm", "ask_yesno") or a.get("users") or a.get("names"):
                 continue
-            whole = a.get("source") == "family" if a["type"] == "dm" else norm(a.get("group")) in ("вся семья", "все", "всем")
-            if a["type"] == "dm" and (a.get("source") == "all" or str(a.get("source") or "").startswith("channel:")):
-                a["_ids"] = [m.id for m in self.targets(ctx, a) if m.id != ctx.author.id]  # кого покажем, тем и уйдёт
-                a["_group"] = "кто сейчас в войсах" if a["source"] == "all" else "кто сейчас в этом войсе"
-                if not a["_ids"]:
-                    return plan, "Писать некому: в войсе сейчас никого, кроме тебя."
+            squad, tag, source = None, "", str(a.get("source") or "")  # названная группа: кого покажем, тем и уйдёт
+            if a["type"] == "dm":
+                whole = source == "family"
+                if source == "all" or source.startswith("channel:"):
+                    squad = [m.id for m in self.targets(ctx, a) if m.id != ctx.author.id]
+                    tag = "кто сейчас в войсах" if source == "all" else "кто сейчас в этом войсе"
+                    if not squad:
+                        return plan, "Писать некому: в войсе сейчас никого, кроме тебя."
+            else:
+                whole = asks.bare(a.get("group")) in asks.FAMILY_WORDS
+                if a.get("group") and self.bot.get_cog("Asks"):
+                    found, tag = asks.group_members(self.bot, ctx.guild, a["group"])
+                    if not found:
+                        return plan, f"{tag[:1].upper()}{tag[1:]}. Кому написать?"
+                    squad = [m.id for m in found]
+            if not whole and squad is None and (source or a.get("group")):
                 continue
-            if not whole and (a.get("source") or a.get("group")):
-                continue  # «армия» — своя группа
             f = a["filter"] if isinstance(a.get("filter"), dict) and a["filter"] else None
-            if f is None:
+            if f is None and (whole or squad is None):
                 used = next((p for p in plan if p["type"] == "people"), None)
                 f = used
             if f is None:
                 if whole and PART_RX.search(ask):
                     return plan, "Не понял, кому именно писать, а всей семье слать не буду. Скажи признак точнее: " \
                                  "неактивным, новичкам, с выговорами, должникам?"
+                if squad is not None:
+                    a["_ids"], a["_group"] = squad, tag
                 continue
             res = people.query(self.bot, ctx.guild, {**f, "in_family": True})
             label = people.criteria(res["filters"])
             if label == "вся семья" or any("не проверил" in n for n in res["notes"]):
                 return plan, "Не понял, по какому признаку отобрать людей, а всей семье слать не буду. Кому написать?"
-            ids = [m.id for m, _ in res["rows"] if m.id != ctx.author.id]
+            ids = [m.id for m, _ in res["rows"] if m.id != ctx.author.id and (squad is None or m.id in squad)]
+            if squad is not None and not whole:  # назвали и группу, и признак — только те, кто подходит под оба
+                label += f", {tag}"
             if not ids:
                 return plan, f"Писать некому: {label} — таких нет." + \
                     (f" ({'; '.join(res['notes'])})" if res["notes"] else "")
@@ -1936,7 +1993,7 @@ class Assistant(commands.Cog):
             return (f"{LABEL[t]}: **{str(a.get('title') or 'Объявление')[:200]}** — "
                     f"{f'<t:{int(when.timestamp())}:f>' if when else 'сразу'}{f' в {c.mention}' if c else ' в этот канал'}"
                     f"{', прочитаю и голосом' if a.get('voice') else ''}\n> "
-                    + (text[:1500] + ("…" if len(text) > 1500 else "")).replace("\n", "\n> "))
+                    + clip(text, 1500).replace("\n", "\n> "))
         if t == "gather":
             return f"{LABEL[t]}: {a.get('what', '')} · {a.get('when', '')} · {a.get('where') or ''}"
         if t == "purge":
@@ -1961,17 +2018,19 @@ class Assistant(commands.Cog):
         if a.get("_ids"):
             ids = a["_ids"]
             names = ", ".join(self.name(g, i) for i in ids[:40]) + (f" и ещё {len(ids) - 40}" if len(ids) > 40 else "")
-            more = f" Напишу первым {MAIL_MAX} из {len(ids)}." if len(ids) > MAIL_MAX else ""
-            return (f"{LABEL[t]} — {a['_group']}, {len(ids)} чел.: «{str(a.get('text', ''))[:700]}»\n"
-                    f"**Кому:** {names[:1800]}.{more}")
+            more = f" Напишу первым {MAIL_MAX} из {len(ids)}." if t == "dm" and len(ids) > MAIL_MAX else ""
+            return f"{LABEL[t]} — {a['_group']}, {len(ids)} чел.\n**Кому:** {names[:1400]}.{more}\n«{str(a.get('text') or '')[:1500]}»"
         if t == "ask_yesno":
             whom = who or (str(a.get("group") or "").strip() or "?")
-            return f"{LABEL[t]}: {whom} — «{str(a.get('text', ''))[:200]}» (ответы и причины «нет» — тебе в ЛС)"
+            return f"{LABEL[t]}: {whom} — «{str(a.get('text') or '')[:1500]}» (ответы и причины «нет» — тебе в ЛС)"
         if t == "dm":
             n = len(self.bot.family_members(g)) if a.get("source") == "family" else 0
             whom = who or (f"**ВСЕЙ СЕМЬЕ** ({n} чел.)" if n else "всем, кто в войсах" if a.get("source") == "all"
                            else "?")
-            return f"{LABEL[t]} {whom}: «{str(a.get('text', ''))[:700]}»"
+            return f"{LABEL[t]} {whom}: «{str(a.get('text') or '')[:1500]}»"
+        if t == "vacation":
+            term = " · ".join(str(x)[:60] for x in (f"{a['days']} дн." if a.get("days") else "", a.get("until")) if x)
+            return f"{LABEL[t]}: {who or 'себе'} — {term or '7 дн.'} · {str(a.get('reason') or 'без причины')[:200]}"
         if t == "nick":
             return f"{LABEL[t]} {who} → «{str(a.get('nick') or '')[:32] or 'сбросить'}»"
         tail = a.get("text") or a.get("query") or a.get("percent") or a.get("nick") or a.get("reason") or ""
@@ -2350,24 +2409,27 @@ class Assistant(commands.Cog):
         return ""
 
     async def run(self, message, plan, extra=None, bag=None):
-        """Выполнить план. О каждом действии — своя строка: сбой одного не мешает остальным и не прячет уже сделанное.
+        """Выполнить план → Results. О каждом действии — своя строка: сбой одного не мешает остальным и не прячет уже сделанное.
         bag — запись «отмени последнее» просьбы, которая идёт по шагам (undo_join)."""
-        g, me, bot = message.guild, fresh(message.author), self.bot
+        g, me, bot = message.guild, await present(message.author), self.bot
+        out = Results(len(plan))
+        if me is None:
+            out.append("⛔ Тебя уже нет на этом сервере — ничего не делаю.")
+            return out
         music = bot.get_cog("Music")
-        out = []
         batch = []  # что сделали за эту просьбу: [(что, как откатить или None)]
 
         def mark(what, fn=None):
             batch.append((what, fn))
         other, todo, cut = 0, [], 0
-        for a in plan:  # по людям из перечня — до listed.MAX, прочих действий — до 8 за раз
+        for i, a in enumerate(plan):  # по людям из перечня — до listed.MAX, прочих действий — до MANY за раз
             one = a["type"] in listed.SINGLE
             other += not one
-            if (len(todo) < listed.MAX) if one else (other <= 8):
-                todo.append(a)
+            if (len(todo) < listed.MAX) if one else (other <= MANY):
+                todo.append((i, a))
             else:
                 cut += 1
-        for a in todo:
+        for i, a in todo:
             t, lines_, marks = a["type"], len(out), len(batch)
             try:
                 if not self.may(me, t):  # между просьбой и «Выполнить» права могли снять
@@ -2914,10 +2976,13 @@ class Assistant(commands.Cog):
                             await message.delete()
                         except (discord.HTTPException, AttributeError):
                             pass
+                else:  # модуль, который это делает, не загружен
+                    out.append(f"❌ {LABEL.get(t, t)}: сейчас сделать не могу.")
             except Exception as e:  # noqa: BLE001 — причина словами, стек — в журнал ошибок
                 out.append(f"⚠️ {LABEL.get(t, t)}: не получилось — {self.trouble(t, e)}.")
             finally:
                 fresh_ = [r for r in out[lines_:] if not r.startswith(BAD)]
+                out.got[i] = bool(fresh_)
                 self_only = t in ("vacation", "vacation_end") and self.one(g, a) in (None, me)
                 if t in NO_UNDO and not self_only and fresh_ and len(batch) == marks:
                     mark(re.sub(r"^\W+", "", fresh_[0].split("\n")[0])[:120])
