@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 os.environ.setdefault("DISCORD_TOKEN", "test-token-for-web")
 
 import aiohttp
+import discord
 from aiohttp.test_utils import TestClient, TestServer
 from PIL import Image
 
@@ -251,6 +252,46 @@ class Pictures(Base):
                          {"own": {"apps": "ic-0123456789abcdef.png"}})
         self.assertEqual(design.clean({"own": {"apps": "ic-0123456789abcdef.png"}}, True), {})  # только в общей теме
         self.assertEqual(len(design.clean({"own": dict.fromkeys(design.ICONS, "ic-0123456789abcdef.png")})["own"]), design.OWN_MAX)
+
+    def test_icons_are_one_step(self):
+        """Десять значков подряд — один шаг отмены: прежнее оформление из истории не вытесняется."""
+        for bg in ("#101010", "#202020"):
+            design.save(self.db, 5, {"bg": bg})
+        names = list(design.ICONS)
+        for i in range(1, 12):
+            design.save(self.db, 5, {**design.saved(self.db, 5), "own": dict.fromkeys(names[:i], "ic-0123456789abcdef.png")})
+        self.assertTrue(design.undo(self.db, 5))
+        self.assertEqual(design.saved(self.db, 5), {"bg": "#202020"})
+        self.assertTrue(design.undo(self.db, 5))
+        self.assertEqual(design.saved(self.db, 5), {"bg": "#101010"})
+        icon = {"own": {"help": "ic-0123456789abcdef.png"}}
+        design.save(self.db, 5, {"bg": "#101010", **icon})
+        design.save(self.db, 5, {"bg": "#303030", **icon})  # сменили цвет — это уже отдельный шаг
+        design.undo(self.db, 5)
+        self.assertEqual(design.saved(self.db, 5), {"bg": "#101010", **icon})
+        design.save(self.db, 5, {"bg": "#101010"})  # значки убрали все разом — их ещё можно вернуть
+        design.undo(self.db, 5)
+        self.assertEqual(design.saved(self.db, 5), {"bg": "#101010", **icon})
+
+    def test_import_keeps_own_pictures(self):
+        """Файл настроек меняет вид, но не стирает свои фон, герб и значки; загрузка отменяется одним нажатием."""
+        from core import portable
+        mine = {"bg": "#101010", "crest": "own", "image": "bg-1.png", "emblem": "em-1.png", "own": {"apps": "ic-0123456789abcdef.png"}}
+        design.save(self.db, 5, mine)
+        design.save(self.db, 5, {"bg": "#111111", "image": "bg-2.png"}, "jobs")
+        data = {"design:base": json.dumps({"bg": "#202020", "crest": "server"}), "design:panel:jobs": json.dumps({"bg": "#212121"}),
+                "design:panel:roster": json.dumps({"bg": "#222222"}), "set:warn_limit": "4"}
+        n = portable.apply(self.db, discord.Object(5), data)
+        self.assertEqual((n, n.look), (4, True))
+        self.assertEqual(design.saved(self.db, 5), {**mine, "bg": "#202020"})
+        self.assertEqual(design.saved(self.db, 5, "jobs"), {"bg": "#212121", "image": "bg-2.png"})
+        steps = len(design.history(self.db, 5))
+        portable.apply(self.db, 5, data)  # тот же файл ещё раз ничего не меняет
+        self.assertEqual(len(design.history(self.db, 5)), steps)
+        design.undo(self.db, 5)
+        self.assertEqual((design.saved(self.db, 5), design.saved(self.db, 5, "jobs"), design.saved(self.db, 5, "roster")),
+                         (mine, {"bg": "#111111", "image": "bg-2.png"}, {}))
+        self.assertFalse(portable.apply(self.db, 5, {"set:warn_limit": "5"}).look)
 
     def test_tidy_keeps_what_is_used(self):
         names = [uploads.save_design(5, "bg", pic())[0] for _ in range(4)]

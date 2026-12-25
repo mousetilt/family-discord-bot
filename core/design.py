@@ -197,12 +197,33 @@ def _snapshot(db, gid):
     return {r["key"]: r["value"] for r in db.all("SELECT key, value FROM guild_settings WHERE guild_id=? AND (key=? OR key LIKE ?)", gid, BASE, PANEL + "%")}
 
 
+def _no_icons(snap):
+    """Снимок без своих значков: по нему видно, что поменялись только они."""
+    out = {}
+    for k, v in snap.items():
+        t = json.loads(v)
+        if t := {x: y for x, y in t.items() if x != "own"} if k == BASE else t:
+            out[k] = t
+    return out
+
+
+def _only_icons(a, b):
+    try:
+        return _no_icons(a) == _no_icons(b)
+    except (TypeError, ValueError, AttributeError):
+        return False
+
+
 def save(db, gid, theme, panel=None, home=False):
     """Применить тему (пустая — вернуть стандартную). Прошлое оформление — в историю."""
     hist = history(db, gid)
     now = _snapshot(db, gid)
     key, new = (PANEL + panel if panel else BASE), clean(theme, bool(panel), home)
-    if not hist or hist[-1] != now:
+    after = {k: v for k, v in now.items() if k != key} | ({key: json.dumps(new, ensure_ascii=False)} if new else {})
+    # значки меняют по одному и подряд: вся серия — один шаг, иначе десяток значков вытеснил бы прошлое оформление.
+    # Убрали все свои значки разом (сброс) — шаг отдельный: их ещё можно вернуть
+    series = '"own"' in after.get(BASE, "") and bool(hist) and _only_icons(hist[-1], now) and _only_icons(now, after)
+    if not hist or hist[-1] != now and not series:
         hist.append(now)
     db.gset(gid, HIST, json.dumps(hist[-KEEP:], ensure_ascii=False))
     if new:
@@ -210,6 +231,21 @@ def save(db, gid, theme, panel=None, home=False):
     else:
         db.gdel(gid, key)
     return new
+
+
+def load_file(db, gid, themes):
+    """Темы из файла настроек {ключ: тема}: свои фон, герб и значки семьи остаются (в файле их не бывает), всё вместе — один шаг истории."""
+    past, now = history(db, gid), _snapshot(db, gid)
+    for key, t in themes.items():
+        panel = key[len(PANEL):] if key.startswith(PANEL) else None
+        mine = saved(db, gid, panel, True)
+        keep = {k: mine[k] for k in ("image", "emblem", "own") if k in mine}
+        if mine.get("emblem") and mine.get("crest"):
+            keep["crest"] = mine["crest"]  # иначе свой герб остался бы в базе, но не на панелях
+        save(db, gid, {**t, **keep}, panel)
+    if _snapshot(db, gid) != now and (not past or past[-1] != now):
+        past.append(now)
+    db.gset(gid, HIST, json.dumps(past[-KEEP:], ensure_ascii=False))
 
 
 def history(db, gid):

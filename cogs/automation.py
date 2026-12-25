@@ -742,6 +742,9 @@ class Automation(commands.Cog):
             return
         music = self.bot.get_cog("Music")
         if r["kind"] == "gather":
+            gat = self.bot.get_cog("Gatherings")
+            if gat and not gat.voice_ok(r):
+                return
             if music:
                 await music.announce(g, [c.id for c in music.voice_targets(g)], siren=False, text=r["text"])
             return
@@ -769,7 +772,8 @@ class Automation(commands.Cog):
     async def sched_loop(self):
         db = self.bot.db
         for r in db.all("SELECT * FROM reminders WHERE status='wait' AND run_at<=?", int(time.time())):
-            db.q("UPDATE reminders SET status='done' WHERE id=?", r["id"])
+            if not db.q("UPDATE reminders SET status='done' WHERE id=? AND status='wait' AND run_at=?", r["id"], r["run_at"]).rowcount:
+                continue  # пока звучало предыдущее, это перенесли или отменили
             if time.time() - r["run_at"] > (GATHER_LATE if r["kind"] == "gather" else REMIND_LATE):
                 continue  # бот был выключен дольше — напоминать уже поздно
             try:

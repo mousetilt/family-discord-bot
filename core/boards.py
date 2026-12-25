@@ -121,10 +121,11 @@ def in_voice(bot, g):
 
 def gathers(bot, g):
     """Сборы, которые ещё не начались: [(unix, что, где)] по времени."""
-    out, t = [], time.time()
-    for r in bot.db.all("SELECT data FROM events WHERE guild_id=? AND created_at>?", g.id, ago(31)):
+    from cogs.gatherings import live_rows
+    out = []
+    for r in live_rows(bot.db, time.time(), g.id):
         d = json.loads(r["data"])
-        if d.get("ts") and d["ts"] > t and not d.get("checked"):
+        if not d.get("checked"):
             out.append((int(d["ts"]), str(d.get("what") or "сбор"), str(d.get("where") or "")))
     return sorted(out)
 

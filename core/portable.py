@@ -221,16 +221,22 @@ def apply(db, gid, data):
             good[k] = check(k, str(v))
         except (ValueError, KeyError, TypeError, AttributeError, OverflowError) as e:
             bad.append(f"{k} — {e if isinstance(e, ValueError) and re.search('[а-я]', str(e)) else 'непонятное значение'}")
+    from . import design
+    looks = {k: json.loads(v) for k, v in good.items() if k.startswith("design:")}
     with db.tx():
         for k, v in good.items():
-            db.gset(gid, k, v)
+            if k not in looks:
+                db.gset(gid, k, v)
+        if looks:
+            design.load_file(db, getattr(gid, "id", gid), looks)
     n = Applied(len(good))
-    n.bad = bad
+    n.bad, n.look = bad, bool(looks)
     return n
 
 
 class Applied(int):
     bad: list = []
+    look = False  # в файле было оформление
 
 
 def describe(data):

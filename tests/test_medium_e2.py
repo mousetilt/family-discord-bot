@@ -1349,6 +1349,27 @@ class Apps(unittest.TestCase):
         self.assertIsNone(self.cog.open_app(self.g, self.u))
         self.assertIn("нечего", asyncio.run(self.cog.withdraw(self.g, self.u)))
 
+    def test_withdraw_pause(self):
+        """«Подать → отозвать» по кругу не гоняют: новая заявка — через полчаса, и из окна, открытого раньше, тоже."""
+        aid = self.app(status="new", message_id=70)
+        self.cog.archive = AsyncMock(return_value=True)
+        self.bot.feature = lambda g, k: False
+        self.assertIn("через 30 минут", asyncio.run(self.cog.withdraw(self.g, self.u)))
+
+        def go(fn, *a):
+            i = MagicMock(user=self.u, guild=self.g, response=AsyncMock(), client=self.bot)
+            asyncio.run(fn(i, *a))
+            return i.response
+        vals = {"nick": "A_B", "static": "77"}
+        for r in (go(self.cog.start_apply), go(self.cog.anketa_submitted, vals)):
+            self.assertIn("через **30 мин**", r.send_message.await_args.args[0])
+            r.send_modal.assert_not_awaited()
+        self.assertIn("30 мин", self.cog.status_text(self.g, self.u))
+        self.assertEqual(self.db.one("SELECT COUNT(*) n FROM applications")["n"], 1)
+        self.db.q("UPDATE applications SET decided_at=? WHERE id=?", (now() - dt.timedelta(minutes=31)).isoformat(), aid)
+        go(self.cog.start_apply).send_modal.assert_awaited_once()
+        self.assertIn("Можно подать новую", self.cog.status_text(self.g, self.u))
+
     def test_exam_pause(self):
         """М-4: истёкший тест — несданная попытка; второй экзамен рядом с первым не открыть; старое окно не отвечает."""
         q = [{"q": "В", "options": ["а", "б"], "correct": 0, "topic": "т"}] * 3
