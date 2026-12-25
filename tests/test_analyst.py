@@ -144,8 +144,9 @@ class Access(unittest.TestCase):
         bot, g, me = family()
         db = bot.db
         from cogs import choices, forumwatch, garage, jobs, journal
-        from core import quest
+        from core import company, quest
         quest.ensure(db)
+        company.ensure(db)
         fill_game(db)
         for mod in (choices, forumwatch, garage, jobs, journal):
             db.c.executescript(next(getattr(mod, n) for n in ("SCHEMA",) if hasattr(mod, n)))
@@ -168,6 +169,8 @@ class Access(unittest.TestCase):
             "INSERT INTO chronicle(guild_id, kind, text) VALUES(5,'x','было')",
             "INSERT INTO streams(guild_id, user_id, title) VALUES(5,2,'Стрим')",
             "INSERT INTO msg_day VALUES(5,2,'2026-12-01',10,7)",
+            "INSERT INTO company_done(id, guild_id, contract, ts, by_id) VALUES(1,5,'fish',1765000000,2)",
+            "INSERT INTO company_who VALUES(1,5,2,1765000000)",
         ):
             db.q(sql)
         db.q("INSERT INTO events VALUES(900,5,?,'2026-12-01T10:00:00+00:00')", json.dumps(

@@ -9,10 +9,12 @@ ERASE = {
     "activity": ("user_id",), "voice_sess": ("user_id",), "voice_ev": ("user_id",), "msg_day": ("user_id",),
     "msg_cache": ("author_id",), "member_log": ("user_id",), "flags": ("user_id",), "meeting_lines": ("user_id",),
     "persona": ("user_id",), "quest_answers": ("user_id",), "quest_state": ("user_id",), "dm_ask_answers": ("user_id",),
-    "dm_relay": ("recipient_id", "sender_id"), "member_jobs": ("user_id",), "company_who": ("user_id",), "pictures": ("user_id",), "probes": ("user_id",),
+    "dm_relay": ("recipient_id", "sender_id"), "member_jobs": ("user_id",), "pictures": ("user_id",), "probes": ("user_id",),
     "presence_log": ("user_id",), "quiz_answers": ("user_id",), "web_tickets": ("user_id",),
-    "design_req": ("user_id",), "design_msg": ("user_id",),
+    "design_req": ("user_id",), "design_msg": ("user_id",), "company_who": ("user_id",),
 }
+# запись нужна семье (по сданным контрактам считается рейтинг компании) — остаётся без имени
+FORGET = {"company_done": ("by_id",)}
 KEYS = ("alias:{}", "persona:novisit:{}", "persona:catchup:{}")  # личные ключи в настройках серверов
 
 
@@ -25,8 +27,10 @@ def erase(db, uid):
             for c in cols:
                 if c in have:
                     n += db.q(f"DELETE FROM {table} WHERE {c}=?", int(uid)).rowcount  # noqa: S608 — имена из ERASE
-        if db.all("PRAGMA table_info(company_done)"):  # сама сдача нужна для рейтинга компании — убираем только, кто её отметил
-            db.q("UPDATE company_done SET by_id=NULL WHERE by_id=?", int(uid))
+        for table, cols in FORGET.items():
+            if db.all(f"PRAGMA table_info({table})"):
+                for c in cols:
+                    n += db.q(f"UPDATE {table} SET {c}=NULL WHERE {c}=?", int(uid)).rowcount  # noqa: S608 — имена из FORGET
         for k in KEYS:
             n += db.q("DELETE FROM guild_settings WHERE key=?", k.format(int(uid))).rowcount
     return n
@@ -64,7 +68,7 @@ PRIVACY = '''<h1>🔒 Конфиденциальность</h1>
 
 <div class="card"><h2>Семья и игра</h2><ul>
 <li><b>Состав</b>: ID и ники, ранги, заявки и ответы теста, выговоры, штрафы, взносы, зарплаты, отпуска, отметки на сборах и в опросах,
-место работы в игре. Хранится, пока семья пользуется ботом: это её записи.</li>
+место работы в игре, какие контракты компании отмечал. Хранится, пока семья пользуется ботом: это её записи.</li>
 <li><b>Игровые данные</b>, если семья включила базу данных: номера счёта и телефона персонажа, статики. Их видит семья; ушёл из
 семьи — они стираются.</li>
 <li><b>Форум и рейтинги игры</b>: открытые жалобы и суды, где упомянуты люди семьи, рейтинг и территории семей из официальных данных
@@ -99,7 +103,7 @@ PRIVACY = '''<h1>🔒 Конфиденциальность</h1>
 
 <div class="card"><h2>Как удалить</h2><ul>
 <li>Заметки Швейцара — сам: <code>/помощник забудь_меня</code> или «Мой профиль» на сайте.</li>
-<li>Активность, войс, свои фразы из протоколов, сохранённые сообщения и игровые данные — <a href="/support">напиши в поддержку</a> с того
+<li>Активность, войс, свои фразы из протоколов, сохранённые сообщения, игровые данные и отметки о контрактах — <a href="/support">напиши в поддержку</a> с того
 аккаунта, о котором речь: разработчик сотрёт их вручную.</li>
 <li>Заявки, выговоры и записи казны — это документы семьи, об их удалении говори с её руководством.</li>
 <li>Не хочешь, чтобы тебя распознавал Швейцар, — выключи микрофон или выйди из войса, пока он слушает; на собрании — так же.</li>
