@@ -7,7 +7,8 @@ https://shveicar.apps.bot-hosting.cloud.
 
   python tools/announce.py me
   python tools/announce.py draft --guild 123 --title "…" --text-file text.txt [--image ai|plain|url|file|none]
-                                 [--url https://…] [--file картинка.jpg] [--ping ""|news|here|everyone] [--channel 456] [--kind НОВОСТИ]
+                                 [--url https://…] [--file картинка.jpg] [--ping ""|news|here|everyone|member,newbie] [--channel 456] [--kind НОВОСТИ]
+      ping по рангам: newbie, member, senior — один или несколько через запятую; кого позовёт — поле who в ответе
   python tools/announce.py show 7          python tools/announce.py image 7 out.png
   python tools/announce.py edit 7 --title "…" [--text-file …] [--ping …] [--channel …]
   python tools/announce.py redraw 7 --image ai|plain|url|none [--url …]
@@ -96,7 +97,7 @@ def main():
         s.add_argument("--title")
         s.add_argument("--text")
         s.add_argument("--text-file")
-        s.add_argument("--ping")
+        s.add_argument("--ping", help="news, here, everyone или ранги через запятую: newbie, member, senior")
         s.add_argument("--channel")
         s.add_argument("--kind")
         s.add_argument("--style", choices=["fun", "serious"], help="обложка: весёлая (по умолчанию) или строгая")

@@ -99,6 +99,66 @@ class Api(unittest.TestCase):
                 tmp.cleanup()
         self.run_app(fn)
 
+    def test_ping_ranks(self):
+        """Объявление зовёт только названные ранги — по привязке семьи; роли нет — отказ до публикации."""
+        async def fn(c, bot, cog, g):
+            def role(rid, name, people):
+                r = MagicMock(spec=w.discord.Role, id=rid, mention=f"<@&{rid}>", members=[0] * people, mentionable=False)
+                r.name = name
+                r.is_default.return_value = False
+                return r
+            roles = {301: role(301, "Салаги", 2), 302: role(302, "Свои", 7), 303: role(303, "Свои-2", 1)}
+            g.get_role.side_effect = roles.get
+            main = {"newbie": 301, "member": 302}
+            bot.role.side_effect = lambda guild, key: roles.get(main.get(key))
+            bot.role_ids.side_effect = lambda guild, keys: {302, 303, 999} if keys == ["member"] else {main[k] for k in keys if k in main}
+            news = MagicMock(spec=w.discord.TextChannel, id=900, send=AsyncMock(return_value=MagicMock(jump_url="https://d/1")))
+            news.name = "объявления"
+            g.get_channel.side_effect = lambda cid: news if cid == 900 else None
+            bot.ch.side_effect = lambda guild, key: news if key == "news" else None
+            bot.embed.side_effect = lambda t, d, col, guild: w.discord.Embed(title=t, description=d)
+            bot.get_guild.side_effect = lambda gid: g if gid == 5 else None
+            bot.get_user.return_value = None
+            cog.api_user = AsyncMock(return_value=LEAD)
+
+            async def post(path, **body):
+                r = await c.post("/api/v1/drafts" + path, json=body)
+                return r.status, await r.json()
+            code, res = await post("", guild_id="5", title="Сбор", text="т", ping="Member, newbie")
+            d = res["draft"]
+            self.assertEqual((code, d["ping"]), (200, "newbie,member"))
+            for part in ("Новички — роль @Салаги (2 чел.)", "роль @Свои (7 чел.), роль @Свои-2"):
+                self.assertIn(part, d["who"])
+            shown = (await (await c.get(f"/api/v1/drafts/{d['id']}")).json())["draft"]
+            self.assertEqual(shown["who"], d["who"])
+            row = dict(bot.db.one("SELECT * FROM api_drafts"))
+            self.assertIn("позовёт: " + d["who"], cog.api_embed(g, row, preview=True).footer.text)
+            for bad, why in (("senior", "Старший состав"), ("member,senior", "Старший состав"), ("member,everyone", "ping"), ("leader", "ping")):
+                code, res = await post(f"/{d['id']}/edit", ping=bad)
+                self.assertEqual(code, 400, bad)
+                self.assertIn(why, res["error"])
+            # роль удалили, пока черновик ждал, или бот не может её позвать — не публикуем, черновик цел
+            gone = roles.pop(301)
+            code, res = await post(f"/{d['id']}/publish")
+            self.assertEqual((code, "Новички" in res["error"]), (400, True))
+            roles[301] = gone
+            news.permissions_for.return_value.mention_everyone = False
+            self.assertIn("не придёт", (await post(f"/{d['id']}/publish"))[1]["error"])
+            news.send.assert_not_awaited()
+            news.permissions_for.return_value.mention_everyone = True
+            self.assertEqual((await post(f"/{d['id']}/publish"))[0], 200)
+            kw = news.send.await_args.kwargs
+            self.assertEqual(kw["content"], "<@&301> <@&302> <@&303>")
+            am = kw["allowed_mentions"]
+            self.assertEqual((am.everyone, am.users, [r.id for r in am.roles]), (False, False, [301, 302, 303]))
+            # старые черновики: пинг, как раньше
+            for ping, want in (("", None), (None, None), ("here", "@here"), ("everyone", "@everyone"), ("news", None)):
+                did = bot.db.q("INSERT INTO api_drafts(guild_id, user_id, channel_id, title, text, ping, created) VALUES(5,?,900,'т','т',?,0)",
+                               LEAD, ping).lastrowid
+                self.assertEqual((await post(f"/{did}/publish"))[0], 200, ping)
+                self.assertEqual(news.send.await_args.kwargs["content"], want, ping)
+        self.run_app(fn)
+
     async def flow(self, c, bot, cog, g):
         sess = {"k": "s", "u": LEAD, "n": "Глава", "e": int(time.time()) + 600}
         c.session.cookie_jar.update_cookies({w.COOKIE: w.sign(sess)})

@@ -7,6 +7,7 @@ SHA-256 — `web:api_hash`, чей — `web:api_user`). Ключ действу�
   GET  /api/v1/me                      — кто я, семьи и их текстовые каналы (куда можно писать)
   POST /api/v1/drafts                  — черновик {guild_id, title, text, channel_id?, ping?, image?, image_url?, kind?}
                                          image: ai · plain · url · none (обложку рисует core/newsart)
+                                         ping: "" · news · here · everyone · ранги через запятую: newbie, member, senior
   GET  /api/v1/drafts/<id>             — черновик; /image — картинка (PNG)
   POST /api/v1/drafts/<id>/edit        — {title?, text?, ping?, channel_id?}
   POST /api/v1/drafts/<id>/image       — перерисовать {image, image_url?}
@@ -44,6 +45,7 @@ CREATE TABLE IF NOT EXISTS api_drafts(
 """
 IMAGE_MODES = ("ai", "plain", "url", "file", "none")  # file — своя картинка в image_data (base64)
 PINGS = ("", "news", "here", "everyone")
+RANKS = {"newbie": "Новички", "member": "Члены семьи", "senior": "Старший состав"}  # эти можно и списком: «member,newbie»
 FAIL_PAUSE = 1.5
 
 
@@ -68,6 +70,14 @@ def jerr(msg, status=400):
 
 def jok(**data):
     return web.json_response({"ok": True, **data}, dumps=lambda o: json.dumps(o, ensure_ascii=False))
+
+
+def clean_ping(raw):
+    """«Member, newbie» → «newbie,member»; слово из PINGS — как есть; непонятное или смесь с here/everyone — None."""
+    words = {w for x in (raw if isinstance(raw, list) else str(raw or "").split(",")) if (w := str(x).strip().lower())}
+    if not words or len(words) == 1 and words <= set(PINGS):
+        return next(iter(words), "")
+    return ",".join(k for k in RANKS if k in words) if words <= set(RANKS) else None
 
 
 class DraftButton(discord.ui.DynamicItem[discord.ui.Button], template=r"apid:(?P<a>pub|del):(?P<d>\d+)"):
@@ -156,12 +166,33 @@ class ApiPages:
         r = self.bot.db.one("SELECT * FROM api_drafts WHERE id=? AND user_id=?", did, uid)
         return dict(r) if r else None
 
+    def api_ranks(self, g, ping):
+        """Роли рангов из ping → ({ранг: [роли сервера]}, чего не хватает словами или None). Роли — по привязке семьи."""
+        out = {}
+        for k in (x for x in (ping or "").split(",") if x in RANKS):
+            found = [self.bot.role(g, k), *(g.get_role(i) for i in sorted(self.bot.role_ids(g, [k])))]
+            out[k] = [r for i, r in enumerate(found) if r and not r.is_default() and r not in found[:i]]
+        lost = [f"«{RANKS[k]}» ({k})" for k, roles in out.items() if not roles]
+        return out, (f"На сервере нет роли для: {', '.join(lost)} — звать некого. Привяжи роль на сайте → «Роли» или убери её из ping"
+                     if lost else None)
+
+    def api_who(self, g, ping):
+        """Кого позовёт объявление — словами: для превью и ответа API."""
+        if ping in ("here", "everyone"):
+            return "@everyone — всех на сервере" if ping == "everyone" else "@here — всех, кто сейчас в сети"
+        if ping == "news":
+            role = self.bot.role(g, "n_news") if g else None
+            return f"роль @{role.name}" if role else "никого: роли новостей на сервере нет"
+        ranks = self.api_ranks(g, ping)[0] if g else {}
+        return "; ".join(f"{RANKS[k]} — " + (", ".join(f"роль @{r.name} ({len(r.members)} чел.)" for r in roles) or "роли на сервере нет")
+                         for k, roles in ranks.items()) or "никого"
+
     def api_out(self, d):
         g = self.bot.get_guild(d["guild_id"])
         ch = g.get_channel(d["channel_id"]) if g and d["channel_id"] else None
         return {"id": d["id"], "guild": g.name if g else None, "guild_id": d["guild_id"],
                 "channel": f"#{ch.name}" if ch else None, "channel_id": d["channel_id"], "title": d["title"],
-                "text": d["text"], "ping": d["ping"], "image": d["image_mode"], "has_image": bool(d["image_file"]),
+                "text": d["text"], "ping": d["ping"], "who": self.api_who(g, d["ping"]), "image": d["image_mode"], "has_image": bool(d["image_file"]),
                 "status": d["status"], "url": d.get("message_url"),
                 **({"image_check": d["_info"]} if d.get("_info") else {})}
 
@@ -196,7 +227,7 @@ class ApiPages:
         if preview:
             ch = g.get_channel(d["channel_id"]) if d["channel_id"] else None
             e.set_footer(text=f"Черновик №{d['id']} · {g.name} · {('#' + ch.name) if ch else 'канал?'}"
-                              f"{' · пинг: ' + d['ping'] if d['ping'] else ''}")
+                              f"{' · позовёт: ' + self.api_who(g, d['ping']) if d['ping'] else ''}"[:2048])
         return e
 
     def api_file(self, g, d):
@@ -255,6 +286,17 @@ class ApiPages:
             role = self.bot.role(g, "n_news")
             if role:
                 content, allowed = role.mention, discord.AllowedMentions(roles=True)
+        elif d["ping"]:
+            ranks, lost = self.api_ranks(g, d["ping"])
+            if lost or not ranks:
+                return None, lost or "Непонятно, кого звать, — задай ping заново"
+            roles = list({r.id: r for rs in ranks.values() for r in rs}.values())
+            mute = [r.name for r in roles if not r.mentionable]
+            if mute and not ch.permissions_for(g.me).mention_everyone:
+                return None, (f"Роль @{', @'.join(mute)} не придёт уведомлением: дай боту в #{ch.name} право «Упоминать @everyone, @here и "
+                              "все роли» или разреши всем упоминать эту роль")
+            content = " ".join(r.mention for r in roles)
+            allowed = discord.AllowedMentions(everyone=False, users=False, roles=roles)
         e = self.api_embed(g, d, author=me)
         f = self.api_file(g, d)
         if f:
@@ -368,7 +410,7 @@ class ApiPages:
             from core import localears, newsart
             used, limit = mem_usage()
             health = {"mem_mb": round((used or 0) / 1e6), "limit_mb": round(limit / 1e6) if limit else None, "ears": localears.ears.state()}
-            return jok(health=health, user=uid, families=fams, image_modes=list(IMAGE_MODES), pings=list(PINGS),
+            return jok(health=health, user=uid, families=fams, image_modes=list(IMAGE_MODES), pings=[*PINGS, *RANKS],
                        arts={k: v[0] for k, v in newsart.ART.items()})
         if what == "design":  # запросы семей на оформление (core/webdesign.py)
             return await self.api_design(request, uid, body)
@@ -456,9 +498,11 @@ class ApiPages:
         if not (d.get("title") or d.get("text")):
             return "Нужен заголовок или текст"
         if "ping" in body:
-            p = str(body.get("ping") or "")
-            if p not in PINGS:
-                return f"ping: одно из {', '.join(repr(x) for x in PINGS)}"
+            p = clean_ping(body.get("ping"))
+            if p is None:
+                return f"ping: одно из {', '.join(repr(x) for x in PINGS)} или ранги через запятую: {', '.join(RANKS)}"
+            if lost := self.api_ranks(g, p)[1]:
+                return lost
             d["ping"] = p
         if "channel_id" in body:
             cid = str(body.get("channel_id") or "")
