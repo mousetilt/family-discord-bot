@@ -691,10 +691,10 @@ class AI:
         data = await self._post(CLAUDE_URL, payload, headers, timeout=90 if smart else 45)
         self._spend(data, model)
         if data.get("stop_reason") == "refusal":
-            raise AIUnavailable("Claude отказался отвечать на этот запрос")
+            raise EmptyAnswer("Claude отказался отвечать на этот запрос")
         text = "".join(b.get("text", "") for b in data.get("content") or [] if b.get("type") == "text")
         if not text.strip():
-            raise AIUnavailable(f"Claude не дал текста (stop_reason={data.get('stop_reason')})")
+            raise EmptyAnswer(f"Claude не дал текста (stop_reason={data.get('stop_reason')})")
         return text
 
 

@@ -16,6 +16,7 @@ from core.botcore import ONLY_USERS, guarded, now, now_iso, role_why, safe_dm, w
 
 log = logging.getLogger("family-bot.mod")
 BATCH_TRIES = 8  # запросов к ИИ на одну пачку сообщений, если он на неё не отвечает
+BATCH_TRIES_PAID = 5  # то же для Claude: каждый повтор платный
 
 # «за реал». Рубль — игровая валюта: «за 50 лям руб», «доход 300к руб», «налог 15 000 руб» — цены и расходы в игре. Настоящие деньги —
 # это слова («за реалку», «на карту») или похожая на настоящую сумма (до пяти цифр) после «за/по/=» или количества вирт.
@@ -325,7 +326,7 @@ class Moderation(commands.Cog):
         ai = self.bot.ai_for(g)
         if not ai.on:
             return
-        parts, tries = [batch], BATCH_TRIES
+        parts, tries = [batch], BATCH_TRIES_PAID if getattr(ai, "is_claude", False) is True else BATCH_TRIES
         while parts and tries:
             part, tries = parts.pop(0), tries - 1
             # повторы частей — только младшей моделью: перебирать все на каждой части — тратить бесплатный лимит

@@ -4,6 +4,7 @@
 С-103 — test_fix_d2 (apps-4) и test_accept."""
 import asyncio
 import datetime as dt
+import json
 import unittest
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -447,6 +448,37 @@ class Blocked(unittest.TestCase):
         self.assertEqual(len(calls), len(ai.models) + mod.BATCH_TRIES - 1)  # все модели — только на целую пачку
         self.assertEqual(set(calls[len(ai.models):]), {ai.models[0]})
         self.assertEqual(ai.used_today(), len(calls))
+
+
+class ClaudeRefusal(unittest.TestCase):
+    """Находка 4: отказ Claude — пустой ответ: пачка делится (но частей меньше, чем у бесплатных), расход записан."""
+
+    def test_batch_in_parts(self):
+        def answer(p):
+            rows = [x for x in p["messages"][0]["content"][-1]["text"].splitlines() if x.startswith("{")]
+            if any("плохое" in x for x in rows):
+                return {"stop_reason": "refusal", "content": [], "usage": {"input_tokens": 1000}}
+            found = [{"i": json.loads(x)["i"], "severity": "low"} for x in rows if "ругань" in x]
+            return {"stop_reason": "end_turn", "usage": {"input_tokens": 1000},
+                    "content": [{"type": "text", "text": json.dumps({"violations": found})}]}
+        ai, calls = family_ai({"claude": "k"}, answer)
+        cog = mod.Moderation.__new__(mod.Moderation)
+        cog.flag, cog.bot = AsyncMock(), MagicMock()
+        cog.bot.feature.return_value, cog.bot.brand, cog.bot.ai_for.return_value = False, lambda g, t: t, ai
+        batch = [MagicMock(content=t) for t in ["плохое"] + ["ок"] * 20 + ["ругань"] + ["ок"] * 18]
+        for m in batch:
+            m.channel.name, m.author.display_name = "чат", "Петя"
+        asyncio.run(cog.check_batch(NS(name="s"), batch))
+        self.assertEqual([c.args[0] for c in cog.flag.await_args_list], [batch[21]])
+        self.assertEqual(len(calls), mod.BATCH_TRIES_PAID)
+        self.assertLess(mod.BATCH_TRIES_PAID, mod.BATCH_TRIES)
+        self.assertEqual(ai.used_today(), len(calls))
+        self.assertEqual(ai.db.one("SELECT calls FROM ai_usage WHERE day=?", ai._claude_key())["calls"], len(calls))
+        self.assertTrue(ai.db.all("SELECT * FROM ai_cost"))
+        for data in ({"stop_reason": "refusal"}, {"stop_reason": "max_tokens", "content": []}):
+            ai._post = AsyncMock(return_value=data)
+            with self.assertRaises(EmptyAnswer):
+                asyncio.run(ai._claude("m", "s", "p", 10))
 
 
 class ImportLimits(unittest.TestCase):
