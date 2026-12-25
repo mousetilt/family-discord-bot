@@ -1,9 +1,14 @@
 import asyncio
+import io
+import pathlib
+import tempfile
 import unittest
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from core import appemoji, design
+from PIL import Image
+
+from core import appemoji, design, iconart, uploads
 from core.db import DB
 from tests.discord_stand import fail
 
@@ -15,6 +20,8 @@ class AppEmoji(unittest.TestCase):
     def test_files_and_names(self):
         names = [n for n, _g, _b in appemoji.LIST]
         self.assertEqual(len(names), len(set(names)))
+        self.assertEqual(set(design.ICONS), set(names))  # у каждого значка есть русское название и картинка
+        self.assertEqual(set(design.ICONS), {p.stem for p in iconart.GLYPHS.glob("*.png")})
         for n in names:
             self.assertRegex(n, r"^[a-z0-9_]{2,32}$")
             p = appemoji.DIR / f"{n}.png"
@@ -66,7 +73,7 @@ class FamilySets(unittest.IsolatedAsyncioTestCase):
 
     @staticmethod
     def reset():
-        for x in (appemoji._loaded, appemoji._sets, appemoji._guild, appemoji._queue):
+        for x in (appemoji._loaded, appemoji._sets, appemoji._guild, appemoji._queue, appemoji._own, appemoji._mine, appemoji._need):
             x.clear()
         appemoji._state.update(known=False, syncing=False, busy=False, total=0)
 
@@ -158,6 +165,68 @@ class FamilySets(unittest.IsolatedAsyncioTestCase):
             hub.cando_view(self.guilds[1])
         self.assertEqual({getattr(g, "id", None) for g in seen}, {1})
         self.assertTrue(h)
+
+    def icon(self, gid, size=(90, 90), **own):
+        """Семья заменила значки: own — {значок: цвет}."""
+        old = design.saved(self.db, gid)
+        names = {}
+        for n, color in own.items():
+            b = io.BytesIO()
+            Image.new("RGB", size, color).save(b, "PNG")
+            names[n], err = uploads.save_design(gid, "ic", b.getvalue())
+            self.assertIsNone(err)
+        design.save(self.db, gid, {**old, "own": {**old.get("own", {}), **names}})
+
+    async def test_own_icons_do_not_reload_the_set(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(uploads, "DIR", pathlib.Path(d)):
+            self.theme(1, "neon"), self.theme(2, "neon")
+            appemoji.want_all(self.bot)
+            await self.done()
+            self.made.clear()
+            self.hub.restyle.reset_mock()
+            self.icon(1, help="red")
+            a = appemoji.want_set(self.bot, self.guilds[1])
+            await self.done()
+            self.assertEqual(len(self.made), 1)  # один значок, а не весь набор
+            self.assertRegex(self.made[0], r"^o[0-9a-f]{8}_help$")
+            self.assertEqual(appemoji.text("❓", self.guilds[1]), f"<:{self.made[0]}:1>")
+            self.assertEqual((appemoji.text("🎩", 1), appemoji.text("❓", 2)), (f"<:t{a}_shveicar:1>", f"<:t{a}_help:1>"))  # остальные и чужая семья — прежние
+            self.assertEqual({c.args[0].id for c in self.hub.restyle.await_args_list}, {1})  # кнопки переставлены
+            mine = self.made[0]
+            appemoji._own.clear()  # перезапуск: значок уже в приложении
+            self.there["o12345678_moё"] = MagicMock()  # похоже, но не наше
+            self.there["o12345678_moё"].name = "o12345678_moё"
+            await appemoji.sync(self.bot)
+            appemoji.want_all(self.bot)
+            await self.done()
+            self.assertEqual((self.made, list(appemoji._own)), ([mine], [mine]))
+            self.hub.restyle.reset_mock()
+            design.undo(self.db, 1)  # «Вернуть прошлый»
+            appemoji.want_set(self.bot, self.guilds[1])
+            await self.done()
+            self.assertEqual(appemoji.text("❓", 1), f"<:t{a}_help:1>")
+            self.hub.restyle.assert_awaited()
+            self.assertIn(mine, self.there)  # сутки лежит: вдруг передумают
+            with patch.object(appemoji, "KEEP_IDLE", 0):
+                await appemoji._tidy(self.bot)
+            self.assertEqual({n for n in self.there if n.startswith("o")}, {"o12345678_moё"})
+            self.assertTrue(appemoji._full(a))
+
+    async def test_own_icon_keeps_gold_buttons(self):
+        """Заменили один значок, стиль не трогали — остальные кнопки остаются золотыми, новый набор не грузится."""
+        with tempfile.TemporaryDirectory() as d, patch.object(uploads, "DIR", pathlib.Path(d)):
+            self.icon(1, help="red")
+            self.assertIsNone(appemoji.want_set(self.bot, self.guilds[1]))
+            await self.done()
+            self.assertEqual((appemoji.text("🎩", 1), len(self.made)), ("<:shveicar:1>", 4))  # три золотых и один свой
+            self.assertIn("<:o", appemoji.text("❓", 1))
+
+    async def test_own_icon_without_room(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(uploads, "DIR", pathlib.Path(d)), patch.object(appemoji, "LIMIT", appemoji.SPARE + 4):
+            self.icon(1, help="red", home="blue")
+            appemoji.want_set(self.bot, self.guilds[1])
+            await self.done()
+            self.assertEqual(sum(n.startswith("o") for n in self.there), 1)  # второму места нет — на кнопке обычный
 
     def test_names_fit(self):
         for n, _g, _b in appemoji.LIST:

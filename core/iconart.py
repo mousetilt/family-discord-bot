@@ -87,9 +87,38 @@ def tile(name, theme, size):
     return _tile(name, theme if isinstance(theme, tuple) else look(theme), size)
 
 
+@lru_cache(maxsize=48)
+def _own(data, shape, size):
+    try:
+        with Image.open(io.BytesIO(data)) as im:
+            clear, im = im.mode == "RGBA", im.convert("RGBA")
+    except Exception:  # noqa: BLE001 — битый файл не должен ронять панель: останется обычный значок
+        return None
+    out = Image.new("RGBA", (BIG, BIG), (0, 0, 0, 0))
+    if clear:  # вырезанный значок — целиком, как есть
+        im = ImageOps.contain(im, (int(BIG * 0.96),) * 2, Image.LANCZOS)
+        out.alpha_composite(im, ((BIG - im.width) // 2, (BIG - im.height) // 2))
+    else:  # снимок с фоном — по форме плитки темы, чтобы не выбивался из ряда
+        out.paste(ImageOps.fit(im, (BIG, BIG), Image.LANCZOS), (0, 0), _shape("square" if shape == "none" else shape, BIG))
+    return out.resize((size, size), Image.LANCZOS)
+
+
+def own(data, shape, size):
+    """Свой значок семьи (байты из uploads) вместо плитки: shape — форма плитки темы. Не открылся — None."""
+    return _own(bytes(data), shape, size) if data else None
+
+
+def own_png(data, shape, size=128):
+    """То же — байты PNG для эмодзи."""
+    return _bytes(own(data, shape, size))
+
+
 def png(name, theme, size=128):
     """То же — байты PNG (эмодзи для Discord)."""
-    im = tile(name, theme, size)
+    return _bytes(tile(name, theme, size))
+
+
+def _bytes(im):
     if im is None:
         return None
     b = io.BytesIO()
