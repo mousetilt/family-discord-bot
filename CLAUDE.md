@@ -239,7 +239,9 @@
 - **Голос**: счётчик распознавания `whisper:<день>` — ключ хоста, общий на все семьи; `whisper:<день>:<сервер>` — свой ключ; запас для обращений — `DAILY_KEEP`. Запись собраний —
   `Jarvis.meet_loop/meet_tick/orphans`; `stop(lost=True)` — обрыв (запись продолжится), увели руками — `meet_paused` до разхода.
 - **Сборы**: перенос — кнопка «Перенести» (`MoveGather` → `Gatherings.move`): новое время в карточке, событии Discord и голосовом напоминании, записавшимся — ЛС «Будешь?».
-  **Заявки**: кандидат отзывает сам («Где моя заявка?» → `WithdrawView`), статус `withdrawn`.
+  **Заявки**: кандидат отзывает сам («Где моя заявка?» → `WithdrawView`), статус `withdrawn`. После отзыва новая — не раньше чем через 30 минут.
+  Предстоящие сборы перебирать — `gatherings.live_rows` (по времени сбора, не по `created_at`); после любого `await` сверять `ts`/`checked` со свежим `Gatherings.data`. Голосовой призыв двигает
+  только `move_voice`, перед озвучкой — `voice_ok`.
 - **Объявления**: опоздало больше чем на 2 часа — `scheduled.status='late'`, решает автор кнопками `schl:`. Картинки: до распаковки — `uploads.shrink`, место в лимите —
   `Pictures.take/take_cover`. Долгие подсчёты — в потоке через `db.reader()`. Игра: ошибки `REFUSED`/`EMPTY` в `game_sync`, в async-коде — `Game.answer_later`.
 - **Имена бота** — только `core/addressing.own(bot, guild)`: поле «Как ещё его звать» (`bot:names`, хранится как ввели — `full_names`) и ник бота на сервере. Имя из нескольких
@@ -275,6 +277,7 @@
   Картинки — `uploads.save_design/read_design` (`uploads/<семья>/design`; не больше `DESIGN_HOUR` в час и `DESIGN_ALL` на семью, лишние убирает `tidy_design`, из закрытых заказов —
   через `TALK_DAYS`). Новая живая панель: строка в `design_demo.PANELS`, её ключ — в `livepanel.picture(..., data, "ключ")` и `livepanel.style(bot, guild, "ключ")` в `livepanel.same`,
   иначе смена стиля её не перерисует (держит тест; `livepanel.build` делает это сам). Сменили оформление — `livepanel.repaint` + `appemoji.want_set`.
+- Темы из файла настроек — только `design.load_file` (свои картинки остаются, один шаг истории); замены одних значков подряд `design.save` склеивает в один шаг.
 - **Варианты дизайна от ИИ** (`core/designai.py`): `system()` собирает описание полей из `design.COLORS/CHOICES/LIMITS`; новый цвет или выбор темы — дописать и в `HINTS/CHOOSE/RANGES` (держит тест).
   Ответ — только через `parse` (clean + readable, поля `design.LOOK`). Последние варианты — ключ `design:ideas`: это НЕ оформление, в экспорт, историю отмены и «свои панели» не входит; выборки по теме —
   `design.BASE`/`PANEL`/`HIST`, не `LIKE 'design:%'`. Просьба в фоне — `Web.dz_think`, счёт — `ai_usage` `design:<день>:<сервер>` (5 удачных в сутки).
