@@ -615,11 +615,13 @@ class AI:
         except _Refused as e:
             self.rest["claude"], self.refused["claude"] = (now_ + REFUSED_SEC, str(e)), str(e)
             raise
-        except asyncio.CancelledError:
-            self._bump(self._claude_key())  # остановили на полпути — запрос всё равно могли посчитать
-            raise
-        except (aiohttp.ClientError, asyncio.TimeoutError, json.JSONDecodeError) as e:
-            self._bump(self._claude_key())
+        except (asyncio.CancelledError, aiohttp.ClientError, asyncio.TimeoutError, json.JSONDecodeError) as e:
+            self._bump(self._claude_key())  # не дождались или остановили на полпути — запрос всё равно могли посчитать
+            if not isinstance(e, aiohttp.ClientConnectorError):  # до Anthropic он хотя бы дошёл
+                size = len(json.dumps(payload, ensure_ascii=False))
+                self._spend({"usage": aicost.guess(size, max_tokens, time.monotonic() - now_)}, model, "steps")
+            if isinstance(e, asyncio.CancelledError):
+                raise
             raise _Paid(f"Claude не ответил ({type(e).__name__})") from e
         self._spend(data, model, "steps")
         self._bump(self._claude_key())

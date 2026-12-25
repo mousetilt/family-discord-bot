@@ -109,6 +109,18 @@ class Ledger(unittest.TestCase):
         self.db.gset(5, "set:steps_cents", 0)
         self.assertEqual(C.steps_left(bot, g), 0)
 
+    def test_host_key_has_a_ceiling(self):
+        """Платит ключ хоста — «шагам» не больше, чем разрешил владелец бота; свой ключ и главный сервер — сколько сказала семья."""
+        bot = types.SimpleNamespace(db=self.db, home_id=1, num=lambda guild, k: family.number(self.db, guild.id, k))
+        g, home = types.SimpleNamespace(id=5), types.SimpleNamespace(id=1)
+        for x in (5, 1):
+            self.db.gset(x, "set:steps_cents", 100000)
+        self.assertEqual((C.steps_left(bot, g), C.steps_left(bot, home)), (100, 100000))
+        self.db.set("bill:steps_cap", "40")
+        self.assertEqual(C.steps_left(bot, g), 40)
+        C.secret.write(self.db, "ai:claude", "sk", 5)
+        self.assertEqual(C.steps_left(bot, g), 100000)
+
     def test_lines(self):
         self.assertIn("сегодня 0.00 $, за месяц 0.00 $ (примерно, по ценам на 25.12.2026)", C.line(self.db, 5))
         C.record(self.db, 5, SMART, {"input_tokens": M}, own=True)

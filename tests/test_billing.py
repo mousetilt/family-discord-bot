@@ -200,9 +200,9 @@ class Site(unittest.TestCase):
             await c.post("/admin/billing/payment", data={"csrf": csrf, "gid": "5", "tier": "pro", "months": "3",
                                                          "amount": "1400", "currency": "RUB"})
             self.assertEqual(B.revenue(bot.db)["RUB"][1], 1)
-            await c.post("/admin/billing/prices", data={"csrf": csrf, "p:plus:RUB": "299", "d:12": "30", "cap": "90"})
+            await c.post("/admin/billing/prices", data={"csrf": csrf, "p:plus:RUB": "299", "d:12": "30", "cap": "90", "steps_cap": "40"})
             self.assertEqual(B.price(bot.db, "plus", 1, "RUB"), 299)
-            self.assertEqual(B.claude_cap(bot.db), 90)
+            self.assertEqual((B.claude_cap(bot.db), B.steps_cap(bot.db)), (90, 40))
             t = await (await c.get("/admin/billing")).text()
             self.assertIn("Промокоды", t)
             self.assertIn("VIP-", t)

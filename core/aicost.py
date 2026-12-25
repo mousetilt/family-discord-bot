@@ -8,7 +8,7 @@ import logging
 import re
 import time
 
-from . import secret, stats
+from . import billing, secret, stats
 
 log = logging.getLogger("family-bot.aicost")
 
@@ -68,6 +68,12 @@ def cost(model, usage, searches=0):
     return total
 
 
+def guess(size, max_tokens, sec):
+    """usage запроса, ответа на который не дождались: его могли посчитать. Оценка сверху — по знакам запроса и по тому, сколько модель
+    успела бы написать за это время."""
+    return {"input_tokens": size // 2, "output_tokens": min(int(max_tokens), int(max(0, sec) * 100))}
+
+
 def _day(back=0):
     return stats.day_of(time.time() - back * 86400)
 
@@ -107,7 +113,10 @@ def spent(db, gid, days=1, kind=None, own=None):
 def steps_left(bot, guild):
     """Сколько центов осталось «шагам» на сегодня (число семьи steps_cents; 0 — выключено или кончилось)."""
     gid = guild if isinstance(guild, int) else guild.id
-    return max(0.0, round(bot.num(guild, "steps_cents") - spent(bot.db, gid, kind="steps") * 100, 4))
+    cents = bot.num(guild, "steps_cents")
+    if gid != getattr(bot, "home_id", None) and not secret.read(bot.db, "ai:claude", gid):  # платит ключ хоста — число семьи не выше общего
+        cents = min(cents, billing.steps_cap(bot.db))
+    return max(0.0, round(cents - spent(bot.db, gid, kind="steps") * 100, 4))
 
 
 def prune(db, days=KEEP_DAYS):

@@ -521,7 +521,8 @@ class BillingPages:
                        f'value="{B.period_disc(db, m)}"></label>' for m in B.PERIODS if m > 1)
         return (f'<div class="card"><h2>🏷 Цены за месяц</h2><form method="post" action="/admin/billing/prices" '
                 f'class="bill-f">{csrf}{cells}{disc}<label>Claude «Про», ответов в день<input name="cap" type="number" '
-                f'min="1" value="{B.claude_cap(db)}"></label><button class="btn" type="submit">Сохранить</button></form>'
+                f'min="1" value="{B.claude_cap(db)}"></label><label>Швейцар по шагам на ключе бота, центов в день на семью<input '
+                f'name="steps_cap" type="number" min="0" value="{B.steps_cap(db)}"></label><button class="btn" type="submit">Сохранить</button></form>'
                 f'<p class="muted small">Новые цены — для новых оплат; уже оплаченные сроки не меняются. <b>Цена 0 — тариф в '
                 f'этой валюте не продаётся.</b></p></div>')
 
@@ -653,4 +654,7 @@ class BillingPages:
         cap = int(num(data.get("cap"), 0))
         if cap > 0:
             db.set("bill:claude_cap", str(cap))
+        steps = int(num(data.get("steps_cap"), -1))
+        if steps >= 0:
+            db.set("bill:steps_cap", str(steps))
         return "Цены сохранены"
