@@ -18,6 +18,7 @@ TICKETS = 20  # обращений на странице админки
 
 DM_MAX = 1950  # знаков в личном сообщении: у Discord предел 2000
 NOTIFY_PAUSES = (0, 60, 600)  # обращение не дошло до разработчика — ещё две попытки, через минуту и через 10
+DM_CLOSED = "у человека закрыта личка или нет общего сервера с ботом"
 
 SUPPORT_GAP = 600  # одно обращение от человека — не чаще раза в 10 минут
 SUPPORT_SCHEMA = """CREATE TABLE IF NOT EXISTS web_tickets(
@@ -309,12 +310,16 @@ class PublicPages:
         tail = ((f"\n\n🤖 ИИ отвечал (не помогло): {str(r['ai_answer'])[:400]}" if r["ai_answer"] else "")
                 + f"\n\nОтветить: {self.base_url()}/admin#t{tid}")
         text = head + clip(r["text"], DM_MAX - len(head) - len(tail), "… (целиком — на сайте)") + tail
-        for uid in self.owner_ids():
-            for pause in NOTIFY_PAUSES:
-                await asyncio.sleep(pause)
-                if not (why := await self.dm(uid, text)):
-                    break
-                log.warning("Обращение №%s: разработчику %s не дошло — %s", tid, uid, why)
+        left = list(self.owner_ids())
+        for pause in NOTIFY_PAUSES:  # сначала всем по разу, потом повторы только тем, кому не дошло
+            if not left:
+                break
+            await asyncio.sleep(pause)
+            for uid in list(left):
+                if why := await self.dm(uid, text):
+                    log.warning("Обращение №%s: разработчику %s не дошло — %s", tid, uid, why)
+                if why in (None, DM_CLOSED):  # дошло или закрыта личка — повторять незачем
+                    left.remove(uid)
 
     async def dm(self, uid, text):
         """Личное сообщение → None или почему не дошло (словами для человека)."""
@@ -322,7 +327,7 @@ class PublicPages:
             u = self.bot.get_user(uid) or await self.bot.fetch_user(uid)
             await u.send(text, allowed_mentions=discord.AllowedMentions.none())
         except (discord.Forbidden, discord.NotFound):
-            return "у человека закрыта личка или нет общего сервера с ботом"
+            return DM_CLOSED
         except Exception as e:  # noqa: BLE001 — сеть, сбой Discord
             log.info("Поддержка: ЛС %s — %s", uid, str(e)[:150])
             return "Discord не принял сообщение"

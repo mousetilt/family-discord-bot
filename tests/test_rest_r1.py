@@ -94,5 +94,31 @@ class Payments(unittest.TestCase):
         self.assertIsNotNone(P.promo_busy(db, 2, "SALE"))  # проверить есть чем — ждём ответа сервиса
 
 
+class Tickets(unittest.TestCase):
+    def send(self, fail):
+        """Двум владельцам; fail(uid, попытка) — что ответить. → кто когда получал: [(uid, секунда)]."""
+        from core.webpub import DM_CLOSED, PublicPages
+        clock, calls = [0], []
+
+        async def sleep(sec):
+            clock[0] += sec
+
+        async def dm(uid, text):
+            calls.append((uid, clock[0]))
+            why = fail(uid, sum(u == uid for u, _ in calls))
+            return DM_CLOSED if why == "closed" else why
+        web = MagicMock(dm=dm)
+        web.owner_ids.return_value = [1, 2]
+        web.base_url.return_value = "https://x"
+        web.bot.db.one.return_value = {"guild_id": 0, "topic": "bug", "user_id": 5, "user_name": "a", "ai_answer": None, "text": "t"}
+        with patch("core.webpub.asyncio.sleep", sleep):
+            asyncio.run(PublicPages.notify_ticket(web, 1))
+        return calls
+
+    def test_second_owner_at_once(self):
+        self.assertEqual(self.send(lambda u, n: "closed" if u == 1 else None), [(1, 0), (2, 0)])
+        self.assertEqual(self.send(lambda u, n: "сбой" if u == 1 and n < 3 else None), [(1, 0), (2, 0), (1, 60), (1, 660)])
+
+
 if __name__ == "__main__":
     unittest.main()
