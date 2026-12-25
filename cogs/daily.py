@@ -188,6 +188,7 @@ def restore_into(conn, path):
         src.backup(conn)
     finally:
         src.close()
+    drop_jobs(conn)
     conn.execute(f"DROP TABLE IF EXISTS {INFO}")  # пометка копии — живой базе она ни к чему
     for (gid, key), value in now_g.items():
         if key not in SECRET_GUILD_KEYS or not secret.decrypt(value) and conn.execute(
@@ -259,7 +260,7 @@ class RestoreConfirm(discord.ui.View):
 SECRET_GUILD_KEYS = ("forum:pass", "forum:cookies", "ai:groq", "ai:gemini", "ai:claude", "ai:cloudflare", "dev:gh_token", "game:key")
 # что относится к самому секрету: пароль форума без своего логина и сессии бесполезен, отметка «не пускает» — о нём же
 SECRET_WITH = {"forum:pass": ("forum:login", "forum:cookies", "forum:auth_fail"), "game:key": ("game:bad", "game:bad_ts")}
-ACCESS_KEYS = ("web:mcp_hash", "web:mcp_user", "web:api_hash", "web:api_user")  # ключи «бот в твоём Claude» и объявлений: отпечаток и хозяин
+ACCESS_KEYS = ("web:mcp_hash", "web:mcp_user", "web:api_hash", "web:api_user", "web:mcp_act")  # ключи «бот в твоём Claude» и объявлений: отпечаток и хозяин; можно ли готовить действия
 SECRET_KEYS = ("dev:gh_token", "forum:pass", "forum:cookies", "web:secret", "bill:cryptopay", "bill:polar", *ACCESS_KEYS)
 
 
@@ -267,6 +268,12 @@ INFO = "backup_info"  # пометка внутри копии: full — вся 
 
 # из копии для ЛС: бот скачает или посчитает это заново сам, а места занимает больше всего остального
 REFETCH = ("msg_cache", "kb_vec", "game_arena")
+
+
+def drop_jobs(conn):
+    """Карточки «Выполнить» из Claude владельца (core/mcpactions): в копию не уходят и из старой копии не оживают."""
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='mcp_jobs'").fetchone():
+        conn.execute("DELETE FROM mcp_jobs")
 
 
 def slim(conn):
@@ -303,6 +310,7 @@ def make_backup(path, only_gid=None, home_gid=None):
                 if "appeals" in have:
                     dst.execute("UPDATE appeals SET user_id=NULL WHERE anon=1")
                 slim(dst)
+                drop_jobs(dst)
                 # секреты не уходят ни в одну копию (копия — вложение в ЛС Discord): пароль и сессия форума,
                 # ключи ИИ всех семей, токен GitHub разработчика. После восстановления их вводят заново
                 for table, keys in (("guild_settings", SECRET_GUILD_KEYS), ("settings", SECRET_KEYS)):
@@ -332,6 +340,7 @@ def strip_foreign(conn, gid):
             conn.execute(f"DELETE FROM {t} WHERE guild_id<>?", (gid,))
         else:  # чьи это данные, по таблице не видно — значит, не этой семьи (личное владельца бота, общие настройки, чужие ID)
             conn.execute(f"DELETE FROM {t}")
+    drop_jobs(conn)
     conn.commit()
 
 

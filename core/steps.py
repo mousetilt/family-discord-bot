@@ -352,6 +352,46 @@ def key_of(a):
     return agent._key(a)
 
 
+def check(cog, ctx, request, name, args):
+    """Вызов действия от модели → (план, None) или (None, что не так — словами). Одни и те же проверки у просьбы по шагам и у
+    действий, которые готовит Claude владельца (core/mcpactions): права и модуль, поля, люди, группы. Ничего не выполняет."""
+    from cogs import assistant as base
+    g, me = ctx.guild, ctx.author
+    if name not in allowed(cog, ctx):  # не из списка или права сняли по ходу дела
+        return None, f"Нельзя: у автора нет прав на «{name}», этого нет у семьи или так здесь не делают."
+    act = toolbox.action(name, args)
+    plan = base.tidy([act], me.id)
+    if act is None or len(plan) != 1:
+        return None, "Не понял вызов."
+    a = plan[0]
+    if bad := toolbox.wrong(args, act, a):
+        return None, f"{bad} Ничего не сделано — исправь вызов, а чего не знаешь — спроси автора."
+    if name == "profile" and not cog.bot.has(me, base.USERS):  # чужие профили — только тем, у кого есть права
+        a = {"type": "profile", "user": me.id, "users": [me.id]}
+    if two := cog.ambiguous(g, a):
+        return None, "Непонятно, о ком речь: " + "; ".join(
+            f"«{raw}» — это {' или '.join(f'{m.display_name} (id {m.id})' for m in who)}" for raw, who in two) + ". Спроси автора."
+    if lost := cog.lost(g, a):
+        return None, f"Не нашёл: {', '.join(lost)[:300]}. Ничего не сделано — проверь имена по списку участников."
+    if not getattr(ctx, "dm", False) and pricechat.is_price(a, request) and \
+            (go := pricechat.redirect(cog.bot, g, getattr(ctx, "channel", None))):
+        return None, go
+    plan, problem = cog.link_group(ctx, request, listed.expand([a], "", g, cog.bot.family_members(g), lambda x: cog.find_members(g, x)))
+    if problem:
+        return None, problem
+    if name not in base.ASK:
+        cog.pin(g, plan)
+    return plan, None
+
+
+def newbies(cog, ctx, plan):
+    """Переведём ровно тех новичков, кого показали."""
+    men = cog.bot.get_cog("Mentorship")
+    for x in plan:
+        if x["type"] == "promote_newbies" and men:
+            x["_ids"] = men.bulk_ids(ctx.guild, ctx.author, x.get("only_active") is not False, x.get("min_days"))
+
+
 async def one(cog, job, name, args):
     """Один вызов → (что сказать модели, вышло ли). Проверки те же, что у обычного плана (Assistant.answer и proceed)."""
     from cogs import assistant as base
@@ -361,30 +401,10 @@ async def one(cog, job, name, args):
         job.stop.set()
         return "Автора уже нет на сервере: ничего не сделано.", False
     ctx.author = me
-    if name not in allowed(cog, ctx):  # не из списка или права сняли по ходу дела
-        return f"Нельзя: у автора нет прав на «{name}», этого нет у семьи или так здесь не делают.", False
-    act = toolbox.action(name, args)
-    plan = base.tidy([act], me.id)
-    if act is None or len(plan) != 1:
-        return "Не понял вызов.", False
-    a = plan[0]
-    if bad := toolbox.wrong(args, act, a):
-        return f"{bad} Ничего не сделано — исправь вызов, а чего не знаешь — спроси автора.", False
-    if name == "profile" and not cog.bot.has(me, base.USERS):  # чужие профили — только тем, у кого есть права
-        a = {"type": "profile", "user": me.id, "users": [me.id]}
-    if two := cog.ambiguous(g, a):
-        return "Непонятно, о ком речь: " + "; ".join(
-            f"«{raw}» — это {' или '.join(f'{m.display_name} (id {m.id})' for m in who)}" for raw, who in two) + ". Спроси автора.", False
-    if lost := cog.lost(g, a):
-        return f"Не нашёл: {', '.join(lost)[:300]}. Ничего не сделано — проверь имена по списку участников.", False
-    if not getattr(ctx, "dm", False) and pricechat.is_price(a, job.request) and \
-            (go := pricechat.redirect(cog.bot, g, getattr(ctx, "channel", None))):
-        return go, False
-    plan, problem = cog.link_group(ctx, job.request, listed.expand([a], "", g, cog.bot.family_members(g), lambda x: cog.find_members(g, x)))
-    if problem:
-        return problem, False
+    plan, bad = check(cog, ctx, job.request, name, args)
+    if plan is None:
+        return bad, False
     if name not in base.ASK:
-        cog.pin(g, plan)
         fresh = [x for x in plan if name in AGAIN or key_of(x) not in job.keys]
         if not fresh:
             return "Это уже сделано или уже ждёт подтверждения — второй раз не нужно.", True
@@ -400,10 +420,8 @@ async def one(cog, job, name, args):
     if len(plan) > room:  # больше за одно нажатие не выполнить: лишнее на карточку не кладём
         return ("Не добавлено: под одной кнопкой — не больше " + (f"{listed.MAX} человек" if single else f"{base.MANY} таких дел") +
                 ". Скажи автору, что ждёт кнопки; нажмёт — позови остальное следующей порцией."), False
+    newbies(cog, ctx, plan)
     for x in plan:
-        men = cog.bot.get_cog("Mentorship") if name == "promote_newbies" else None
-        if men:  # переведём ровно тех, кого показали
-            x["_ids"] = men.bulk_ids(g, me, x.get("only_active") is not False, x.get("min_days"))
         job.keys.add(key_of(x))
         job.wait.append(x)
     return "ЖДЁТ ПОДТВЕРЖДЕНИЯ (ещё НЕ сделано, автор нажмёт «Выполнить» в конце): " + \

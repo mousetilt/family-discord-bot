@@ -1,0 +1,536 @@
+# -*- coding: utf-8 -*-
+"""Действия бота из Claude владельца (подмешано в core/webmcp): Claude готовит — выполняет только кнопка «Выполнить» в личке Discord.
+
+Путь один: actions (что умею) → prepare (проверить и прислать карточку) → кнопка → Assistant.run → action_status (чем кончилось).
+Что держит бот, а не модель:
+  • prepare ничего не выполняет; проверки те же, что у Швейцара по шагам (steps.check), непонятное — отказ словами, без карточки;
+  • имена, войсы, время превращаются в точные id и даты ещё до карточки (freeze): кнопка сработает ровно над тем, что показано;
+  • нажать может только хозяин ключа. Номер карточки сам по себе ничего не открывает — в кнопке ещё случайная метка (nonce);
+  • строку очереди занимает условный UPDATE до первого await, поэтому второе нажатие ничего не делает;
+  • перед выполнением всё проверяется заново (changed): владелец ли, права, модули, люди на месте, та же ли картина;
+  • в копии базы карточек нет, из старой копии они не оживают (cogs/daily.drop_jobs).
+Тексты действий в журнал бота не пишем."""
+import json
+import logging
+import re
+import secrets
+import time
+import traceback
+import types
+
+import discord
+
+from . import config, listed, steps, toolbox
+from .botcore import MAIL_MAX, ONLY_USERS, present
+from .companytalk import rest_sec
+from .parse import MSK, parse_when
+
+log = logging.getLogger("family-bot.mcpactions")
+
+ACT = "web:mcp_act"   # «0» — готовить действия нельзя; нет ключа — можно
+TTL = 30 * 60         # столько карточка ждёт кнопку
+WAITING, PER_DAY = 3, 20
+BATCH = 8             # действий в одном вызове prepare
+KEEP_DAYS = 14        # потом карточка стирается: внутри тексты и имена людей
+PART, PARTS = 3900, 5  # знаков в одном сообщении карточки и сколько сообщений
+SHOW = 5
+SCHEMA = """CREATE TABLE IF NOT EXISTS mcp_jobs(
+ id INTEGER PRIMARY KEY AUTOINCREMENT, nonce TEXT NOT NULL, user_id INTEGER NOT NULL, guild_id INTEGER NOT NULL,
+ plan TEXT NOT NULL, shown TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'wait', result TEXT,
+ created INTEGER NOT NULL, until INTEGER NOT NULL, done INTEGER)"""
+STATE = {"wait": "⏳ ждёт кнопки", "run": "⚙️ выполняется", "done": "✅ сделано", "part": "⚠️ сделано не всё", "fail": "❌ не вышло",
+         "refused": "⛔ не выполнено: проверка перед выполнением не прошла", "cancel": "✖️ отменено", "old": "⌛ истекло, не выполнено",
+         "lost": "❌ карточка не дошла, не выполнено",
+         "broken": "❓ бот перезапустился во время выполнения: часть могла быть сделана — проверь журнал действий на сервере"}
+
+HERE = "это работает только в самом канале Discord — отсюда не могу. Пусть владелец попросит бота прямо там."
+NOT_HERE = {"purge": HERE, "slowmode": HERE, "poll": HERE,
+            "image_edit": "картинку сюда не приложить — пусть владелец пришлёт её боту в Discord.",
+            "undo": "отменить последнее владелец может сам: написать боту «отмени» в течение 10 минут."}
+# раздел → с какого действия он начинается (порядок — как в toolbox.TOOLS): новое действие попадает в свой раздел само
+TOPICS = {"self": ("Для самого владельца", "remind"), "voice": ("Войс и музыка", "music_play"), "messages": ("Сообщения и сборы", "gather"),
+          "staff": ("Кадры и наказания", "accept"), "treasury": ("Казна", "treasury_in"), "other": ("Автопарк, дипломатия, дела, бот", "car_add")}
+# длиннее бот молча обрежет при выполнении — лучше сказать сразу
+LONG = {("announce", "text"): 3500, ("dm", "text"): 1500, ("ask_yesno", "text"): 1500, ("chronicle", "text"): 800, ("say", "text"): 400,
+        ("alarm", "text"): 300, ("remind", "text"): 300, ("invite", "text"): 200, ("ask_voice", "question"): 400, "title": 200, "what": 200,
+        "when": 100, "where": 100, "query": 200, "nick": 32, "reason": 300, "text": 1000}
+MONEY_WHY = 80
+# эти поля уже видны в строке действия (словами бота) или служат для поиска
+SEEN = {"users", "user", "names", "source", "filter", "text", "to", "to_name", "all", "add", "on", "voice", "again", "only_active", "rank", "post",
+        "role", "status", "period", "contract", "mentor", "report_to", "report_to_name"}
+WORDS = {"minutes": "минут", "days": "дней", "until": "до", "reason": "причина", "nick": "ник", "static": "Static ID", "note": "заметка",
+         "where": "где", "when": "когда", "at": "когда", "title": "заголовок", "fine": "штраф", "amount": "сумма", "cost": "цена", "op": "что сделать",
+         "value": "значение", "what": "что", "query": "что", "question": "вопрос", "summary": "суть", "case_no": "номер дела", "url": "ссылка",
+         "section": "куда подано", "min_days": "срок, дней", "percent": "громкость", "hours": "часов", "group": "кому"}
+
+
+class Say(Exception):
+    """Инструмент не смог ответить — понятная причина для Claude."""
+
+
+# ---------- общее с core/webmcp ----------
+def scrub(text):
+    """Последний рубеж: ключ или ссылку входа могли прислать в чат или занести в текст ошибки сами люди."""
+    from cogs.errorwatch import SECRETS
+    for rx, sub in SECRETS:
+        if sub != "<id>":
+            text = rx.sub(sub, text)
+    text = re.sub(r"\bshvc?_[\w-]{20,}", "<ключ бота>", text)
+    return re.sub(r"(/magic\?t=|/verify/)[\w.%=-]{8,}", r"\1<скрыто>", text)
+
+
+def place(e):
+    """Где сломалось — без текста ошибки."""
+    tb = traceback.extract_tb(e.__traceback__)
+    return f"{type(e).__name__} в " + (f"{tb[-1].name}, строка {tb[-1].lineno}" if tb else "?")
+
+
+def ensure(db):
+    db.c.execute(SCHEMA)
+    db.q("UPDATE mcp_jobs SET status='broken' WHERE status='run'")  # бот перезапустился посреди дела: второй раз не начинаем
+
+
+def state(r):
+    return "old" if r["status"] == "wait" and r["until"] <= time.time() else r["status"]
+
+
+# ---------- какие действия есть ----------
+def section(name):
+    """Раздел действия."""
+    starts, now_ = {first: key for key, (_, first) in TOPICS.items()}, "self"
+    for t in toolbox.TOOLS:
+        now_ = starts.get(t, now_)
+        if t == name:
+            break
+    return now_
+
+
+def is_read(t):
+    from cogs import assistant as base
+    return toolbox.TOOLS[t].reads or t in base.ASK
+
+
+def field(name, spec, must):
+    """Поле действия одной строкой: обязательное — со звёздочкой."""
+    about = [spec["description"]] if spec.get("description") else []
+    if name in ("users", "names", "filter"):
+        about = []  # они общие, описаны один раз
+    if "enum" in spec:
+        about.append(" | ".join(map(str, spec["enum"])))
+    elif spec["type"] == "boolean":
+        about.append("true/false")
+    elif "minimum" in spec:
+        about.append(f"число {spec['minimum']}–{spec['maximum']}")
+    return name + ("*" if must else "") + (f" ({'; '.join(about)})" if about else "")
+
+
+def catalog(have, topic=None):
+    """Список действий по разделам — для инструмента actions."""
+    out = []
+    for key, (title, _) in TOPICS.items():
+        rows = [f"• {t.name} — {t.when}" + (" Поля: " + ", ".join(field(k, s, k in t.required) for k, s in t.fields.items()) if t.fields else "")
+                for t in toolbox.TOOLS.values() if t.name in have and section(t.name) == key]
+        if rows and topic in (None, key):
+            out.append(f"{title.upper()} ({key})\n" + "\n".join(rows))
+    return "\n\n".join(out)
+
+
+# ---------- проверить и закрепить ----------
+def context(g, me, channel, why):
+    """Просьба владельца из лички — в том виде, в каком её ждёт помощник."""
+    return types.SimpleNamespace(guild=g, author=me, channel=channel, content=f"Claude владельца, по кнопке. {why}".strip(), mentions=[], id=None,
+                                 reference=None, dm=True, attachments=[])
+
+
+def stamp(when_):
+    return f"{when_.astimezone(MSK):%d.%m.%Y %H:%M}"
+
+
+def freeze(cog, ctx, a):
+    """Всё, что к нажатию могло бы поменяться само («вся семья», «кто в войсе», «через 2 часа»), — в точные id и даты. → почему нельзя или None."""
+    g, t = ctx.guild, a["type"]
+    if t == "dm" and a.get("source") == "family" and not a.get("_ids"):
+        a["_ids"], a["_group"] = [m.id for m in cog.bot.family_members(g) if not m.bot and m.id != ctx.author.id], "вся семья"
+    if a.get("_ids") is not None and t in ("dm", "ask_yesno"):
+        a.pop("source", None)
+        if len(a["_ids"]) > MAIL_MAX:
+            return f"получателей {len(a['_ids'])}, а за раз можно {MAIL_MAX} — раздели по признаку."
+    if t in ("move", "disconnect", "voice_mute", "voice_unmute"):
+        people = cog.targets(ctx, a)
+        if not people:
+            return "не понял, о ком речь, или в войсе сейчас никого."
+        for k in ("names", "source", "_mixed"):
+            a.pop(k, None)
+        a["users"], a["user"] = [m.id for m in people], people[0].id
+        if t == "move":
+            to = cog.find_voice(g, a.get("to"), a.get("to_name"))
+            if to is None:
+                return "не нашёл такой голосовой канал."
+            a["to"], a["to_name"] = to.id, to.name
+    if t == "say":
+        rooms, where = cog.say_channel(g, ctx.author, a)
+        if not rooms:
+            return where + "."
+        if len(rooms) == 1:
+            for k in ("users", "user", "names", "all", "to_name", "_mixed"):
+                a.pop(k, None)
+            a["to"] = rooms[0]
+    if t in ("announce", "gather") and not cog.bot.ch(g, "news" if t == "announce" else "gather"):
+        return f"у семьи не назначен канал {'объявлений' if t == 'announce' else 'сборов'} — публиковать некуда (сайт → «Каналы»)."
+    k = {"announce": "at", "gather": "when"}.get(t, "")
+    if a.get(k) and (start := parse_when(a[k])):
+        a[k], a["_at"] = stamp(start), int(start.timestamp())
+    if t == "company_rest" and a.get("at") and (sec := rest_sec(None, a["at"])):
+        a["_at"] = int(time.time()) + sec
+    return None
+
+
+def one_action(cog, ctx, raw, why):
+    """Одно действие от Claude → (план, None) или (None, почему нельзя)."""
+    from cogs import assistant as base
+    raw = dict(raw)
+    t = raw.pop("type", None)
+    tool = toolbox.TOOLS.get(t) if isinstance(t, str) else None
+    if tool is None:
+        return None, "нет такого действия. Какие есть — actions."
+    if is_read(t):
+        return None, f"«{t}» — справка, её не готовят: смотри person, query, overview и другие инструменты просмотра."
+    if t in NOT_HERE:
+        return None, f"«{t}»: {NOT_HERE[t]}"
+    if extra := [k for k in raw if k not in tool.fields]:
+        return None, f"«{t}»: нет поля {', '.join(str(k)[:40] for k in extra[:5])}. Есть: {', '.join(tool.fields) or 'полей нет'}."
+    if scrub(text := json.dumps(raw, ensure_ascii=False)) != text:
+        return None, f"«{t}»: в тексте что-то похожее на ключ, почту или ссылку входа — такое через бота не отправляю."
+    for k, v in raw.items():
+        most = MONEY_WHY if t in base.TREASURY_ACTS and k == "reason" else LONG.get((t, k)) or LONG.get(k, 300)
+        if isinstance(v, str) and len(v.strip()) > most:
+            return None, f"«{t}»: поле {k} длиннее {most} знаков — бот обрезал бы его. Сократи."
+    plan, bad = steps.check(cog, ctx, why, t, raw)
+    if plan is None:
+        return None, f"«{t}»: {bad}"
+    g = ctx.guild
+    for a in plan:
+        if gone := [str(i) for i in cog.ids(a.get("users") or ([a["user"]] if a.get("user") else [])) if not g.get_member(i)]:
+            return None, f"«{t}»: на сервере нет людей с id {', '.join(gone[:5])}."
+        if t in base.ONLY_ONE and len(cog.find_members(g, a)) > 1:
+            return None, f"«{t}» — для одного человека за раз: сделай отдельное действие на каждого."
+        if (bad := freeze(cog, ctx, a)) or (bad := cog.problem(ctx, a)):
+            return None, f"«{t}»: {bad}"
+    steps.newbies(cog, ctx, plan)
+    if any(a["type"] == "promote_newbies" and not a.get("_ids") for a in plan):
+        return None, "«promote_newbies»: готовых к переводу новичков сейчас нет."
+    return plan, None
+
+
+def build(cog, ctx, given, why):
+    """Все действия вызова → план. Хоть одно не годится — Say, и карточки не будет."""
+    from cogs import assistant as base
+    plan, bad, seen = [], [], set()
+    for n, raw in enumerate(given, 1):
+        got, err = one_action(cog, ctx, raw, why)
+        if err:
+            bad.append(f"{n}) {err}")
+        for a in got or ():
+            key = json.dumps(a, sort_keys=True, ensure_ascii=False)
+            if key not in seen:
+                seen.add(key)
+                plan.append(a)
+    if bad:
+        raise Say("Карточка НЕ отправлена, ничего не сделано. Исправь и позови prepare снова:\n" + "\n".join(bad))
+    single = sum(a["type"] in listed.SINGLE for a in plan)
+    if single > listed.MAX or len(plan) - single > base.MANY:
+        raise Say(f"Слишком много за раз: на одной карточке — до {listed.MAX} человек и до {base.MANY} прочих дел. Раздели.")
+    return plan
+
+
+# ---------- показать ----------
+def plain(s):
+    """Чужие слова на карточке: одной строкой, ссылку под текстом не спрятать."""
+    return " ".join(str(s).split()).replace("](", "] (")
+
+
+def people_of(cog, g, a):
+    """Все, кого коснётся действие."""
+    tr = cog.bot.get_cog("Treasury")
+    if a.get("_ids"):
+        return [m for m in map(g.get_member, a["_ids"]) if m]
+    if a["type"] == "salary_ranks" and tr:
+        return [m for m, _ in tr.payroll(g)]
+    if a["type"] == "salary_role" and tr:
+        return tr.role_members(g, a.get("role"))
+    return cog.find_members(g, a)
+
+
+def show(cog, ctx, a):
+    """Действие для карточки: head — строка бота, body — тексты целиком, who — все люди поимённо {id: имя}."""
+    from cogs import assistant as base
+    g, t = ctx.guild, a["type"]
+    who = {str(m.id): m.display_name for m in people_of(cog, g, a)}
+    head = f"{base.LABEL[t]} — {a['_group']}, {len(who)} чел." if a.get("_group") else \
+        re.sub(r"(?:\s|\n>|[:—])+$", "", str(cog.describe(g, {**a, "text": "", "_author": ctx.author})).replace("«»", ""))
+    skip = SEEN | ({"amount", "reason"} if t in base.TREASURY_ACTS else set()) | ({"group"} if a.get("_group") else set())
+    body = [f"{WORDS.get(k, k)}: {plain(v)}" for k, v in a.items()
+            if k not in skip and k != "type" and not k.startswith("_") and v not in (None, "") and str(v) not in head]
+    return {"head": plain(head), "text": str(a.get("text") or "").strip(), "more": body, "who": who}
+
+
+def lines_of(g, items, safe=discord.utils.escape_markdown):
+    """Пункты карточки: для лички (разметка в чужих словах видна как есть) и для ответа Claude."""
+    out = []
+    for n, x in enumerate(items, 1):
+        out.append(f"**{n}.** {x['head']}")
+        if x["who"]:
+            names = (f"{plain(name)} (@{m.name})" if (m := g.get_member(int(i))) else plain(name) for i, name in x["who"].items())
+            out.append(f"Люди ({len(x['who'])}): " + ", ".join(names))
+        out += [safe(s) for s in x["more"]]
+        if x["text"]:
+            out += ["Текст целиком:", *("> " + safe(s) for s in x["text"].split("\n"))]
+        out.append("")
+    return out
+
+
+def pieces(lines):
+    """Строки → части не длиннее PART: ничего не теряем."""
+    out, now_ = [], ""
+    for s in lines:
+        while s or s == "":
+            bit, s = s[:PART - 1], s[PART - 1:]
+            if len(now_) + len(bit) + 1 > PART:
+                out.append(now_)
+                now_ = ""
+            now_ += bit + "\n"
+            if not s:
+                break
+    return [x.strip("\n") for x in [*out, now_] if x.strip()]
+
+
+def changed(cog, ctx, plan, shown):
+    """Перед выполнением: что стало не так с тех пор, как карточку показали. → причина или None."""
+    from cogs import assistant as base
+    g, can = ctx.guild, steps.allowed(cog, ctx)
+    for a, was in zip(plan, shown, strict=True):
+        what = base.LABEL.get(a["type"], a["type"])
+        if a["type"] not in can or is_read(a["type"]) or a["type"] in NOT_HERE:
+            return f"{what}: у тебя на это уже нет прав или у семьи это выключено."
+        if gone := [name for i, name in was["who"].items() if not g.get_member(int(i))]:
+            return f"{what}: уже нет на сервере — {', '.join(gone)[:300]}."
+        if a.get("_at") and a["_at"] <= time.time():
+            return f"{what}: названное время уже прошло."
+        if why := cog.problem(ctx, a):
+            return why
+        now_ = show(cog, ctx, a)
+        if now_["who"].keys() != was["who"].keys() or (now_["head"] != was["head"] and a["type"] != "company_rest"):
+            return f"{what}: с тех пор изменилось. Было: {was['head'][:300]}. Стало: {now_['head'][:300]}."
+    return None
+
+
+class JobButton(discord.ui.DynamicItem[discord.ui.Button], template=r"mcpj:(?P<a>ok|no):(?P<j>\d{1,15}):(?P<n>[0-9a-f]{16})"):
+    """Кнопки карточки: живут и после перезапуска бота."""
+
+    def __init__(self, a, jid, nonce):
+        super().__init__(discord.ui.Button(label="Выполнить" if a == "ok" else "Отмена", emoji="✅" if a == "ok" else "✖️",
+                                           style=discord.ButtonStyle.success if a == "ok" else discord.ButtonStyle.secondary,
+                                           custom_id=f"mcpj:{a}:{jid}:{nonce}"))
+        self.a, self.jid, self.nonce = a, jid, nonce
+
+    @classmethod
+    async def from_custom_id(cls, inter, item, match):
+        return cls(match["a"], int(match["j"]), match["n"])
+
+    async def callback(self, inter: discord.Interaction):
+        w = inter.client.get_cog("Web")  # type: ignore[attr-defined]
+        if not w:
+            return await inter.response.send_message("Сайт-модуль не загружен.", ephemeral=True)
+        await w.mcp_press(inter, self.a, self.jid, self.nonce)
+
+
+class ActPages:
+    """Подмешивается в core/webmcp.McpPages (а через него — в cogs.web.Web)."""
+
+    # ---------- инструменты ----------
+    def mcp_acts_on(self):
+        return self.bot.db.get(ACT) != "0"
+
+    def mcp_helper(self):
+        """Помощник, через которого всё выполняется; выключено — Say."""
+        if not self.mcp_acts_on():
+            raise Say("Готовить действия владелец выключил: сайт бота → «Бот» → «Бот в твоём Claude». Смотреть данные можно.")
+        cog = self.bot.get_cog("Assistant")
+        if cog is None:
+            raise Say("Помощник сейчас не загружен — действия не подготовить.")
+        return cog
+
+    async def mcp_actions(self, g, me, topic=None):
+        cog = self.mcp_helper()
+        have = {t for t in steps.allowed(cog, context(g, me, None, "")) if not is_read(t) and t not in NOT_HERE}
+        text = catalog(have, topic)
+        if not text:
+            return "В этом разделе сейчас ничего не доступно: нет прав или модуль у семьи выключен."
+        signs = ", ".join(field(k, s, False) for k, s in toolbox.SIGNS.items())
+        return (f"Семья «{g.name}». Любое действие — только через prepare: владелец увидит карточку в личке и сам нажмёт «Выполнить».\n"
+                "Звёздочка — обязательное поле. Люди: users — список Discord ID, names — список имён (где нужно names, подойдёт и users). "
+                f"filter — отбор людей семьи: {signs}.\n\n{text}")
+
+    def mcp_room(self, uid):
+        """Есть ли место для новой карточки. Зовётся и перед самой записью: внутри нет await."""
+        db, now_ = self.bot.db, int(time.time())
+        if db.one("SELECT COUNT(*) n FROM mcp_jobs WHERE user_id=? AND status='wait' AND until>?", uid, now_)["n"] >= WAITING:
+            raise Say(f"Уже ждут кнопки {WAITING} карточки — больше нельзя. Пусть владелец сначала разберёт их в личке Discord.")
+        if db.one("SELECT COUNT(*) n FROM mcp_jobs WHERE user_id=? AND created>?", uid, now_ - 86400)["n"] >= PER_DAY:
+            raise Say(f"За сутки уже было {PER_DAY} карточек — на сегодня хватит.")
+
+    async def mcp_prepare(self, g, me, actions, why=""):
+        from core.webmcp import human, when
+        cog, db, uid = self.mcp_helper(), self.bot.db, me.id
+        self.mcp_room(uid)
+        why = scrub(plain(why))[:500]
+        closed = Say("Личка владельца закрыта для бота — карточку показать негде, ничего не сделано. Пусть откроет ЛС и попросит ещё раз.")
+        try:
+            dm = me.dm_channel or await me.create_dm()
+        except (discord.HTTPException, OSError):
+            raise closed from None
+        me = await present(me)
+        if me is None or uid not in self.owner_ids() or not self.can_manage(g, uid):
+            raise Say("Прав на эту семью больше нет.")
+        ctx = context(g, me, dm, why)
+        plan = build(cog, ctx, actions, why)
+        items = [show(cog, ctx, a) for a in plan]
+        body, plan_text = lines_of(g, items), json.dumps(plan, ensure_ascii=False)
+        self.mcp_room(uid)
+        now_ = int(time.time())
+        if twin := db.one("SELECT id, until FROM mcp_jobs WHERE user_id=? AND guild_id=? AND status='wait' AND until>? AND plan=?",
+                          uid, g.id, now_, plan_text):
+            return f"Такая карточка уже ждёт кнопки: №{twin['id']}, до {when(twin['until'])} МСК. Вторую не отправляю, ничего ещё не сделано."
+        parts = pieces([f"Семья **{plain(g.name)}**. После «Выполнить» бот сделает:", "", *body,
+                        *([f"💬 Пишет Claude: {discord.utils.escape_markdown(why)}", ""] if why else []),
+                        f"Кнопка работает до <t:{now_ + TTL}:t>. Не просил об этом — жми «Отмена»."])
+        if len(parts) > PARTS:
+            raise Say("На карточку столько не помещается — раздели на несколько поменьше. Ничего не отправлено.")
+        nonce = secrets.token_hex(8)
+        with db.tx():
+            db.q("DELETE FROM mcp_jobs WHERE created<?", now_ - KEEP_DAYS * 86400)
+            jid = db.q("INSERT INTO mcp_jobs(nonce, user_id, guild_id, plan, shown, created, until) VALUES(?,?,?,?,?,?,?)", nonce, uid, g.id,
+                       plan_text, json.dumps(items, ensure_ascii=False), now_, now_ + TTL).lastrowid
+        try:
+            for i, text in enumerate(parts, 1):
+                title = f"🎩 Claude просит подтвердить · №{jid}" + (f" · часть {i} из {len(parts)}" if len(parts) > 1 else "")
+                kw = {}
+                if i == len(parts):
+                    kw["view"] = discord.ui.View(timeout=None).add_item(JobButton("ok", jid, nonce)).add_item(JobButton("no", jid, nonce))
+                await dm.send(embed=discord.Embed(title=title, description=text, color=config.COLOR),
+                              allowed_mentions=discord.AllowedMentions.none(), **kw)
+        except BaseException as e:  # в том числе «не уложились во время»: карточку без ответа Claude не оставляем живой
+            db.q("UPDATE mcp_jobs SET status='lost' WHERE id=? AND status='wait'", jid)
+            if isinstance(e, (discord.HTTPException, OSError)):
+                raise closed from None
+            raise
+        return (f"Карточка №{jid} отправлена владельцу в личку Discord. ЕЩЁ НИЧЕГО НЕ СДЕЛАНО: ждёт кнопки «Выполнить» до "
+                f"{when(now_ + TTL)} МСК ({TTL // 60} минут). Чем кончилось — action_status.\n\n" + human(g, "\n".join(lines_of(g, items, str))).strip())
+
+    async def mcp_action_status(self, _g, me, id=None):  # noqa: A002 — так поле названо для Claude
+        from core.webmcp import DATA, human, when
+        db = self.bot.db
+        rows = db.all("SELECT * FROM mcp_jobs WHERE user_id=? AND id=?", me.id, id) if id is not None else \
+            db.all("SELECT * FROM mcp_jobs WHERE user_id=? ORDER BY id DESC LIMIT ?", me.id, SHOW)
+        if not rows:
+            return "Такой карточки нет." if id is not None else "Карточек ещё не было."
+        out = [DATA]
+        for r in rows:
+            g, st = self.bot.get_guild(r["guild_id"]), state(r)
+            s = f"№{r['id']} · {g.name if g else r['guild_id']} · {when(r['created'])} МСК — {STATE.get(st, st)}" + \
+                (f" (до {when(r['until'])})" if st == "wait" else "")
+            s += "".join(f"\n• {human(g, x['head']) if g else x['head']}" for x in json.loads(r["shown"]))
+            out.append(s + (f"\nРезультат: {human(g, r['result']) if g else r['result']}" if r["result"] else ""))
+        return "\n\n".join(out)
+
+    # ---------- кнопки ----------
+    async def mcp_press(self, inter, act, jid, nonce):
+        from cogs import assistant as base
+        db, uid = self.bot.db, inter.user.id
+        r = db.one("SELECT * FROM mcp_jobs WHERE id=? AND nonce=?", jid, nonce)
+        if r is None:
+            return await base.settle(inter, inter.message, content="Этой карточки больше нет — попроси Claude подготовить заново.")
+        if r["user_id"] != uid:
+            return await inter.response.send_message("Это не твоя карточка.", ephemeral=True)
+        # занять до первого await: второе нажатие (с телефона, из-за задержки) уже ничего не найдёт
+        took = db.q("UPDATE mcp_jobs SET status=?, done=? WHERE id=? AND nonce=? AND user_id=? AND status='wait' AND until>?",
+                    "run" if act == "ok" else "cancel", int(time.time()), jid, nonce, uid, int(time.time())).rowcount
+        if not took:
+            st = state(r)
+            if st in ("run", "done", "part", "fail"):  # уже нажали — итог на карточке, его не затираем
+                return await inter.response.send_message(f"Карточка №{jid}: {STATE[st]}.", ephemeral=True)
+            return await base.settle(inter, inter.message, content=f"Карточка №{jid}: {STATE.get(st, st)}.")
+        if act == "no":
+            return await base.settle(inter, inter.message, content=f"✖️ Карточка №{jid} отменена, ничего не сделано.")
+        await base.settle(inter, inter.message, content="⚙️ Выполняю…")
+        try:
+            st, text = await self.mcp_perform(uid, r, inter.message.channel if inter.message else None)
+        except Exception as e:  # noqa: BLE001 — человек должен узнать, а слова действия в журнал не пишем
+            log.error("MCP: карточка сорвалась, %s", place(e))
+            st, text = "fail", "Внутренняя ошибка бота — записана в журнал. Часть могла быть сделана: проверь журнал действий."
+        text = scrub(text)
+        db.q("UPDATE mcp_jobs SET status=?, result=?, done=? WHERE id=?", st, text[:6000], int(time.time()), jid)
+        await self.mcp_told(inter, base.clip(f"**Карточка №{jid}: {STATE[st]}**\n{text}", 1950))
+
+    @staticmethod
+    async def mcp_told(inter, text):
+        """Итог — на саму карточку, не вышло — отдельным сообщением."""
+        for say in (inter.edit_original_response, inter.message.edit if inter.message else None, None):
+            try:
+                if say is None:
+                    await inter.user.send(text, allowed_mentions=ONLY_USERS)
+                else:
+                    await say(content=text, view=None, allowed_mentions=ONLY_USERS)
+                return
+            except (discord.HTTPException, OSError) as e:
+                log.info("MCP: итог на карточку не лёг — %s", type(e).__name__)
+
+    async def mcp_perform(self, uid, r, channel):
+        """Проверить всё заново на свежих данных и выполнить → (состояние, что сказать)."""
+        from cogs import assistant as base
+        if not self.mcp_acts_on():
+            return "refused", "Действия через Claude выключены на сайте. Ничего не сделано."
+        g = self.bot.get_guild(r["guild_id"])
+        me = await present(g.get_member(uid)) if g and g.get_member(uid) else None
+        if me is None or uid not in self.owner_ids() or g not in self.api_guilds(uid):
+            return "refused", "Ты больше не владелец бота или не руководишь этой семьёй. Ничего не сделано."
+        cog = self.bot.get_cog("Assistant")
+        if cog is None:
+            return "refused", "Помощник сейчас не загружен. Ничего не сделано — попроси подготовить ещё раз."
+        plan, shown = json.loads(r["plan"]), json.loads(r["shown"])
+        ctx = context(g, me, channel, f"Карточка №{r['id']}")
+        if why := changed(cog, ctx, plan, shown):
+            return "refused", f"{why}\nНичего не сделано — попроси Claude подготовить заново."
+        t0 = time.monotonic()
+        res = await cog.run(ctx, plan)
+        text = "\n".join(base.tick(x) for x in res) or "Готово."
+        last = (getattr(cog, "undo", {}).get((g.id, uid)) or [None])[-1]
+        if last and last[0] >= t0 and any(fn for _, fn in last[1]):
+            text += "\n↩️ Передумал — в течение 10 минут напиши «отмени»" + (" сюда." if self.bot.is_home(g) else " боту на сервере семьи.")
+        bad = any(x.startswith(base.BAD) for x in res)
+        return ("fail" if not any(res.got) else "part" if bad or not all(res.got) else "done"), text
+
+    # ---------- /admin ----------
+    def mcp_drop_waiting(self):
+        """Ключ сменили, отозвали или действия выключили — ждущие карточки больше не выполнить."""
+        self.bot.db.q("UPDATE mcp_jobs SET status='cancel', done=? WHERE status='wait'", int(time.time()))
+
+    def mcp_acts_block(self, sess, csrf):
+        from cogs.web import esc, switch
+        from core.webmcp import human, when
+        on = self.mcp_acts_on()
+        rows = self.bot.db.all("SELECT * FROM mcp_jobs WHERE user_id=? ORDER BY id DESC LIMIT ?", sess["u"], SHOW)
+        body = ""
+        for r in rows:
+            g = self.bot.get_guild(r["guild_id"])
+            what = "; ".join(human(g, x["head"]) if g else x["head"] for x in json.loads(r["shown"]))
+            body += (f"<tr><td>№{r['id']}</td><td>{when(r['created'])}</td><td>{esc(g.name if g else '—')}</td><td>{esc(what[:200])}</td>"
+                     f"<td>{esc(STATE.get(state(r), '?'))}</td></tr>")
+        return (f'<form method="post" action="/admin/mcpkey" style="margin-top:12px">{csrf}{switch("acts", on, " disabled")} <b>'
+                f'Готовить действия (каждое — через «Выполнить»)</b> '
+                f'<button class="btn ghost sm" name="a" value="{"act_off" if on else "act_on"}">{"Выключить" if on else "Включить"}</button>'
+                '<p class="muted small">Claude может подготовить дело — написать людям, объявить сбор, сменить ранг. Бот пришлёт карточку тебе в '
+                'личку, и пока ты не нажмёшь «Выполнить», ничего не случится.</p></form>'
+                + ('<h3 style="margin-top:14px">Последние карточки</h3><table><tr><th>№</th><th>Когда (МСК)</th><th>Семья</th><th>Что</th>'
+                   f'<th>Итог</th></tr>{body}</table>' if body else ""))
+
