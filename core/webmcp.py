@@ -667,7 +667,7 @@ class McpPages:
         where = None
         if channel:
             low = channel.lstrip("#").casefold()
-            see = [c for c in g.text_channels if c.permissions_for(me).view_channel and c.permissions_for(me).read_message_history]
+            see = [c for c in g.text_channels if c.permissions_for(me).read_message_history]
             hit = [c for c in see if low in (str(c.id), c.name.casefold())] or [c for c in see if low in c.name.casefold()]
             if len(hit) != 1:
                 raise Say(("Подходит несколько каналов: " if hit else "Нет такого канала среди видимых тебе. Есть: ")
