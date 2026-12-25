@@ -238,6 +238,19 @@ class Loop(Base):
         self.assertEqual((self.ran, self.warned), (["remind", "warn"], [7]))
         self.assertIn("уже сделано", self.results(2)[0]["content"])
 
+    def test_repeat_in_a_list(self):
+        """Васе уже выписали: второй раз — ни когда модель назвала его в списке, ни когда его добрали из перечня в просьбе."""
+        self.g.get_member(6).display_name, self.g.get_member(7).display_name = "Платон [66]", "Вася [77]"
+
+        async def go():
+            out = await self.say(said(use("warn", {"user": 7, "reason": "х"}), use("warn", {"user": 5, "reason": "х"}, "b")), said(text("раз")),
+                                 said(use("warn", {"users": [7, 6], "reason": "х"})), said(text("два")), said(text("всё")),
+                                 request="выговор @Вася [77], @Платон [66]")
+            await self.press(out[-1]["view"])
+            await self.press(self.sent[-1].kw["view"])
+        asyncio.run(go())
+        self.assertEqual(self.warned, [7, 5, 6])
+
     def test_one_undo_for_all(self):
         """«Отмени последнее» отменяет всю просьбу, а не только её последний шаг."""
         async def go():

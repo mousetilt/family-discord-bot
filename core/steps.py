@@ -407,6 +407,8 @@ async def card(cog, job, reply):
     from cogs import assistant as base
     ctx, g = job.ctx, job.ctx.guild
     plan = listed.expand(job.wait, job.request, g, cog.bot.family_members(g), lambda a: cog.find_members(g, a))  # пропущенные из перечня
+    mine = {key_of(a) for a in job.wait}
+    plan = [a for a in plan if key_of(a) in mine or key_of(a) not in job.keys]  # добрали из перечня того, кому уже сделали прошлой карточкой
     job.keys |= {key_of(a) for a in plan}
     job.wait, job.asked = [], True
     lines = [str(cog.describe(g, {**a, "_author": ctx.author})) for a in plan]
