@@ -37,7 +37,7 @@ SITE_RX = re.compile(r"(?:\b(?:дай|дайте|дать|скинь|скинь�
 def site_intent(text):
     t = str(text or "")
     return bool(SITE_RX.search(t)) and "форум" not in t.lower()
-from core.names import alike, forms, similarity
+from core.names import alike, forms, similarity, TRANSLIT
 from core.webmanage import more_power, no_new_power
 from core.botcore import (MAIL_MAX, MAIL_NOW, ONLY_USERS, RoleError, fmt_hours, mail_out, not_reached, now, present,
                           parse_dt, role_why, safe_dm, warn_note)
@@ -196,14 +196,9 @@ def norm(s):
     return "".join(ch for ch in str(s or "").lower().replace("ё", "е") if ch.isalnum() or ch == " ").strip()
 
 
-_LAT = {"а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ж": "zh", "з": "z", "и": "i", "й": "y", "к": "k",
-        "л": "l", "м": "m", "н": "n", "о": "o", "п": "p", "р": "r", "с": "s", "т": "t", "у": "u", "ф": "f", "х": "h",
-        "ц": "ts", "ч": "ch", "ш": "sh", "щ": "sch", "ъ": "", "ы": "y", "ь": "", "э": "e", "ю": "yu", "я": "ya"}
-
-
 def lat(s):
     """Кириллица → латиница, чтобы «Толик» находил ник «Tolik», а «Анатолий» — «Anatoliy»."""
-    return "".join(_LAT.get(ch, ch) for ch in norm(s)).replace("iy", "y").replace("ii", "y")
+    return "".join(TRANSLIT.get(ch, ch) for ch in norm(s)).replace("iy", "y").replace("ii", "y")
 
 
 def uid_of(x):

@@ -63,6 +63,43 @@ class Names(Base):
         self.assertEqual(cog.find_members(self.g, {"names": ["Пашу"]}), [])
         self.assertEqual([m.id for m in cog.find_members(self.g, {"names": ["Сашу"]})], [10])
 
+    def found(self, nicks, said):
+        """Семья из nicks → (кого нашли по слову, переспросит ли бот)."""
+        cog = asst.Assistant(self.bot)
+        self.uid = getattr(self, "uid", 10) + 10  # новые люди на каждый вызов: прежние остаются на сервере
+        people = [self.human(self.uid + i, n) for i, n in enumerate(nicks)]
+        a = {"type": "warn", "names": [said]}
+        with patch.object(self.bot, "family_members", lambda g: people):
+            return [m.display_name for m in cog.find_members(self.g, a)], bool(cog.ambiguous(self.g, a))
+
+    def test_dative_of_short_names(self):
+        """«Выпиши выговор Толе» — Толя находится: разбираем все формы слова, а не первые три."""
+        for name, said in (("Толя", "Толе"), ("Коля", "Коле"), ("Юля", "Юле"), ("Витя", "Вите"), ("Саня", "Сане"),
+                           ("Боря", "Боре"), ("Лёня", "Лёне"), ("Сеня", "Сене")):
+            self.assertEqual(self.found([f"{name} Ульянов", "Паша Ульянов"], said), ([f"{name} Ульянов"], False), said)
+
+    def test_same_name_said_differently(self):
+        for a, b in (("лёха", "лёша"), ("димон", "дима"), ("димка", "димон"), ("санёк", "саня"), ("саша", "саня"), ("ромка", "рома"),
+                     ("тоха", "тоша"), ("ванёк", "ваня"), ("данька", "даня"), ("вадик", "вадим"), ("Khasan", "хасан"),
+                     ("витёк", "витя"), ("саня ульянов", "санек ульянов")):
+            for x, y in ((a, b), (b, a)):
+                self.assertGreaterEqual(names.alike(asst.lat(x), asst.lat(y)), 0.8, (x, y))
+        for a, b in (("паша", "саша"), ("паша", "саня"), ("оля", "коля"), ("маша", "миша"), ("марина", "карина"),
+                     ("паша ульянов", "саша ульянов")):
+            for x, y in ((a, b), (b, a)):
+                self.assertLess(names.alike(asst.lat(x), asst.lat(y)), 0.8, (x, y))
+        for nick, said in (("Лёша", "Лёхе"), ("Лёха", "Лёше"), ("Дима", "Димону"), ("Димон", "Диме"), ("Рома", "Ромке"),
+                           ("Даня", "Даньке"), ("Khasan", "Хасану"), ("Хасан", "Khasan")):
+            self.assertEqual(self.found([nick], said)[0], [nick], said)
+
+    def test_two_of_one_name_are_asked(self):
+        """В семье и Витя, и Витёк — переспросить, а не молча взять одного."""
+        for nicks, said in ((["Витя Ульянов", "Витёк Ульянов"], "Вите"), (["Саня Ульянов", "Санёк Ульянов"], "Сане"),
+                            (["Витя Ульянов", "Витёк Ульянов"], "Витьку")):
+            self.assertTrue(self.found(nicks, said)[1], said)
+        for one, other in (("Паша", "Саше"), ("Оля", "Коле"), ("Маша", "Мише"), ("Марина", "Карине")):
+            self.assertEqual(self.found([one], other)[0], [], other)
+
 
 class Helper(Base):
     def setUp(self):
