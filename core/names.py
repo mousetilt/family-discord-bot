@@ -37,6 +37,29 @@ def similarity(a, b):
     return difflib.SequenceMatcher(None, a, b).ratio()
 
 
+def _sound(w):
+    """Одно имя, записанное латиницей по-разному: Yulia/Yulya, Sergei/Sergey, Yegor/Egor, Annna/Ana."""
+    return re.sub(r"(.)\1+", r"\1", re.sub(r"^ye", "e", w.replace("i", "y").replace("j", "y")))
+
+
+def alike(a, b):
+    """similarity для имён людей (латиницей). В коротком имени одна буква — уже другой человек: «Паша» и «Саша», «Оля» и «Коля»,
+    «Маша» и «Миша» похожи на 0.8–0.9, но это не они: таким — не больше 0.79. «Вова» → «Vovan» — по-прежнему он."""
+    s = similarity(a, b)
+    if s >= 1 or s < 0.8:
+        return s
+    wa, wb = a.split(), b.split()
+    if len(wa) > 1 and len(wa) == len(wb):  # «Паша Ульянов» и «Саша Ульянов»: фамилия не прячет разные имена
+        same = all(_sound(x) == _sound(y) or alike(x, y) >= 0.8 for x, y in zip(wa, wb, strict=True))
+        return s if same else 0.79
+    short, x, y = min(len(a), len(b)), _sound(a), _sound(b)
+    if short > 6 or x == y:
+        return s
+    if x[:1] != y[:1] or (short <= 5 and s < 0.9 and not a.startswith(b) and not b.startswith(a)):
+        return 0.79
+    return s
+
+
 @functools.lru_cache(maxsize=4096)
 def forms(word):
     """Слово (в нижнем регистре) + его возможные начальные формы."""

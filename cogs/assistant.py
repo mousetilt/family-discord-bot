@@ -37,7 +37,7 @@ SITE_RX = re.compile(r"(?:\b(?:дай|дайте|дать|скинь|скинь�
 def site_intent(text):
     t = str(text or "")
     return bool(SITE_RX.search(t)) and "форум" not in t.lower()
-from core.names import forms, similarity
+from core.names import alike, forms, similarity
 from core.webmanage import more_power, no_new_power
 from core.botcore import (MAIL_MAX, MAIL_NOW, ONLY_USERS, RoleError, fmt_hours, mail_out, not_reached, now, present,
                           parse_dt, role_why, safe_dm, warn_note)
@@ -98,6 +98,8 @@ VOICE_MSG_SEC = 120  # голосовые сообщения длиннее не
 ANSWER_SEC = 120   # сколько ждём ответ на свой вопрос без обращения «Швейцар»
 RELAY_SEC = 24 * 3600  # ответ на ЛС «от руководства» пересылаем отправителю, если пришёл за это время
 RELAY_SOFT = 15 * 60   # …без вопросов — только в первые 15 минут (или ответом на то самое письмо)
+RELAY_BYTES = 8 * 1024 * 1024  # столько файлов прикладываем к пересланному ответу, остальное — ссылками
+PIC_ASK = "Что на картинке? Разбери и предложи, что с этим сделать."
 RELAY_CHARS = 300      # длиннее — уже не «короткий ответ»
 # похоже на просьбу или вопрос Швейцару, а не на ответ человеку: пересылать молча нельзя — спросим. Просьба — только повелительное
 # («скинь», а не «скинул») или явный вопрос с «?»
@@ -109,6 +111,8 @@ CROWD = 3
 MANY = 8    # дел за один раз, не считая перечня людей (там — listed.MAX)
 # не найден человек — «Выполнить» не предлагаем
 NEED_PERSON = {"warn", "unwarn", "rank", "post", "expel", "kick", "ban", "nick", "mute", "unmute", "accept", "mentor_assign"}
+# без имени — это автор (отпуск) или «общее» (машина, список машин); имя назвали, а человека нет — не делаем ничего
+OR_ELSE = {"vacation", "vacation_end", "car_add", "car_give", "car_list"}
 # «отмени последнее»: откатить не умеем, но помним — иначе отменилось бы что-то более раннее над другим человеком.
 # Дела о себе самом (напоминание, комната, заявка в казну, свой отпуск) сюда не входят: из-за них чужой выговор не застревает
 NO_UNDO = {"expel", "kick", "ban", "bl_add", "announce", "alarm", "dm", "ask_yesno", "gather", "accept", "promote_newbies", "mentor_assign",
@@ -619,7 +623,10 @@ class RelayAsk(discord.ui.View):
         self.stop()
         self.cog.not_relay |= {self.row["msg_id"]}  # про это письмо больше не спрашиваем: ответить можно на него самого
         await settle(inter, self.sent, content="🎩 Понял, это мне.")
-        await self.cog.dm_talk(self.message, self.text, False)
+        voice = not self.text and self.cog.voice_attachment(self.message) is not None
+        if not self.text and not voice and not vision.has_images(self.message):
+            return await self.message.channel.send("Файл вижу, а что с ним сделать — напиши словами.")
+        await self.cog.dm_talk(self.message, self.text or ("" if voice else PIC_ASK), voice)
 
 
 class Confirm(discord.ui.View):
@@ -646,7 +653,8 @@ class Confirm(discord.ui.View):
             return await inter.response.defer()
         self.stop()  # до первого await — иначе план выполнился бы дважды
         await settle(inter, self.sent)
-        res = await self.cog.run(self.message, self.plan, **self.opts)
+        extra = OnlyPics()  # графики и продолжение длинных справок: раньше после «Выполнить» они терялись
+        res = await self.cog.run(self.message, self.plan, **{"extra": extra, **self.opts})
         if any(a.get("type") == "purge" for a in self.plan):
             try:
                 await inter.delete_original_response()  # просили почистить чат — и само окно убираем
@@ -660,6 +668,13 @@ class Confirm(discord.ui.View):
                 part = ""
             part += line[:1900] + "\n"
         await report(inter, self.sent, ch, part.strip() or "Готово.")
+        for e in extra[:2]:
+            if ch is None:
+                break
+            try:
+                await ch.send(**{"allowed_mentions": ONLY_USERS, **e})
+            except NET as ex:
+                log.info("Помощник: приложение к справке не ушло — %s", str(ex)[:150])
         if self.after:
             await self.after(res)
 
@@ -959,7 +974,7 @@ class Assistant(commands.Cog):
             for lab in labels:
                 for part in [lat(lab)] + lat(lab).split():
                     if part:
-                        best = max(best, max(1.0 if part == q else similarity(q, part) for q in qs))
+                        best = max(best, max(alike(q, part) for q in qs))
             out[m.id] = best
         return out
 
@@ -1168,7 +1183,8 @@ class Assistant(commands.Cog):
         if not getattr(message, "reference", None):
             if addressing.called(text, self.names(g)) or r["msg_id"] in self.not_relay:
                 return False  # «Швейцар, …» — это уже ему, а не ответ на вопрос
-            if time.time() - r["ts"] > RELAY_SOFT or len(text) > RELAY_CHARS or REQUEST_RX.search(text):
+            voice = not text and self.voice_attachment(message) is not None  # не слушали — не знаем, кому оно
+            if voice or time.time() - r["ts"] > RELAY_SOFT or len(text) > RELAY_CHARS or REQUEST_RX.search(text):
                 q = " ".join(str(r["question"] or "").split())
                 v = RelayAsk(self, message, text, r, sender.display_name)
                 v.sent = await message.channel.send(
@@ -1178,19 +1194,33 @@ class Assistant(commands.Cog):
         return await self.relay_send(message, text, r)
 
     async def relay_send(self, message, text, r):
-        """Переслать ответ отправителю письма r (строка dm_relay)."""
+        """Переслать ответ отправителю письма r (строка dm_relay): слова, файлы, голосовое — с расшифровкой."""
         g = self.bot.get_guild(r["guild_id"])
         sender = g.get_member(r["sender_id"]) if g else None
         if not sender:
             await message.channel.send("⚠️ Передать некому: этого человека уже нет на сервере.")
             return True
         self.bot.db.q("UPDATE dm_relay SET answered=1 WHERE msg_id=?", r["msg_id"])
+        if not text and self.voice_attachment(message):  # расшифровка — только к первому ответу: лимит распознавания общий
+            heard = None if r["answered"] else await self.voice_text(message, g)
+            text = f"🎙 {heard}" if heard else "🎙 голосовое сообщение — в файле"
+        files, links, room = [], [], RELAY_BYTES
+        for a in getattr(message, "attachments", None) or []:
+            try:
+                if a.size <= room:
+                    files.append(await a.to_file())
+                    room -= a.size
+                    continue
+            except NET as ex:
+                log.info("Ответ на письмо: файл не скачался — %s", str(ex)[:150])
+            links.append(f"[{a.filename}]({a.url})")
+        text = (text or "без слов — см. файл")[:1500] + ("\n📎 Ссылки (скоро перестанут открываться): " + " · ".join(links) if links else "")
         q = " ".join(str(r["question"] or "").split())
         e = self.bot.embed(f"💬 Ответ от {message.author.display_name}",
                            f"**Ты спрашивал:** {q[:300]}{'…' if len(q) > 300 else ''}\n\n"
-                           f"**Ответ:** {text[:1500]}", config.COLOR, g)
+                           f"**Ответ:** {text}"[:3700], config.COLOR, g)
         e.set_footer(text=f"{message.author} · ответить — напиши ему в ЛС или «Швейцар, напиши …»")
-        ok = await safe_dm(sender, content=message.author.mention, embed=e)
+        ok = await safe_dm(sender, content=message.author.mention, embed=e, **({"files": files} if files else {}))
         await message.channel.send(f"✅ Передал {sender.display_name}." if ok else
                                    f"⚠️ Не смог передать {sender.display_name} — у него закрыта личка.")
         return True
@@ -1200,19 +1230,22 @@ class Assistant(commands.Cog):
         Голосовое сообщение в ЛС распознаётся (Whisper) и идёт помощнику как текст."""
         text = (message.content or "").strip()
         voice = not text and self.voice_attachment(message) is not None
-        if not text and not voice:
+        if not text and not getattr(message, "attachments", None):
             return
         nick = self.bot.get_cog("NickCheck")
         if text and nick and nick.waiting(message.author.id, message):
             return  # это ответ ником на просьбу контроля ника — его разбирает cogs/nickcheck.py
         site = self.bot.get_cog("Web")
-        if site and not getattr(message, "reference", None) and site.dm_paused(message.author.id) is True:
-            return  # разговор ведёт владелец бота с сайта (core/webdm) — не влезаем
+        paused = bool(site) and not getattr(message, "reference", None) and site.dm_paused(message.author.id) is True
+        if paused and not ((r := self.relay_for(message)) and r["ts"] > site.dm_human.get(message.author.id, 0)):
+            return  # разговор ведёт владелец бота с сайта (core/webdm) — не влезаем; но письмо руководства, пришедшее позже, ждёт ответа
         appeals = self.bot.get_cog("Appeals")
         if text and appeals and await appeals.dm_answer(message, text):
             return  # автор анонимного обращения — передали без имени или объяснили, как
-        if text and await self.relay_answer(message, text):
+        if await self.relay_answer(message, text):
             return  # это ответ на сообщение «от руководства» — переслали отправителю или спросили, кому он
+        if paused or not (text or voice):
+            return
         await self.dm_talk(message, text, voice)
 
     async def my_turn(self, message, uid, boss):
@@ -1292,17 +1325,10 @@ class Assistant(commands.Cog):
             return
         request = addressing.strip_call(text, self.names(message.guild))
         request = request.replace(self.bot.user.mention, "").replace(f"<@!{self.bot.user.id}>", "").strip()
-        if not request and self.voice_attachment(message):
-            # голосовое ответом на сообщение бота (или на его вопрос) — распознаём; просто так голосовые
-            # в каналах не слушаем: это чужие разговоры и лишний расход лимита
-            heard = await self.heard(message, message.guild,
-                                     lambda **kw: message.reply(mention_author=False, **kw))
-            if not heard:
-                return
-            request = addressing.strip_call(heard, self.names(message.guild)) or heard
-        if not request and vision.has_images(message) and self.bot.ai_for(message.guild).on:
-            request = "Что на картинке? Разбери и предложи, что с этим сделать."
-        if not request:
+        voice = not request and self.voice_attachment(message) is not None
+        if not request and not voice and vision.has_images(message) and self.bot.ai_for(message.guild).on:
+            request = PIC_ASK
+        if not request and not voice:
             return await message.reply("Слушаю 🎩 Например: «Швейцар, перенеси нас всех в балкон».",
                                        mention_author=False)
         boss = self.bot.has(message.author, USERS)
@@ -1312,6 +1338,13 @@ class Assistant(commands.Cog):
             if self.spend(message.author.id, warn=True):
                 await message.reply("Всё, на сегодня я с тобой наговорился. Завтра приходи.", mention_author=False)
             return
+        if voice:
+            # голосовое ответом на сообщение бота (или на его вопрос) — распознаём, но только после паузы и суточного лимита:
+            # каждое тратит лимит распознавания. Просто так голосовые в каналах не слушаем: это чужие разговоры
+            heard = await self.heard(message, message.guild, lambda **kw: message.reply(mention_author=False, **kw))
+            if not heard:
+                return
+            request = addressing.strip_call(heard, self.names(message.guild)) or heard
 
         async def send(**kw):  # просьбу могли удалить («удали 3 сообщения» убирает и её) — тогда просто пишем в канал
             sent = await message.channel.send(reference=message.to_reference(fail_if_not_exists=False), mention_author=False,
@@ -1719,6 +1752,8 @@ class Assistant(commands.Cog):
         named = ", ".join(map(str, as_list(a.get("names"))))[:100]
         if t in NEED_PERSON and not found:
             return f"{what}: не нашёл, кто такой «{named}», — назови ник точнее." if named else f"{what}: не понял, кому. Назови ник."
+        if t in OR_ELSE and not found and self.called(a):
+            return self.stranger(what, a)
         if t == "bl_add" and not (found or a.get("nick") or a.get("static")):
             return f"{what}: не понял, кого, — нужен человек, ник или Static ID."
         if t == "dm":
@@ -2123,6 +2158,17 @@ class Assistant(commands.Cog):
         bot.spawn(later(), name="dm-group")
         return f"✉️ Отправляю в ЛС {len(people)} чел. — примерно {max(1, round(len(people) / 60))} мин.{cut} Итог пришлю тебе в ЛС."
 
+    @staticmethod
+    def stranger(what, a):
+        """Назвали человека, а найти не вышло: себя или «общее» вместо него не подставляем."""
+        who = ", ".join(map(str, as_list(a.get("names"))))[:100]
+        return f"{what}: не нашёл, кто такой «{who}», — назови ник точнее." if who else f"{what}: не нашёл этого человека — назови ник."
+
+    @staticmethod
+    def called(a):
+        """Назван ли в действии хоть кто-то (неважно, нашёлся ли)."""
+        return any(as_list(a.get(k)) for k in ("user", "users", "names"))
+
     def one(self, g, a):
         return next(iter(self.find_members(g, a)), None)
 
@@ -2268,7 +2314,7 @@ class Assistant(commands.Cog):
                 return f"**{m.display_name}** — активных выговоров: {len(rows)}/{bot.num(g, 'warn_limit')}" + (f"\n{wl}" if wl else "")
             act = bot.get_cog("Activity")
             if act:
-                act.flush(m)
+                act.keep(m)
             r = db.one("SELECT * FROM activity WHERE guild_id=? AND user_id=?", g.id, m.id)
             gat = bot.get_cog("Gatherings")
             came, total = gat.attendance(m) if gat else (0, 0)
@@ -2336,6 +2382,8 @@ class Assistant(commands.Cog):
                 return "Модуль автоматизации не загружен."
             if t == "web_search":
                 first, *rest = anything.chunks(await auto.search_answer(g, me.id, str(a.get("query") or ""), message, self.history(message, 1200)))
+                if extra is None:  # складывать некуда (голос) — обрывать ответ молча нельзя
+                    return "\n".join([first, *rest])
                 extra += [{"content": x} for x in rest]
                 return first
             if t == "missed":
@@ -2434,6 +2482,8 @@ class Assistant(commands.Cog):
             try:
                 if not self.may(me, t):  # между просьбой и «Выполнить» права могли снять
                     out.append(f"⛔ {LABEL.get(t, t)}: у тебя на это уже нет прав.")
+                elif t in OR_ELSE and self.called(a) and self.one(g, a) is None:
+                    out.append((INFO if t in ASK else "❌ ") + self.stranger(LABEL[t], a))
                 elif t in TREASURY_ACTS and t not in ASK:
                     tr = bot.get_cog("Treasury")
                     a2 = {**a, "_members": self.find_members(g, a)}
@@ -2830,11 +2880,8 @@ class Assistant(commands.Cog):
                     out.append(f"⛔ Я сейчас занят — меня позвал {self.name(g, li.owner)}.")
                 elif t in ("vacation", "vacation_end"):
                     st = bot.get_cog("Staff")
-                    named = a.get("user") or a.get("names")
-                    who = self.one(g, a) if named else me
-                    if who is None:  # названного не нашли — себя вместо него в отпуск не отправляем
-                        out.append(f"❌ {LABEL[t]}: не нашёл, кто такой «{', '.join(map(str, as_list(named)))[:100]}», — назови ник точнее.")
-                    elif st and t == "vacation":
+                    who = self.one(g, a) or me  # названного, но не найденного отсеяли выше (OR_ELSE)
+                    if st and t == "vacation":
                         out.append(await st.start_vacation(g, who, a.get("days"), a.get("reason"), a.get("until"),
                                                            by=me))
                     elif st:

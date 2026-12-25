@@ -671,8 +671,9 @@ class Protect(unittest.TestCase):
         self.assertEqual([m.kick.await_count + m.timeout.await_count for m in people], [1, 1, 0] + [1] * 6)
 
     def nuke(self, who, action=discord.AuditLogAction.channel_delete, n=4):
-        self.entries = [MagicMock(user=who, created_at=now())]
-        for _ in range(n):
+        self.entries = []
+        for i in range(n):  # каждое удаление — своя запись в журнале, свежая сверху
+            self.entries.insert(0, MagicMock(id=(id(self.entries), i), user=who, created_at=now()))
             asyncio.run(self.cog.track(self.g, action, "удаление каналов"))
 
     def test_nuke_facts(self):

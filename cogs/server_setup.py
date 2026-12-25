@@ -1045,23 +1045,27 @@ class ServerSetup(commands.Cog):
                 await member.add_roles(guest)
             except discord.HTTPException:
                 pass
+        days = (discord.utils.utcnow() - member.created_at).days
+        await bot.log(member.guild, f"📥 {member.mention} зашёл на сервер (аккаунту {days} дн."
+                                    f"{' ⚠️' if days < 7 else ''})", color=config.GREEN)
         c = bot.ch(member.guild, "guest_q")
         apply = bot.ch(member.guild, "apply")
-        if c:
+        guard = bot.get_cog("Security")
+        if c and not (guard and guard.raid_active(member.guild) is True):  # в рейд фейков не встречаем: ни карточек, ни упоминаний
             try:
                 avatar = await member.display_avatar.replace(size=256, static_format="png").read()
-            except discord.HTTPException:
+            except livepanel.NET:
                 avatar = None
             card = await asyncio.to_thread(images.welcome_card, avatar, "Добро пожаловать", member.display_name,
                                            f"Гость №{member.guild.member_count} · семья "
                                            f"{self.bot.family(member.guild)['name']}",
                                            uploads.card_bg(bot.db, member.guild.id))
-            await c.send(content=f"👋 {member.mention}, рады видеть! Хочешь к нам — жми кнопку в "
-                                 f"{apply.mention if apply else '#подать-заявку'}. Вопросы — пиши сюда.",
-                         file=discord.File(card, filename="welcome.png"))
-        days = (discord.utils.utcnow() - member.created_at).days
-        await bot.log(member.guild, f"📥 {member.mention} зашёл на сервер (аккаунту {days} дн."
-                                    f"{' ⚠️' if days < 7 else ''})", color=config.GREEN)
+            try:
+                await c.send(content=f"👋 {member.mention}, рады видеть! Хочешь к нам — жми кнопку в "
+                                     f"{apply.mention if apply else '#подать-заявку'}. Вопросы — пиши сюда.",
+                             file=discord.File(card, filename="welcome.png"))
+            except livepanel.NET as e:
+                log.info("Приветствие новичка не ушло: %s", str(e)[:150])
 
 
 async def setup(bot):

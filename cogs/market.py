@@ -253,6 +253,11 @@ class Market(commands.Cog):
                 left = last + dt.timedelta(hours=24)
                 return await inter.response.send_message(f"Поднять можно {discord.utils.format_dt(left, 'R')}.",
                                                          ephemeral=True)
+            # занимаем до первого await: нажали двое сразу — поднимет только один
+            if not bot.db.q("UPDATE market SET status='active', bumped_at=? WHERE id=? AND status=? AND bumped_at=?",
+                            now_iso(), lid, row["status"], row["bumped_at"]).rowcount:
+                return await inter.response.send_message("Объявление уже поднимают.", ephemeral=True)
+            old = row
             await inter.response.defer(ephemeral=True)
             image = None
             if inter.message.attachments:
@@ -260,13 +265,17 @@ class Market(commands.Cog):
                     image = await inter.message.attachments[0].read()
                 except discord.HTTPException:
                     pass
-            bot.db.q("UPDATE market SET status='active', bumped_at=? WHERE id=?", now_iso(), lid)
             row = bot.db.one("SELECT * FROM market WHERE id=?", lid)
+            try:
+                msg = await self.send_listing(inter.guild, row, image)
+            except Exception:  # новая карточка не вышла — прежняя на месте, поднять можно снова
+                bot.db.q("UPDATE market SET status=?, bumped_at=? WHERE id=? AND bumped_at=?", old["status"], old["bumped_at"], lid,
+                         row["bumped_at"])
+                raise
             try:
                 await inter.message.delete()
             except discord.HTTPException:
                 pass
-            msg = await self.send_listing(inter.guild, row, image)
             await inter.followup.send(f"🔼 Объявление поднято: {msg.jump_url}", ephemeral=True)
 
     async def mark_sold(self, inter, lid, final):

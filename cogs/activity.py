@@ -196,13 +196,17 @@ class Activity(commands.Cog):
         self.bot.voice_sessions[(member.guild.id, member.id)] = now()
         self.chan[(member.guild.id, member.id)] = channel.id
 
+    def keep(self, member):
+        """Записать накопленное и считать дальше: человек остался в войсе."""
+        self.flush(member)
+        if member.voice and self.counted(member.guild, member.voice.channel):
+            self.begin(member, member.voice.channel)
+
     def flush_all(self, guild):
         for gid, uid in list(self.bot.voice_sessions):
             m = guild.get_member(uid) if gid == guild.id else None  # только сессии ЭТОЙ семьи
             if m:
-                self.flush(m)
-                if m.voice and self.counted(guild, m.voice.channel):
-                    self.begin(m, m.voice.channel)
+                self.keep(m)
 
     @commands.Cog.listener()
     async def on_disconnect(self):
@@ -270,9 +274,7 @@ class Activity(commands.Cog):
         """Карточка участника: ранг, в семье с, наставник, войс, сообщения, выговоры, сборы, эфиры, буст.
         Её же показывает «👤 Карточка» в меню по правому клику (там руководство видит ещё и досье)."""
         bot, db, g = self.bot, self.bot.db, member.guild
-        self.flush(member)
-        if member.voice and self.counted(g, member.voice.channel):
-            self.begin(member, member.voice.channel)
+        self.keep(member)
         a = db.one("SELECT * FROM activity WHERE guild_id=? AND user_id=?", g.id, member.id)
         w = db.one("SELECT COUNT(*) n FROM warns WHERE guild_id=? AND user_id=? AND active=1", g.id, member.id)["n"]
         app = db.one("SELECT * FROM applications WHERE guild_id=? AND user_id=? AND status='accepted' ORDER BY id DESC",

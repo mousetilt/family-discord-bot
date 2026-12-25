@@ -130,6 +130,9 @@ class Streams(commands.Cog):
                                 view=self.link_view(url), allowed_mentions=discord.AllowedMentions(roles=True))
         except discord.HTTPException as e:
             log.warning("Анонс эфира: %s", e)
+            if manual:  # анонса нет — нет и записи: иначе она заняла бы час до следующего и попала в статистику
+                bot.db.q("DELETE FROM streams WHERE id=?", cur.lastrowid)
+                return None
             return cur.lastrowid
         bot.db.q("UPDATE streams SET message_id=?, channel_id=? WHERE id=?", msg.id, ch.id, cur.lastrowid)
         return cur.lastrowid
@@ -290,8 +293,8 @@ class Streams(commands.Cog):
         if not self.family(inter.user):
             return await inter.response.send_message("⛔ Анонсы эфиров — только для семьи и друзей семьи.", ephemeral=True)
         url = url.strip()
-        if not re.match(r"https?://\S+\.\S+", url):
-            return await inter.response.send_message("Нужна ссылка вида https://twitch.tv/ник", ephemeral=True)
+        if len(url) > 512 or not re.fullmatch(r"https?://\S+\.\S+", url):
+            return await inter.response.send_message("Нужна только ссылка, без другого текста: https://twitch.tv/ник", ephemeral=True)
         last = self.bot.db.one("SELECT started_at FROM streams WHERE guild_id=? AND user_id=? AND manual=1 "
                                "ORDER BY id DESC", inter.guild.id, inter.user.id)
         if last and (now() - parse_dt(last["started_at"])).total_seconds() < MANUAL_COOLDOWN and \
@@ -300,8 +303,11 @@ class Streams(commands.Cog):
         await inter.response.defer(ephemeral=True)
         plat = platform_of(url)[0]
         sid = await self.announce(inter.user, url, title or "Прямой эфир", None, plat, manual=True)
+        ch = self.bot.ch(inter.guild, "streams") or self.bot.ch(inter.guild, "chat")
+        if sid is None:
+            why = f"Discord не дал написать в {ch.mention} — проверьте права бота там" if ch else "на сервере нет канала для эфиров"
+            return await inter.followup.send(f"❌ Анонс не вышел: {why}.", ephemeral=True)
         self.bot.db.q("UPDATE streams SET ended_at=started_at WHERE id=?", sid)
-        ch = self.bot.ch(inter.guild, "streams")
         await inter.followup.send(f"✅ Анонс опубликован{' в ' + ch.mention if ch else ''}.", ephemeral=True)
 
     @app_commands.default_permissions(manage_messages=True)  # участникам — кнопкой (панель) или речью
