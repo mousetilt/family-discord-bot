@@ -93,10 +93,45 @@ class Names(Base):
             self.assertEqual(self.found([nick], said)[0], [nick], said)
 
     def test_two_of_one_name_are_asked(self):
-        """В семье и Витя, и Витёк — переспросить, а не молча взять одного."""
-        for nicks, said in ((["Витя Ульянов", "Витёк Ульянов"], "Вите"), (["Саня Ульянов", "Санёк Ульянов"], "Сане"),
-                            (["Витя Ульянов", "Витёк Ульянов"], "Витьку")):
+        """В семье и Витя, и Витёк: назвали точно — берём его, иначе переспросить, а не молча взять одного."""
+        for nicks, said, who in ((["Витёк Ульянов", "Витя Ульянов"], "Вите", "Витя Ульянов"),
+                                 (["Санёк Ульянов", "Саня Ульянов"], "Сане", "Саня Ульянов")):
+            got, asks = self.found(nicks, said)
+            self.assertTrue(asks or got == [who], (said, got))
+        for nicks, said in ((["Витя Ульянов", "Витёк Ульянов"], "Витьку"), (["Саша Ульянов", "Саня Ульянов"], "Санёк"),
+                            (["Саша Ульянов", "Саша Петров"], "Саше")):
             self.assertTrue(self.found(nicks, said)[1], said)
+
+    PAIRS = (("Саша", "Саня", "Саня"), ("Дима", "Димон", "Димона"), ("Витя", "Витёк", "Витёк"), ("Вадим", "Вадик", "Вадика"),
+             ("Ваня", "Ванёк", "Ванёк"), ("Саша", "Саня", "Саню Ульянова"), ("Саша", "Саня", "Саня Ульянов"))
+
+    def test_exact_nick_wins(self):
+        """Ник назван точно — похожее имя другого человека не мешает и вопроса нет."""
+        for other, one, said in self.PAIRS:
+            for nicks in ([f"{other} Ульянов", f"{one} Ульянов"], [f"{one} Ульянов", f"{other} Ульянов"]):
+                self.assertEqual(self.found(nicks, said), ([f"{one} Ульянов"], False), (nicks, said))
+
+    def test_voice(self):
+        """Голосом: точно названный — он и есть; подошли двое — вопрос вслух, и ничего не сделано."""
+        for nicks, said, want in (*(([f"{o} Ульянов", f"{n} Ульянов"], s, f"{n} Ульянов") for o, n, s in self.PAIRS),
+                                  (["Саша Ульянов", "Саня Ульянов"], "Санька", None), (["Витя Ульянов", "Витёк Ульянов"], "Витьку", None)):
+            for kind in ("voice_mute", "disconnect", "warn"):
+                cog, done = asst.Assistant(self.bot), []
+                self.uid = getattr(self, "uid", 10) + 10
+                people = [self.human(self.uid + i, n) for i, n in enumerate(nicks)]
+
+                async def proceed(ctx, request, send, plan, reply, cog=cog, done=done):
+                    done += [m.display_name for a in plan for m in cog.find_members(self.g, a)]
+                    return "Сделано"
+                cog.proceed, send = proceed, AsyncMock()
+                ctx = types.SimpleNamespace(guild=self.g, author=self.lead, channel=MagicMock(id=7), voice=True, pending=None)
+                with patch.object(self.bot, "family_members", lambda g, people=people: people):
+                    out = asyncio.run(cog.resume(ctx, said, send, [{"type": kind, "names": [said], "reason": "x"}], "ок"))
+                if want:
+                    self.assertEqual((done, out), ([want], "Сделано"), said)
+                else:
+                    self.assertEqual((done, out), ([], " или ".join(n.split()[0] for n in nicks) + "?"), said)
+                    self.assertTrue(cog.awaiting(7, self.lead.id))
         for one, other in (("Паша", "Саше"), ("Оля", "Коле"), ("Маша", "Мише"), ("Марина", "Карине")):
             self.assertEqual(self.found([one], other)[0], [], other)
 

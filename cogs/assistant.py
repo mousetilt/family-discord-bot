@@ -37,7 +37,7 @@ SITE_RX = re.compile(r"(?:\b(?:дай|дайте|дать|скинь|скинь�
 def site_intent(text):
     t = str(text or "")
     return bool(SITE_RX.search(t)) and "форум" not in t.lower()
-from core.names import alike, forms, similarity, TRANSLIT
+from core.names import alike, forms, short_names, similarity, TRANSLIT
 from core.webmanage import more_power, no_new_power
 from core.botcore import (MAIL_MAX, MAIL_NOW, ONLY_USERS, RoleError, fmt_hours, mail_out, not_reached, now, present,
                           parse_dt, role_why, safe_dm, warn_note)
@@ -963,14 +963,18 @@ class Assistant(commands.Cog):
         if rare := {q for w in norm(raw).split() if not ({lat(f) for f in forms(w)} & surname)
                     for q in (lat(f) for f in forms(w)) if len(q) >= 3}:
             qs = rare | ({lat(raw)} if len(lat(raw)) >= 3 else set())
+        by_word = {}
+        words = [w for w in [[lat(f) for f in forms(w) if len(lat(f)) >= 3] for w in norm(raw).split()] if w]
         for m in pool:
             labels = [m.display_name.split("[")[0], m.name] + (self.bot.db.gget(g, f"alias:{m.id}") or "").split(",")
-            best = 0.0
-            for lab in labels:
-                for part in [lat(lab)] + lat(lab).split():
-                    if part:
-                        best = max(best, max(alike(q, part) for q in qs))
-            out[m.id] = best
+            parts = {p for lab in labels for p in [lat(lab), *lat(lab).split()] if p}
+            out[m.id] = max((alike(q, p) for q in qs for p in parts), default=0.0)
+            if len(words) > 1:
+                by_word[m.id] = [max((alike(q, p) for q in w for p in parts), default=0.0) for w in words]
+        # «Саня Ульянов» при Саше Ульянове: фамилия подошла обоим, но у Сани каждое слово не хуже, а имя — точнее
+        for uid, mine in by_word.items():
+            if any(his != mine and all(h >= x for h, x in zip(his, mine, strict=True)) for his in by_word.values()):
+                out[uid] = min(out[uid], 0.97)
         return out
 
     @staticmethod
@@ -1525,13 +1529,18 @@ class Assistant(commands.Cog):
 
     async def resume(self, ctx, request, send, plan, reply):
         """«Дима» — а Дим двое: спросить кнопками про каждое такое имя по очереди, потом выполнять с выбранными."""
-        if not getattr(ctx, "voice", False):
-            amb = next(((a, raw, cands) for a in plan for raw, cands in self.ambiguous(ctx.guild, a)), None)
-            if amb:
-                a, raw, cands = amb
-                view = WhoView(self, ctx, request, send, plan, reply, a, cands, raw)
-                view.sent = await send(content=f"🤔 «{raw}» — это кто из них?", view=view)
-                return "Уточни кнопкой, кого ты имел в виду"
+        amb = next(((a, raw, cands) for a in plan for raw, cands in self.ambiguous(ctx.guild, a)), None)
+        if amb:
+            a, raw, cands = amb
+            if getattr(ctx, "voice", False):  # кнопок в голосе нет: спрашиваем вслух и ничего не делаем, ответ ждём без имени бота
+                short = short_names(cands, self.bot.family(ctx.guild)["name"])
+                text = " или ".join(short[m.id] for m in cands) + "?"
+                self.remember(ctx, request, text, ask=True)
+                await send(content=f"🤔 {text}")
+                return text
+            view = WhoView(self, ctx, request, send, plan, reply, a, cands, raw)
+            view.sent = await send(content=f"🤔 «{raw}» — это кто из них?", view=view)
+            return "Уточни кнопкой, кого ты имел в виду"
         for a in plan:
             if picked := a.pop("_picked", None):  # выбранные кнопками + остальные из перечня, кого узнали по имени
                 rest = self.find_members(ctx.guild, {"names": a.pop("names", None)})
