@@ -260,7 +260,7 @@ class Toolbox(unittest.TestCase):
         self.assertEqual(json.dumps(a), json.dumps(b))
         self.assertEqual([x["name"] for x in toolbox.schema(set(toolbox.TOOLS))], list(toolbox.TOOLS))
         size = len(json.dumps(toolbox.schema(toolbox.TOOLS), ensure_ascii=False, separators=(",", ":")))
-        self.assertLess(size, 33000)  # весь набор — в каждом запросе
+        self.assertLess(size, 33500)  # весь набор — в каждом запросе
 
     def test_action_cleans(self):
         do = toolbox.action

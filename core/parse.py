@@ -362,6 +362,56 @@ def _duration(s):
     return max(1, round(total)) if was and total > 0 else None
 
 
+# ─────────────────────────────── через сколько (перерыв контракта) ───────────────────────────────
+_NOW = {"сейчас", "уже", "сразу", "можно", "уже можно", "можно сейчас", "можно уже", "прямо сейчас", "готово", "без перерыва"}
+_LEAD = re.compile(r"^(?:(?:еще|осталось|через|где то|примерно|около|ровно|на)\s+)+")
+_TIMER = re.compile(r"(\d{1,2})[:.]([0-5]\d)")
+_SPAN = re.compile(r"(?:(?:(?P<h>\d+(?:\.\d+)?) )?(?P<hu>час(?:а|ов|ик|ика|иков)?|ч))?"
+                   r"(?:(?:^| )(?:и )?(?P<m>\d+(?:\.\d+)?)(?P<mu> (?:минут[ауы]?|минуток|мин|м))?)?")
+
+
+def parse_span(text):
+    """Сколько времени: «3 часа 20 минут», «3ч 20м», «3:20», «40», «1.5 часа», «полтора часа», «0», «сейчас» → секунды; не понял — None.
+    Голое число — минуты, но от десяти: «3» — это и часы, и минуты. «21:30» — скорее время на часах, тоже None."""
+    s = " ".join(str(text or "").lower().replace("ё", "е").split()).strip(" .!")
+    s = _LEAD.sub("", s)
+    if s in _NOW or re.fullmatch(r"0+(?:\s*(?:час\w*|ч|минут\w*|мин|м))?", s) or s == "ноль":
+        return 0
+    if m := re.fullmatch(r"(\d{1,2}):([0-5]\d):([0-5]\d)", s):  # так показывает таймер
+        return int(m[1]) * 3600 + int(m[2]) * 60 + int(m[3])
+    if m := _TIMER.fullmatch(s):
+        return int(m[1]) * 3600 + int(m[2]) * 60 if int(m[1]) <= 8 else None
+    s = re.sub(r"\bполчас(?:а|ика|ик)\b", "30 мин", s.replace(",", ".") if re.search(r"\d,\d", s) else s)
+    s = re.sub(r"(\d+) с половиной\b", r"\1.5", s)
+    out, tens = [], False
+    for w in re.findall(r"\d+(?:\.\d+)?|[а-я]+|[^\s.,]", s):  # числа словами — цифрами: «двадцать пять»
+        n = _COUNT.get(w)
+        if n is None:
+            out.append(w)
+        elif tens and n < 10:
+            out[-1] = str(int(out[-1]) + n)
+        else:
+            out.append(str(n))
+        tens = n is not None and n >= 20
+    m = _SPAN.fullmatch(" ".join(out))
+    if not m or not (m["hu"] or m["m"]) or not m["hu"] and not m["mu"] and ("." in m["m"] or int(m["m"]) < 10):
+        return None
+    return round(float(m["h"] or 1) * 3600 if m["hu"] else 0) + round(float(m["m"] or 0) * 60)
+
+
+def parse_left(text, base=None):
+    """Через сколько: как parse_span, а ещё время на часах — «в 21:30», «завтра в 9:00» (прошло меньше часа назад — уже можно).
+    → секунды от base (0 — сейчас) или None."""
+    s = " ".join(str(text or "").lower().replace("ё", "е").split()).strip(" .!")
+    if (sec := parse_span(s)) is not None:
+        return sec
+    if not re.search(r"(?:^|\s)(?:в|к|до|во)\s", s):
+        return None
+    base = base or dt.datetime.now(dt.timezone.utc)
+    at = parse_when(s, base, grace_min=60)
+    return max(0, round((at - base).total_seconds())) if at else None
+
+
 _DOTTED = re.compile(r"(?<![\d.,])(\d{1,2})[./](\d{1,2})(?:[./](\d{2,4}))?(?!\d)")
 _UNIT_NEXT = re.compile(r"\s*(?:нед|мес|год|лет|дн|сут)")
 _TO = r"(?:\s*[-–—]\s*|\s*,?\s+(?:по|до)\s+)"  # «с 25 декабря по 8 января», «25.12-08.01»

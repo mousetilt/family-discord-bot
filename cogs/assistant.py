@@ -66,7 +66,7 @@ BY_DATA = (alive.TYPES - {"queue", "bl_check"}) | {"data"}
 TREASURY_ACTS = {"treasury_in", "treasury_out", "treasury_due", "treasury_balance", "treasury_debtors", "dues_set",
                  "salary_rates", "salary_rate_set", "salary_ranks", "salary_role", "salary_pay",
                  "fine_add", "fine_list", "fine_paid"}
-COMPANY = {"contract_done", "company_set"}  # учёт контрактов компании: одно нажатие без «Выполнить», ошибку откатывает «отмени»
+COMPANY = {"contract_done", "company_set", "company_rest"}  # учёт контрактов компании: одно нажатие без «Выполнить», ошибку откатывает «отмени»
 SAFE = {"move", "disconnect", "say", "ask_voice", "music_play", "music_skip", "music_stop", "music_volume", "listen",
         "listen_stop", "leave", "music_pause", "music_resume", "voice_mute", "voice_unmute", "remind", "invite",
         "forget", "paid_claim", "undo", "vacation", "vacation_end", "room", "image", "image_edit", *COMPANY} | ASK  # paid_claim только создаёт заявку казначею — проводит человек
@@ -146,6 +146,7 @@ PERMS = {**{t: config.FAMILY_PLUS for t in GAME_ACTS}, "image": config.FAMILY_PL
          "relation_set": config.DIPLO, "protocol": config.LEAD, "bot_request": ["leader", "deputy"], "ask_yesno": config.LEAD,
          "law_doc": USERS, "brief": USERS, "insights": USERS, "case_add": config.LEAD + ["senior"],
          "company": config.FAMILY_RANKS, "contract_done": config.FAMILY_RANKS, "company_set": config.LEAD,
+         "company_rest": config.LEAD + ["senior"],
          "forum_check": config.FAMILY_RANKS}  # себя — любой из семьи; другого — руководство и старший состав (проверка внутри)
 LABEL = {"game_price": "💵 Цена в игре", "game_rating": "🏆 Рейтинг семей", "game_zones": "⚔️ ПСН и капты",
          "game_market": "🛒 Маркетплейс", "game_orgs": "🏛 Организации", "game_changes": "🔄 История точек",
@@ -175,7 +176,7 @@ LABEL = {"game_price": "💵 Цена в игре", "game_rating": "🏆 Рей�
          "mentor_assign": "🧑‍🏫 Наставник", "relation_set": "🤝 Отношения с семьёй", "protocol": "📝 Протокол собрания",
          "bot_request": "🛠 Заказ доработки бота", "ask_yesno": "❓ Вопрос «да/нет» в ЛС",
          "forum_check": "🔎 Проверка по форуму", "law_doc": "📄 Черновик документа",
-         "company": "🏢 Компания", "contract_done": "✅ Контракт сдан", "company_set": "🏢 Рейтинг компании",
+         "company": "🏢 Компания", "contract_done": "✅ Контракт сдан", "company_set": "🏢 Рейтинг компании", "company_rest": "⏳ Перерыв контракта",
          "brief": "🧠 Сквозной разбор", "case_add": "⚖️ Завести дело", "insights": "📊 Разбор по цифрам"}
 
 # как каналы называют в разговоре (ключ канала из настроек → слова)
@@ -496,6 +497,8 @@ company {contract или null,about:class|top или null} — справка: �
 again:true — только если настаивают, что сдали ещё раз); undo — «ошибся, не сдавали». "reply" оставь пустым.
 """
 ACT_COMPANY_SET = "company_set {xp} — «у компании 120 XP»: записать рейтинг из игры.\n"
+ACT_COMPANY_REST = ("company_rest {contract,minutes или at} — поправить перерыв (КД) контракта: «поставь КД на рыбу 3 часа» (minutes:180), "
+                    "«у трав КД до 21:30» (at:\"в 21:30\"), «рыбу можно брать сейчас» (minutes:0). Вопрос «рыбу можно брать?» — это company.\n")
 SYSTEM = CORE + ACT_ALL + ACT_MGMT + TAIL        # для тех, у кого есть права
 SYSTEM_LITE = CORE + ACT_ALL + TAIL              # для рядовых: вдвое короче
 # Первый ИИ семьи — Groq (8000 токенов в минуту вместе с ответом): те же действия коротко, без примеров
@@ -526,7 +529,7 @@ car_status {{plate или model,status:ok|repair,cost}}; car_remove {{plate ил
 Канал и человека понимай по смыслу и с ошибками; добавляй "names" — как автор назвал.
 """
 TIGHT = {True: CORE + ACT_ALL_SHORT + ACT_MGMT_SHORT + TAIL, False: CORE + ACT_ALL_SHORT + TAIL}  # есть ли права помощника
-COMPANY_RX = re.compile(r"контракт|компани|\bсдал|\bзакрыл|\bxp\b|класс", re.I)
+COMPANY_RX = re.compile(r"контракт|компани|\bкд\b|перерыв|кулдаун|можно (?:брать|взять)|\bсдал|\bзакрыл|\bxp\b|класс", re.I)
 TREASURY_RX = re.compile(r"казн|взнос|штраф|зарплат|выплат|выдай|ставк|долж|\d\s*к\b|вирт|деньг|оплат", re.I)
 GAME_RX = re.compile(r"игр|цен|поч[её]м|сто(?:ит|ят)|маркет|рейтинг|псн|капт|зон|войн|арен|организац|семь", re.I)
 
@@ -1503,7 +1506,8 @@ class Assistant(commands.Cog):
                     system = system[:-len(TAIL)] + ACT_GAME + TAIL
                 if self.bot.feature(ctx.author.guild, "company") is True and self.may(ctx.author, "company") \
                         and (not tight or COMPANY_RX.search(about)):
-                    system = system[:-len(TAIL)] + ACT_COMPANY + (ACT_COMPANY_SET if self.may(ctx.author, "company_set") else "") + TAIL
+                    system = system[:-len(TAIL)] + ACT_COMPANY + (ACT_COMPANY_SET if self.may(ctx.author, "company_set") else "") \
+                        + (ACT_COMPANY_REST if self.may(ctx.author, "company_rest") else "") + TAIL
                 if ai.is_claude:  # многошаговые цепочки и зрение — только на Claude (бесплатным промпт прежний)
                     system = system[:-len(TAIL)] + agent.PROMPT + vision.PROMPT + TAIL
                 nsfw = bool(getattr(getattr(ctx, "channel", None), "is_nsfw", lambda: False)())
@@ -1749,7 +1753,7 @@ class Assistant(commands.Cog):
             if facts:  # в голосе зачитываем сам ответ, без разметки и ссылок
                 return re.sub(r"<[^>]+>|[*_`#>]|\[[^\]]*\]\([^)]*\)", "", " ".join(facts))[:380]
             if not failed and any(a["type"] in COMPANY for a in plan):
-                return re.sub(r"[*✅🤝🏢]", "", " ".join(acts)).strip()[:380]
+                return re.sub(r"[*✅🤝🏢⏳🟢]", "", " ".join(acts)).strip()[:380]
             return ("Не вышло. " + " ".join(r.lstrip("❌⛔⚠️ ") for r in acts if r.startswith(("❌", "⛔", "⚠️"))))[:200] \
                 if failed else (reply or "Готово")
         bad = {i: why for i, a in enumerate(plan) if (why := self.problem(ctx, a))}
@@ -2018,6 +2022,10 @@ class Assistant(commands.Cog):
             return tr.describe(g, {**a, "_members": self.find_members(g, a)}, self.one(g, a))
         if t in COMPANY:
             key = companytalk.key_of(a.get("contract"))
+            if t == "company_rest":
+                sec = companytalk.rest_sec(a.get("minutes"), a.get("at"))
+                return f"{LABEL[t]}: {company.CONTRACTS[key].name if key else '?'} — " + (
+                    "?" if sec is None else f"можно брать через {company.span(sec)}" if sec else "можно брать сейчас")
             return f"{LABEL[t]}: " + (str(a.get("xp")) if t == "company_set" else (company.CONTRACTS[key].name if key else "?")
                                       + (" — ещё раз" if a.get("again") is True else ""))
         who = ", ".join(m.display_name for m in self.find_members(g, a))
@@ -2607,6 +2615,15 @@ class Assistant(commands.Cog):
                         said = company.done_text(res, key, stamp=getattr(message, "voice", False) is not True)
                         out.append(said + (" Если это правда новая сдача — нажми «Сдали ещё раз» на панели компании."
                                            if more and res["what"] != "new" else ""))
+                    elif t == "company_rest":
+                        key = companytalk.key_of(a.get("contract"))
+                        said, note, back = companytalk.set_rest(
+                            bot.db, g.id, key, companytalk.rest_sec(a.get("minutes"), a.get("at")),
+                            functools.partial(livepanel.touch, bot, g, "company"), getattr(message, "voice", False) is True)
+                        mark(f"перерыв «{company.CONTRACTS[key].name}»", back)
+                        livepanel.touch(bot, g, "company", delay=2)
+                        out.append(said)
+                        await bot.log(g, f"🏢 Компания: {note} — {me.mention}")
                     else:
                         said, undo_xp = companytalk.set_xp(bot.db, g.id, companytalk.number(a.get("xp")))
 
