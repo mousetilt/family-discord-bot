@@ -286,6 +286,9 @@ class BillingPages:
         if o["status"] == "paid":
             msg = f"Оплата прошла! {B.state_text(db, g.id)} 🎩"
             raise web.HTTPFound(to + "&saved=" + urllib.parse.quote(msg))
+        if o["status"] == "byhand":
+            raise web.HTTPFound(to + "&err=" + urllib.parse.quote(
+                "Этот счёт закрыт: оплату уже отметили вручную. Платил дважды — напиши в поддержку"))
         if o["status"] == "mismatch":
             raise web.HTTPFound(to + "&err=" + urllib.parse.quote(
                 "Сумма оплаты не совпала с заказом — напиши в поддержку, разберёмся"))
@@ -455,28 +458,32 @@ class BillingPages:
 
     def orders_block(self, csrf=""):
         def fix(o):
-            if o["status"] != "mismatch":
+            if not P.by_owner(o):
                 return ""
             got = f" (пришло {B.fmt_money(o['got'], o['got_cur'] or o['currency'])})" if o["got"] is not None else ""
             return (f'<span class="muted small">{esc(got)}</span><form method="post" action="/admin/billing/order" '
-                    f'onsubmit="return confirm(\'Выдать тариф по этому заказу?\')">{csrf}<input type="hidden" name="oid" '
+                    f'onsubmit="return confirm(\'Выдать тариф по этому заказу? Если эту оплату уже зачислил вручную — не нажимай: '
+                    f'тариф выдастся второй раз.\')">{csrf}<input type="hidden" name="oid" '
                     f'value="{o["id"]}"><button class="btn ghost sm">Зачесть</button></form>')
         names = {"new": "создан", "open": "ждёт оплаты", "paid": "✅ оплачен", "expired": "истёк", "failed": "ошибка",
-                 "mismatch": "⚠️ не та сумма", "test": "🧪 тестовая, без тарифа"}
+                 "mismatch": "⚠️ не та сумма", "test": "🧪 тестовая, без тарифа", "byhand": "закрыт: оплата вручную"}
         rows = "".join(
             f"<tr><td>{o['id']}</td><td>{time.strftime('%d.%m %H:%M', time.gmtime(o['created'] + 3 * 3600))}</td>"
             f"<td>{esc(self.guild_label(o['guild_id']))}</td><td>{esc(B.tier_name(o['tier']))}, {o['months']} мес</td>"
             f"<td>{esc(B.fmt_money(o['amount'], o['currency']))}</td><td>{esc(o['provider'])}</td>"
             f"<td>{esc(names.get(o['status'], o['status']))}{' 🧪' if o['test'] else ''}{fix(o)}</td></tr>"
-            for o in self.bot.db.all("SELECT * FROM pay_orders ORDER BY id DESC LIMIT 20"))
+            for o in self.bot.db.all(  # двадцать новых и старые незакрытые: их «Зачесть» не должна уехать из списка
+                "SELECT * FROM pay_orders WHERE id IN (SELECT id FROM pay_orders ORDER BY id DESC LIMIT 20) OR id IN (SELECT id "
+                "FROM pay_orders WHERE status='open' AND created<=? ORDER BY id DESC LIMIT 20) ORDER BY id DESC",
+                int(time.time()) - P.ORDER_TTL))
         return (f'<div class="card"><h2>🛒 Заказы</h2><div class="tbl"><table><tr><th>№</th><th>Когда</th><th>Семья</th>'
                 f'<th>Что</th><th>Сумма</th><th>Через</th><th>Статус</th></tr>{rows}</table></div></div>' if rows else "")
 
     async def bill_order(self, data, sess):
-        """Заплатили не ту сумму — владелец бота решил зачесть заказ."""
+        """Не та сумма, счёт закрыт из-за оплаты вручную или давно висит — владелец бота решил зачесть заказ."""
         db = self.bot.db
         o = P.order(db, as_id(data.get("oid")) or 0)
-        if not o or o["status"] != "mismatch":
+        if not o or not P.by_owner(o):
             raise ValueError("Этот заказ уже разобран")
         P.credit(db, o, float(o["got"] if o["got"] is not None else o["amount"]), o["got_cur"] or o["currency"],
                  test=bool(o["test"]))
@@ -662,9 +669,10 @@ class BillingPages:
         until = B.apply_payment(self.bot.db, "manual", ext, gid, tier, months, amount, cur, sess["u"], code, days)
         if until is None:
             return AGAIN
+        closed = P.close_by_hand(self.bot.db, gid, tier, months)
         now = B.state_text(self.bot.db, gid)
         self.bot.spawn(self.tell_family(gid, f"💎 Оплата получена — {now}. Спасибо! 🎩"), name="bill-pay")
-        return f"Зачислено: {self.guild_label(gid)} — {now}"
+        return f"Зачислено: {self.guild_label(gid)} — {now}" + (f". Закрыл неоплаченных счетов: {closed}" if closed else "")
 
     async def bill_prices(self, data, sess):
         db = self.bot.db

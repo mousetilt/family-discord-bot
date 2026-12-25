@@ -136,11 +136,19 @@ class Billing(commands.Cog):
                                "не проверяются. Введи ключ заново: сайт → «Бот» → «Подписки» → «Способы оплаты».")
 
     async def tell_mismatch(self):
-        """Заплатили не ту сумму: владельцу бота — один раз на заказ."""
+        """Оплата пришла, а тариф не выдан (не та сумма или уже отмечена вручную): владельцу бота — один раз на заказ."""
         db = self.bot.db
-        for o in db.all("SELECT * FROM pay_orders WHERE status='mismatch' AND told IS NULL"):
+        for o in db.all("SELECT * FROM pay_orders WHERE status IN ('mismatch','byhand') AND told IS NULL"):
             db.q("UPDATE pay_orders SET told=1 WHERE id=?", o["id"])
             g = self.bot.get_guild(o["guild_id"])
+            if o["status"] == "byhand":
+                log.warning("Заказ %s оплачен, но у семьи уже есть оплата вручную — не зачислил", o["id"])
+                await self.tell_owners(
+                    f"⚠️ Заказ №{o['id']} («{g.name if g else o['guild_id']}», {billing.tier_name(o['tier'])}, "
+                    f"{billing.fmt_money(o['amount'], o['currency'])}) оплачен, но после его выставления ты уже отметил оплату "
+                    "этого тарифа вручную. Второй раз НЕ выдал. Если это другие деньги — сайт → «Бот» → «Подписки» → "
+                    "«Заказы» → «Зачесть».")
+                continue
             got = billing.fmt_money(o["got"], o["got_cur"] or o["currency"]) if o["got"] is not None else "другая сумма"
             log.warning("Заказ %s: не та сумма (%s вместо %s %s)", o["id"], got, o["amount"], o["currency"])
             await self.tell_owners(
