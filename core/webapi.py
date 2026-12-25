@@ -130,11 +130,14 @@ class ApiPages:
     async def api_user(self, request):
         """Владелец по ключу или None (неверный ключ — пауза, чтобы не перебирали)."""
         auth = request.headers.get("Authorization", "")
-        tok = auth[7:].strip() if auth.startswith("Bearer ") else ""
-        want = self.bot.db.get(HASH)
+        return await self.key_owner(auth[7:].strip() if auth.startswith("Bearer ") else "", HASH, USER)
+
+    async def key_owner(self, tok, hash_key, user_key):
+        """Чей это ключ: владелец бота или None. В базе — только SHA-256 ключа (hash_key) и кто его создал (user_key)."""
+        want = self.bot.db.get(hash_key)
         if tok and want and hmac.compare_digest(token_hash(tok), want):
             try:
-                uid = int(self.bot.db.get(USER) or 0)
+                uid = int(self.bot.db.get(user_key) or 0)
             except ValueError:
                 uid = 0
             if uid and uid in self.owner_ids():
