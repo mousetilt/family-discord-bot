@@ -376,7 +376,7 @@ class Tools(unittest.IsolatedAsyncioTestCase):
 
     ALL = (("families", {}), ("overview", {}), ("person", {"name": "Ваня"}), ("tables", {}), ("query", {"sql": "SELECT * FROM people"}),
            ("query", {"sql": "SELECT * FROM voice"}), ("query", {"sql": "SELECT * FROM newbie_form"}), ("query", {"sql": "SELECT * FROM journal"}),
-           ("chat_search", {"words": "улетел"}), ("forum_cases", {}), ("law_search", {"question": "кража автомобиля"}), ("bot_health", {}))
+           ("chat_search", {"words": "улетел"}), ("forum_cases", {}), ("law_search", {"question": "кража автомобиля"}), ("bot_health", {}), ("actions", {}), ("action_status", {}))
 
     async def test_families_and_choice(self):
         t = await self.call("families")
@@ -503,10 +503,10 @@ class Tools(unittest.IsolatedAsyncioTestCase):
         self.assertIn("555", text)  # открытые ответы — на месте
 
     async def test_every_tool_is_checked(self):
-        self.assertEqual({t for t, _ in self.ALL}, set(webmcp.TOOLS))
+        self.assertEqual({t for t, _ in self.ALL}, set(webmcp.TOOLS) - {"prepare"})  # он один что-то пишет: tests/test_mcp_actions
         for name, spec in webmcp.TOOLS.items():
-            self.assertTrue(spec["annotations"]["readOnlyHint"], name)
-            self.assertTrue(name == "families" or "family" in spec["inputSchema"]["properties"], name)
+            self.assertEqual(spec["annotations"]["readOnlyHint"], name != "prepare", name)
+            self.assertTrue(name in ("families", "action_status") or "family" in spec["inputSchema"]["properties"], name)
         self.assertIn(ROLES["leader"], [r.id for r in self.g.get_member(1).roles])
 
 
