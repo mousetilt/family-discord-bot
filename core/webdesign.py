@@ -127,7 +127,7 @@ CSS = """<style>.wrap{max-width:1480px}.dz{display:grid;grid-template-columns:mi
 .dzp button{padding:0;border:2px solid var(--line);border-radius:10px;overflow:hidden;background:var(--panel2);color:var(--text);font:inherit;font-size:13px;cursor:pointer;text-align:left}
 .dzp button.on,.dzp button:hover{border-color:var(--gold)}.dzp img{display:block;width:100%;aspect-ratio:2/1;object-fit:cover}.dzp span{display:block;padding:5px 9px}
 .dzp.idea{grid-template-columns:1fr;margin:8px 0 0}.dzp.idea button{display:grid;grid-template-columns:46% minmax(0,1fr);align-items:center}
-.dzp.idea small{display:block;color:var(--muted);margin-top:2px;overflow-wrap:anywhere}#dzil{margin-bottom:18px}
+.dzp.idea small{display:block;color:var(--muted);margin-top:2px;overflow-wrap:anywhere}#dzil{margin-bottom:18px}#dzis,#dzos{margin-top:8px}
 .dzo{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:8px;margin-top:10px}.dzo>div{display:flex;align-items:center;gap:10px;padding:8px;
  border:1px solid var(--line);border-radius:10px;background:var(--panel2);min-width:0}.dzo img{width:44px;height:44px;object-fit:contain;flex:none}
 .dzo span{min-width:0;font-size:13px;overflow-wrap:anywhere}.dzo .btn{display:block;margin-top:4px;padding:4px 9px;font-size:12px}
