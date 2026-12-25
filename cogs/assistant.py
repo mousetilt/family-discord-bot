@@ -20,7 +20,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from core import addressing, agent, alive, analyst, anything, character, config, family, imagine, listed, musicwords, plots, pricechat, quest, vision, warnlist
+from core import addressing, agent, alive, analyst, anything, character, config, family, imagine, listed, musicwords, plots, pricechat, quest, steps, vision, warnlist
 from core.forum import forum_intent
 
 # «дай ссылку на сайт», «скинь мой кабинет» — без ИИ: личная ссылка в ЛС (форум — не сюда). «Дай / скинь … сайт» — наш с любым
@@ -616,9 +616,12 @@ class Confirm(discord.ui.View):
         super().__init__(timeout=180)
         self.cog, self.author_id, self.plan, self.message = cog, author_id, plan, message
         self.sent = None  # сообщение с кнопками — по таймауту кнопки убираем (иначе «Interaction failed»)
+        self.after, self.opts = None, {}  # просьба по шагам (core/steps): кому отдать итог (None — отменили) и с чем звать run
 
     async def on_timeout(self):
         await fade(self.sent, "⌛ Не подтвердили за 3 минуты — отменено.")
+        if self.after:
+            await self.after(None)
 
     async def interaction_check(self, inter):
         if inter.user.id != self.author_id:
@@ -632,7 +635,7 @@ class Confirm(discord.ui.View):
             return await inter.response.defer()
         self.stop()  # до первого await — иначе план выполнился бы дважды
         await settle(inter, self.sent)
-        res = await self.cog.run(self.message, self.plan)
+        res = await self.cog.run(self.message, self.plan, **self.opts)
         if any(a.get("type") == "purge" for a in self.plan):
             try:
                 await inter.delete_original_response()  # просили почистить чат — и само окно убираем
@@ -646,6 +649,8 @@ class Confirm(discord.ui.View):
                 part = ""
             part += line[:1900] + "\n"
         await report(inter, self.sent, ch, part.strip() or "Готово.")
+        if self.after:
+            await self.after(res)
 
     @discord.ui.button(label="Отмена", emoji="✖️", style=discord.ButtonStyle.secondary)
     async def no(self, inter: discord.Interaction, _):
@@ -653,6 +658,8 @@ class Confirm(discord.ui.View):
             return await inter.response.defer()
         self.stop()
         await settle(inter, self.sent, content="Отменено.", embed=None)
+        if self.after:
+            await self.after(None)
 
 
 class OnlyPics(list):
@@ -672,6 +679,7 @@ class Assistant(commands.Cog):
         self.mine = {}      # id моего ответа → кому он был (чтобы понимать ответы-reply без «Швейцар»)
         self.undo = {}      # (guild_id, user_id) → [(когда, что, как откатить)] — «отмени последнее»
         self.invited = {}   # кто когда звал людей в войс через бота
+        self.jobs = {}      # (канал, человек) → просьбы, которые сейчас идут по шагам или ждут кнопки (core/steps)
         if getattr(bot, "db", None) is not None:
             bot.db.c.executescript(RELAY_SCHEMA)  # ЛС от имени человека → чей ответ кому переслать
 
@@ -1245,7 +1253,14 @@ class Assistant(commands.Cog):
             await self.handle(ctx, text, send)
 
     @commands.Cog.listener()
+    async def on_ready(self):
+        for g in list(self.bot.home_guilds):
+            steps.init(self.bot, g)
+
+    @commands.Cog.listener()
     async def on_message(self, message):
+        if self.jobs and not message.author.bot and await steps.halt(self, message):
+            return  # «отмена» — о деле, которое сейчас идёт
         if message.guild is None and not message.author.bot:
             return await self.on_dm(message)
         if not message.guild or not self.bot.is_family(message.guild):
@@ -1375,6 +1390,12 @@ class Assistant(commands.Cog):
             data = {"reply": "", "actions": [{"type": "forum_check", **fi}]}
         else:
             card = (persona.card(ctx.author) + "\n\n") if persona else ""
+            if pic is None and steps.on_for(self, ctx, ai):  # Claude ведёт дело сам; не вышло и ничего не сделано — как раньше
+                nsfw = bool(getattr(getattr(ctx, "channel", None), "is_nsfw", lambda: False)())
+                said = await steps.start(self, ctx, request, send, ai, f"{self.context(ctx)}\n\n{card}{self.chat(ctx)}{self.history(ctx)}"
+                                         f"{self.spoken_note(ctx)}Сообщение от {ctx.author.display_name}: {request}", nsfw)
+                if said is not None:
+                    return said
             try:
                 boss, tight = self.bot.has(ctx.author, USERS), getattr(ai, "tight", False) is True
                 system = TIGHT[bool(boss)] if tight else SYSTEM if boss else SYSTEM_LITE
@@ -1771,6 +1792,16 @@ class Assistant(commands.Cog):
         st = self.undo.setdefault((g.id, me.id), [])
         st.append((time.monotonic(), batch))
         del st[:-10]
+
+    def undo_join(self, g, me, bag, batch):
+        """Просьба по шагам — одна запись на всю: bag растёт. Её уже отменили или она состарилась — начинаем новую."""
+        st = self.undo.setdefault((g.id, me.id), [])
+        kept = [x for x in st if x[1] is not bag]
+        if len(kept) == len(st):
+            bag.clear()
+        st[:] = kept
+        bag.extend(batch)
+        self.undo_add(g, me, bag)
 
     async def undo_last(self, g, me):
         st = self.undo.get((g.id, me.id)) or []
@@ -2318,8 +2349,9 @@ class Assistant(commands.Cog):
             return f"🎲 Выпало **{random.randint(1, top)}** (из {top})"
         return ""
 
-    async def run(self, message, plan, extra=None):
-        """Выполнить план. О каждом действии — своя строка: сбой одного не мешает остальным и не прячет уже сделанное."""
+    async def run(self, message, plan, extra=None, bag=None):
+        """Выполнить план. О каждом действии — своя строка: сбой одного не мешает остальным и не прячет уже сделанное.
+        bag — запись «отмени последнее» просьбы, которая идёт по шагам (undo_join)."""
         g, me, bot = message.guild, fresh(message.author), self.bot
         music = bot.get_cog("Music")
         out = []
@@ -2894,7 +2926,9 @@ class Assistant(commands.Cog):
                                + ", ".join(m.display_name for m in also[1:])[:200] + ".")
         if cut:
             out.append(f"⚠️ Слишком много за раз: ещё {cut} не сделал — повтори для остальных.")
-        if batch:
+        if batch and bag is not None:
+            self.undo_join(g, me, bag, batch)
+        elif batch:
             self.undo_add(g, me, batch)
         acts = [o for o in out if not o.startswith(INFO)]
         if acts:  # справки в журнал не пишем — только то, что бот реально сделал

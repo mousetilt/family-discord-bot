@@ -563,6 +563,52 @@ class AI:
                 log.warning("Claude: веб-поиск не принят — %s. %s", str(e)[:200], "Пробую прежнюю версию" if self.web_tool < len(WEB_TOOLS) else
                             "Отвечаю без него: включи веб-поиск в Claude Console (Settings → Capabilities)")
 
+    async def tools(self, model, system, messages, tools, max_tokens=6000, effort="low", wait=60, last=False):
+        """Один шаг Claude с инструментами (core/steps) → ответ API как есть: content, stop_reason, usage. Переписку не меняем:
+        метку кэша ставим на копию последнего сообщения. last — инструменты больше не звать (сам список остаётся: он в кэше).
+        Запасную модель на стороне API (fallbacks) не просим: её ответ нельзя вернуть в переписку как есть. Сбой — AIUnavailable."""
+        now_ = time.monotonic()
+        if not self.keys.get("claude"):
+            raise AIUnavailable("Claude не подключён")
+        self._check()
+        if self.claude_left() == 0:
+            raise AIUnavailable("Дневной лимит Claude исчерпан")
+        for r in (self.rest.get("claude"), self.rest.get(("claude", model))):
+            if r and r[0] > now_:
+                raise AIUnavailable(f"Claude: {r[1]}")
+        if self.cool.get(("claude", model), 0) > now_:
+            raise AIUnavailable("Claude: лимит исчерпан, попробуй через несколько минут")
+        mark = {"cache_control": {"type": "ephemeral"}}
+        tail = messages[-1]
+        payload = {"model": model, "max_tokens": max_tokens, "system": [{"type": "text", "text": system, **mark}],
+                   "messages": [*messages[:-1], {**tail, "content": [*tail["content"][:-1], {**tail["content"][-1], **mark}]}],
+                   "output_config": {"effort": effort}}
+        if tools:
+            payload["tools"] = [*tools[:-1], {**tools[-1], **mark}]
+            payload["tool_choice"] = {"type": "none" if last else "auto"}
+        try:
+            data = await self._post(CLAUDE_URL, payload, {"x-api-key": self.keys["claude"], "anthropic-version": CLAUDE_VERSION}, timeout=wait)
+        except _RateLimited as e:
+            self.cool[("claude", model)] = now_ + retry_after(str(e))
+            raise AIUnavailable("Claude: лимит исчерпан, попробуй через несколько минут") from e
+        except _ModelMissing as e:
+            raise AIUnavailable(f"Claude: модели {model} нет") from e
+        except _Refused as e:
+            self.rest["claude"], self.refused["claude"] = (now_ + REFUSED_SEC, str(e)), str(e)
+            raise
+        except asyncio.CancelledError:
+            self._bump(self._claude_key())  # остановили на полпути — запрос всё равно могли посчитать
+            raise
+        except (aiohttp.ClientError, asyncio.TimeoutError, json.JSONDecodeError) as e:
+            self._bump(self._claude_key())
+            raise _Paid(f"Claude не ответил ({type(e).__name__})") from e
+        self._bump(self._claude_key())
+        self._bump(self._day_key())
+        self.refused.pop("claude", None)
+        self.good.add("claude")
+        self.ok_ts, self.fail_since = time.time(), None
+        return data
+
     async def _ollama(self, model, system, prompt, max_tokens):
         payload = {"model": model, "stream": False, "options": {"num_predict": max_tokens},
                    "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}]}

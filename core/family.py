@@ -30,6 +30,8 @@ MODULES = {
         "alive": "Живые ответы: на вопросы о семье отвечает своими словами, а не сухой справкой",
         "analyst": "Аналитик: на любой вопрос о семье сам собирает ответ из данных — словами, таблицей, графиком",
         "image": "Рисует и правит картинки: «Швейцар, нарисуй…», ответом на фото — «поменяй…»",
+        "steps": "Дела по шагам (только с Claude): сам смотрит данные, делает, проверяет и продолжает; серьёзное — после «Выполнить»",
+        "steps_who": "Дела по шагам — ещё и руководству семьи (выкл — только владельцу бота)",
     }),
     "persona": ("🧠 Характер Швейцара", {
         "greet": "Встречает входящих в войс",
@@ -229,7 +231,7 @@ def situational(db, gid):
     return out if len(out) >= 2 else list(config.SITUATIONAL)
 
 
-DEFAULT_OFF = {"hr:quest", "hr:sensor", "hr:auto", "hr:nick", "hr:surname", "game", "auto:relay", "moderation:automod", "forum", "lawyer:quiz"}  # "модуль" или "модуль:действие", которые по умолчанию выключены
+DEFAULT_OFF = {"assistant:steps", "assistant:steps_who", "hr:quest", "hr:sensor", "hr:auto", "hr:nick", "hr:surname", "game", "auto:relay", "moderation:automod", "forum", "lawyer:quiz"}  # "модуль" или "модуль:действие", которые по умолчанию выключены
 
 # старые ключи feat:* (до дерева) → новое место; старые значения читаются, если новое не задано
 LEGACY = {
