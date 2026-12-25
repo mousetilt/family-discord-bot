@@ -43,7 +43,7 @@ def check(bot, guild):
 
     # 4. роли семьи
     miss = [config.ROLE_NAMES.get(k, k) for k, *_ in config.ROLES
-            if not bot.role(guild, k) and not layout.role_off(db, guild, k)]  # «не нужна» — не пропажа
+            if not bot.role(guild, k) and not layout.role_off(db, guild, k) and not layout.role_idle(bot, guild, k)]  # «не нужна» — не пропажа
     if miss:
         out.append(Item(WARN, f"Нет ролей ({len(miss)}): " + ", ".join(miss[:6]) + ("…" if len(miss) > 6 else ""),
                         "roles"))

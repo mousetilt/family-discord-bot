@@ -116,6 +116,9 @@ def module_changed(bot, guild, mod):
         cog = bot.get_cog("Company")
         if cog:
             bot.spawn(cog.appear(guild), name="company-appear")
+        call = bot.get_cog("CompanyCall")  # роль «📋 Контракты» и её кнопка в «уведомлениях»
+        if call:
+            bot.spawn(call.appear(guild), name="company-call")
     elif mod == "hr":  # «Подать заявку» показывает шаги: экзамен могли выключить
         apps = bot.get_cog("Applications")
         if apps:

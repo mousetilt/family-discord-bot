@@ -105,8 +105,10 @@ ROLES = [
     ("n_news",   "🔔 Новости",                 0x000000, {}, False),
     ("n_market", "🔔 Рынок",                   0x000000, {}, False),
     ("n_streams","🔔 Эфиры",                   0x000000, {}, False),
+    ("n_contracts", "📋 Контракты",            0x000000, {}, False),
 ]
 ROLE_NAMES = {k: n for k, n, *_ in ROLES}
+ROLE_MODULE = {"n_contracts": "company:call"}  # роль нужна, только пока действие включено: иначе не создаём и не показываем
 
 LEAD = ["leader", "deputy", "council"]
 HR = LEAD + ["hr_head", "recruiter"]
@@ -372,6 +374,6 @@ EXTENSIONS = [
     "cogs.maintenance", "cogs.families", "cogs.control", "cogs.hub",
     "cogs.treasury", "cogs.recruit", "cogs.nickcheck",
     "cogs.automation", "cogs.garage", "cogs.errorwatch", "cogs.journal", "cogs.export",
-    "cogs.forumwatch", "cogs.quiz", "cogs.choices", "cogs.devrequests", "cogs.jobs", "cogs.company", "cogs.asks", "cogs.web", "cogs.billing", "cogs.pictures", "cogs.quests", "cogs.game",
+    "cogs.forumwatch", "cogs.quiz", "cogs.choices", "cogs.devrequests", "cogs.jobs", "cogs.company", "cogs.companycall", "cogs.asks", "cogs.web", "cogs.billing", "cogs.pictures", "cogs.quests", "cogs.game",
     "cogs.livepanels",
 ]
