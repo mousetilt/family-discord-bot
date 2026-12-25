@@ -82,6 +82,9 @@ MODULES = {
         "board": "Канал с таблицей мест работы (МВД, больница, Вести…): каждый отмечает себя кнопкой",
         "guests": "Показывать в таблице людей не из семьи (выкл — только семья; отметки остальных сохраняются)",
     }),
+    "company": ("🏢 Компания", {
+        "board": "Канал с кнопками контрактов компании: кто что сдал, когда можно брать снова, до какой цены покупать («Россия Онлайн»)",
+    }),
     "game": ("🎮 Данные из игры", {
         "prices": "Цены маркетплейса: «почём Sultan?», история и график (ключ API — сайт → «Игра»)",
         "rating": "Рейтинг организаций: место семьи в сводке и канале",
@@ -233,7 +236,7 @@ def situational(db, gid):
     return out if len(out) >= 2 else list(config.SITUATIONAL)
 
 
-DEFAULT_OFF = {"assistant:steps", "assistant:steps_who", "hr:quest", "hr:sensor", "hr:auto", "hr:nick", "hr:surname", "game", "auto:relay", "moderation:automod", "forum", "lawyer:quiz"}  # "модуль" или "модуль:действие", которые по умолчанию выключены
+DEFAULT_OFF = {"assistant:steps", "assistant:steps_who", "hr:quest", "hr:sensor", "hr:auto", "hr:nick", "hr:surname", "game", "company", "auto:relay", "moderation:automod", "forum", "lawyer:quiz"}  # "модуль" или "модуль:действие", которые по умолчанию выключены
 
 # старые ключи feat:* (до дерева) → новое место; старые значения читаются, если новое не задано
 LEGACY = {

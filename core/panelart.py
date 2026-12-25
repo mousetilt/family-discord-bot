@@ -936,6 +936,72 @@ def jobs(look, d):
     return b.jpg()
 
 
+def _pairs(b, x0, x1, y, step, rows):
+    """Строки «слева — справа»: rows — [([подписи, от длинной к короткой], [значения так же], цвет)]. Берём самую полную пару, что влезает."""
+    f, f2, room = medium(23), bold(22), x1 - x0 - 72
+    for left, right, color in rows:
+        pairs = [(a, v) for v in right for a in left]
+        a, v = next((p for p in pairs if f.getlength(p[0]) + f2.getlength(p[1]) <= room), (left[-1], fit(right[-1], f2, room * 0.6)))
+        b.d.text((x1 - 24, y), v, font=f2, fill=b.t.tone(color) or b.t.muted, anchor="rm")
+        b.d.text((x0 + 24, y), fit(a, f, room - f2.getlength(v)), font=f, fill=b.t.text, anchor="lm")
+        y += step
+
+
+def company(look, d):
+    """Контракты компании. d: cls, xp, need, next, left, today, week, share, contracts [(название, короткое, «01:55» или None)], top [(имя, число)],
+    prices [(название, короткое, потолок, товар сейчас, цена сейчас, выгодно)], updated. До пяти контрактов — цены внизу во всю ширину;
+    больше — справа под людьми: выше 760 точек Discord картинку уменьшает."""
+    deals, costs, top = list(d["contracts"]), list(d.get("prices") or []), list(d.get("top") or [])[:5]
+    wide = len(deals) < 6
+    tiles, gap, head, foot = (110, 16, 74, 24) if wide else (110, 10, 64, 20)
+    room = 760 - 156 - 66 - tiles - gap  # что осталось спискам
+    if wide:
+        n = max(len(deals), 5)
+        step = min(42, (room - (gap + head + foot if costs else 0) - head - foot) // (n - 1 + max(0, len(costs) - 1)))
+        first = head + foot + (n - 1) * step
+        high = first + (gap + head + foot + (len(costs) - 1) * step if costs else 0)
+    else:
+        step = min(42, (room - head - foot) // (len(deals) - 1))
+        low = head + foot + (len(costs) - 1) * 30 if costs else 0
+        high = max(head + foot + (len(deals) - 1) * step, low + (gap if costs else 0) + head + foot + 56)
+        first = high
+    b = Board(look, "Контракты компании", "jobs", "Сдали контракт? Нажми его кнопку под картинкой", "company", 156 + tiles + gap + high + 66,
+              "За контракт 8 XP, перерыв 8 часов", d.get("updated"))
+    t, y, xp, need = b.t, b.top, money(d["xp"]), d.get("need")
+    x = PAD
+    for w, label, value, color in (
+            (292, f"Класс {d['cls']}", f"{xp} из {money(need)} XP" if need else f"{xp} XP", None),
+            (272, f"До класса {d['next']}", f"{d['left']} {plural(d['left'], 'контракт', 'контракта', 'контрактов')}", AMBER) if need else
+            (272, "За неделю", f"{d['week']} {plural(d['week'], 'контракт', 'контракта', 'контрактов')}", AMBER),
+            (246, "Сегодня сдали", str(d["today"]), GREEN if d["today"] else None),
+            (W - 2 * PAD - 292 - 272 - 246 - 3 * gap, "Участникам", f"{d['share']} % награды", GREEN)):
+        b.tile(x, y, x + w, y + tiles, label, value, color)
+        x += w + gap
+    y += tiles + gap
+    mid = PAD + (W - 2 * PAD - gap) // 2
+    b.box(PAD, y, mid, y + first, "Контракты")
+    _pairs(b, PAD, mid, y + head, step, [([name, small], [f"перерыв до {till}" if till else "можно брать"], t.muted if till else GREEN)
+                                         for name, small, till in deals])
+    x, title, none = mid + gap, "Кто сдаёт, за неделю", "Пока никто, будь первым"
+    if wide:
+        b.box(x, y, W - PAD, y + first, title)
+        _pairs(b, x, W - PAD, y + head, step, [([plain(n, 40)], [f"{k} {plural(k, 'контракт', 'контракта', 'контрактов')}"], t.gold) for n, k in top])
+        end = y + first + gap
+    else:
+        end = y + high - low
+        b.box(x, y, W - PAD, end - (gap if costs else 0), title)
+        for i, line in enumerate(wrap_names([f"{fit(plain(n, 40), medium(23), 360)} — {k}" for n, k in top], medium(23), W - PAD - x - 48, 3)):
+            b.d.text((x + 24, y + head + i * 28), line, font=medium(23), fill=t.text, anchor="lm")
+    if not top:
+        b.d.text((x + 24, y + head), none, font=medium(23), fill=t.muted, anchor="lm")
+    if costs:
+        x = PAD if wide else x
+        b.box(x, end, W - PAD, b.bottom, "До какой цены покупать")
+        _pairs(b, x, W - PAD, end + head, step if wide else 30, [
+            ([name, small], [f"{most}, {now}", f"{most}, {brief}"] if now else [most], GREEN if good else AMBER) for name, small, most, now, brief, good in costs])
+    return b.jpg()
+
+
 def apply(look, d):
     """Подать заявку (видят гости). d: steps [(значок, заголовок, пояснение)], members, month, wait (строка или None), closed, updated."""
     b = Board(look, "Стать частью семьи", "apps", "Набор закрыт, загляни позже" if d.get("closed") else "Нажми кнопку под картинкой: бот проведёт по шагам",

@@ -26,6 +26,8 @@ DATA = {
     panelart.person: {"name": LONG, "rank": "Новичок", "fields": [(LONG, LONG * 4, "long"), (LONG, None, "number"), (LONG, "1" * 60, "number")] * 5},
     panelart.who: {"yes": [LONG] * 80, "no": [(LONG, 4)] * 50, "vacation": [LONG] * 9},
     panelart.jobs: {"places": [(LONG, [LONG] * 9), ("Ферма", [])] * 8, "left": [LONG] * 40, "total": 72},
+    panelart.company: {"cls": "B−", "xp": 999999, "need": 1000000, "next": LONG, "left": 10 ** 6, "today": 999, "week": 10 ** 5, "share": 75,
+                       "contracts": [(LONG, LONG, "01:55")] * 11, "top": [(LONG, 10 ** 5)] * 9, "prices": [(LONG, LONG, LONG, LONG, LONG, False)] * 7},
     panelart.apply: {"steps": [("apps", LONG, LONG)] * 5, "members": 44, "month": 0, "closed": True},
     panelart.treasury: {"balance": -3450000000, "points": [("24.12", -5), ("25.12", 9)], "recent": [("out", 5, LONG, LONG, "24.12")] * 9, "debtors": None},
     panelart.receipt: {"kind": "recount", "amount": 10 ** 12, "who": LONG, "reason": LONG * 3, "extra": LONG * 3, "actor": LONG, "balance": -10 ** 12,
