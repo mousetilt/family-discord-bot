@@ -47,9 +47,6 @@ from core.weblayout import LayoutPages
 from core.websetup import SetupPages
 from core.webpeople import PeoplePages
 from core.webbilling import BillingPages
-from core.webwatch import WatchPages
-from core import tgonline
-from core.webtg import TgPages
 from core.webapi import ApiPages, DraftButton
 from core.webface import FacePages
 from core import webapi
@@ -458,7 +455,7 @@ class SecretView(discord.ui.View):
 
 
 class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, SetupPages, PeoplePages, BillingPages,
-          PersonaPages, HelpPages, ManagePages, RecruitPages, VerifyPages, ConsolePages, GamePages, WatchPages, TgPages,
+          PersonaPages, HelpPages, ManagePages, RecruitPages, VerifyPages, ConsolePages, GamePages,
           ApiPages, DesignPages, FacePages):
     def __init__(self, bot):
         self.bot = bot
@@ -482,7 +479,6 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         if getattr(bot, "db", None) is not None:
             dm_ensure(bot.db)
             webapi.ensure(bot.db)
-            tgonline.ensure(bot.db)
             from core import stats
             stats.ensure(bot.db)
             webform.ensure(bot.db)
@@ -553,15 +549,11 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         r.add_get("/health", self.h_health)
         r.add_get("/admin", self.h_admin)
         r.add_get("/admin/billing", self.h_billing)
-        r.add_get("/admin/watch", self.h_watch)
-        r.add_get("/admin/tg", self.h_tg)
-        r.add_post("/admin/tg", self.h_tg)
         r.add_post("/admin/apikey", self.h_apikey)
         for pat in ("/api/v1/{what}", "/api/v1/{what}/{did:\\d+}", "/api/v1/{what}/{did:\\d+}/{act}",
                     "/api/v1/{what}/{did:\\d+}/{act}/{name}"):
             r.add_get(pat, self.h_api)
             r.add_post(pat, self.h_api)
-        r.add_post("/admin/watch/{act}", self.h_watch_post)
         r.add_post("/g/{gid}/recruit/{what}", self.h_recruit)
         r.add_post("/g/{gid}/game/{what}", self.h_game)
         r.add_post("/g/{gid}/design", self.h_design)
@@ -2619,9 +2611,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
                 f'<div class="stats">{st}</div>'
                 f'<div class="btns"><a class="btn" href="/admin/billing">💎 Подписки и промокоды</a>'
                 f'<a class="btn" href="/admin/console">🎮 Пульт бота: личка, каналы, войс{f" · новых: {self.dm_unread()}" if self.dm_unread() else ""}'
-                f'</a><a class="btn" href="/admin/watch">👁 Слежка за онлайном</a>'
-                f'<a class="btn" href="/admin/design">🎨 Запросы на дизайн</a>'
-                f'<a class="btn" href="/admin/tg">🕒 Мой онлайн: Telegram и Discord</a></div>'
+                f'</a><a class="btn" href="/admin/design">🎨 Запросы на дизайн</a></div>'
                 f'<h2 class="section">Серверы</h2><div class="grid">{"".join(cards)}</div>'
                 f'<div class="card" style="margin-top:16px"><h2>Последние ошибки</h2><table><tr>'
                 f'<th>Ошибка</th><th>Раз</th><th>Когда (МСК)</th></tr>{er}</table></div>'

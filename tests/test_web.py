@@ -338,55 +338,18 @@ class Pages(unittest.TestCase):
                 await fn(c, bot, cog)
         asyncio.run(go())
 
-    def test_watch_owner_only(self):
-        """Слежка за онлайном на сайте: только владелец бота и только свой список."""
-        import types
-        from core import presence as pr
+    def test_no_watching(self):
+        """Слежки за чужим онлайном больше нет (решение владельца 25.12.2026): ни страниц, ни приёма журнала, ни записи статусов."""
+        from core import config, privacy
 
         async def fn(c, bot, cog):
-            pr.ensure(bot.db)
-            people = [types.SimpleNamespace(id=uid, bot=False, display_name=f"Человек {uid}") for uid in (OWNER, LEAD, STRANGER)]
-            bot.home_guilds[0].members = people
-            bot.presences_on = True
-            stub = types.SimpleNamespace(state=lambda u: ("online", "mobile", "Игра"), name=lambda u: f"Человек {u}",
-                                         activity=lambda u, a, b: (3600, 5), refresh_ids=lambda: None,
-                                         track_now=lambda u: pr.log(bot.db, u, "online", "mobile", "Игра"))
-            bot.get_cog.side_effect = lambda n: stub if n == "OnlineWatch" else None
-            sess = {"k": "s", "u": LEAD, "n": "Глава", "e": int(time.time()) + 600}
+            sess = {"k": "s", "u": LEAD, "n": "Владелец бота", "e": int(time.time()) + 600}
             c.session.cookie_jar.update_cookies({w.COOKIE: w.sign(sess)})
-            r = await c.get("/admin/watch", allow_redirects=False)
-            self.assertEqual(r.status, 302)  # не владелец бота
-            r = await c.post("/admin/watch/add", data={"csrf": w.csrf_of(sess), "u": str(STRANGER)}, allow_redirects=False)
-            self.assertFalse(pr.targets(bot.db, LEAD))
-            cog.owner_ids = lambda: {LEAD}
-            r = await c.get("/admin/watch")
-            self.assertIn(f"Человек {STRANGER}", await r.text())  # в списке «добавить»
-            r = await c.post("/admin/watch/add", data={"csrf": "плохой", "u": str(STRANGER)}, allow_redirects=False)
-            self.assertIn("err=", r.headers["Location"])
-            r = await c.post("/admin/watch/add", data={"csrf": w.csrf_of(sess), "u": "999"}, allow_redirects=False)
-            self.assertIn("err=", r.headers["Location"])  # не с наших серверов
-            r = await c.post("/admin/watch/add", data={"csrf": w.csrf_of(sess), "u": str(STRANGER)}, allow_redirects=False)
-            self.assertEqual([x["user_id"] for x in pr.targets(bot.db, LEAD)], [STRANGER])
-            pr.add(bot.db, OWNER, LEAD)  # чужой список — не виден
-            r = await c.get("/admin/watch")
-            t = await r.text()
-            self.assertIn(f"/admin/watch?u={STRANGER}", t)
-            self.assertNotIn(f"/admin/watch?u={LEAD}", t)
-            for d in (1, 7, 30, 90):
-                r = await c.get(f"/admin/watch?u={STRANGER}&d={d}")
-                self.assertEqual(r.status, 200)
-                self.assertIn("Когда обычно в сети", await r.text())
-            await c.post("/admin/watch/events", data=[("csrf", w.csrf_of(sess)), ("u", str(STRANGER)),
-                                                     ("k", "voice"), ("k", "delete")], allow_redirects=False)
-            self.assertEqual(pr.notify_whom(bot.db, STRANGER, "voice"), [LEAD])
-            r = await c.post("/admin/watch/events", data={"csrf": w.csrf_of(sess), "u": str(LEAD), "k": "voice"},
-                             allow_redirects=False)
-            self.assertEqual(pr.notify_whom(bot.db, LEAD, "voice"), [])  # не свой — нельзя
-            await c.post("/admin/watch/remove", data={"csrf": w.csrf_of(sess), "u": str(STRANGER)}, allow_redirects=False)
-            self.assertFalse(pr.targets(bot.db, LEAD))
-            r = await c.get("/admin")
-            self.assertIn("/admin/watch", await r.text())
+            for url in ("/admin/watch", "/admin/tg"):
+                self.assertEqual((await c.get(url, allow_redirects=False)).status, 404, url)
         self.run_app(fn)
+        self.assertNotIn("cogs.onlinewatch", config.EXTENSIONS)
+        self.assertIn("не записывает, кто и когда в сети", privacy.PRIVACY)
 
     def test_flow(self):
         async def fn(c, bot, cog):

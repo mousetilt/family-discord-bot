@@ -478,9 +478,6 @@ class ErrorWatch(commands.Cog):
         if not self.allowed(inter):
             return await inter.response.send_message("⛔ Только владелец главного сервера бота.", ephemeral=True)
         self.bot.db.set("dev:user", member.id)
-        watch = self.bot.get_cog("OnlineWatch")
-        if watch:
-            watch.refresh_ids()  # прежний разработчик сразу теряет личные инструменты владельца, его список удаляется
         await inter.response.send_message(f"✅ Отчёты об ошибках будут приходить {member.mention} в ЛС.", ephemeral=True)
 
     @dev.command(name="github", description="Заводить задачи на GitHub по каждой новой ошибке (токен — в окне)")

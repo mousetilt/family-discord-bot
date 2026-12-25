@@ -150,7 +150,7 @@ TABLES = {
 PUBLIC_PEOPLE = ("person", "in_family", "rank", "posts", "joined", "on_vacation", "in_voice", "job", "job_post",
                  "voice_hours_total", "messages_total")
 APP_STATUS = {"exam": "на тесте", "verify": "подтверждает Discord", "exam_failed": "не сдал тест", "new": "ждёт решения", "taken": "в работе",
-              "interview": "собеседование", "accepted": "принят", "denied": "отказ", "abandoned": "брошена"}
+              "interview": "собеседование", "accepted": "принят", "denied": "отказ", "abandoned": "брошена", "withdrawn": "отозвана кандидатом"}
 DATED = {"voice": "start", "messages": "day", "applications": "created", "recruiting": "date", "treasury": "date",
          "events": "starts", "warns": "date", "journal": "date", "exams": "date", "fines": "date",
          "game_price_history": "day", "game_rating_history": "day", "game_point_changes": "date", "game_wars": "date",

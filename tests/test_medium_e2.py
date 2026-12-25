@@ -477,15 +477,6 @@ class JournalRows(unittest.TestCase):
         self.assertEqual([db.one(f"SELECT COUNT(*) n FROM {t}")["n"] for t in ("member_log", "voice_ev", "meetings")], [0, 0, 1])
         self.assertEqual(db.one("SELECT status FROM meetings")["status"], "done")
 
-    def test_presence_prune_after_downtime(self):
-        """М-60: полночь бот пролежал — журнал присутствия чистится при первом же проходе."""
-        from cogs import onlinewatch
-        cog = MagicMock(bot=self.bot)
-        with patch.object(onlinewatch.pr, "prune") as prune:
-            for _ in range(2):
-                asyncio.run(onlinewatch.OnlineWatch.beat.coro(cog))
-        prune.assert_called_once()
-
 
 class Tables(unittest.TestCase):
     def test_csv_formulas(self):
@@ -1336,6 +1327,27 @@ class Apps(unittest.TestCase):
         self.assertEqual([after(10), after(12.1), after(20)], ["interview"] * 3)
         self.p.members.pop(4)
         self.assertEqual(after(21), "new")
+
+    def test_withdraw(self):
+        """М-70: кандидат передумал — отзывает заявку сам, со второго нажатия; рекрутёр знает, подать новую можно."""
+        aid = self.app(status="taken", reviewer_id=4, message_id=70)
+        self.cog.archive = AsyncMock(return_value=True)
+        self.cog.next_interview = self.cog.refresh_panel = MagicMock()
+
+        async def go():
+            view = self.A.WithdrawView()
+            button = view.children[0]
+            for want in ("taken", "withdrawn"):
+                i = MagicMock(user=self.u, guild=self.g, response=AsyncMock(), edit_original_response=AsyncMock(),
+                              client=MagicMock(get_cog=lambda n: self.cog))
+                await button.callback(i)
+                self.assertEqual(self.row(aid)["status"], want)
+            return i.edit_original_response.await_args.kwargs["content"]
+        self.assertIn("отозвана", asyncio.run(go()))
+        self.assertIn("отозвал", self.rec.send.await_args.args[0])
+        self.assertIn("Отозвана кандидатом", self.cog.status_text(self.g, self.u))
+        self.assertIsNone(self.cog.open_app(self.g, self.u))
+        self.assertIn("нечего", asyncio.run(self.cog.withdraw(self.g, self.u)))
 
     def test_exam_pause(self):
         """М-4: истёкший тест — несданная попытка; второй экзамен рядом с первым не открыть; старое окно не отвечает."""
