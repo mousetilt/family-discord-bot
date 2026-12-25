@@ -1716,8 +1716,12 @@ class Assistant(commands.Cog):
         return "Подтверди кнопкой в чате"
 
     def pin(self, g, plan):
-        """Имена → найденные люди: кнопка сработает ровно над теми, кого показали, даже если кто-то успел взять такой же ник."""
+        """Имена → найденные люди: кнопка сработает ровно над теми, кого показали, даже если кто-то успел взять такой же ник.
+        Зарплате по ставкам — отметка «когда платили» на этот момент (`_seen`): заплатят раньше нажатия — второй раз не уйдёт."""
+        tr = self.bot.get_cog("Treasury")
         for a in plan:
+            if a["type"] == "salary_ranks" and tr:
+                a["_seen"] = tr.marks(g, True)
             if a.get("names") and a["type"] not in ASK and (found := self.find_members(g, a)):
                 a.pop("names")
                 a.pop("_mixed", None)

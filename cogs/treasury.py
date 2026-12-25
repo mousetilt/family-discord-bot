@@ -1175,7 +1175,7 @@ class Treasury(commands.Cog):
         amount = parse_amount(a.get("amount"))
         if t == "salary_ranks":
             return await self.payout(guild, actor, self.payroll(guild), clean(a.get("reason"), 80) or "по ставкам",
-                                     ranks=True)
+                                     ranks=True, seen=a.get("_seen"))
         if t == "salary_rate_set":
             if a.get("role") not in RATE_ROLES:
                 return "❌ Не понял, для какой роли ставка."
