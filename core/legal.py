@@ -300,18 +300,15 @@ TEMPLATES = {
                  "3. Нормы, на которые опираемся: [статьи]\n4. Доказательства защиты: [заполнить]\n"
                  "5. Прошу: [в иске отказать полностью/частично]" + _TAIL),
 }
-TEMPLATE_HINTS = [  # слово в просьбе → шаблон (первое совпадение)
-    ("отзыв", "response"), ("ходатайств", "motion"), ("апелляц", "appeal"), ("конституцион", "constitutional"),
-    ("прокурат", "prosecutor"), ("следствен", "sk"), (" ск", "sk"), ("верховн", "supreme"), (" вс", "supreme"),
-    ("районн", "district"), ("иск", "district"),
-]
+TEMPLATE_HINTS = [(re.compile(rx), key) for rx, key in (  # слово в просьбе → шаблон (первое совпадение); сокращения — целым словом
+    (r"\bотзыв", "response"), (r"\bходатайств", "motion"), (r"\bапелляц", "appeal"), (r"\bконституцион", "constitutional"),
+    (r"\b(?:ген)?прокурат", "prosecutor"), (r"\bследственн", "sk"), (r"\bверховн", "supreme"), (r"\bрайонн", "district"),
+    (r"\bск\b", "sk"), (r"\bвс\b", "supreme"), (r"\b(?:иск|исков\w+|иск(?:а|у|ом|е|и|ов))\b", "district"),
+)]
 # раздел форума → тип шаблона (для «реальных» форм из закреплённых тем)
 SECTION_TEMPLATE = {1490: "supreme", 1492: "appeal", 1494: "constitutional", 1496: "district", 1486: "prosecutor"}
 
 
 def pick_template(text):
-    t = " " + norm(text).lower()
-    for word, key in TEMPLATE_HINTS:
-        if word in t:
-            return key
-    return None
+    t = norm(text).lower()
+    return next((key for rx, key in TEMPLATE_HINTS if rx.search(t)), None)

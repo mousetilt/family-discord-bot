@@ -453,6 +453,7 @@ class RecruitPages:
         if src == "family":
             text = str(self.bot.rules_text(g) or "")[:9000]
         elif src in ("ooc", "laws"):
+            await self.bot.kb.prepare(g.id)
             text = self.bot.kb.sample(g.id, [src], max_chars=16000)
             if len(text) < 300:
                 raise ValueError("В этом разделе базы пока пусто: добавь документы командой /база")

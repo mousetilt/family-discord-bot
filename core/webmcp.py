@@ -716,6 +716,7 @@ class McpPages:
 
     async def mcp_law_search(self, g, _me, question, part="all"):
         kb, cats, out, src = self.bot.kb, PARTS[part], [], set()
+        await kb.prepare(g.id)
         first, sources, taken = kb.rules(g.id, [question]) if part == "all" else ("", [], set())
         if first:
             out.append(f"ПРАВИЛА ПРОЕКТА И СЕМЬИ (они выше законов):\n{first}")

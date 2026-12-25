@@ -71,7 +71,7 @@ class HelpPages:
             raise web.HTTPFound(back + "&err=" + urllib.parse.quote("Секунду — помощник ещё думает над прошлым"))
         db.gset(g.id, "help:at", int(time.time()))
         chat = json.loads(db.gget(g.id, KEY) or "[]")
-        res = await helpdesk.answer(ai, q, helpdesk.knowledge(self.bot, self.command_list()),
+        res = await helpdesk.answer(ai, q, helpdesk.knowledge(self.bot, self.command_list(), q),
                                     helpdesk.family_state(self.bot, g), [(m["q"], m["a"]) for m in chat])
         if not res:
             raise web.HTTPFound(back + "&err=" + urllib.parse.quote("ИИ не ответил — попробуй через минуту"))
