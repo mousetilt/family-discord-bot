@@ -2,6 +2,7 @@
 """Разбор исправлений «сайт, деньги, кадры»: двойные выплаты и оплаты, письма разработчику, сроки новичков, «Набор»."""
 import asyncio
 import datetime as dt
+import re
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -10,9 +11,11 @@ import discord
 from core import billing as B
 from core import payments as P
 from core.botcore import now
+from core.family import action_on, set_action
 from tests import test_audit_r4 as r4
 from tests import test_medium_e2 as e2
 from tests import test_medium_e3 as e3
+from tests import test_rest1 as rest1
 
 
 class Salary(unittest.TestCase):
@@ -169,6 +172,32 @@ class Terms(unittest.TestCase):
         self.nb.roles = [self.p.roles["senior"]]
         asyncio.run(self.cog.still_waiting(self.g, self.row(rid)))
         self.assertEqual(self.row(rid)["status"], "done")
+
+
+class Recruit(rest1.Site):
+    async def test_stale_stages(self):
+        """С-97: вкладка «Набор» открыта давно — сохранение без правок не откатывает чужие этапы и числа."""
+        self.bot.feature = lambda g, k: action_on(self.db, 5, *k.split(":"))
+        page = await (await self.c.get("/g/5?tab=recruit")).text()
+        form = page.split('action="/g/5/recruit/stages">')[1].split("</form>")[0]
+        data = {}
+        for tag in re.findall(r"<input[^>]*>", form):
+            at = dict(re.findall(r'(\w+)="([^"]*)"', tag))
+            if 'type="checkbox"' not in tag or " checked" in tag:
+                data[at["name"]] = at.get("value", "")
+        set_action(self.db, 5, "hr", "exam", False)
+        self.db.gset(5, "set:probation_days", 21)
+        del data["csrf"]
+        self.assertIn("Изменений нет", await self.post("/g/5/recruit/stages", **data))
+        self.assertFalse(action_on(self.db, 5, "hr", "exam"))
+        self.assertEqual(self.db.gget(5, "set:probation_days"), "21")
+        data.pop("s:remind")  # а повёрнутое здесь — сохраняется
+        self.assertIn("выключен", await self.post("/g/5/recruit/stages", **data))
+        self.assertFalse(action_on(self.db, 5, "hr", "remind"))
+
+
+for _n in [n for n in dir(rest1.Site) if n.startswith("test_")]:
+    setattr(Recruit, _n, None)
 
 
 if __name__ == "__main__":
