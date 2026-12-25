@@ -111,6 +111,18 @@ class Names(Base):
             for nicks in ([f"{other} Ульянов", f"{one} Ульянов"], [f"{one} Ульянов", f"{other} Ульянов"]):
                 self.assertEqual(self.found(nicks, said), ([f"{one} Ульянов"], False), (nicks, said))
 
+    def test_stranger_word_does_not_choose(self):
+        """Два тёзки и слово, которое не подошло никому: спросить, а не взять того, чей логин чуть похож на это слово."""
+        for nicks, said in ((["Саша Орлов", "Саша Кузнецов"], "Саша Петров"), (["Саша Орлов", "Саша Кузнецов"], "Саша новичок"),
+                            (["Саша Орлов", "Саша Кузнецов"], "Саше Иванову"), (["Саша Ульянов [111111]", "Саша Ульянов [222222]"], "Саша Ульянов")):
+            self.assertTrue(self.found(nicks, said)[1], said)
+
+    def test_static_without_brackets(self):
+        nicks = ["Саша Ульянов [222222]", "Саша Ульянов [111111]"]
+        for said in ("Саша 111111", "Саша Ульянов 111111", "Саше [111111]", "111111"):
+            self.assertEqual(self.found(nicks, said), (["Саша Ульянов [111111]"], False), said)
+        self.assertTrue(self.found(nicks, "Саша 333333")[1])  # такого статика нет — не угадываем
+
     def test_voice(self):
         """Голосом: точно названный — он и есть; подошли двое — вопрос вслух, и ничего не сделано."""
         for nicks, said, want in (*(([f"{o} Ульянов", f"{n} Ульянов"], s, f"{n} Ульянов") for o, n, s in self.PAIRS),

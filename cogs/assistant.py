@@ -956,7 +956,8 @@ class Assistant(commands.Cog):
         qs = {lat(f) for w in norm(raw).split() for f in forms(w)} | {lat(raw)}
         qs = {q for q in qs if len(q) >= 3}
         out = {}
-        num = listed.static_of(raw)  # «Максим Ульянов [140841]» — статик однозначен
+        bare = re.search(r"(?<!\w)\d{4,7}(?!\w)", str(raw))  # статик называют и без скобок: «Саша 140841»
+        num = listed.static_of(raw) or (bare and bare[0])  # «Максим Ульянов [140841]» — статик однозначен
         if num and (hit := [m for m in pool if listed.static_of(m.display_name) == num]):
             return {m.id: float(m in hit) for m in pool}
         surname = self.common_words(pool)  # в семье все «Ульяновы»: по фамилии человека не отличить
@@ -970,7 +971,8 @@ class Assistant(commands.Cog):
             parts = {p for lab in labels for p in [lat(lab), *lat(lab).split()] if p}
             out[m.id] = max((alike(q, p) for q in qs for p in parts), default=0.0)
             if len(words) > 1:
-                by_word[m.id] = [max((alike(q, p) for q in w for p in parts), default=0.0) for w in words]
+                near = [max((alike(q, p) for q in w for p in parts), default=0.0) for w in words]
+                by_word[m.id] = [x if x >= 0.8 else 0.0 for x in near]  # слово не подошло — чуть похожий логин человека не выбирает
         # «Саня Ульянов» при Саше Ульянове: фамилия подошла обоим, но у Сани каждое слово не хуже, а имя — точнее
         for uid, mine in by_word.items():
             if any(his != mine and all(h >= x for h, x in zip(his, mine, strict=True)) for his in by_word.values()):

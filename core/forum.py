@@ -324,7 +324,9 @@ def _label_role(before):
             return _aide(label), label, value
         for rx, role in ((DEF_LABEL, "defendant"), (PLA_LABEL, "plaintiff"), (WIT_LABEL, "witness")):
             if rx.search(label):
-                if m := AIDE_NEXT.match(value.strip()):  # «Ответчик: Петров, адвокат Ульянов»
+                m = AIDE_NEXT.match(value.strip())  # «Ответчик: Петров, адвокат Ульянов»
+                # «ФСБ, прокурор Ульянов», «гос. адвокат Ульянов»: перед должностью ведомство или сокращение, а не ответчик
+                if m and not all(w.strip(",;—-").isupper() or w.endswith(".") for w in value.strip()[:m.start(1)].split()):
                     role = _aide(m[1])
                 return role, label, value
     return None, "", ""
