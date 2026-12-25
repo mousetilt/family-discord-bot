@@ -75,12 +75,14 @@ class Billing(commands.Cog):
                      if r["source"] == "pay" else "")
             await self.tell(g, f"🎩 Тариф {billing.tier_name(r['tier'])} закончится "
                                f"{billing.fmt_until(r['until'])}.{grace}")
-        for r in billing.ended(db):
+        gone = billing.ended(db)
+        for r in gone:  # все сразу, без ожиданий: пока пишем одной семье, другая может продлить — её подписку не трогаем
             billing.revoke(db, r["guild_id"], note="срок кончился")
             self.bot._ai_cache.pop(r["guild_id"], None)
-            g = self.bot.get_guild(r["guild_id"])
             log.info("Подписка %s кончилась: %s", r["guild_id"], r["tier"])
-            if g and not self.is_home(g):
+        for r in gone:
+            g = self.bot.get_guild(r["guild_id"])
+            if g and not self.is_home(g) and not billing.row(db, g.id):  # уже оплатили заново — «закончился» не пишем
                 await self.tell(g, f"🎩 Тариф {billing.tier_name(r['tier'])} закончился — семья на бесплатном. "
                                    "Все данные и настройки на месте; ИИ работает на ваших ключах (/ии ключ), "
                                    "если они есть.")

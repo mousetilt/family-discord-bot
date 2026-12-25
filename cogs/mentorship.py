@@ -4,6 +4,7 @@
   (mentor_id=0, без ветки) — тогда напоминания и решение идут в кадровый журнал.
 • /настройки → Кадры: «auto» — по окончании срока бот сам переводит в Члены семьи, если экзамен сдан (или выключен)
   и за срок не было выговоров; иначе спрашивает. «remind» — напоминания на середине срока и за сутки до конца."""
+import asyncio
 import datetime as dt
 import json
 import logging
@@ -18,7 +19,7 @@ from discord.ext import commands, tasks
 from core import config, livepanel, quest
 from core.botcore import (ONLY_USERS, RoleError, fmt_hours, guarded, now, now_iso, parse_dt, role_why, safe_dm,
                           staff_only)
-from core.people import INACTIVE_DAYS, is_inactive  # noqa: F401 — одна мерка «неактива» (отчёт, people, перевод)
+from core.people import INACTIVE_DAYS, is_inactive, role_ids, wears  # noqa: F401 — одна мерка «неактива» (отчёт, people, перевод)
 
 log = logging.getLogger("family-bot.mentor")
 DECISIONS = {
@@ -26,6 +27,7 @@ DECISIONS = {
     "extend": ("Продлить на 3 дня", "⏳", discord.ButtonStyle.secondary),
     "fail": ("Не прошёл — исключить", "❌", discord.ButtonStyle.danger),
 }
+SETTLE_SEC = 60     # роль новичка сняли руками: столько ждём, не выдадут ли следом другую
 BULK_MAX = 50       # за один массовый перевод — не больше (лимиты Discord на роли)
 ASK_AGAIN = 3 * 86400  # решение по новичку так и не приняли — напоминаем раз в столько секунд
 ASK_MAX = 2            # …и не больше стольких раз: дальше он виден на панели руководства
@@ -276,7 +278,16 @@ class Mentorship(commands.Cog):
                 pass
         return th
 
+    def is_newbie(self, guild, m):
+        """Идёт ли у человека испытательный срок по ролям. Старший состав и руководство — уже нет, даже если роль новичка
+        забыли снять. Роли «Новичок» у семьи нет — новичками считаются обычные члены семьи."""
+        if wears(m, set().union(*(role_ids(self.bot, guild, k) for k in ["senior", *config.LEAD]))):
+            return False
+        return wears(m, role_ids(self.bot, guild, "newbie") or role_ids(self.bot, guild, "member"))
+
     def can_manage(self, user, row):
+        if user.id == row["newbie_id"]:
+            return False  # свой срок сам себе не закрывают
         return user.id == row["mentor_id"] or self.bot.has(user, config.MENTORS)
 
     # ---------- назначение ----------
@@ -418,8 +429,13 @@ class Mentorship(commands.Cog):
         if not m or not (kind == "expelled" or (kind == "rank" and data.get("rank") in ("member", "senior"))):
             return
         status = "failed" if kind == "expelled" else "done"
+        await self.close_terms(guild, m.id, status, "🎓 Испытательный срок завершён: новичок переведён в члены семьи."
+                               if status == "done" else "🚪 Новичок исключён из семьи. Ветка закрыта.")
+
+    async def close_terms(self, guild, uid, status, text):
+        """Закрыть идущий срок человека и его ветку. Роли не трогаем."""
         for row in self.bot.db.all("SELECT * FROM mentorships WHERE guild_id=? AND newbie_id=? AND status='active'",
-                                   guild.id, m.id):
+                                   guild.id, uid):
             self.bot.db.q("UPDATE mentorships SET status=?, closed_at=? WHERE id=?", status, now_iso(), row["id"])
             row = self.bot.db.one("SELECT * FROM mentorships WHERE id=?", row["id"])
             th = await self.get_thread(guild, row["thread_id"])
@@ -427,11 +443,25 @@ class Mentorship(commands.Cog):
                 try:
                     if row["message_id"]:
                         await th.get_partial_message(row["message_id"]).edit(embed=self.card(guild, row), view=None)
-                    await th.send("🎓 Испытательный срок завершён: новичок переведён в члены семьи." if status == "done"
-                                  else "🚪 Новичок исключён из семьи. Ветка закрыта.")
+                    await th.send(text)
                     await th.edit(archived=True, locked=True)
                 except discord.HTTPException:
                     pass
+
+    async def not_newbie(self, guild, m):
+        """Роль сменили мимо бота (в Discord или на сайте) — срок закрываем по тому, что стало. → что сказать человеку."""
+        up = wears(m, set().union(*(role_ids(self.bot, guild, k) for k in ["member", "senior", *config.LEAD])))
+        text = ("🎓 Испытательный срок закрыт: роль уже сменили вручную." if up else
+                "🚪 Испытательный срок закрыт: роль новичка сняли вручную.")
+        await self.close_terms(guild, m.id, "done" if up else "left", text)
+        return text
+
+    async def settle(self, guild, uid):
+        """Роль новичка пропала. В Discord роли меняют по одной, поэтому ждём, чем всё кончится."""
+        await asyncio.sleep(SETTLE_SEC)
+        m = guild.get_member(uid)
+        if m and not self.is_newbie(guild, m):
+            await self.not_newbie(guild, m)
 
     # ---------- наставник ушёл, снял роль или в отпуске — переназначить ----------
     async def reassign_from(self, guild, mentor_id, why):
@@ -638,6 +668,9 @@ class Mentorship(commands.Cog):
         g = after.guild
         if not self.bot.is_family(g):
             return
+        if before.roles != after.roles and self.is_newbie(g, before) and not self.is_newbie(g, after) and self.bot.db.one(
+                "SELECT 1 FROM mentorships WHERE guild_id=? AND newbie_id=? AND status='active'", g.id, after.id):
+            self.bot.spawn(self.settle(g, after.id), name="mentor-settle")
         mentor, vac = self.bot.role(g, "mentor"), self.bot.role(g, "vacation")
         lost = mentor and mentor in before.roles and mentor not in after.roles
         away = vac and vac not in before.roles and vac in after.roles
@@ -720,6 +753,9 @@ class Mentorship(commands.Cog):
             if newbie is None:
                 db.q("UPDATE mentorships SET status='left', closed_at=? WHERE id=?", now_iso(), mid)
                 return await inter.followup.send("Новичок уже не на сервере.")
+            if not self.is_newbie(g, newbie):  # иначе «Перевести» понизило бы Старший состав или вернуло снятого с семьи
+                db.q("UPDATE mentorships SET status='active' WHERE id=? AND status='deciding'", mid)
+                return await inter.followup.send(f"{newbie.mention}: {await self.not_newbie(g, newbie)}", ephemeral=True)
             if action == "promote":
                 text = await self.promote(g, row, newbie, inter.user, decided=True)
             else:
@@ -906,6 +942,9 @@ class Mentorship(commands.Cog):
         if newbie is None:
             if sure:
                 db.q("UPDATE mentorships SET status='left', closed_at=? WHERE id=? AND status='active'", now_iso(), row["id"])
+            return
+        if not self.is_newbie(guild, newbie):
+            await self.not_newbie(guild, newbie)
             return
         why = self.blockers(guild, row, newbie)
         if bot.feature(guild, "hr:auto") and not why:
@@ -1131,6 +1170,8 @@ class Mentorship(commands.Cog):
             return f"❌ {mentor.display_name} — не наставник (нужна роль 🎓 Наставник)."
         if mentor is not None and mentor.id == newbie.id:
             return "❌ Новичок не может быть наставником самому себе."
+        if not self.is_newbie(guild, newbie):
+            return f"❌ {newbie.display_name} — не новичок семьи: наставник и испытательный срок только для новичков."
         row = db.one("SELECT * FROM mentorships WHERE guild_id=? AND newbie_id=? AND status='active'", guild.id, newbie.id)
         if row and row["mentor_id"] and not mentor:
             return f"У {newbie.display_name} уже есть наставник — скажи, кого назначить вместо."

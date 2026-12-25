@@ -309,7 +309,8 @@ class Log(Base):
 
     def test_scan_finds_old_and_sends_nothing(self):
         self.bot.db.q("INSERT INTO applications(guild_id, user_id) VALUES(5, 555)")  # ушёл с сервера
-        self.assertEqual(set(self.cog.dm_left()), {PETYA, OWNER, 555})
+        self.assertEqual(self.cog.dm_left(), [555])  # С-177: не все подряд с серверов, а с кем бот мог переписываться
+        self.bot.db.q("INSERT INTO applications(guild_id, user_id) VALUES(5, ?)", PETYA)
         with patch.object(webdm, "SCAN_GAP", 0):
             self.cog.scan = {"on": True, "done": 0, "total": 1, "found": 0}
             asyncio.run(self.cog.dm_scan([PETYA]))
@@ -318,15 +319,44 @@ class Log(Base):
         self.assertEqual(self.cog.dm_unread(), 0)  # старое не светится как новое
         self.assertNotIn(PETYA, self.cog.dm_left())
 
-    def test_scan_empty_dm_not_listed_and_slows_down(self):
+    def test_scan_only_by_button(self):
+        """С-177: открыли пульт — поиска нет; кнопка проверяет не больше SCAN_DAY человек за сутки."""
+        for u in range(1000, 1000 + webdm.SCAN_DAY + 5):
+            self.bot.db.q("INSERT INTO applications(guild_id, user_id) VALUES(5, ?)", u)
+        self.cog.dm_scan = MagicMock()
+
+        async def fn(x):
+            self.assertEqual((await x.c.get("/admin/console")).status, 200)
+            self.cog.dm_scan.assert_not_called()
+            self.assertEqual((await x.get("boot"))[1]["scan"]["left"], webdm.SCAN_DAY + 5)
+            self.assertEqual((await x.post("scan", csrf="чужое".encode().hex()))[0], 400)
+            self.cog.dm_scan.assert_not_called()
+            self.assertTrue((await x.post("scan"))[1]["scan"]["on"])
+        self.bot.spawn.side_effect = None
+        self.run_as(OWNER, fn)
+        self.assertEqual(len(self.cog.dm_scan.call_args.args[0]), webdm.SCAN_DAY)
+        for u in range(1000, 1000 + webdm.SCAN_DAY):
+            self.bot.db.q("INSERT INTO dm_scan VALUES(?,?)", u, int(time.time()))
+        self.assertEqual(self.cog.dm_quota(), 0)
+
+    def test_scan_empty_dm_not_listed(self):
+        self.history = self.history[:1]  # только ответ на анонимное обращение
+        with patch.object(webdm, "SCAN_GAP", 0):
+            self.cog.scan = {"on": True, "done": 0, "total": 1, "found": 0}
+            asyncio.run(self.cog.dm_scan([PETYA]))
+        self.assertIsNone(self.bot.db.one("SELECT * FROM dm_peers"))
+        self.assertIsNotNone(self.bot.db.one("SELECT * FROM dm_scan WHERE user_id=?", PETYA))
+
+    def test_scan_stops_till_tomorrow(self):
         self.history = self.history[:1]  # только ответ на анонимное обращение
         err = discord.HTTPException(MagicMock(status=400, reason="x"), {"code": 40003, "message": "too fast"})
         self.bot.get_user.side_effect = lambda u: None
         self.bot.create_dm.side_effect = [err, self.dm]
-        with patch.object(webdm, "SCAN_GAP", 0), patch.object(webdm, "SCAN_PAUSE", 0):
+        with patch.object(webdm, "SCAN_GAP", 0):
             self.cog.scan = {"on": True, "done": 0, "total": 1, "found": 0}
-            asyncio.run(self.cog.dm_scan([PETYA]))
-        self.assertEqual(self.bot.create_dm.await_count, 2)
+            asyncio.run(self.cog.dm_scan([PETYA, 555]))
+        self.assertEqual(self.bot.create_dm.await_count, 1)
+        self.assertEqual((self.cog.dm_quota(), self.cog.scan["on"]), (0, False))
         self.assertIsNone(self.bot.db.one("SELECT * FROM dm_peers"))
 
     def test_ai_silent_while_owner_talks(self):

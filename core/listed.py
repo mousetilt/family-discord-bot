@@ -9,6 +9,7 @@ SINGLE = {"warn", "unwarn", "rank", "post", "fine_add", "expel", "kick", "ban", 
 OWN = ("nick", "static", "id")  # данные одного человека: на перечень не размножаем
 # где перечень из сообщения дополняем сами; исключение, ЧС и бан — только тех, кого назвал ИИ
 FILL = {"warn", "unwarn", "rank", "post", "fine_add"}
+MANY = {"warn", "fine_add", "treasury_due"}  # одному человеку можно и несколько за раз: «на 10к за мат и на 20к за прогул»
 MAX = 40
 # настоящее упоминание или ник со статиком, вставленный текстом: «@Имя Фамилия [12345]»
 PERSON = re.compile(r"<@!?(\d+)>|@[^@\[\]<>\n]{2,40}\[\s*(\d+)\s*\]")
@@ -68,7 +69,9 @@ def expand(plan, text, guild, pool, find):
                 if named[t] & set(r):
                     ids = ids + [i for i in r if i not in ids]
         for uid in ids:
-            key = (t, uid, a.get("post") if t == "post" else None)
+            # второй штраф или выговор тому же человеку — повтор, только если совпали и сумма, и причина
+            key = (t, uid, a.get("post") if t == "post" else None,
+                   tuple(" ".join(str(a.get(k) or "").lower().split()) for k in ("amount", "fine", "reason")) if t in MANY else None)
             if key in seen:
                 continue
             seen.add(key)

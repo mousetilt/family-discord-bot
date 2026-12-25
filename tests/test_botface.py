@@ -135,10 +135,10 @@ class Site(unittest.TestCase):
             self.assertIn("err=", await post(do="wat"))
             self.assertIn("err=", await post(do="style", csrf="плохой"))
             stranger = {**sess, "u": STRANGER}
-            self.assertEqual(await post(stranger, do="style"), "/")  # не руководство
+            self.assertEqual(await post(stranger, do="style"), "/?no=family")  # не руководство
             self.assertEqual(g.me.edit.await_count, done)
             r = await c.get("/g/5/face?kind=style", allow_redirects=False)
-            self.assertEqual((r.status, r.headers["Location"]), (302, "/"))
+            self.assertEqual((r.status, r.headers["Location"]), (302, "/?no=family"))
             c.session.cookie_jar.update_cookies({w.COOKIE: w.sign(sess)})
             r = await c.get("/g/5/face?kind=style")
             self.assertEqual((r.status, r.content_type), (200, "image/png"))
