@@ -976,8 +976,7 @@ class Assistant(commands.Cog):
         qs = {lat(f) for w in norm(raw).split() for f in forms(w)} | {lat(raw)}
         qs = {q for q in qs if len(q) >= 3}
         out = {}
-        bare = re.search(r"(?<!\w)\d{4,7}(?!\w)", str(raw))  # статик называют и без скобок: «Саша 140841»
-        num = listed.static_of(raw) or (bare and bare[0])  # «Максим Ульянов [140841]» — статик однозначен
+        num = listed.static_of(raw)  # «Максим Ульянов [140841]» — статик однозначен
         if num and (hit := [m for m in pool if listed.static_of(m.display_name) == num]):
             return {m.id: float(m in hit) for m in pool}
         surname = self.common_words(pool)  # в семье все «Ульяновы»: по фамилии человека не отличить
@@ -997,6 +996,13 @@ class Assistant(commands.Cog):
         for uid, mine in by_word.items():
             if any(his != mine and all(h >= x for h, x in zip(his, mine, strict=True)) for his in by_word.values()):
                 out[uid] = min(out[uid], 0.97)
+        # статик без скобок («Саша 140841») выбирает из тех, кому подошло имя; число само по себе может быть суммой или датой
+        bare = re.search(r"(?<![\w.,/:-])\d{4,7}(?![.,/:-]?\w)", str(raw))
+        mine = {m.id for m in pool if listed.static_of(m.display_name) == bare[0]} if bare else set()
+        if re.search(r"[^\W\d_]", str(raw)):
+            mine = {i for i in mine if out[i] >= 0.8}
+        if mine:
+            return {m.id: float(m.id in mine) for m in pool}
         return out
 
     @staticmethod
@@ -1424,10 +1430,9 @@ class Assistant(commands.Cog):
         if not self.bot.has(me, config.FAMILY_RANKS):
             return None
         text = addressing.strip_call(request or "", self.names(g))
-        plan = companytalk.intent(text)
-        if plan is None and self.awaiting(ctx.channel.id, me.id) and companytalk.WHICH in self.talk[(ctx.channel.id, me.id)]["turns"][-1][1] \
-                and len(text.split()) <= 4 and (key := company.find(text)):
-            plan = [{"type": "contract_done", "contract": key}]  # ответ на наш вопрос «какой именно?»
+        plan = companytalk.intent(text, voice=getattr(ctx, "voice", False) is True)
+        if plan is None and self.awaiting(ctx.channel.id, me.id) and companytalk.WHICH in self.talk[(ctx.channel.id, me.id)]["turns"][-1][1]:
+            plan = [{"type": "contract_done", "contract": k} for k in companytalk.answer(text)] or None  # ответ на «какой именно?»
         if plan is None and companytalk.undo_words(text) and self.own_mark(me):
             plan = [{"type": "undo"}]
         return plan if plan and self.bot.feature(g, "company") is True else None
@@ -1990,7 +1995,7 @@ class Assistant(commands.Cog):
         """Почему действие не вышло — словами. Отказ Discord — понятной фразой; сбой в нашем коде — в журнал ошибок со стеком."""
         if isinstance(e, (RoleError, discord.Forbidden)) and t in ("rank", "post", "expel", "accept", "promote_newbies", "undo"):
             return role_why(e)
-        if isinstance(e, RoleError):
+        if isinstance(e, (RoleError, companytalk.Gone)):
             return str(e)[:300]
         if isinstance(e, discord.Forbidden):
             return "Discord не дал: у меня нет на это права или роль человека выше моей"
@@ -2593,12 +2598,15 @@ class Assistant(commands.Cog):
                         out.append("❌ " + why)
                     elif t == "contract_done":
                         key = companytalk.key_of(a.get("contract"))
-                        res = company.done(bot.db, g.id, key, me.id, a.get("again") is True)
+                        more = a.get("again") is True
+                        res = company.done(bot.db, g.id, key, me.id, more and company.may_again(bot.db, g.id, key, me.id))
                         if res["what"] != "same":
                             mark(f"отметку «{company.CONTRACTS[key].name}»", companytalk.Back(
                                 bot.db, g.id, res["id"], me.id, functools.partial(livepanel.touch, bot, g, "company")))
                             livepanel.touch(bot, g, "company", delay=2)
-                        out.append(company.done_text(res, key, stamp=getattr(message, "voice", False) is not True))
+                        said = company.done_text(res, key, stamp=getattr(message, "voice", False) is not True)
+                        out.append(said + (" Если это правда новая сдача — нажми «Сдали ещё раз» на панели компании."
+                                           if more and res["what"] != "new" else ""))
                     else:
                         said, undo_xp = companytalk.set_xp(bot.db, g.id, companytalk.number(a.get("xp")))
 

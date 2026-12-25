@@ -62,7 +62,7 @@ CONTRACTS = {c.key: c for c in (
     Contract("wood", "🪵", "Лесозаготовка", "Лес", "B−", "сдать 200 брёвен", 200, "шт", 245_000, 1_220_000,
              ("лес", "бревн", "брёвн", "древес"), ("Сосновое бревно", "Дубовое бревно", "Березовое бревно", "Кленовое бревно")),
     Contract("post", "📦", "Доставка", "Доставка", "B−", "заработать 65 000 ₽ почтальоном, инкассатором или дальнобойщиком",
-             65_000, "₽", 145_000, 725_000, ("достав", "почт", "инкасс", "дальнобо")),
+             65_000, "₽", 145_000, 725_000, ("достав", "почта", "почту", "почтой", "почтал", "инкасс", "дальнобо")),
     Contract("service", "🚒", "Городские службы", "Службы", "B", "заработать 55 000 ₽ электриком или пожарным",
              55_000, "₽", 120_000, 600_000, ("служб", "электрик", "пожарн")),
 )}
@@ -168,9 +168,10 @@ def mates(db, done_id):
     return [r["user_id"] for r in db.all("SELECT user_id FROM company_who WHERE done_id=? ORDER BY ts, rowid", int(done_id))]
 
 
-def done(db, gid, key, uid, again=False, now=None):
+def done(db, gid, key, uid, again=False, now=None, leave=0):
     """Человек отметил: контракт сдан. → словарь: what — new (новая сдача, +8) · mate (его уже отметили в этот перерыв, человек
-    добавлен в участники) · same (он уже отмечен); id, ready, xp. again — сдали ещё раз, хотя перерыв по нашему счёту не прошёл."""
+    добавлен в участники) · same (он уже отмечен); id, ready, xp. again — сдали ещё раз, хотя перерыв по нашему счёту не прошёл;
+    leave — прошлая сдача, куда человека только что записали по ошибке: оттуда убираем."""
     if key not in CONTRACTS:
         raise ValueError(key)
     now = int(now or time.time())
@@ -181,9 +182,18 @@ def done(db, gid, key, uid, again=False, now=None):
         else:
             what = "new"
             did = db.q("INSERT INTO company_done(guild_id, contract, ts, by_id) VALUES(?,?,?,?)", int(gid), key, now, int(uid)).lastrowid
+            if leave and r and r["id"] == leave and set(mates(db, leave)) - {uid}:
+                db.q("DELETE FROM company_who WHERE done_id=? AND user_id=?", leave, int(uid))
         if what != "same":
             db.q("INSERT OR IGNORE INTO company_who(done_id, guild_id, user_id, ts) VALUES(?,?,?,?)", did, int(gid), int(uid), now)
     return {"what": what, "id": did, "ready": ready_at(db, gid, key, now), "xp": xp(db, gid)}
+
+
+def may_again(db, gid, key, uid, now=None):
+    """Словами сказали «сдали ещё раз»: верим тому, кто сам был в прошлой сдаче, и не сразу после неё. Иначе каждый, кто скажет это
+    об одной и той же сдаче, прибавил бы ещё 8 XP."""
+    r = last(db, gid, key)
+    return bool(r and uid in mates(db, r["id"]) and int(now or time.time()) - r["ts"] >= 600)
 
 
 def undo(db, gid, done_id, uid):

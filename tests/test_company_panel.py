@@ -4,6 +4,7 @@ import io
 import json
 import sys
 import time
+import types
 import unittest
 from unittest.mock import AsyncMock, patch
 
@@ -113,6 +114,26 @@ class Setup(Case):
         self.assertNotEqual(int(self.db.gget(GID, "panel:company")), mid)
         self.assertIn("⏳", self.panel()["embeds"][0]["description"])
 
+    async def test_deleted_panel_is_noticed_at_once(self):
+        mid = int(self.db.gget(GID, "panel:company"))
+        del self.s.messages[mid]
+        await self.cog.on_raw_message_delete(types.SimpleNamespace(guild_id=GID, message_id=mid))
+        await self.s.settle(0.05)
+        self.assertNotEqual(int(self.db.gget(GID, "panel:company")), mid)
+
+    async def test_edit_lost_at_the_end_of_a_break(self):
+        """Перерыв кончился, а Discord не принял правку: через пару минут пробуем ещё раз."""
+        self.cog.changed(self.g)
+        with patch.object(livepanel, "touch") as touch:
+            self.cog.seen[GID] = None
+            await self.cog.loop.coro(self.cog)
+            await self.cog.loop.coro(self.cog)
+            self.assertEqual(touch.call_count, 1)
+            self.cog.twice[GID] = 0
+            await self.cog.loop.coro(self.cog)
+            await self.cog.loop.coro(self.cog)
+            self.assertEqual(touch.call_count, 2)
+
     async def test_deleted_channel_is_not_forced(self):
         await self.channel().delete()
         await self.s.settle()
@@ -162,23 +183,43 @@ class Press(Case):
         said = self.s.said()
         self.assertIn("Ты уже отмечен", said)
         self.assertIn("добавил тебя в участники", said)
-        self.assertEqual(self.last_buttons(), ["cmp:undo:1", "cmp:again:fish:1"])
+        self.assertEqual(self.last_buttons(), ["cmp:undo:1", "cmp:againm:fish:1"])
 
     async def test_again(self):
         """«Сдали ещё раз» — вторая сдача; то же окно нажали снова — третьей нет."""
         await self.press(ANN, "cmp:done:fish")
         await self.press(BOB, "cmp:done:fish")
-        await self.press(BOB, "cmp:again:fish:1")
+        shown = next(m for m in self.s.shown() if "cmp:againm:fish:1" in json.dumps(m["components"]))
+        await self.press(BOB, "cmp:againm:fish:1", message=shown)
         self.assertEqual((self.n(), co.xp(self.db, GID)), (2, 64))
-        self.assertIn("Ты уже отмечен", await self.press(BOB, "cmp:again:fish:1"))
+        self.assertIn("Ты уже отмечен", await self.press(BOB, "cmp:againm:fish:1", message=shown))
         self.assertEqual(self.n(), 2)
+        # в прошлой сдаче Боба не было: его дописали туда этим же окном — убираем
+        self.assertEqual((co.mates(self.db, 1), co.mates(self.db, 2), dict(co.top(self.db, GID, 0))), ([ANN], [BOB], {ANN: 1, BOB: 1}))
+
+    async def test_again_by_the_same_person(self):
+        """Был в прошлой сдаче по-настоящему — остаётся и в ней."""
+        await self.press(ANN, "cmp:done:fish")
+        await self.press(ANN, "cmp:done:fish")
+        await self.press(ANN, "cmp:again:fish:1")
+        self.assertEqual((co.mates(self.db, 1), co.mates(self.db, 2)), ([ANN], [ANN]))
+        said = await self.press(ANN, "cmp:undo:2")
+        self.assertIn("Прошлая сдача осталась", said)
+        self.assertIn("XP: 64 → 56", said)
+
+    async def test_undo_after_the_number_from_the_game(self):
+        await self.press(ANN, "cmp:done:fish")
+        co.set_xp(self.db, GID, 200)
+        said = await self.press(ANN, "cmp:undo:1")
+        self.assertIn("XP не изменился", said)
+        self.assertEqual(co.xp(self.db, GID), 200)
 
     async def test_undo(self):
         await self.press(ANN, "cmp:done:fish")
         await self.press(BOB, "cmp:done:fish")
         self.assertIn("отметили и другие", await self.press(BOB, "cmp:undo:1"))
         self.assertEqual((self.n(), self.n("company_who")), (1, 1))
-        self.assertIn("снова не сдан", await self.press(ANN, "cmp:undo:1"))
+        self.assertIn("Контракт снова можно брать. XP: 56 → 48.", await self.press(ANN, "cmp:undo:1"))
         self.assertEqual((self.n(), co.xp(self.db, GID)), (0, 48))
         self.assertIn("🟢 🎣", self.panel()["embeds"][0]["description"])
 

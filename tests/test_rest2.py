@@ -123,6 +123,15 @@ class Names(Base):
             self.assertEqual(self.found(nicks, said), (["Саша Ульянов [111111]"], False), said)
         self.assertTrue(self.found(nicks, "Саша 333333")[1])  # такого статика нет — не угадываем
 
+    def test_sum_or_date_is_not_a_static(self):
+        """«Саше 30000» — сумма штрафа, а не человек со статиком 30000."""
+        nicks = ["Саша Орлов [111111]", "Саша Кузнецов [222222]", "Петя Ульянов [30000]", "Коля Ульянов [2026]"]
+        for said in ("Саше 30000", "Саше штраф 30000", "Саша 2026", "Саша 25.12.2026"):
+            got, asks = self.found(nicks, said)
+            self.assertTrue(asks, (said, got))
+            self.assertFalse(set(got) & {"Петя Ульянов [30000]", "Коля Ульянов [2026]"}, (said, got))
+        self.assertEqual(self.found(nicks, "30000"), (["Петя Ульянов [30000]"], False))
+
     def test_voice(self):
         """Голосом: точно названный — он и есть; подошли двое — вопрос вслух, и ничего не сделано."""
         for nicks, said, want in (*(([f"{o} Ульянов", f"{n} Ульянов"], s, f"{n} Ульянов") for o, n, s in self.PAIRS),

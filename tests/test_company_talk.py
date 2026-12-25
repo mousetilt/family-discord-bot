@@ -21,11 +21,28 @@ class Phrases(unittest.TestCase):
     def test_done(self):
         for t, keys in (("мы сдали рыбу", ["fish"]), ("Закрыли перевозки!", ["city"]), ("сдал контракт травы и ягоды", ["herbs"]),
                         ("контракт на стройку закрыт", ["build"]), ("мы только что сдали дары реки", ["fish"]),
-                        ("сдали рыбу и травы", ["fish", "herbs"]), ("отметь рыбу", ["fish"]), ("сделали городские службы", ["service"]),
+                        ("сдали рыбу и травы", ["fish", "herbs"]), ("отметь, что сдали рыбу", ["fish"]), ("выполнили городские службы", ["service"]),
                         ("закрыли тихую охоту", ["shroom"])):
             self.assertEqual(ct.intent(t), [{"type": "contract_done", "contract": k} for k in keys], t)
         self.assertEqual(ct.intent("сдали рыбу ещё раз"), [{"type": "contract_done", "contract": "fish", "again": True}])
         self.assertEqual(ct.intent("мы сдали контракт"), [{"type": "contract_done"}])
+
+    def test_only_clear_words(self):
+        """Лишняя отметка портит общий счёт: сомнительное без ИИ не засчитываем."""
+        for t in ("мы почти сдали рыбу", "почти закрыли травы и перевозки", "мы почти закончили", "почти все сдали", "я закончил таксовать",
+                  "закончил карьеру", "травма закрыта", "отметь на стройке", "стройка закрыта", "у нас рыба закрыта", "сделали лестницу", "лесник сдал",
+                  "доставка у нас закрыта", "закончил службу", "сдал пожарных", "ну что рыбу сдали", "что рыбу сдали", "рыбу сдали", "рыбу сдадим завтра",
+                  "отметь рыбу", "сдал экзамен", "сдали отчёт", "закрой комнату", "закрыли тему"):
+            self.assertIsNone(ct.intent(t), t)
+        # голос без знаков препинания: «сдали рыбу» может быть вопросом
+        self.assertIsNone(ct.intent("сдали рыбу", voice=True))
+        for t in ("мы сдали рыбу", "Сдали рыбу.", "сдали контракт на рыбу", "я закрыл перевозки"):
+            self.assertEqual(ct.intent(t, voice=True)[0]["type"], "contract_done", t)
+
+    def test_answer_which(self):
+        for t, keys in (("рыбу", ["fish"]), ("контракт на травы", ["herbs"]), ("рыбу и травы", ["fish", "herbs"]), ("Стройка и шахта", ["build"]),
+                        ("рыбу не сдавали", []), ("рыбу завтра сдадим", []), ("с Петей, не рыба", []), ("почём рыба?", []), ("рыбу?", []), ("отмена", [])):
+            self.assertEqual(ct.answer(t), keys, t)
 
     def test_ask(self):
         for t, want in (("что по контрактам?", {}), ("Что у нас по контрактам", {}), ("какие контракты можно брать?", {}),
@@ -158,6 +175,24 @@ class Live(unittest.IsolatedAsyncioTestCase):
         self.asked.assert_not_awaited()
         self.assertIn("Можно брать", await self.say(HAND, "что по контрактам?", voice=True))
         self.assertIn("перерыв", await self.say(HAND, "когда снова рыба?"))
+
+    async def test_same_thing_said_twice(self):
+        """«Сдали ещё раз» об одной и той же сдаче от нескольких людей — не новые 8 XP."""
+        await self.say(BOSS, "мы сдали рыбу")
+        for uid in (HAND, BOSS, HAND):
+            await self.say(uid, "мы сдали рыбу ещё раз")
+            self.assertIn("«Сдали ещё раз»", self.out[0])
+        self.assertEqual((len(self.rows()), co.xp(self.db, GID)), (1, 56))
+        self.db.gset(GID, "company:xp_ts", 0)
+        self.db.q("UPDATE company_done SET ts=ts-3600")
+        await self.say(HAND, "мы сдали рыбу ещё раз")  # был в прошлой, и прошёл час — верим
+        self.assertEqual((len(self.rows()), co.xp(self.db, GID)), (2, 64))
+
+    async def test_nothing_to_undo(self):
+        await self.say(HAND, "мы сдали рыбу")
+        co.drop(self.db, GID, co.last(self.db, GID, "fish")["id"])  # руководство уже убрало
+        await self.say(HAND, "отмени")
+        self.assertIn("этой отметки уже нет", self.out[0])
 
     async def test_which_and_closed(self):
         await self.say(HAND, "мы сдали контракт")

@@ -130,7 +130,7 @@ def info_embed(bot, guild):
 
 
 class CompanyButton(discord.ui.DynamicItem[discord.ui.Button],
-                    template=r"cmp:(?P<act>done|again|undo|who|info|fix)(?::(?P<key>[a-z]+))?(?::(?P<num>\d+))?"):
+                    template=r"cmp:(?P<act>done|againm|again|undo|who|info|fix)(?::(?P<key>[a-z]+))?(?::(?P<num>\d+))?"):
     """done — сдали контракт; again — сдали ещё раз (num — сдача, которую человек видел); undo — «ошибся» (num — его сдача)."""
 
     def __init__(self, act, key=None, num=None, label="…", style=discord.ButtonStyle.secondary, emoji=None, row=None):
@@ -217,6 +217,8 @@ class Company(commands.Cog):
         self.placing = {}  # сервер → замок: канал и панель ставим по одному
         self.later = {}    # сервер → когда снова пробовать поставить канал и панель (time.monotonic)
         self.seen = {}     # сервер → (час, контракты в перерыве): сменилось — панель пора перерисовать
+        self.told = set()  # кому уже сказали, что канал создать не вышло
+        self.twice = {}    # сервер → когда ещё раз проверить, что правка панели дошла
         self.first_run()   # до on_ready: каналы сборка досоздаёт уже по включённому модулю
         livepanel.register("company", self.refresh)
         self.loop.start()
@@ -269,7 +271,10 @@ class Company(commands.Cog):
             return
         near = next((c for c in (self.bot.ch(guild, k) for k in ("jobs", "game", "garage", "gather", "chat")) if c), None)
         home = next(c for c in config.STRUCTURE if any(key == "company" for _, key, *_ in c["channels"]))
-        mine, ow = guild.me.guild_permissions.value, {}
+        mine, ow = guild.me.guild_permissions, {}
+        if not mine.administrator:
+            mine.update(manage_roles=False)  # право на права канала Discord даёт раздавать только администратору
+        mine = mine.value
         for target, over in build_overwrites(guild, family_roles(self.bot, guild), config.FAMILY_RANKS, config.LEAD).items():
             allow, deny = over.pair()
             ow[target] = discord.PermissionOverwrite.from_pair(discord.Permissions(allow.value & mine), discord.Permissions(deny.value & mine))
@@ -278,6 +283,11 @@ class Company(commands.Cog):
                                                 topic="Контракты компании: сдали контракт — нажми его кнопку под картинкой", reason="Компания семьи")
         except livepanel.NET as e:
             log.warning("Компания «%s»: канал не создан — %s", guild.name, str(e)[:150])
+            if guild.id not in self.told:  # один раз: дальше пробуем молча
+                self.told.add(guild.id)
+                why = "нет права «Управлять каналами»" if isinstance(e, discord.Forbidden) else "на сервере предел каналов" \
+                    if getattr(e, "code", 0) == 30013 else "Discord отказал"
+                await self.bot.log(guild, f"🏢 Канал «{NAME}» создать не вышло: {why}. Поправьте, и я поставлю его сам.")
             return
         db.gset(guild, "ch:company", c.id)
         db.gset(guild, "auto:company", 1)
@@ -329,6 +339,10 @@ class Company(commands.Cog):
                 if not self.bot.ch(g, "company") or not self.bot.db.gget(g, "panel:company"):
                     await self.place(g)
                 elif self.changed(g):
+                    self.twice[g.id] = time.monotonic() + 150
+                    livepanel.touch(self.bot, g, "company", delay=SOON)
+                elif g.id in self.twice and time.monotonic() >= self.twice[g.id]:
+                    del self.twice[g.id]  # правка могла не дойти (сбой Discord): дошла — вторая ничего не отправит
                     livepanel.touch(self.bot, g, "company", delay=SOON)
             except Exception:  # noqa: BLE001 — одна семья не должна мешать остальным
                 log.exception("Компания «%s»: сбой обновления", g.name)
@@ -337,6 +351,14 @@ class Company(commands.Cog):
     async def _before(self):
         await self.bot.wait_until_ready()
         await asyncio.sleep(60)  # пусть сборка сервера досоздаст канал
+
+    @commands.Cog.listener()
+    async def on_raw_message_delete(self, payload):
+        """Панель удалили — ставим заново сразу: без неё отметить контракт можно только словами."""
+        g = self.bot.get_guild(payload.guild_id or 0)
+        if g and self.on(g) and str(self.bot.db.gget(g, "panel:company") or "") == str(payload.message_id):
+            livepanel.forget(g, "company")
+            livepanel.touch(self.bot, g, "company", delay=SOON)
 
     # ---------- кнопки ----------
     def refuse(self, inter, keys=None):
@@ -351,8 +373,8 @@ class Company(commands.Cog):
         if why := self.refuse(inter, FIXERS if act == "fix" else None):
             return await inter.response.send_message(why, ephemeral=True)
         g = inter.guild
-        if act in ("done", "again"):
-            await self.mark(inter, key, num if act == "again" else 0)
+        if act in ("done", "again", "againm"):
+            await self.mark(inter, key, 0 if act == "done" else num, act == "againm")
         elif act == "undo":
             await self.undo(inter, num)
         elif act == "fix":
@@ -360,30 +382,36 @@ class Company(commands.Cog):
         else:
             await inter.response.send_message(embed=(history_embed if act == "who" else info_embed)(self.bot, g), ephemeral=True)
 
-    async def mark(self, inter, key, saw):
+    async def mark(self, inter, key, saw, moved=False):
         """Контракт сдан. saw — «Сдали ещё раз» после этой сдачи: появилась новее (нажали дважды или кто-то успел) — вторую не заводим."""
         g, db = inter.guild, self.bot.db
         if key not in co.opened(db, g.id):
             livepanel.touch(self.bot, g, "company", delay=SOON)
             return await inter.response.send_message("Этот контракт сейчас не открыт, панель уже обновляется.", ephemeral=True)
         last = co.last(db, g.id, key)
-        res = co.done(db, g.id, key, inter.user.id, again=bool(saw and last and last["id"] == saw))
+        # moved — в прошлую сдачу человека записали только что, этим же окном: он сдал новую, а в той не был
+        res = co.done(db, g.id, key, inter.user.id, again=bool(saw and last and last["id"] == saw), leave=saw if moved else 0)
         livepanel.touch(self.bot, g, "company", delay=SOON)
         v = discord.ui.View(timeout=None)
         v.add_item(CompanyButton("undo", num=res["id"], label="Ошибся", emoji="↩️"))
         if res["what"] != "new":
-            v.add_item(CompanyButton("again", key, res["id"], label="Сдали ещё раз", emoji="➕"))
+            v.add_item(CompanyButton("againm" if res["what"] == "mate" else "again", key, res["id"], label="Сдали ещё раз", emoji="➕"))
         await inter.response.send_message(co.done_text(res, key), view=v, ephemeral=True)
 
     async def undo(self, inter, num):
         g, db = inter.guild, self.bot.db
+        was = co.xp(db, g.id)
         key = co.undo(db, g.id, num, inter.user.id)
         if not key:
             return await inter.response.edit_message(content="Этой отметки уже нет.", view=None)
         livepanel.touch(self.bot, g, "company", delay=SOON)
-        rest = co.mates(db, num)
-        await inter.response.edit_message(content=f"↩️ Убрал твою отметку: «{co.CONTRACTS[key].name}». " + (
-            "Сам контракт засчитан: его отметили и другие." if rest else "Контракт снова не сдан, XP вернул как было."), view=None)
+        xp, ready = co.xp(db, g.id), co.ready_at(db, g.id, key)
+        if co.mates(db, num):
+            rest = "Сам контракт засчитан: его отметили и другие."
+        else:
+            rest = (f"Прошлая сдача осталась, снова можно брать в <t:{ready}:t>." if ready else "Контракт снова можно брать.") \
+                + (f" XP: {money(was)} → {money(xp)}." if xp != was else " XP не изменился: его вписало руководство.")
+        await inter.response.edit_message(content=f"↩️ Убрал твою отметку: «{co.CONTRACTS[key].name}». {rest}", view=None)
 
     # ---------- поправить ----------
     def fix_text(self, g, note=""):

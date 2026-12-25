@@ -8,19 +8,32 @@ from core import company as co, gameapi
 WHICH = "Какой именно контракт сдали"  # по этим словам узнаём свой вопрос: ответ «рыбу» — это отметка
 OFF = "Учёт контрактов компании у семьи выключен (сайт → «Модули» → «Компания»)."
 _WORD = re.compile(r"[a-zа-я0-9]+")
-_DONE = re.compile(r"(?:сдал|закрыл|выполнил|сделал|завершил|закончил|добил)[аио]?|сдан[аоы]?|закрыт[аоы]?|выполнен[аоы]?|отмет(?:ь|ьте)")
+# Без ИИ засчитываем только ясное «мы сдали рыбу»: лишняя отметка портит общий счёт семьи, поэтому слова — точными формами
+# («почти» не «почта», «травма» не «травы», «карьеру» не «карьер»), а сомнительное отдаём ИИ.
+_FAST = {w: k for k, forms in {
+    "fish": "рыба рыбу рыбы рыбой рыбе рыбку", "herbs": "трава траву травы травой травам ягоды ягоду ягод клубника клубнику клубники",
+    "city": "перевозки перевозку перевозка перевозок перевозкам такси автобус мусоровоз",
+    "build": "стройка стройку стройки стройкой стройке шахта шахту шахты карьер карьере", "scrap": "вторсырье вторсырья",
+    "crop": "урожай урожая", "shroom": "грибы грибов грибам", "ore": "руда руду руды руде", "wood": "лесозаготовка лесозаготовку лесозаготовки лес леса",
+    "post": "доставка доставку доставки доставке", "service": "службы службам"}.items() for w in forms.split()}
+# полное название — одним словом
+_TITLES = [(re.compile(rx), w) for rx, w in (
+    (r"\bдар(?:ы|ов|ам) реки\b", "рыба"), (r"\bтрав\w{1,3} и ягод\w*\b", "травы"), (r"\bстройк\w и шахт\w\b", "стройка"),
+    (r"\bгородск\w+ перевоз\w+\b", "перевозки"), (r"\bгородск\w+ служб\w*\b", "службы"), (r"\bтих\w+ охот\w*\b", "грибы"))]
+_DID = re.compile(r"(?:сдал|закрыл|выполнил|добил)[аи]?")
+# эти слова — отметка, только если назван сам контракт: «закончил таксовать» и «стройка закрыта» — не о сдаче
+_DID_CONTRACT = re.compile(r"(?:завершил|закончил|сделал)[аи]?|сдан[аоы]?|закрыт[аоы]?|выполнен[аоы]?|готов[аоы]?")
+_TELL = re.compile(r"^(?:отметь|запиши|засчитай|запомни)(?:те)? что ")
 _AGAIN = re.compile(r"\bеще раз\b|\bповторно\b|\bзаново\b|\bвторой раз\b")
-# во фразе об отметке, кроме глагола и контракта, может быть только это: «сдал рыбу Пете», «закрыли лес на рынке» — уже не о том
-_FILL = set("мы я уже только что контракт контракты контракта контракту всей семьей наконец все там на по у нас наш наши и ок так ну еще раз "
-            "повторно заново второй компании для пожалуйста сейчас".split())
+# во фразе об отметке, кроме глагола и контракта, может быть только это: «сдал рыбу Пете», «почти сдали», «ну что, сдали» — не наше
+_FILL = set("мы я уже контракт контракты контракта контракту всей семьей наконец все вместе и сегодня сейчас еще раз повторно заново второй "
+            "компании для пожалуйста ура".split())
 _ASK = set("что как чо че там у нас по с со нам нашей наш наши наша компании компания компанией когда снова опять можно брать взять берем "
            "возьмем сейчас сегодня скоро сколько осталось до следующего класса класс классу рейтинг рейтинга хр xp опыта опыт буквы c с b в б плюс "
            "минус нужно надо еще почем цене цена цены цену какой какая какие каких какую покупать купить закупать закупаться брали для "
            "выгодно выгоднее дешевле кто сдавал сдавали сдал сдали сдает сдала закрыл закрыли неделю неделе за эту этой на больше всех топ "
            "покажи скажи расскажи подскажи дела обстоят статус и а ну же ли есть все раз последний открыт открыты открыто доступны доступен "
            "свободны свободен готов готовы перерыв перерыва перерыве кд кулдаун откат участникам делать пойти пойдем чем где из то".split())
-# части названий: сами по себе контракт не называют
-_NAME = ("дары", "даров", "ягод", "городск", "тих", "охот", "служб")
 _XP = re.compile(r"(?:(?:запиши|поставь|отметь|обнови)\w*\s+)?(?:(?:у|в|для)\s+)?(?:(?:рейтинг|опыт)\s+)?(?:нашей\s+)?компани[ияюе]\s+(?:(?:сейчас|уже|теперь|стало|рейтинг|опыт)\s+)*"
                  r"(\d[\d ]{0,8}?)\s*(xp|хр|икспи|экспы|опыта|рейтинга|очков)?")
 _UNDO = re.compile(r"(?:ой\s+)?(?:я\s+)?(?:ошибся|ошиблась|отмени|отмена|верни)(?:\s+(?:ошибся|ошиблась|отмени|верни|последнее|это|отметку|контракт|как было|пожалуйста))*")
@@ -30,9 +43,40 @@ def _clean(text):
     return " ".join(_WORD.findall(str(text or "").lower().replace("ё", "е")))
 
 
-def _key(word):
-    """Контракт по одному слову или None."""
-    return co.find(word) if len(word) > 2 else None
+def _line(text):
+    """Слова фразы: полные названия контрактов — одним словом, «только что» убрано."""
+    line = _clean(text)
+    for rx, w in _TITLES:
+        line = rx.sub(w, line)
+    return " ".join(line.replace("только что", " ").split())
+
+
+def _keys(words):
+    return list(dict.fromkeys(_FAST[w] for w in words if w in _FAST))
+
+
+def _marked(line, spoken):
+    """Фраза целиком о том, что контракт сдан → [ключи] ([] — контракт не назван), иначе None. spoken — голос без знаков препинания:
+    «рыбу сдали» может быть вопросом, поэтому нужно «мы», «я» или слово «контракт»."""
+    told = bool(_TELL.match(line))
+    words = _TELL.sub("", line).split()
+    named = any(w.startswith("контракт") for w in words)
+    done = [i for i, w in enumerate(words) if _DID.fullmatch(w) or named and _DID_CONTRACT.fullmatch(w)]
+    keys, fill = _keys(words), _FILL | ({"на", "по", "про"} if named else set())
+    if not done or not (keys or named) or any(w not in fill and w not in _FAST and i not in done for i, w in enumerate(words)):
+        return None
+    sure = told or named or "мы" in words or "я" in words
+    first = next((i for i, w in enumerate(words) if w in _FAST), len(words))
+    if not sure and (spoken or first < done[0]):
+        return None
+    return keys
+
+
+def answer(text):
+    """Ответ на наш вопрос «какой именно контракт?» → ключи. Не чистый ответ («рыбу не сдавали», «почём рыба?») — [] (решит ИИ)."""
+    words = _line(text).split()
+    clean = all(w in _FAST or w in ("это", "контракт", "на", "по", "и", "мы", "сдали", "закрыли", "сдал", "сдала") for w in words)
+    return _keys(words) if clean and "?" not in str(text or "") and len(words) <= 8 else []
 
 
 def key_of(value):
@@ -45,22 +89,21 @@ def undo_words(text):
     return bool(_UNDO.fullmatch(_clean(text)))
 
 
-def intent(text):
-    """Фраза целиком о контрактах компании → действия помощника; что-то ещё в ней есть — None (пусть разбирает ИИ)."""
-    said, words = str(text or "").strip(), _clean(text).split()
+def intent(text, voice=False):
+    """Фраза целиком о контрактах компании → действия помощника; что-то ещё в ней есть — None (пусть решает ИИ)."""
+    said, line = str(text or "").strip(), _line(text)
+    words = line.split()
     if not words or len(words) > 14:
         return None
-    line = " ".join(words)
     if "?" not in said and (m := _XP.fullmatch(line)) and (m[2] or "рейтинг" in line or "опыт" in line):
         return [{"type": "company_set", "xp": int(m[1].replace(" ", ""))}]
-    keys = list(dict.fromkeys(k for w in words if (k := _key(w))))
-    rest = [w for w in words if not _key(w) and not w.startswith(_NAME)]
-    about_contract = any(w.startswith("контракт") for w in words)
-    asks = "?" in said or any(w in ("кто", "когда", "что", "какие", "какой", "сколько") for w in words if line != "только что")
-    done = [w for w in rest if _DONE.fullmatch(w)]
-    if done and "?" not in said and all(w in _FILL or w in done for w in rest) and (keys or about_contract):
+    if "?" not in said and (did := _marked(line, voice and not re.search(r"[.,!]", said))) is not None:
         again = {"again": True} if _AGAIN.search(line) else {}
-        return [{"type": "contract_done", "contract": k, **again} for k in keys] or [{"type": "contract_done", **again}]
+        return [{"type": "contract_done", "contract": k, **again} for k in did] or [{"type": "contract_done", **again}]
+    keys = _keys(words)
+    rest = [w for w in words if w not in _FAST]
+    about_contract = any(w.startswith("контракт") for w in words)
+    asks = "?" in said or any(w in ("кто", "когда", "что", "какие", "какой", "сколько") for w in words)
     if all(w.startswith("контракт") or w in _ASK for w in rest) and len(keys) < 2:
         firm = "компани" in line or about_contract
         klass = re.search(r"\bдо\b.*\bкласс", line) or ("компани" in line and re.search(r"\b(?:класс|рейтинг|опыт|xp|хр)", line))
@@ -96,6 +139,10 @@ def number(v):
 
 
 # ---------- изменения ----------
+class Gone(Exception):
+    """Отменять нечего: отметку уже убрали."""
+
+
 class Back:
     """Откат отметки: свою ошибку отменяет и рядовой — по этому классу помощник узнаёт, что отменяют именно её."""
 
@@ -103,7 +150,8 @@ class Back:
         self.db, self.gid, self.did, self.uid, self.after = db, gid, did, uid, after
 
     async def __call__(self):
-        co.undo(self.db, self.gid, self.did, self.uid)
+        if co.undo(self.db, self.gid, self.did, self.uid) is None:
+            raise Gone("этой отметки уже нет")
         self.after()
 
 
