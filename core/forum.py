@@ -272,8 +272,8 @@ def titles_rx(titles):
 
 
 # метки в строке «Ник нарушителя: …» / «Ответчик: …» и слова перед именем — кто есть кто
-DEF_LABEL = re.compile(r"ответчик|обвиняем|нарушител|на кого|в отношении|подозреваем|ник сотрудника|"
-                       r"ник игрока, на|ник лидера|ник администратора|обжалу|чьи действия|лицо, на|кого обвиня", re.I)
+DEF_LABEL = re.compile(r"ответчик|обвиняем|нарушител|на кого|в отношении|подозреваем|ник сотрудника(?!.*помощ)|"
+                       r"ник игрока, на|ник лидера(?!\s+семь)|ник администратора|обжалу|чьи действия|лицо, на|кого обвиня", re.I)
 PLA_LABEL = re.compile(r"истец|заявител|ваш ник|ваш игровой|ваш ста|ваш id|ваше имя|от кого|податель|потерпевш", re.I)
 WIT_LABEL = re.compile(r"свидетел|очевид|третьи лица|присутствовал", re.I)
 DEF_WORDS = re.compile(r"(?<!\w)(?:против|vs\.?|в отношении|обвиня\w*|обжал\w*|действия|иск к|сотрудника|игрока|"
@@ -284,8 +284,15 @@ WIT_WORDS = re.compile(r"(?<!\w)(?:свидетел\w*|очевид\w*|прис�
 NOT_DEF = re.compile(r"(?<!\w)(?i:по\s+(?:делу|иску)|приговора|нападени[еия]\s+на|напал\w*\s+на|задержавш\w+|в\s+интересах)\s+"
                      r"(?:[A-ZА-Я][\w\-]*\s+){0,3}[\[(]?\s*(?:\d+\s*)?$")
 # где ответчик назван однозначно: такая метка, «vs» или такие слова в заголовке — и сразу имя
-SURE_LABEL = re.compile(r"ответчик|обвиняем|нарушител|на кого|подозреваем|ник сотрудника|ник игрока, на|ник лидера|"
-                        r"ник администратора|лицо, на|кого обвиня", re.I)
+SURE_LABEL = re.compile(r"ответчик|обвиняем|нарушител|на кого|подозреваем|ник игрока, на|лицо, на|кого обвиня|"
+                        r"ник (?:сотрудника|лидера|администратора)\s*(?:$|[(/]|,?\s*на\s)", re.I)
+# кто помогает сторонам или решает дело: «Адвокат ответчика», «Свидетели нарушения» — это не сам ответчик
+_AIDE = r"(?:адвокат|представител|защитник|свидетел|очевид|суд(?:ья|ьи|ье|ью|ей)|прокурор|секретар|доверенн|рядом|помощ|помог)\w*"
+AIDE_OF = re.compile(rf"(?<!\w){_AIDE}(?:\s+(?!на\s)\w+){{0,2}}?\s+"
+                     r"(?:ответчик|обвиняем|нарушител|нарушени|подозреваем|ист(?:ец|ц)|заявител|потерпевш)", re.I)
+AIDE_ONLY = re.compile(rf"\W*{_AIDE}(?:\s+по\s+делу)?\s*$", re.I)
+AIDE_NEXT = re.compile(rf"[^\W\d_][^\n]*?(?<!\w)({_AIDE})(?!\w)[^.,;]*$", re.I)  # «Петров. Судья Ульянов», но не «судья Ульянов»
+_SENTENCE = re.compile(r"(?<!\w)(?!(?:сотр|гос|адм|зам|гражд)\.)\w{3,}[\])]?\.\s")
 SURE_TITLE = re.compile(r"(?<!\w)(?:жалоб[аыу]\s+на|(?:иск|исковое заявление|заявление)\s+к|(?<!действия )(?<!действий )против)"
                         r"(?!\w)\s*:?", re.I)
 _ROLE_WORD = re.compile(r"(?:граждан|гр$|сотрудник|игрок|лидер|id$|static$|статик$)", re.I)
@@ -301,22 +308,48 @@ def _nearest(near):
     return best
 
 
+def _aide(words):
+    return "witness" if WIT_LABEL.search(words) else "mention"
+
+
+def _label_role(before):
+    """Метка строки перед именем: «1. Ник нарушителя: », «Ответчик: Петров. Судья: » → (роль или None, метка, что после неё)."""
+    cuts = [m.start() for m in re.finditer(":", before)]
+    for i in range(len(cuts) - 1, -1, -1):
+        label = before[cuts[i - 1] + 1 if i else 0:cuts[i]]
+        if i:  # после первой метки идёт чьё-то имя: сама новая метка — за точкой или словом о роли
+            label = re.split(rf"[.;]\s+|,\s+(?={_AIDE}|ист|ответчик)", label, flags=re.I)[-1]
+        value = before[cuts[i] + 1:]
+        if AIDE_OF.search(label) or AIDE_ONLY.match(label):
+            return _aide(label), label, value
+        for rx, role in ((DEF_LABEL, "defendant"), (PLA_LABEL, "plaintiff"), (WIT_LABEL, "witness")):
+            if rx.search(label):
+                if m := AIDE_NEXT.match(value.strip()):  # «Ответчик: Петров, адвокат Ульянов»
+                    role = _aide(m[1])
+                return role, label, value
+    return None, "", ""
+
+
+def _after_vs(before):
+    """Что стоит между последним «vs» и именем; None — «vs» нет или после него уже началось другое предложение."""
+    parts = re.split(r"(?<!\w)vs(?!\w)\.?", before, flags=re.I)
+    return parts[-1] if len(parts) > 1 and not _SENTENCE.search(parts[-1]) else None
+
+
 def _role_at(text, start, end):
     line_start = text.rfind("\n", 0, start) + 1
     line_end = text.find("\n", end)
     line = text[line_start:line_end if line_end >= 0 else len(text)]
     before_in_line = text[line_start:start]
-    if ":" in before_in_line:
-        label = before_in_line.split(":")[0]
-        if DEF_LABEL.search(label):
-            return "defendant"
-        if PLA_LABEL.search(label):
-            return "plaintiff"
-        if WIT_LABEL.search(label):
-            return "witness"
+    if role := _label_role(before_in_line)[0]:
+        return role
     near = before_in_line[-60:]
-    if re.search(r"\bvs\.?\s*$", near, re.I) or (re.search(r"\bvs\b", line, re.I) and
-                                                re.search(r"\bvs\b", before_in_line, re.I)):
+    versus = re.search(r"\bvs\b", line, re.I)
+    if versus and (m := AIDE_NEXT.match(before_in_line) or re.match(rf"\W*({_AIDE})\s+(?:\w+\s+)?$", before_in_line, re.I)) \
+            and not re.search(r"\bvs\b", before_in_line[m.start(1):], re.I) \
+            and not re.search(rf"\bvs\b\.?\s*{_AIDE}\W[^.,;]*$", before_in_line, re.I):
+        return _aide(m[1])  # «Иванов vs Петров. Судья Ульянов» — но «Иванов vs судья Ульянов» против него
+    if _after_vs(before_in_line) is not None:
         return "defendant"  # «Мавроди vs Ульянов» — после vs ответчик
     if re.search(r"\bvs\b", line[len(before_in_line):], re.I):
         return "plaintiff"  # «Ульянов vs Мавроди» — до vs истец
@@ -337,11 +370,11 @@ def _only_name(gap, title=False):
 def _named_defendant(full, start, title_len):
     """Ответчик назван однозначно: строка «Ответчик:», имя сразу после «vs» или вплотную за «жалоба на» в заголовке."""
     before = full[full.rfind("\n", 0, start) + 1:start]
-    label, colon, value = before.partition(":")
-    if colon and SURE_LABEL.search(label) and _only_name(value):
+    role, label, value = _label_role(before)
+    if role == "defendant" and SURE_LABEL.search(label) and _only_name(value):
         return True
-    vs = re.split(r"\bvs\b\.?", before, flags=re.I)
-    if len(vs) > 1 and _only_name(vs[-1]):
+    vs = _after_vs(before)
+    if vs is not None and _only_name(vs):
         return True
     if start >= title_len:
         return False
