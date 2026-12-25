@@ -88,6 +88,11 @@ CREATE TABLE IF NOT EXISTS persona(
     guild_id INTEGER NOT NULL DEFAULT 0, user_id INTEGER, score INTEGER DEFAULT 0, notes TEXT DEFAULT '[]',
     updated TEXT, PRIMARY KEY(guild_id, user_id));
 CREATE TABLE IF NOT EXISTS ai_usage(day TEXT PRIMARY KEY, calls INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS ai_cost(  -- расход Claude (core/aicost); own: 1 — свой ключ семьи, 0 — ключ хоста
+    day TEXT, guild_id INTEGER NOT NULL DEFAULT 0, model TEXT, kind TEXT, own INTEGER NOT NULL DEFAULT 0,
+    calls INTEGER DEFAULT 0, tin INTEGER DEFAULT 0, tout INTEGER DEFAULT 0, cread INTEGER DEFAULT 0,
+    cwrite INTEGER DEFAULT 0, searches INTEGER DEFAULT 0, usd REAL DEFAULT 0,
+    PRIMARY KEY(day, guild_id, model, kind, own));
 CREATE TABLE IF NOT EXISTS treasury_tx(
     id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, user_id INTEGER, actor_id INTEGER,
     amount INTEGER NOT NULL, kind TEXT NOT NULL, reason TEXT, ts INTEGER NOT NULL);  -- kind: in | out | due

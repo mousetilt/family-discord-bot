@@ -45,7 +45,7 @@ ANTHROPIC_KEY = os.getenv("ANTHROPIC_API_KEY", "").strip()
 # Уровни моделей Claude: дешёвая — рутина и обычные запросы (light / без флага), сильная — smart=True
 # (юрист, разбор дел и итогов, понимание намерений Швейцара, сводки). Переопределяются окружением.
 CLAUDE_MODEL_FAST = os.getenv("CLAUDE_MODEL_FAST", "").strip() or "claude-haiku-5-5"
-CLAUDE_MODEL_SMART = os.getenv("CLAUDE_MODEL_SMART", "").strip() or "claude-sonnet-5-5"
+CLAUDE_MODEL_SMART = os.getenv("CLAUDE_MODEL_SMART", "").strip() or "claude-sonnet-5-6"
 AI_MODEL = os.getenv("AI_MODEL", "").strip()
 AI_MODERATION = os.getenv("AI_MODERATION", "1") == "1"
 AI_MOD_INTERVAL = _int("AI_MOD_INTERVAL", 60)  # ИИ проверяет сообщения пачкой раз в N секунд (экономит лимит)

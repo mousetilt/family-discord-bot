@@ -36,7 +36,7 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 import launcher
-from core import config, secret
+from core import aicost, config, secret
 from core.ai import SHORT
 from core.botcore import guarded, owner_ids
 from cogs.errorwatch import clean
@@ -760,6 +760,7 @@ class Maintenance(commands.Cog):
                 lines.append("   ✅ все модели в строю")
         else:
             lines.append("🤖 ИИ: выключен (нет ключа)")
+        lines += aicost.status(self.bot, inter.guild)
         # голос
         music = self.bot.get_cog("Music")  # голос работает через отдельный клиент disnake, а не discord.py
         dn = getattr(music, "dn", None)
