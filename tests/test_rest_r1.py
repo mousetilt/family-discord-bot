@@ -2,9 +2,12 @@
 """Разбор исправлений «сайт, деньги, кадры»: двойные выплаты и оплаты, письма разработчику, сроки новичков, «Набор»."""
 import asyncio
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
+from core import billing as B
+from core import payments as P
 from tests import test_audit_r4 as r4
+from tests import test_medium_e3 as e3
 
 
 class Salary(unittest.TestCase):
@@ -23,6 +26,59 @@ class Salary(unittest.TestCase):
             self.assertIn("Выплачено", self.go(self.tr.speech(self.g, self.boss, one)))
             self.assertIn("уже провели", self.go(self.tr.speech(self.g, self.boss, two)))
         self.assertEqual(self.rows("out"), [300])
+
+
+class Payments(unittest.TestCase):
+    setUp, order = e3.Billing.setUp, e3.Billing.order
+
+    def paid(self, db, o):
+        e3.FakePay.state = {"status": "paid", "amount": o["amount"], "currency": "RUB"}
+        return [P.settle(db, q, res) for q, res in asyncio.run(P.check_all(db, P.open_orders(db)))]
+
+    def manual(self, db, o, months=1):
+        return B.apply_payment(db, "manual", f"once{months}", 1, "plus", months, o["amount"], "RUB")
+
+    def test_manual_then_checked(self):
+        """С-122: оплатили счёт, ключи удалили, владелец зачислил вручную — после возврата ключей второго срока нет."""
+        db = e3.mkdb()
+        o = self.order(db)
+        P.set_conf(db, "fake", None)
+        self.manual(db, o)
+        until = B.row(db, 1)["until"]
+        P.set_conf(db, "fake", {"token": "good", "test": False})
+        self.assertEqual(self.paid(db, o), [None])
+        self.assertEqual((B.row(db, 1)["until"], P.order(db, o["id"])["status"]), (until, "byhand"))
+        self.assertTrue(P.by_owner(P.order(db, o["id"])))  # другие деньги — владелец зачтёт кнопкой
+
+    def test_manual_form_closes(self):
+        """Ручная оплата закрывает открытые счета на тот же тариф и срок; чужой срок не трогает."""
+        from core.webbilling import BillingPages
+        db = e3.mkdb()
+        o, other = self.order(db), self.order(db, tier="pro")
+        web = MagicMock(bot=MagicMock(db=db))
+        web.pick_gid.return_value = 1
+        web.guild_label.return_value = "Семья"
+        data = {"tier": "plus", "currency": "RUB", "months": "1", "amount": "249", "once": "1"}
+        said = asyncio.run(BillingPages.bill_payment(web, data, {"u": 5}))
+        self.assertIn("Закрыл неоплаченных счетов: 1", said)
+        self.assertEqual([P.order(db, x["id"])["status"] for x in (o, other)], ["byhand", "open"])
+
+    def test_button_for_old_open(self):
+        """«Зачесть» есть и у открытого счёта старше суток, свежий ждёт сервис."""
+        from core.webbilling import BillingPages
+        db = e3.mkdb()
+        o = self.order(db)
+        web = MagicMock(bot=MagicMock(db=db))
+        web.guild_label.return_value = "Семья"
+        with self.assertRaises(ValueError):
+            asyncio.run(BillingPages.bill_order(web, {"oid": str(o["id"])}, {}))
+        self.assertNotIn("Зачесть", BillingPages.orders_block(web))
+        db.q("UPDATE pay_orders SET created=created-90000 WHERE id=?", o["id"])
+        for _ in range(21):  # новые заказы не выталкивают незакрытый старый из списка
+            P.create_order(db, 2, 5, B.quote(db, 2, "plus", 1, "RUB"), "fake")
+        self.assertIn(f'value="{o["id"]}"', BillingPages.orders_block(web))
+        self.assertIn("зачтён", asyncio.run(BillingPages.bill_order(web, {"oid": str(o["id"])}, {})))
+        self.assertEqual(B.tier_of(db, 1), "plus")
 
 
 if __name__ == "__main__":

@@ -130,6 +130,10 @@ def settle(db, o, res, home=None):
         return None
     if st != "paid":
         return None
+    if paid_by_hand(db, o):
+        # эту оплату, похоже, уже зачислили вручную: второй раз сами не выдаём — решает владелец бота
+        db.q("UPDATE pay_orders SET status='byhand' WHERE id=? AND status='open'", o["id"])
+        return None
     amount = res.get("amount")
     cur = (res.get("currency") or o["currency"] or "").upper()
     if cur != o["currency"] or (amount is not None and float(amount) + 0.009 < float(o["amount"])):
@@ -141,6 +145,24 @@ def settle(db, o, res, home=None):
         db.q("UPDATE pay_orders SET status='test' WHERE id=?", o["id"])
         return None
     return credit(db, o, float(amount if amount is not None else o["amount"]), o["currency"], test)
+
+
+def paid_by_hand(db, o):
+    """Есть ручная оплата того же тарифа этой семьи, отмеченная позже, чем выставлен счёт."""
+    return db.one("SELECT 1 FROM payments WHERE provider='manual' AND guild_id=? AND tier=? AND ts>=?",
+                  o["guild_id"], o["tier"], o["created"]) is not None
+
+
+def close_by_hand(db, gid, tier, months):
+    """Владелец отметил оплату вручную: неоплаченные счета семьи на то же самое закрываем. → сколько закрыли.
+    told=1 — ему об этом скажет сама форма, отдельное письмо не нужно."""
+    return db.q("UPDATE pay_orders SET status='byhand', told=1 WHERE guild_id=? AND tier=? AND months=? AND status='open'",
+                int(gid), tier, int(months)).rowcount
+
+
+def by_owner(o, at=None):
+    """Можно ли владельцу бота самому зачесть этот заказ («Зачесть» на /admin/billing)."""
+    return o["status"] in ("mismatch", "byhand") or o["status"] == "open" and o["created"] <= (at or time.time()) - ORDER_TTL
 
 
 def credit(db, o, amount, cur, test=False):
