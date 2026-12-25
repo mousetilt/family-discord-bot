@@ -887,9 +887,11 @@ class Mentorship(commands.Cog):
     async def still_waiting(self, guild, row, items=None):
         """Решение спросили, а его нет: мешавшее автопереводу могло уйти (сдал экзамен, вернулся) — проверяем снова;
         иначе раз в несколько дней спрашиваем ещё раз (ASK_MAX раз). items — куда сложить тех, о ком спросить одним сообщением."""
+        newbie = guild.get_member(row["newbie_id"])
+        if newbie and not self.is_newbie(guild, newbie):  # роль сменили мимо бота — спрашивать не о чем, сколько бы раз ни спрашивали
+            return await self.not_newbie(guild, newbie)
         if not row["asked_ts"]:  # спросили ещё до этой версии — отсчёт с сегодняшнего дня, но не всем разом
             return self.bot.db.q("UPDATE mentorships SET asked_ts=? WHERE id=?", int(time.time()) - row["id"] % 3 * 86400, row["id"])
-        newbie = guild.get_member(row["newbie_id"])
         again = time.time() - row["asked_ts"] >= ASK_AGAIN and (newbie is None or (row["asks"] or 0) < ASK_MAX)
         if again or (newbie and self.bot.feature(guild, "hr:auto") and not self.blockers(guild, row, newbie)
                      and time.time() - self.auto_failed.get(row["id"], float("-inf")) > AUTO_RETRY):

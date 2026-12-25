@@ -162,6 +162,14 @@ class Terms(unittest.TestCase):
         self.update([], [newbie])
         self.assertEqual([self.row(i)["status"] for i in (fresh, mine)], ["left", "active"])
 
+    def test_asked_twice_and_promoted(self):
+        """Спросили уже дважды, а роль сменили без бота — срок закрывается, а не висит вечно."""
+        rid = self.term(asked=1, asks=2, asked_ts=1)
+        self.bot.feature = MagicMock(return_value=False)  # автоперевод выключен
+        self.nb.roles = [self.p.roles["senior"]]
+        asyncio.run(self.cog.still_waiting(self.g, self.row(rid)))
+        self.assertEqual(self.row(rid)["status"], "done")
+
 
 if __name__ == "__main__":
     unittest.main()
