@@ -261,7 +261,7 @@ class SetupPages:
         from cogs.server_setup import OPTIONAL_CHANNELS
         roles = [n for k, n, *_ in config.ROLES
                  if not (db.gget(g.id, f"role:{k}") and g.get_role(int(db.gget(g.id, f"role:{k}"))))
-                 and not layout.role_off(db, g, k) and not layout.bind_only(db, g)]
+                 and not layout.role_off(db, g, k) and not layout.bind_only(db, g) and not layout.role_idle(self.bot, g, k)]
         chans, off = [], 0
         for key, _, name, _ in layout.purposes():
             raw = db.gget(g.id, f"ch:{key}")

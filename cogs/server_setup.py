@@ -250,6 +250,8 @@ async def build_server(bot, guild, progress):
         rid = db.gget(guild, f"role:{key}")
         role, same = guild.get_role(int(rid)) if rid else None, discord.utils.get(guild.roles, name=name)
         off = layout.role_off(db, guild, key)
+        if not role and layout.role_idle(bot, guild, key):
+            continue
         if not role and not off:
             role = same
         if not role and (off or layout.bind_only(db, guild)):
@@ -424,7 +426,8 @@ NOTIFY = {"n_gather": ("events", "когда собираемся в игре"),
           "n_events": ("gift", "ивенты, конкурсы, розыгрыши"),
           "n_news": ("news", "важные объявления"),
           "n_market": ("market", "новые объявления на рынке семьи"),
-          "n_streams": ("live", "когда кто-то из семьи выходит в эфир")}
+          "n_streams": ("live", "когда кто-то из семьи выходит в эфир"),
+          "n_contracts": ("jobs", "когда контракт компании снова можно брать")}
 
 
 class SelfRoleButton(discord.ui.DynamicItem[discord.ui.Button], template=r"selfrole:(?P<key>n_\w+)"):
@@ -932,7 +935,7 @@ class ServerSetup(commands.Cog):
     async def notify_panel(self, guild, edit=False):
         """Сколько людей подписано и кнопки — только для ролей, которые есть у семьи."""
         bot = self.bot
-        have = {k: r for k in NOTIFY if (r := bot.role(guild, k)) is not None}
+        have = {k: r for k in NOTIFY if (r := bot.role(guild, k)) is not None and not layout.role_idle(bot, guild, k)}
         names = {k: panelart.plain(config.ROLE_NAMES[k]) for k in have}
         subs = [(names[k], sum(not m.bot for m in r.members), NOTIFY[k][0]) for k, r in have.items()]
         # полоска под числом — доля семьи; подписаться может и гость, поэтому не меньше самого большого числа

@@ -4,6 +4,7 @@
 import re
 
 from core import company as co, gameapi
+from core.parse import parse_left, parse_span
 
 WHICH = "Какой именно контракт сдали"  # по этим словам узнаём свой вопрос: ответ «рыбу» — это отметка
 OFF = "Учёт контрактов компании у семьи выключен (сайт → «Модули» → «Компания»)."
@@ -11,7 +12,7 @@ _WORD = re.compile(r"[a-zа-я0-9]+")
 # Без ИИ засчитываем только ясное «мы сдали рыбу»: лишняя отметка портит общий счёт семьи, поэтому слова — точными формами
 # («почти» не «почта», «травма» не «травы», «карьеру» не «карьер»), а сомнительное отдаём ИИ.
 _FAST = {w: k for k, forms in {
-    "fish": "рыба рыбу рыбы рыбой рыбе рыбку", "herbs": "трава траву травы травой травам ягоды ягоду ягод клубника клубнику клубники",
+    "fish": "рыба рыбу рыбы рыбой рыбе рыбку", "herbs": "трав трава траву травы травой травам ягоды ягоду ягод клубника клубнику клубники",
     "city": "перевозки перевозку перевозка перевозок перевозкам такси автобус мусоровоз",
     "build": "стройка стройку стройки стройкой стройке шахта шахту шахты карьер карьере", "scrap": "вторсырье вторсырья",
     "crop": "урожай урожая", "shroom": "грибы грибов грибам", "ore": "руда руду руды руде", "wood": "лесозаготовка лесозаготовку лесозаготовки лес леса",
@@ -36,6 +37,14 @@ _ASK = set("что как чо че там у нас по с со нам наш�
            "свободны свободен готов готовы перерыв перерыва перерыве кд кулдаун откат участникам делать пойти пойдем чем где из то".split())
 _XP = re.compile(r"(?:(?:запиши|поставь|отметь|обнови)\w*\s+)?(?:(?:у|в|для)\s+)?(?:(?:рейтинг|опыт)\s+)?(?:нашей\s+)?компани[ияюе]\s+(?:(?:сейчас|уже|теперь|стало|рейтинг|опыт)\s+)*"
                  r"(\d[\d ]{0,8}?)\s*(xp|хр|икспи|экспы|опыта|рейтинга|очков)?")
+# перерыв поправляет руководство: приказ («поставь КД на рыбу 3 часа», «сними КД с трав») или ясное утверждение («у трав КД ещё 40 минут»)
+_K, _CD = r"(?:контракт\w* )?(?:(?:на|у|для|по|с) )?(?P<k>[а-я]+)", r"(?:кд|перерыв|кулдаун)"
+_PUT = r"(?:поставь|выставь|установи|поменяй|измени|смени|сделай)(?:те)?"
+_REST_PUT = [re.compile(rx) for rx in (
+    rf"{_PUT} {_CD} (?:на|у|для|по) {_K} (?P<t>.+)", rf"{_PUT} (?:на|у|для) {_K} {_CD} (?P<t>.+)")]
+_REST_IS = re.compile(rf"(?:на|у|по) {_K} (?:сейчас )?{_CD} (?P<t>.+)")
+_REST_OFF = re.compile(rf"(?:сними|убери|сбрось|обнули)(?:те)? {_CD} (?:на|у|для|по|с) {_K}")
+_REST_FREE = re.compile(rf"{_K} (?:уже |снова )?можно (?:брать|взять)(?: (?:уже|снова|сейчас))?")
 _UNDO = re.compile(r"(?:ой\s+)?(?:я\s+)?(?:ошибся|ошиблась|отмени|отмена|верни)(?:\s+(?:ошибся|ошиблась|отмени|верни|последнее|это|отметку|контракт|как было|пожалуйста))*")
 
 
@@ -89,6 +98,30 @@ def undo_words(text):
     return bool(_UNDO.fullmatch(_clean(text)))
 
 
+def _rest(said, voice):
+    """Фраза целиком о перерыве контракта → действие company_rest или None. Просто сказанное, а не приказ, легко спутать с вопросом:
+    голосом такое решает ИИ, «рыбу можно брать сейчас» без точки — тоже."""
+    line = " ".join(said.lower().replace("ё", "е").split())
+    end, line = line[-1:], line.rstrip(" .!")
+    for rx, w in _TITLES:
+        line = rx.sub(w, line)
+    line = re.sub(r",? пожалуйста$", "", line)
+    told = _TELL.sub("", re.sub(r"[,:] ", " ", line)) if _TELL.match(re.sub(r"[,:] ", " ", line)) else None
+    if m := _REST_OFF.fullmatch(line):
+        when = "0"
+    elif m := next((m for rx in _REST_PUT if (m := rx.fullmatch(line))), None):
+        when = m["t"]
+    elif m := None if voice and not told else _REST_IS.fullmatch(told or line):
+        when = m["t"]
+    elif m := _REST_FREE.fullmatch(told or line) if told or not voice and end in (".", "!") else None:
+        when = "0"
+    key = _FAST.get(m["k"]) if m else None
+    if not key or not 0 <= (parse_left(when) if parse_left(when) is not None else -1) <= co.REST_MAX:
+        return None
+    sec = parse_span(when)  # «в 21:30» — время на часах: считаем, когда будем записывать
+    return {"type": "company_rest", "contract": key, **({"at": when} if sec is None else {"minutes": round(sec / 60)})}
+
+
 def intent(text, voice=False):
     """Фраза целиком о контрактах компании → действия помощника; что-то ещё в ней есть — None (пусть решает ИИ)."""
     said, line = str(text or "").strip(), _line(text)
@@ -97,6 +130,8 @@ def intent(text, voice=False):
         return None
     if "?" not in said and (m := _XP.fullmatch(line)) and (m[2] or "рейтинг" in line or "опыт" in line):
         return [{"type": "company_set", "xp": int(m[1].replace(" ", ""))}]
+    if "?" not in said and (rest := _rest(said, voice)):
+        return [rest]
     if "?" not in said and (did := _marked(line, voice and not re.search(r"[.,!]", said))) is not None:
         again = {"again": True} if _AGAIN.search(line) else {}
         return [{"type": "contract_done", "contract": k, **again} for k in did] or [{"type": "contract_done", **again}]
@@ -119,18 +154,35 @@ def intent(text, voice=False):
 
 # ---------- почему отметить нельзя ----------
 def refuse(db, gid, a):
-    """Почему действие не выполнить (contract_done · company_set) или None."""
+    """Почему действие не выполнить (contract_done · company_set · company_rest) или None."""
     if a["type"] == "company_set":
         return None if number(a.get("xp")) is not None else "Не понял рейтинг. Скажи числом, как в игре: «у компании 120 XP»."
     key = key_of(a.get("contract"))
     if key is None:
         names = [co.CONTRACTS[k].short.lower() for k in co.opened(db, gid)]
-        return f"{WHICH}: {', '.join(names[:-1])}{' или ' if len(names) > 1 else ''}{names[-1]}?"
+        which = WHICH if a["type"] == "contract_done" else "У какого контракта поправить перерыв"
+        return f"{which}: {', '.join(names[:-1])}{' или ' if len(names) > 1 else ''}{names[-1]}?"
     if key not in co.opened(db, gid):
         c = co.CONTRACTS[key]
         return (f"Контракт «{c.name}» у компании не открыт (нужен класс {c.cls} и лицензия), поэтому не записал. Уже купили лицензию — "
                 "пусть руководство отметит контракт открытым на панели компании.")
+    if a["type"] == "company_rest":
+        sec = rest_sec(a.get("minutes"), a.get("at"))
+        if sec is None:
+            return "Не понял, через сколько можно брать. Скажи, например: «поставь КД на рыбу 3 часа», «… до 21:30» или «рыбу можно брать сейчас»."
+        if sec > co.REST_MAX:
+            return "Перерыв длиннее 8 часов не ставлю: в игре он не бывает дольше. Уже кончился — скажи «можно брать сейчас»."
     return None
+
+
+def rest_sec(m, at):
+    """Через сколько секунд контракт можно брать (поля minutes или at действия) или None. Модель может прислать в minutes и слова."""
+    if at and (sec := parse_left(at)) is not None:
+        return sec  # названо время на часах — оно точнее: рядом с ним модель иногда пишет minutes: 0
+    if m is None or isinstance(m, bool) or str(m).strip() == "":
+        return None
+    s = str(m).strip()
+    return round(float(s) * 60) if re.fullmatch(r"\d{1,6}(?:\.\d+)?", s) else parse_left(s)
 
 
 def number(v):
@@ -153,6 +205,35 @@ class Back:
         if co.undo(self.db, self.gid, self.did, self.uid) is None:
             raise Gone("этой отметки уже нет")
         self.after()
+
+
+class BackRest(Back):
+    """Откат правки перерыва: возвращаем прежнее время, если его с тех пор не трогали и контракт не сдавали."""
+
+    def __init__(self, db, gid, key, old, after):
+        super().__init__(db, gid, 0, 0, after)
+        self.key, self.old = key, old
+        self.mine = self.now()
+
+    def now(self):
+        r = co.last(self.db, self.gid, self.key)
+        return self.db.gget(self.gid, f"company:rest:{self.key}"), r["id"] if r else 0
+
+    async def __call__(self):
+        if self.now() != self.mine:
+            raise Gone("перерыв с тех пор уже изменился")
+        name = f"company:rest:{self.key}"
+        self.db.gdel(self.gid, name) if self.old is None else self.db.gset(self.gid, name, self.old)
+        self.after()
+
+
+def set_rest(db, gid, key, sec, after, voice=False, now=None):
+    """→ (ответ, строка для журнала, как вернуть прежнее)."""
+    now = int(now or co.time.time())
+    old, was = db.gget(gid, f"company:rest:{key}"), co.ready_at(db, gid, key, now)
+    co.set_rest(db, gid, key, now + sec, now)
+    return (co.rest_text(key, now + sec, now, not voice), co.rest_note(key, was, co.ready_at(db, gid, key, now)),
+            BackRest(db, gid, key, old, after))
 
 
 def set_xp(db, gid, value):

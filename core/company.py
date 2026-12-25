@@ -11,6 +11,8 @@ from typing import NamedTuple
 
 XP = 8              # рейтинга за один контракт
 REST = 8 * 3600     # перерыв: раньше тот же контракт снова не взять
+REST_MAX = REST     # дальше этого конец перерыва руками не поставить: «в 16:30», сказанное в 18:00, — это не завтра, а ошибка
+EARLIER = 720       # «сдали раньше»: не больше чем на столько минут
 SHARE = 25          # доля компании с награды, %; остальное — участникам по вкладу
 MSK = dt.timezone(dt.timedelta(hours=3))
 CLASSES = (("C−", 0), ("C", 500), ("C+", 1100), ("B−", 1750), ("B", 3500))
@@ -158,10 +160,85 @@ def last(db, gid, key):
     return db.one("SELECT * FROM company_done WHERE guild_id=? AND contract=? ORDER BY ts DESC, id DESC LIMIT 1", int(gid), key)
 
 
+def own_rest(db, gid, key):
+    """Время, которое поставило руководство: настройка company:rest:<ключ> = «конец перерыва:номер сдачи:последняя сдача на тот момент».
+    Номер 0 — сдачу никто не отметил. → (конец, номер) или None — не ставили либо запись о прежней сдаче (была новая)."""
+    try:
+        end, did, *seen = (int(x) for x in str(db.gget(gid, f"company:rest:{key}") or "").split(":"))
+    except ValueError:
+        return None
+    r = last(db, gid, key)
+    n = r["id"] if r else 0
+    return (end, did) if (n == did if did else not seen or n <= seen[0]) else None
+
+
+def rest(db, gid, key):
+    """Последний перерыв контракта → (когда кончается, номер сдачи; 0 — её не отметили). Время руководства главнее расчётного."""
+    r = last(db, gid, key)
+    return own_rest(db, gid, key) or ((r["ts"] + REST, r["id"]) if r else (0, 0))
+
+
 def ready_at(db, gid, key, now=None):
     """Когда контракт можно брать снова (время unix); 0 — уже можно."""
-    r = last(db, gid, key)
-    return r["ts"] + REST if r and r["ts"] + REST > int(now or time.time()) else 0
+    end = rest(db, gid, key)[0]
+    return end if end > int(now or time.time()) else 0
+
+
+def set_rest(db, gid, key, ready, now=None):
+    """Руководство поставило конец перерыва (кнопку забыли нажать или нажали поздно); ready ≤ now — «можно брать сейчас». Идёт перерыв
+    отмеченной сдачи — время относится к ней, не идёт — сдачу забыли отметить: её запишет первый, кто нажмёт кнопку (done)."""
+    if key not in CONTRACTS:
+        raise ValueError(key)
+    now, ready = int(now or time.time()), int(ready)
+    if ready > now + REST_MAX:
+        raise ValueError(ready)
+    with db.tx():
+        end, did = rest(db, gid, key)
+        going, r = end > now, last(db, gid, key)
+        # «сейчас» по ошибке и тут же поправили: перерыв всё ещё о той же сдаче, а не о забытой
+        fixed = bool(did and r and did == r["id"] and r["ts"] + REST > now and now - end <= 600)
+        if going or ready > now:  # перерыва нет и не нужен — менять нечего
+            did = did if going or fixed else 0
+            old = str(db.gget(gid, f"company:rest:{key}") or "").split(":")
+            forgot = f":{old[3]}" if did and len(old) == 4 and old[1] == str(did) else ""  # время старше самой отметки
+            db.gset(gid, f"company:rest:{key}", f"{max(ready, 0)}:{did}:{r['id'] if r else 0}{forgot}")
+
+
+def owner(db, done_id):
+    """Кто может сказать «сдали раньше»: записавший сдачу, а убрал себя — первый из оставшихся. Перерыв общий на всю семью."""
+    r, who = db.one("SELECT by_id FROM company_done WHERE id=?", int(done_id)), mates(db, done_id)
+    return (r["by_id"] if r["by_id"] in who else who[0]) if r and who else None
+
+
+def shift(db, gid, done_id, uid, minutes):
+    """Участник говорит: сдали на N минут раньше, чем нажали кнопку. Сдвигаются время сдачи и конец перерыва (поставленный руководством —
+    нет: он уже точный). → "" — готово, иначе почему нет: range · gone (сдачи нет или человек не в ней) · old (была сдача новее) ·
+    before (вышло бы раньше прошлой сдачи)."""
+    if not 1 <= int(minutes) <= EARLIER:
+        return "range"
+    with db.tx():
+        r = db.one("SELECT * FROM company_done WHERE id=? AND guild_id=?", int(done_id), int(gid))
+        if not r or uid != owner(db, r["id"]):
+            return "gone"
+        two = db.all("SELECT id, ts FROM company_done WHERE guild_id=? AND contract=? ORDER BY ts DESC, id DESC LIMIT 2", int(gid), r["contract"])
+        ts = r["ts"] - int(minutes) * 60
+        if two[0]["id"] != r["id"]:
+            return "old"
+        if len(two) > 1 and ts <= two[1]["ts"]:
+            return "before"
+        db.q("UPDATE company_done SET ts=? WHERE id=?", ts, r["id"])
+    return ""
+
+
+def _forget_rest(db, gid, key, done_id):
+    """Сдачу убрали — вместе с ней и время, которое к ней поставили. Но если руководство поставило его раньше отметки (кнопку забыли),
+    перерыв в игре идёт и без неё: время остаётся, сдача снова «забытая»."""
+    old = str(db.gget(gid, f"company:rest:{key}") or "").split(":")
+    if old[1:2] == [str(int(done_id))]:
+        if len(old) == 4:
+            db.gset(gid, f"company:rest:{key}", f"{old[0]}:0:{old[3]}")
+        else:
+            db.gdel(gid, f"company:rest:{key}")
 
 
 def mates(db, done_id):
@@ -170,20 +247,25 @@ def mates(db, done_id):
 
 def done(db, gid, key, uid, again=False, now=None, leave=0):
     """Человек отметил: контракт сдан. → словарь: what — new (новая сдача, +8) · mate (его уже отметили в этот перерыв, человек
-    добавлен в участники) · same (он уже отмечен); id, ready, xp. again — сдали ещё раз, хотя перерыв по нашему счёту не прошёл;
+    добавлен в участники) · same (он уже отмечен); id, ready, xp. Руководство поставило время, а сдачу забыли отметить — первый, кто
+    нажал, её записывает, время остаётся. again — сдали ещё раз, хотя перерыв по нашему счёту не прошёл;
     leave — прошлая сдача, куда человека только что записали по ошибке: оттуда убираем."""
     if key not in CONTRACTS:
         raise ValueError(key)
     now = int(now or time.time())
     with db.tx():
         r = last(db, gid, key)
-        if r and not again and r["ts"] + REST > now:
-            what, did = ("same" if uid in mates(db, r["id"]) else "mate"), r["id"]
+        end, did = rest(db, gid, key)
+        forgot = end > now and not did
+        if end > now and did and not again:
+            what = "same" if uid in mates(db, did) else "mate"
         else:
             what = "new"
             did = db.q("INSERT INTO company_done(guild_id, contract, ts, by_id) VALUES(?,?,?,?)", int(gid), key, now, int(uid)).lastrowid
             if leave and r and r["id"] == leave and set(mates(db, leave)) - {uid}:
                 db.q("DELETE FROM company_who WHERE done_id=? AND user_id=?", leave, int(uid))
+            if forgot:  # иначе время прошлой сдачи само теряет силу (own_rest), а отменят эту — снова верно
+                db.gset(gid, f"company:rest:{key}", f"{end}:{did}:{did}:{r['id'] if r else 0}")
         if what != "same":
             db.q("INSERT OR IGNORE INTO company_who(done_id, guild_id, user_id, ts) VALUES(?,?,?,?)", did, int(gid), int(uid), now)
     return {"what": what, "id": did, "ready": ready_at(db, gid, key, now), "xp": xp(db, gid)}
@@ -204,16 +286,19 @@ def undo(db, gid, done_id, uid):
             return None
         if not mates(db, r["id"]):
             db.q("DELETE FROM company_done WHERE id=?", r["id"])
+            _forget_rest(db, gid, r["contract"], r["id"])
     return r["contract"]
 
 
 def drop(db, gid, done_id):
     """Руководство убирает сдачу целиком. → была ли такая."""
     with db.tx():
-        n = db.q("DELETE FROM company_done WHERE id=? AND guild_id=?", int(done_id), int(gid)).rowcount
-        if n:
+        r = db.one("SELECT contract FROM company_done WHERE id=? AND guild_id=?", int(done_id), int(gid))
+        if r:
+            db.q("DELETE FROM company_done WHERE id=?", int(done_id))
             db.q("DELETE FROM company_who WHERE done_id=?", int(done_id))
-    return bool(n)
+            _forget_rest(db, gid, r["contract"], done_id)
+    return bool(r)
 
 
 # ---------- сводка ----------
@@ -283,6 +368,26 @@ def at_clock(ts, now=None):
     now = now or time.time()
     d, today = dt.datetime.fromtimestamp(ts, MSK), dt.datetime.fromtimestamp(now, MSK).date()
     return f"завтра в {d:%H:%M}" if d.date() - today == dt.timedelta(days=1) else ("в " if d.date() == today else "") + clock(ts, now)
+
+
+def span(sec):
+    """Сколько осталось: «2 ч 10 мин», «40 мин» (неполная минута — целая)."""
+    h, m = divmod(max(1, math.ceil(sec / 60)), 60)
+    return " ".join(x for x in (f"{h} ч" if h else "", f"{m} мин" if m else "") if x)
+
+
+def rest_text(key, ready, now=None, stamp=True):
+    """Что ответить тому, кто поменял перерыв."""
+    now = int(now or time.time())
+    if ready <= now:
+        return f"🟢 «{CONTRACTS[key].name}»: перерыва нет, можно брать сейчас."
+    return f"⏳ «{CONTRACTS[key].name}»: снова можно брать {f'в <t:{ready}:t>' if stamp else at_clock(ready, now)}, через {span(ready - now)}."
+
+
+def rest_note(key, old, new):
+    """Строка журнала о правке перерыва: было → стало (0 — перерыва нет)."""
+    was, now = (f"до {clock(at, at)}" if at else "можно брать" for at in (old, new))
+    return f"перерыв «{CONTRACTS[key].name}»: {was} → {now}"
 
 
 def done_text(res, key, stamp=True):

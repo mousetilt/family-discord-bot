@@ -170,7 +170,7 @@ class Press(Case):
         said = await self.press(ANN, "cmp:done:fish")
         self.assertIn("«Дары реки» сдан: +8 XP, теперь **56** из 500", said)
         self.assertTrue(self.s.replies[-1]["flags"] & 64)  # видно только нажавшему
-        self.assertEqual(self.last_buttons(), ["cmp:undo:1"])
+        self.assertEqual(self.last_buttons(), ["cmp:undo:1", "cmp:early:1"])
         styles = {c["custom_id"]: c["style"] for c in self.panel()["components"][0]["components"]}
         self.assertEqual((styles["cmp:done:fish"], styles["cmp:done:herbs"]), (2, 3))  # перерыв — серая, можно брать — зелёная
 
@@ -183,7 +183,7 @@ class Press(Case):
         said = self.s.said()
         self.assertIn("Ты уже отмечен", said)
         self.assertIn("добавил тебя в участники", said)
-        self.assertEqual(self.last_buttons(), ["cmp:undo:1", "cmp:againm:fish:1"])
+        self.assertEqual(self.last_buttons(), ["cmp:undo:1", "cmp:early:1", "cmp:againm:fish:1"])
 
     async def test_again(self):
         """«Сдали ещё раз» — вторая сдача; то же окно нажали снова — третьей нет."""
@@ -254,6 +254,49 @@ class Press(Case):
         self.assertTrue(self.cog.changed(self.g, now + 31))  # перерыв кончился — на панели снова «можно брать»
         self.assertFalse(self.cog.changed(self.g, now + 31))
 
+    async def test_earlier(self):
+        """«Сдали раньше»: своя сдача сдвигается от времени отметки, повтор того же ничего не добавляет."""
+        await self.press(ANN, "cmp:done:fish")
+        ts = co.last(self.db, GID, "fish")["ts"]
+        await self.press(ANN, "cmp:early:1")
+        self.assertIn("от 1 до 720", await self.s.submit(ANN, "давно"))
+        await self.press(ANN, "cmp:early:1")
+        self.assertIn("от 1 до 720", await self.s.submit(ANN, "13 часов"))
+        self.assertEqual(co.last(self.db, GID, "fish")["ts"], ts)
+        await self.press(ANN, "cmp:early:1")
+        said = await self.s.submit(ANN, "40 минут назад")
+        await self.s.settle()
+        self.assertIn(f"снова можно брать в <t:{ts - 2400 + co.REST}:t>", said.lower())
+        self.assertNotIn("XP", said)
+        self.assertEqual(co.last(self.db, GID, "fish")["ts"], ts - 2400)
+        self.assertIn(f"<t:{ts - 2400 + co.REST}:R>", self.panel()["embeds"][0]["description"])
+        await self.press(ANN, "cmp:early:1")
+        self.assertIn("и так записана", await self.s.submit(ANN, "40"))
+        self.assertEqual(co.last(self.db, GID, "fish")["ts"], ts - 2400)
+
+    async def test_earlier_with_numbers_of_the_heads(self):
+        """Время и рейтинг, вписанные руководством, главнее: перерыв не трогаем, о рейтинге говорим."""
+        now = int(time.time())
+        co.set_rest(self.db, GID, "fish", now + 9000, now)
+        await self.press(ANN, "cmp:done:fish")
+        self.db.gset(GID, "company:xp_ts", now - 600)
+        await self.press(ANN, "cmp:early:1")
+        said = await self.s.submit(ANN, "1 час")
+        for part in (f"брать в <t:{now + 9000}:t>", "его не трогаю", "XP: 56 → 48"):
+            self.assertIn(part, said)
+
+    async def test_earlier_only_own_and_last(self):
+        await self.press(ANN, "cmp:done:fish")
+        shown = next(m for m in self.s.shown() if "cmp:early:1" in json.dumps(m["components"]))
+        n = len(self.s.windows)
+        self.assertIn("уже нет", await self.press(BOB, "cmp:early:1", message=shown))
+        self.assertIn("только семья", await self.press(GUEST, "cmp:early:1", message=shown))
+        self.assertEqual(len(self.s.windows), n)
+        await self.press(ANN, "cmp:early:1", message=shown)
+        co.done(self.db, GID, "fish", BOB, again=True, now=int(time.time()) + 1)  # пока окно было открыто, сдали ещё раз
+        self.assertIn("ещё раз", await self.s.submit(ANN, "5"))
+        self.assertEqual(co.done(self.db, GID, "fish", BOB)["what"], "same")
+
     async def test_history_and_prices(self):
         for i in range(12):
             for uid in (ANN, BOB):
@@ -295,6 +338,64 @@ class Fix(Case):
         self.s.people[LEAD]["roles"] = [str(ROLES["member"])]
         self.assertIn("руководство", await self.s.submit(LEAD, "999"))
         self.assertEqual(co.xp(self.db, GID), 48)
+
+    async def rest(self, words, key="fish", uid=LEAD):
+        """«Поправить» → «Перерыв» → контракт → окно → что ответили."""
+        await self.press(uid, "cmp:fix")
+        box = self.s.replies[-1]["components"][-1]["components"][0]
+        self.assertIn("Перерыв (КД)", box["placeholder"])
+        self.about = {o["value"]: o["description"] for o in box["options"]}
+        await self.press(uid, box["custom_id"], values=[key])
+        self.assertEqual(self.s.windows[-1]["title"], f"Перерыв: {co.CONTRACTS[key].name}")
+        out = await self.s.submit(uid, words)
+        await self.s.settle()
+        return out
+
+    async def test_rest(self):
+        """Кнопку забыли нажать: руководство ставит время, нажавший следом записывает сдачу, время остаётся."""
+        now = int(time.time())
+        self.assertIn("через 3 ч 20 мин", await self.rest("3 часа 20 минут"))
+        self.assertEqual(self.about["fish"], "можно брать")
+        ready = co.ready_at(self.db, GID, "fish")
+        self.assertAlmostEqual(ready, now + 12000, delta=3)
+        self.assertIn(f"⏳ 🎣 **Дары реки** — снова <t:{ready}:R>", self.panel()["embeds"][0]["description"])
+        self.assertIn(f"перерыв «Дары реки»: можно брать → до {co.clock(ready)} — <@{LEAD}>", self.journal())
+        self.assertIn(f"+8 XP, теперь **56** из 500. Снова можно брать в <t:{ready}:t>", await self.press(ANN, "cmp:done:fish"))
+        self.assertIn("добавил тебя", await self.press(BOB, "cmp:done:fish"))
+        self.assertIn("можно брать сейчас", await self.rest("сейчас"))
+        self.assertRegex(self.about["fish"], r"^осталось 3 ч (?:20|19) мин, до \d\d:\d\d$")
+        self.assertIn("🟢 🎣", self.panel()["embeds"][0]["description"])
+        self.assertIn("теперь **64**", await self.press(BOB, "cmp:done:fish"))
+
+    async def test_rest_not_understood(self):
+        co.done(self.db, GID, "fish", ANN)
+        before = co.ready_at(self.db, GID, "fish")
+        for words, part in (("когда-нибудь", "3 часа 20 минут"), ("3", "Не понял"), ("30 часов", "длиннее 8 часов"), ("9 часов", "длиннее 8 часов")):
+            self.assertIn(part, await self.rest(words))
+        self.assertEqual((co.ready_at(self.db, GID, "fish"), self.db.gget(GID, "company:rest:fish")), (before, None))
+        self.assertNotIn("перерыв", self.journal())
+
+    async def test_rest_rights(self):
+        """Старший состав и совет — могут; сняли с должности, пока окно открыто, — нет."""
+        for role in ("council", "senior"):
+            for key in ("leader", "council", "senior"):  # роль советника на стенде — теперь только эта должность
+                self.db.gset(GID, f"role:{key}", ROLES["leader"] if key == role else 999)
+            self.assertIn("через 40 мин", await self.rest("40"))
+        await self.press(LEAD, "cmp:fix")
+        await self.press(LEAD, self.s.replies[-1]["components"][-1]["components"][0]["custom_id"], values=["fish"])
+        self.s.people[LEAD]["roles"] = [str(ROLES["member"])]
+        self.assertIn("руководство", await self.s.submit(LEAD, "сейчас"))
+        self.assertGreater(co.ready_at(self.db, GID, "fish"), 0)
+
+    async def test_rest_end_is_noticed_after_restart(self):
+        now = int(time.time())
+        co.set_rest(self.db, GID, "fish", now + 600, now)
+        cog = self.mod.Company(self.s.bot)  # перезапуск: всё из базы
+        cog.loop.cancel()
+        cog.changed(self.g, now)
+        self.assertEqual(cog.seen[GID][1], ("fish",))
+        cog.changed(self.g, now + 600)
+        self.assertEqual(cog.seen[GID][1], ())
 
     async def test_open_and_drop(self):
         await self.press(ANN, "cmp:done:fish")

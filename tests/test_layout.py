@@ -113,7 +113,7 @@ class Hints(unittest.TestCase):
 class Build(unittest.TestCase):
     """«Собрать сервер» не создаёт ненужные роли и каналы, свои роли семьи получают права в каналах."""
 
-    def run_build(self, db, off_keys=(), bind=False, own=None):
+    def run_build(self, db, off_keys=(), bind=False, own=None, feature=lambda g, k: True):
         bot = MagicMock()
         bot.db = db
         g = MagicMock(spec=discord.Guild)
@@ -148,7 +148,7 @@ class Build(unittest.TestCase):
         g.create_voice_channel = create_ch
         g.me.top_role.__le__ = lambda s, o: False
         bot.is_home.return_value = False
-        bot.feature.return_value = True
+        bot.feature.side_effect = feature
         bot.role.side_effect = lambda guild, k: None if db.gget(5, f"roleoff:{k}") else (
             own.get(int(db.gget(5, f"role:{k}"))) if db.gget(5, f"role:{k}") else None)
         bot.ch.side_effect = lambda guild, k: None
@@ -178,6 +178,13 @@ class Build(unittest.TestCase):
         self.assertNotIn("📖・летопись", names)
         self.assertNotIn("🏆・достижения", names)
         self.assertIn("📢・объявления", names)
+
+    def test_role_of_switched_off_module(self):
+        """«📋 Контракты» нужна, только когда компания включена: чужим семьям её не создаём."""
+        for on in (False, True):
+            made = self.run_build(DB(":memory:"), feature=lambda g, k, on=on: on if k.startswith("company") else True)[0]
+            self.assertEqual("📋 Контракты" in made, on)
+            self.assertIn("🔔 Сборы", made)
 
     def test_bind_only_and_own_roles_in_overwrites(self):
         db = DB(":memory:")

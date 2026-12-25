@@ -59,6 +59,22 @@ class Phrases(unittest.TestCase):
         self.assertIsNone(ct.intent("у компании 120 XP?"))
         self.assertIsNone(ct.intent("у компании 120 машин"))
 
+    def test_rest(self):
+        for t, key, want in (("поставь КД на рыбу 3 часа", "fish", {"minutes": 180}), ("Поставь кд на рыбу на 3 часа, пожалуйста", "fish", {"minutes": 180}),
+                             ("поставь перерыв на травы и ягоды 3:20", "herbs", {"minutes": 200}), ("поставь на рыбу кд до 21:30", "fish", {"at": "до 21:30"}),
+                             ("выставь КД у стройки 1.5 часа", "build", {"minutes": 90}), ("сними КД с рыбы", "fish", {"minutes": 0}),
+                             ("отметь, что рыбу можно брать", "fish", {"minutes": 0})):
+            for voice in (False, True):
+                self.assertEqual(ct.intent(t, voice=voice), [{"type": "company_rest", "contract": key, **want}], t)
+        for t, key, n in (("у трав КД ещё 40 минут", "herbs", 40), ("Рыбу можно брать сейчас.", "fish", 0)):
+            self.assertEqual(ct.intent(t), [{"type": "company_rest", "contract": key, "minutes": n}], t)
+            self.assertIsNone(ct.intent(t, voice=True), t)  # на слух это и вопрос
+        for t in ("рыбу можно брать сейчас", "рыбу уже можно брать", "у трав КД ещё 40 минут?", "поставь КД на рыбу 3", "поставь КД на рыбу 30 часов",
+                  "поставь кд на рыбу и травы 3 часа", "поставь кд 3 часа", "сделай перерыв на 40 минут", "у рыбы кд нет", "поставь кд на рыбу Пете"):
+            self.assertIsNone(ct.intent(t), t)
+        self.assertEqual(ct.intent("когда кончится кд у рыбы?"), None)
+        self.assertEqual(ct.intent("что с кд у рыбы?"), [{"type": "company", "contract": "fish"}])
+
     def test_not_ours(self):
         for t in ("сдал рыбу Пете", "сдали рыбу на рынок", "я сдал взнос", "продаю рыбу", "почём рыба?", "сдал 100к в казну", "закрой комнату",
                   "что грозит за нарушение контракта?", "сколько контрактов сдали за месяц, сделай график", "закрыли рекрутов", "сдал экзамен",
@@ -188,6 +204,10 @@ class Live(unittest.IsolatedAsyncioTestCase):
         await self.say(HAND, "мы сдали рыбу ещё раз")  # был в прошлой, и прошёл час — верим
         self.assertEqual((len(self.rows()), co.xp(self.db, GID)), (2, 64))
 
+    async def test_time_beats_minutes(self):
+        self.assertEqual(ct.rest_sec(0, "2 часа"), 7200)  # модель прислала оба поля: верим названному времени
+        self.assertEqual((ct.rest_sec(40, None), ct.rest_sec(None, None)), (2400, None))
+
     async def test_nothing_to_undo(self):
         await self.say(HAND, "мы сдали рыбу")
         co.drop(self.db, GID, co.last(self.db, GID, "fish")["id"])  # руководство уже убрало
@@ -216,6 +236,44 @@ class Live(unittest.IsolatedAsyncioTestCase):
         if co.xp(self.db, GID) == 120:  # «отмени» руководству разбирает ИИ
             await self.cog.run(self.ctx, [{"type": "undo"}])
         self.assertEqual([self.db.gget(GID, k) for k in ("company:xp", "company:xp_ts")], old)
+
+    async def test_rest(self):
+        await self.say(HAND, "поставь КД на рыбу 3 часа")
+        self.assertTrue(self.out[0].startswith("⛔"))
+        self.assertEqual(co.ready_at(self.db, GID, "fish"), 0)
+        now = int(time.time())
+        await self.say(BOSS, "поставь КД на рыбу 3 часа")
+        self.assertRegex(self.out[0], r"^⏳ «Дары реки»: снова можно брать в <t:\d+:t>, через 3 ч\.$")
+        self.assertAlmostEqual(co.ready_at(self.db, GID, "fish"), now + 10800, delta=3)
+        self.assertIn((GID, "company"), self.touched)
+        await self.say(BOSS, "отмени")
+        self.assertIn("Отменил: перерыв «Дары реки»", self.out[0])
+        self.assertEqual((co.ready_at(self.db, GID, "fish"), self.db.gget(GID, "company:rest:fish")), (0, None))
+        loud = await self.say(BOSS, "поставь КД на рыбу 40 минут", voice=True)
+        self.assertNotRegex(loud, r"<t:|⏳")
+        self.assertIn("через 40 мин", loud)
+        await self.say(HAND, "мы сдали рыбу")  # забытую сдачу записали — откатывать время поздно
+        self.assertEqual(self.rows(), [("fish", HAND)])
+        await self.say(BOSS, "отмени")
+        self.assertIn("уже изменился", self.out[0])
+        self.assertGreater(co.ready_at(self.db, GID, "fish"), 0)
+        self.asked.assert_not_awaited()
+
+    async def test_rest_from_ai(self):
+        self.asked.return_value = {"reply": "Готово!", "actions": [{"type": "company_rest", "contract": "травы", "at": "3 часа 20 минут"}]}
+        await self.say(BOSS, "с травами там ещё три двадцать ждать, поправь на панели")
+        self.assertIn("через 3 ч 20 мин", self.out[0])
+        self.assertNotIn("Готово", self.out[0])
+        self.assertIn("company_rest", self.asked.await_args.args[0])
+        for a, part in (({"contract": "рыба"}, "Не понял, через сколько"), ({"minutes": 5}, "У какого контракта"), ({"contract": "руда", "minutes": 5}, "не открыт"),
+                        ({"contract": "рыба", "minutes": 5000}, "длиннее 8 часов")):
+            self.asked.return_value = {"reply": "Готово!", "actions": [{"type": "company_rest", **a}]}
+            await self.say(BOSS, "поправь там это самое")
+            self.assertIn(part, self.out[0])
+            self.assertEqual(self.db.gget(GID, "company:rest:fish"), None)
+        self.assertIn("через 40 мин", self.cog.describe(self.s.guild, {"type": "company_rest", "contract": "рыба", "minutes": "40"}))
+        await self.say(HAND, "а что там поправить с перерывом")
+        self.assertNotIn("company_rest", self.asked.await_args.args[0])
 
     async def test_friend_off_and_other_family(self):
         await self.say(FRIEND, "сдали рыбу")
@@ -265,7 +323,7 @@ class Live(unittest.IsolatedAsyncioTestCase):
         with patch.object(ai_mod.AI, "_post", post):
             await self.say(BOSS, "глянь компанию и запиши улов, который мы вчера вечером оформили")
         self.assertEqual(self.rows(), [("fish", BOSS)])
-        self.assertLessEqual({"company", "contract_done", "company_set"}, {t["name"] for t in api[0]["tools"]})
+        self.assertLessEqual({"company", "contract_done", "company_set", "company_rest"}, {t["name"] for t in api[0]["tools"]})
         back = [b["content"] for b in api[2]["messages"][-1]["content"] if b["type"] == "tool_result"]
         self.assertIn("Какой именно", back[0])
         self.assertIn("+8 XP", back[1])
@@ -273,7 +331,7 @@ class Live(unittest.IsolatedAsyncioTestCase):
 
 class Around(unittest.TestCase):
     def test_everything_is_described(self):
-        for t in ("company", "contract_done", "company_set"):
+        for t in ("company", "contract_done", "company_set", "company_rest"):
             self.assertIn(t, toolbox.TOOLS)
             self.assertEqual(steps.MODULE[t], "company")
             self.assertIn(t, A.LABEL)
