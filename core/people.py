@@ -181,6 +181,11 @@ def query(bot, guild, a):
             notes.append("экзамен в семье выключен — считаю, что сдали все")
         if men:
             keep(lambda m: men.exam_ok(guild, m.id) == f["exam"])
+            if f["exam"] is False and f["probation_done"] is None:  # «не сдал больше недели» — видно, кто сколько тянет
+                for m in pool:
+                    start = men.newbie_since(guild, m)[0]
+                    if start:
+                        info[m.id].append(f"в семье {(now() - start).days} дн.")
         else:
             notes.append("наставничество не загружено — экзамен не проверил")
     idle_days = f["inactive_days"] or (INACTIVE_DAYS if f["active"] is False else None)

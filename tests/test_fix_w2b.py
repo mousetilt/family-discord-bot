@@ -411,11 +411,12 @@ class BotMarks(LauncherCase):
         async def go():
             with patch.object(self.mt, "_run", AsyncMock(return_value=(0, "abc1234 · Правка"))), \
                     patch.object(self.mt.os.path, "isdir", return_value=True), \
-                    patch.object(self.mt.shutil, "which", return_value="git"):
+                    patch.object(self.mt.shutil, "which", return_value="git"), \
+                    patch.object(self.mt.aicost, "status", return_value=["💵 Claude: сегодня"]):
                 await self.cog.status_cmd.callback(self.cog, inter)
         asyncio.run(go())
         text = inter.followup.send.await_args.args[0]
-        for part in ("Версия: **", "abc1234", "Последнее обновление: поднялось", "Копия базы: ушла владельцу <t:9:R>, 1.0 МБ"):
+        for part in ("Версия: **", "abc1234", "💵 Claude: сегодня", "Последнее обновление: поднялось", "Копия базы: ушла владельцу <t:9:R>, 1.0 МБ"):
             self.assertIn(part, text)
 
     def test_bot_not_stopped_for_bad_code(self):

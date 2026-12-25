@@ -6,6 +6,7 @@ import functools
 import logging
 import time
 
+import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -212,6 +213,20 @@ def fresh(member):
     """Этот же человек с нынешними ролями: кнопка или меню помнят его таким, каким он был при открытии."""
     now_ = member.guild.get_member(member.id) if isinstance(member, discord.Member) else None
     return now_ if now_ is not None and now_.id == member.id else member
+
+
+async def present(member):
+    """Этот же человек, каким он состоит на сервере сейчас, или None — ушёл, выгнали или проверить не вышло. Для прав: кнопка в личке
+    живёт и у того, кого с сервера уже убрали, а старый объект помнит все его прежние роли."""
+    if not isinstance(member, discord.Member):
+        return member
+    now_ = member.guild.get_member(member.id)
+    if now_ is not None:
+        return now_ if now_.id == member.id else member
+    try:
+        return await member.guild.fetch_member(member.id)  # список участников ещё не догрузился — спрашиваем Discord
+    except (discord.HTTPException, aiohttp.ClientError, OSError):
+        return None
 
 
 def role_why(e):

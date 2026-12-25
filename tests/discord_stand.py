@@ -366,6 +366,7 @@ ROUTES = [("GET", C, Stand.r_get), ("PATCH", C, Stand.r_edit), ("DELETE", C, Sta
           ("PATCH", r"/guilds/(\d+)/roles", lambda s, g, _: s.roles), ("PATCH", r"/guilds/(\d+)/roles/(\d+)", Stand.r_role),
           ("DELETE", r"/guilds/(\d+)/roles/(\d+)", lambda s, g, r, _: s.r_role(g, r, None)),
           ("PUT", r"/guilds/(\d+)/members/(\d+)/roles/(\d+)", Stand.r_give_role),
+          ("POST", C + "/typing", lambda s, c, _: None),
           ("POST", C + "/messages", Stand.r_send), ("PATCH", M, Stand.r_edit_message), ("GET", M, Stand.r_get_message),
           ("DELETE", M, Stand.r_delete_message), ("GET", C + "/messages", Stand.r_history),
           ("POST", "/users/@me/channels", lambda s, _: {"id": "1", "type": 1, "recipients": [s.people[BOT]["user"]]})]

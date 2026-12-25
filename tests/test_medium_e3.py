@@ -1134,12 +1134,14 @@ class Errors(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any("cogs.music" in t and "ImportError" in t for t in titles))
 
     async def test_collector_before_modules(self):
+        import importlib
         import logging
         bot = offline()
         ready = []
 
-        async def load(name, **_):
-            ready.append(self.ew.ErrorCollector in {type(h) for h in logging.getLogger().handlers} and bot.error_collector is not None)
+        async def load(name, **_):  # класс берём из модуля, который сейчас загружен: другие тесты перезагружают модули
+            now_ = importlib.import_module("cogs.errorwatch").ErrorCollector
+            ready.append(now_ in {type(h) for h in logging.getLogger().handlers} and bot.error_collector is not None)
             raise asyncio.CancelledError
         logging.getLogger().removeHandler(self.cog.collector)
         with patch.object(bot, "load_extension", load), patch("core.appemoji.sync", AsyncMock()), \
