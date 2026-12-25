@@ -343,11 +343,12 @@ class Call(Case):
         self.assertEqual(len(self.said()), 2)
 
     async def test_night(self):
-        for start, silent in ((T + 11 * H, True), (T + 16 * H + 3599, True), (T + 17 * H, False), (T + 10 * H + 3599, False)):
+        """Ночью зовём так же, со звуком: решение владельца, в семье есть ночники."""
+        for start in (T + 11 * H, T + 16 * H + 3599, T + 17 * H):
             self.done(at=start - co.REST, again=True)
             await self.tick(start - co.REST)
             await self.tick(start)
-            self.assertEqual(self.said()[-1].get("flags") == 1 << 12, silent, start)
+            self.assertFalse((self.said()[-1].get("flags") or 0) & 1 << 12, start)
             self.assertIn("<@&", self.said()[-1]["content"])
             self.db.gdel(GID, "company:call_ts")
             self.db.q("DELETE FROM company_done")

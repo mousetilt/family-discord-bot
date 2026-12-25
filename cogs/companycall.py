@@ -4,9 +4,9 @@
 Роль — подписка без прав (ключ `n_contracts`, кнопка в канале «🎭・уведомления»). Бот создаёт её один раз и выдаёт всей семье:
 тем, кто в ней сейчас, и каждому новому. Кто снял роль сам, второй раз её не получит (company_role), ушёл из семьи — роль снимаем.
 Перерыв у контракта кончился — одно сообщение в общий чат. Чего ждём, лежит в базе (company_wait): перезапуск ничего не теряет и
-не повторяет. Когда контракт свободен, решает только core/company.ready_at. Действие `company:call`."""
+не повторяет. Когда контракт свободен, решает только core/company.ready_at. Ночью зовём так же, как днём (решение владельца: есть ночники).
+Действие `company:call`."""
 import asyncio
-import datetime as dt
 import logging
 import time
 
@@ -25,7 +25,6 @@ NAME = config.ROLE_NAMES[KEY]
 TOGETHER = 600     # ещё один контракт освободится в ближайшие 10 минут — скажем о них вместе
 GAP = 300          # не чаще одного сообщения в 5 минут
 LATE = 3 * 3600    # кончилось раньше (бот лежал) — уже не новость
-NIGHT = range(2, 8)  # часы по Москве, когда сообщение приходит без звука
 PAUSE = 1.0        # между людьми, когда раздаём роль
 RETRY = 1800       # Discord отказал — пробуем снова через полчаса
 
@@ -273,8 +272,7 @@ class CompanyCall(commands.Cog):
         order = list(co.CONTRACTS)
         text = call_text(sorted((k for k, *_ in due), key=order.index), role, self.bot.ch(guild, "company"))
         try:
-            msg = await chat.send(text, silent=dt.datetime.fromtimestamp(at, co.MSK).hour in NIGHT,
-                                  allowed_mentions=discord.AllowedMentions(everyone=False, users=False, roles=[role] if role else False))
+            msg = await chat.send(text, allowed_mentions=discord.AllowedMentions(everyone=False, users=False, roles=[role] if role else False))
         except livepanel.NET as e:
             self.rest(guild, "send", GAP)
             if isinstance(e, discord.Forbidden):
