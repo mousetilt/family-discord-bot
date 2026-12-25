@@ -197,6 +197,9 @@ def restore_into(conn, path):
             conn.execute("DELETE FROM guild_settings WHERE guild_id=? AND key=?", (gid, k))
             if (gid, k) in now_g:
                 conn.execute("INSERT INTO guild_settings(guild_id, key, value) VALUES(?,?,?)", (gid, k, now_g[gid, k]))
+    for key in ACCESS_KEYS:  # ключ отозвали или заменили — старая копия с хоста не должна его оживить
+        if key not in now_all:
+            conn.execute("DELETE FROM settings WHERE key=?", (key,))
     for key, value in now_all.items():
         if not secret.decrypt(value) and conn.execute("SELECT 1 FROM settings WHERE key=?", (key,)).fetchone():
             continue
@@ -256,7 +259,8 @@ class RestoreConfirm(discord.ui.View):
 SECRET_GUILD_KEYS = ("forum:pass", "forum:cookies", "ai:groq", "ai:gemini", "ai:claude", "ai:cloudflare", "dev:gh_token", "game:key")
 # что относится к самому секрету: пароль форума без своего логина и сессии бесполезен, отметка «не пускает» — о нём же
 SECRET_WITH = {"forum:pass": ("forum:login", "forum:cookies", "forum:auth_fail"), "game:key": ("game:bad", "game:bad_ts")}
-SECRET_KEYS = ("dev:gh_token", "forum:pass", "forum:cookies", "web:secret", "bill:cryptopay", "bill:polar")
+ACCESS_KEYS = ("web:mcp_hash", "web:mcp_user")  # ключ «бот в твоём Claude»: его отпечаток и хозяин
+SECRET_KEYS = ("dev:gh_token", "forum:pass", "forum:cookies", "web:secret", "bill:cryptopay", "bill:polar", *ACCESS_KEYS)
 
 
 INFO = "backup_info"  # пометка внутри копии: full — вся база бота, family — выгрузка одной семьи
