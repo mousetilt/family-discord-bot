@@ -5,6 +5,7 @@
 import asyncio
 import datetime as dt
 import tempfile
+import time
 import json
 import unittest
 from pathlib import Path
@@ -660,6 +661,31 @@ class Blocked(unittest.TestCase):
         self.assertEqual(len(calls), len(ai.models) + mod.BATCH_TRIES - 1)  # все модели — только на целую пачку
         self.assertEqual(set(calls[len(ai.models):]), {ai.models[0]})
         self.assertEqual(ai.used_today(), len(calls))
+
+    def test_moderation_retries_free_model(self):
+        """Младшая модель на лимите, зависла или пропала — части пачки проверяет следующая, а не никто."""
+        def answer(p):
+            rows = [x for x in p["contents"][0]["parts"][-1]["text"].splitlines() if x.startswith("{")]
+            if any("плохое" in x for x in rows):
+                return {"promptFeedback": {"blockReason": "PROHIBITED_CONTENT"}}
+            found = [{"i": json.loads(x)["i"], "severity": "low"} for x in rows if "ругань" in x]
+            return {"candidates": [{"content": {"parts": [{"text": json.dumps({"violations": found})}]}}]}
+        for state in ("cool", "rest", "dead"):
+            ai, calls = family_ai({"gemini": "k"}, answer)
+            young, until = ai.chain(False, True)[0], time.monotonic() + 3600
+            if state == "dead":
+                ai.dead.add(young)
+            else:
+                getattr(ai, state)[young] = until if state == "cool" else (until, "завис")
+            cog = mod.Moderation.__new__(mod.Moderation)
+            cog.flag, cog.bot = AsyncMock(), MagicMock()
+            cog.bot.feature.return_value, cog.bot.brand, cog.bot.ai_for.return_value = False, lambda g, t: t, ai
+            batch = [MagicMock(content=t) for t in ["плохое"] + ["ок"] * 20 + ["ругань"] + ["ок"] * 18]
+            for m in batch:
+                m.channel.name, m.author.display_name = "чат", "Петя"
+            asyncio.run(cog.check_batch(NS(name="s"), batch))
+            self.assertEqual([c.args[0] for c in cog.flag.await_args_list], [batch[21]], state)
+            self.assertNotIn(young[1], calls)
 
 
 class ClaudeRefusal(unittest.TestCase):

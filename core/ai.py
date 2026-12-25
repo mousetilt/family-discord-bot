@@ -239,7 +239,7 @@ class AI:
         json_mode — просить у провайдера строгий JSON (Gemini responseMimeType, Groq response_format).
         images — [(mime, bytes)]: картинки для разбора (Gemini бесплатно или Claude); smart/light — уровень модели
         (см. шапку модуля); cache — кэш большого system у Claude (у бесплатных ни на что не влияет);
-        small — только младшая модель каждого провайдера (повторы того же запроса частями)."""
+        small — одна модель каждого провайдера, первая доступная сейчас (повторы того же запроса частями)."""
         try:
             if self.project:
                 from .projects import rebrand
@@ -264,11 +264,12 @@ class AI:
         self._check()
         chain = self.chain(smart, light)
         if small:
-            first = {}
-            for p, m in chain:
-                if (p, m) not in self.dead:
-                    first.setdefault(p, m)
-            chain = list(first.items())
+            first, t = {}, time.monotonic()
+            alive = [pm for pm in chain if pm not in self.dead]
+            free = [pm for pm in alive if self.cool.get(pm, 0) <= t and all(not r or r[0] <= t for r in map(self.rest.get, (pm, pm[0])))]
+            for p, m in free + alive:  # отдыхают все модели провайдера — остаётся первая: почему отказ, скажет очередь ниже
+                first.setdefault(p, m)
+            chain = [pm for pm in chain if first.get(pm[0]) == pm[1]]
         if self.claude_left() == 0 and any(p == "claude" for p, _ in chain):
             chain = [pm for pm in chain if pm[0] != "claude"]
             if not chain:
