@@ -280,6 +280,15 @@ DEF_WORDS = re.compile(r"(?<!\w)(?:против|vs\.?|в отношении|об
                        r"проверить|привлечь|наказать|на)(?!\w)", re.I)
 PLA_WORDS = re.compile(r"(?<!\w)(?:от|я,|истец|заявитель)(?!\w)", re.I)
 WIT_WORDS = re.compile(r"(?<!\w)(?:свидетел\w*|очевид\w*|присутствовал\w*|вместе с|с ним был\w*)(?!\w)", re.I)
+# «по делу Ульянова», «приговора Ульянова», «нападение на Ваню Ульянова [1]» — это про него, но жалоба не на него
+NOT_DEF = re.compile(r"(?<!\w)(?i:по\s+(?:делу|иску)|приговора|нападени[еия]\s+на|напал\w*\s+на|задержавш\w+|в\s+интересах)\s+"
+                     r"(?:[A-ZА-Я][\w\-]*\s+){0,3}[\[(]?\s*(?:\d+\s*)?$")
+# где ответчик назван однозначно: такая метка, «vs» или такие слова в заголовке — и сразу имя
+SURE_LABEL = re.compile(r"ответчик|обвиняем|нарушител|на кого|подозреваем|ник сотрудника|ник игрока, на|ник лидера|"
+                        r"ник администратора|лицо, на|кого обвиня", re.I)
+SURE_TITLE = re.compile(r"(?<!\w)(?:жалоб[аыу]\s+на|(?:иск|исковое заявление|заявление)\s+к|(?<!действия )(?<!действий )против)"
+                        r"(?!\w)\s*:?", re.I)
+_ROLE_WORD = re.compile(r"(?:граждан|гр$|сотрудник|игрок|лидер|id$|static$|статик$)", re.I)
 
 
 def _nearest(near):
@@ -290,12 +299,6 @@ def _nearest(near):
             if len(near[m.end():].split()) <= 3 and m.end() > pos:
                 best, pos = role, m.end()
     return best
-
-
-def _labelled(text, start):
-    """Имя стоит в строке «Ответчик: …» или после «vs»."""
-    before = text[text.rfind("\n", 0, start) + 1:start]
-    return bool(":" in before and DEF_LABEL.search(before.split(":")[0]) or re.search(r"\bvs\b", before, re.I))
 
 
 def _role_at(text, start, end):
@@ -317,7 +320,33 @@ def _role_at(text, start, end):
         return "defendant"  # «Мавроди vs Ульянов» — после vs ответчик
     if re.search(r"\bvs\b", line[len(before_in_line):], re.I):
         return "plaintiff"  # «Ульянов vs Мавроди» — до vs истец
+    if NOT_DEF.search(before_in_line):
+        return "mention"
     return _nearest(near) or "mention"
+
+
+def _only_name(gap, title=False):
+    """Между меткой и фамилией — только имя (или список имён через запятую и «и»): «Ответчик: Ваня [1], Ульянов».
+    В заголовке строже: не больше двух слов и без чужих фамилий."""
+    words = [w for w in re.findall(r"[A-Za-zА-Яа-я]+", gap) if not _ROLE_WORD.match(w) and not (w.isupper() and 1 < len(w) <= 5)]
+    if title:
+        return len(words) <= 2 and all(_namelike(w) and not _surnamelike(w) for w in words)
+    return all(w.lower() == "и" or _namelike(w) for w in words)
+
+
+def _named_defendant(full, start, title_len):
+    """Ответчик назван однозначно: строка «Ответчик:», имя сразу после «vs» или вплотную за «жалоба на» в заголовке."""
+    before = full[full.rfind("\n", 0, start) + 1:start]
+    label, colon, value = before.partition(":")
+    if colon and SURE_LABEL.search(label) and _only_name(value):
+        return True
+    vs = re.split(r"\bvs\b\.?", before, flags=re.I)
+    if len(vs) > 1 and _only_name(vs[-1]):
+        return True
+    if start >= title_len:
+        return False
+    heads = list(SURE_TITLE.finditer(before))
+    return bool(heads) and _only_name(before[heads[-1].end():], title=True)
 
 
 ROLE_RANK = {"defendant": 3, "plaintiff": 2, "witness": 1, "mention": 0}
@@ -538,8 +567,8 @@ def find_person(people, text, rx=None):
 
 def analyze(title, text, author, rx, people=(), head_rx=None, ignore=()):
     """Есть ли в теме член семьи и в какой роли. → None (нет) или {role, who (запись из people или None), name (как написано),
-    head (дело против Главы по должности/имени), unsure (под имя подходят несколько — надо уточнить), sure (ответчик назван прямо:
-    строкой «Ответчик:», в заголовке или по статику — мнение ИИ это не отменяет)}."""
+    head (дело против Главы по должности/имени), unsure (под имя подходят несколько — надо уточнить), sure (ответчик назван
+    однозначно, см. _named_defendant, и тему подал не наш — мнение ИИ это не отменяет)}."""
     full = norm(title) + "\n" + norm(text)
     low = full.lower()
     if any(w and norm(w).lower() in low for w in ignore):
@@ -556,6 +585,7 @@ def analyze(title, text, author, rx, people=(), head_rx=None, ignore=()):
                 hits.append((m.start(), m.end(), False, p))
     if not hits:
         return None
+    ours = bool(author and (rx and rx.search(norm(author)) or _by_static(people, norm(author))))
     cands = []
     for s, e, by_title, preset in hits:
         near = [] if by_title or preset else beside(full, s, e)
@@ -568,17 +598,18 @@ def analyze(title, text, author, rx, people=(), head_rx=None, ignore=()):
         if near and near[-1][:1].isupper() and full[e:].lstrip(" ,-(«[\"“„'").startswith(near[-1]):
             name += " " + near[-1]  # «Ульянов Сергей»
         role = _role_at(full, s, e)
-        sure = role == "defendant" and bool(preset or e <= len(norm(title)) or _labelled(full, s))
-        cands.append({"role": role, "sure": sure, "who": who, "name": name, "head": by_title or bool(who and who.get("head")),
+        direct = role == "defendant" and _named_defendant(full, s, len(norm(title)))
+        cands.append({"role": role, "direct": direct, "who": who, "name": name, "head": by_title or bool(who and who.get("head")),
                       "unsure": unsure and not who, "static": bool(preset),
                       "named": not who and any(w[:1].isupper() for w in near)})  # рядом чьё-то имя, но не из наших
     rank = max(ROLE_RANK[c["role"]] for c in cands)
     top = [c for c in cands if ROLE_RANK[c["role"]] == rank]
     # точнее всего статик, потом узнанное имя, потом — первое упоминание
     best = next((c for c in top if c["static"]), None) or next((c for c in top if c["who"]), None) or top[0]
-    best["sure"] = any(c["sure"] for c in top)
-    if best["role"] != "defendant" and author and rx and rx.search(norm(author)):
-        best["role"] = "plaintiff" if best["role"] == "mention" else best["role"]  # тему подал сам член семьи
+    direct = any(c["direct"] for c in top)
+    best["sure"] = direct and not ours
+    if ours and (best["role"] == "mention" or best["role"] == "defendant" and not direct):
+        best["role"] = "plaintiff"  # тему подал сам член семьи: «на судью по делу Ульянова» — жалуется он, а не на него
     if best["who"] is None and not best["head"]:
         # «Мавроди vs Ульянов», а в тексте просто «Ваня Ульянов»: он там один — значит, о нём и речь
         others = [c["who"] for c in cands if c["who"] and c["role"] == "mention" and (c["static"] or not best["named"])]

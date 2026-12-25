@@ -58,6 +58,52 @@ class RoleStays(Cycle):
         self.assertFalse(analyze("Обращение", "видел Ульянова", "Вася", rx)["sure"])
 
 
+class WhoIsDefendant(Cycle):
+    """«sure» — только когда ответчик назван однозначно: фамилия в заголовке или статик рядом ещё ничего не значат."""
+    RX = surname_rx("Ульянов")
+    PEOPLE = [{"name": "Ваня Ульянов", "static": "64524", "user_id": 7}]
+
+    def read(self, title, text="суть", author="Вася Петров"):
+        return analyze(title, text, author, self.RX, self.PEOPLE)
+
+    def test_named_directly(self):
+        for title, text in (("Жалоба на Ульянова Ваню", "суть"), ("Жалоба на Ваню Ульянова", "суть"), ("Иск к Ульянову", "суть"),
+                            ("Иванов против Ульянова", "суть"), ("Мавроди vs Ульянов", "суть"), ("Иск №5", "Ответчик: Ваня Ульянов"),
+                            ("Жалоба", "1. Ник нарушителя: Ульянов_Ваня"), ("Жалоба", "Ответчики: Петров Иван, Ульянов Ваня"),
+                            ("Жалоба", "Ответчик: [64524]\nответчик — Ульянов")):
+            r = self.read(title, text)
+            self.assertEqual((r["role"], r["sure"]), ("defendant", True), (title, text))
+
+    def test_not_direct(self):
+        for title, text in (("Жалоба на судью по делу Ульянова Вани", "суть"), ("Обжалование приговора Ульянова Вани", "суть"),
+                            ("Жалоба на Петрова Ивана", "Прошу наказать его за нападение на Ваню Ульянова [64524]"),
+                            ("Жалоба на адвоката Ульянова Никиты", "суть"), ("Иск к МВД в интересах Ульянова", "суть"),
+                            ("Жалоба на действия против Ульянова", "суть"), ("Жалоба на сотрудника, задержавшего Ульянова", "суть"),
+                            ("Жалоба", "обвинил 64524 в краже"), ("Жалоба", "Нарушитель: Петров, напавший на Ульянова")):
+            self.assertFalse(self.read(title, text)["sure"], (title, text))
+
+    def test_own_author_is_never_sure(self):
+        self.assertFalse(self.read("Жалоба на Ульянова Ваню", author="Петя Ульянов")["sure"])
+
+    def test_not_a_case_against_ours(self):
+        """Без ИИ и с ИИ: такие темы не становятся делом против нашего."""
+        for title, author, text, said in (
+                ("Жалоба на судью по делу Ульянова Вани", "Ваня Ульянов", "Прошу проверить судью Петрова.", "plaintiff"),
+                ("Обжалование приговора Ульянова Вани", "Адвокат Сидоров", "Подаю в интересах Вани Ульянова.", "plaintiff"),
+                ("Жалоба на Петрова Ивана", "Вася", "Прошу наказать его за нападение на Ваню Ульянова [64524]", "witness")):
+            self.assertNotEqual(self.read(title, text, author)["role"], "defendant", title)
+            self.db.q("DELETE FROM forum_cases")
+            self.db.q("DELETE FROM forum_threads")
+            self.bot.ai_for = lambda g, said=said: NS(on=True, ask_json=AsyncMock(return_value={"role": said, "summary": "суть"}))
+            f = FakeForum({1513: [{"id": 100, "title": title, "author": author, "last_ts": self.now, "prefix": "", "locked": False}]},
+                          {100: (meta(title), [post(1, author, text, self.now)])})
+            self.fw.post_card = AsyncMock()
+            self.check(f)
+            c = self.db.one("SELECT * FROM forum_cases")
+            self.assertEqual(c["role"], said, title)
+            self.fw.post_card.assert_not_awaited()
+
+
 class OldPassword(ForumBase):
     """С-25: пароль форума сменили — юрист не стучится с прежним на каждый документ."""
 
