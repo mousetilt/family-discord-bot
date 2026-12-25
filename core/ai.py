@@ -81,6 +81,10 @@ class EmptyAnswer(AIUnavailable):
     """ИИ на связи, но текста не дал: запрос заблокирован его фильтром или не хватило места на ответ."""
 
 
+class _Blocked(EmptyAnswer):
+    """Фильтр провайдера не принял сам запрос: другие его модели ответят так же."""
+
+
 class AI:
     def __init__(self, db, keys=None, scope=None, primary=None):
         """keys=None — ключи из окружения хоста (домашняя семья). keys={'groq': .., 'gemini': .., 'claude': ..} —
@@ -230,18 +234,19 @@ class AI:
         return f"ни одна модель не ответила ({last})"
 
     async def ask(self, system, prompt, max_tokens=800, smart=False, cache=False, light=False, json_mode=False,
-                  images=None, when=True):
+                  images=None, when=True, small=False):
         """Запрос к ИИ, возвращает текст ответа. Заодно — здоровье для сторожа (ok_ts / fail_since / fail_reason).
         json_mode — просить у провайдера строгий JSON (Gemini responseMimeType, Groq response_format).
         images — [(mime, bytes)]: картинки для разбора (Gemini бесплатно или Claude); smart/light — уровень модели
-        (см. шапку модуля); cache — кэш большого system у Claude (у бесплатных ни на что не влияет)."""
+        (см. шапку модуля); cache — кэш большого system у Claude (у бесплатных ни на что не влияет);
+        small — только младшая модель каждого провайдера (повторы того же запроса частями)."""
         try:
             if self.project:
                 from .projects import rebrand
                 system = rebrand(system, self.project)
             if when:  # модели не знают, какой сейчас год, — без этого Швейцар живёт в 2024-м
                 system, prompt = with_date(system, prompt)
-            text = await self._ask(system, prompt, max_tokens, smart, cache, light, json_mode, images)
+            text = await self._ask(system, prompt, max_tokens, smart, cache, light, json_mode, images, small)
         except AIUnavailable as e:
             if self.on:
                 self.fail_since = getattr(self, "fail_since", None) or time.time()
@@ -251,13 +256,19 @@ class AI:
         return text
 
     async def _ask(self, system, prompt, max_tokens=800, smart=False, cache=False, light=False, json_mode=False,
-                   images=None):
+                   images=None, small=False):
         if not self.on:
             raise AIUnavailable("ИИ не подключён. Руководство может вставить бесплатный ключ Groq или Gemini "
                                 "командой /ии ключ" if self.own_keys else
                                 "ИИ не подключён. Бесплатный ключ: console.groq.com или aistudio.google.com")
         self._check()
         chain = self.chain(smart, light)
+        if small:
+            first = {}
+            for p, m in chain:
+                if (p, m) not in self.dead:
+                    first.setdefault(p, m)
+            chain = list(first.items())
         if self.claude_left() == 0 and any(p == "claude" for p, _ in chain):
             chain = [pm for pm in chain if pm[0] != "claude"]
             if not chain:
@@ -327,6 +338,13 @@ class AI:
                 log.warning("Модель %s: %s — пробую следующую", model, str(e)[:120])
             except AIUnavailable as e:
                 last_err = e
+                if isinstance(e, EmptyAnswer):  # ответа нет, но запрос провайдер засчитал — считаем и мы
+                    self._bump(self._day_key())
+                    if prov == "claude":
+                        self._bump(self._claude_key())
+                if isinstance(e, _Blocked):
+                    queue = [pm for pm in queue if pm[0] != prov]
+                    later = [pm for pm in later if pm[0] != prov]
                 if not queue and not later and not why and not limited:
                     raise
                 why[prov] = str(e)[:150]
@@ -359,12 +377,13 @@ class AI:
             chain += [(b, m) for m in DEFAULTS[b]]
         return chain
 
-    async def ask_json(self, system, prompt, max_tokens=800, smart=False, light=False, images=None, cache=False):
+    async def ask_json(self, system, prompt, max_tokens=800, smart=False, light=False, images=None, cache=False,
+                       small=False):
         """Ответ-JSON. Провайдера просим о строгом JSON (меньше «не понял» из-за битых ответов), а разбор всё равно
         терпимый (parse_json) — на случай модели без JSON-режима."""
         raw = await self.ask(system + "\nОтвечай ТОЛЬКО валидным JSON, без пояснений и без ```.", prompt,
                              max_tokens=max_tokens, smart=smart, light=light, json_mode=True, images=images,
-                             cache=cache)
+                             cache=cache, small=small)
         return parse_json(raw)
 
     # ---------- провайдеры ----------
@@ -439,8 +458,9 @@ class AI:
         parts = (cands[0].get("content") or {}).get("parts", []) if cands else []
         text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
         if not text.strip():  # запрос заблокирован фильтром или не хватило места на ответ — пусть отвечает следующий
-            why = (data.get("promptFeedback") or {}).get("blockReason") or (cands[0].get("finishReason") if cands else "")
-            raise EmptyAnswer(f"Gemini вернул пустой ответ ({why or 'без причины'})")
+            blocked = (data.get("promptFeedback") or {}).get("blockReason")
+            why = blocked or (cands[0].get("finishReason") if cands else "")
+            raise (_Blocked if blocked else EmptyAnswer)(f"Gemini вернул пустой ответ ({why or 'без причины'})")
         return text
 
     EMBED_MODEL = "gemini-embedding-001"
@@ -671,10 +691,10 @@ class AI:
         data = await self._post(CLAUDE_URL, payload, headers, timeout=90 if smart else 45)
         self._spend(data, model)
         if data.get("stop_reason") == "refusal":
-            raise AIUnavailable("Claude отказался отвечать на этот запрос")
+            raise EmptyAnswer("Claude отказался отвечать на этот запрос")
         text = "".join(b.get("text", "") for b in data.get("content") or [] if b.get("type") == "text")
         if not text.strip():
-            raise AIUnavailable(f"Claude не дал текста (stop_reason={data.get('stop_reason')})")
+            raise EmptyAnswer(f"Claude не дал текста (stop_reason={data.get('stop_reason')})")
         return text
 
 

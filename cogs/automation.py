@@ -323,6 +323,7 @@ RELAY_LOOK = {"pub": ("Опубликовать", "📰", discord.ButtonStyle.su
 RELAY_BACK = 24 * 3600   # сколько назад догоняем пропущенное в канале-источнике (бот был выключен, ИИ не отвечал)
 COVER_SEC = 60           # дольше рисунок к новости не ждём: 3 попытки с повторами могли тянуться десять минут и больше
 RELAY_TELL = 3           # столько раз черновик не дошёл до бот-команд — говорим владельцу сервера
+RELAY_RESEND = 7 * 86400  # недоставленный готовый черновик досылаем из базы, пока он не старше этого
 RELAY_TRIES = 6          # попыток ИИ на одну новость (раз в 20 минут), потом — честно пишем в бот-команды
 
 
@@ -1204,11 +1205,27 @@ class Automation(commands.Cog):
     async def relay_family(self, g):
         """Новости одной семьи: канал-источник и RSS — каждый сам по себе, сбой одного не трогает другое и другие семьи."""
         until = time.monotonic() + RELAY_BUDGET
+        waiting = self.relay_waiting(g)  # до обхода источника: что он сам пришлёт заново, второй раз не шлём
         for part in (self.relay_catchup, self.relay_feed):
             try:
                 await part(g, until)
             except Exception:  # noqa: BLE001
                 log.exception("Ретранслятор: %s", part.__name__)
+        left = self.relay_waiting(g)
+        for mid, r in waiting.items():
+            if mid in left and left[mid]["shown"] == r["shown"]:
+                try:
+                    await self.relay_process(g, mid, r["raw"] or "", r["source"] or "источника", r["image"])
+                except Exception:  # noqa: BLE001
+                    log.exception("Ретранслятор: досылка черновика")
+
+    def relay_waiting(self, g):
+        """Готовые черновики, которых никто не видел (не старше недели), — из базы: в источнике новости уже может не быть.
+        shown пустой — черновики прежних версий, их не трогаем."""
+        rows = self.bot.db.all("SELECT message_id, raw, source, image, shown FROM relay_posts WHERE guild_id=? AND "
+                               "status='new' AND text IS NOT NULL AND shown<=0 AND ts>=? ORDER BY ts", g.id,
+                               int(time.time()) - RELAY_RESEND)
+        return {r["message_id"]: r for r in rows}
 
     async def relay_feed(self, g, until=float("inf")):
         url = self.bot.db.gget(g, "relay:rss")

@@ -5,6 +5,7 @@
 import asyncio
 import datetime as dt
 import tempfile
+import json
 import unittest
 from pathlib import Path
 from types import SimpleNamespace as NS
@@ -458,6 +459,19 @@ class Week(unittest.TestCase):
         self.assertEqual((self.left(5), self.left(6)), (0, 5))  # вторая семья ещё ни одной недели не закрывала
 
 
+class LongWeek(Week):
+    """Находка 7: недели не закрывались — отчёт честно говорит, с какого дня цифры."""
+
+    def title(self, gid):
+        return self.cog.bot.embed.call_args_list[0 if gid == 5 else 1].args[0]
+
+    def test_title(self):
+        self.db.gset(5, "report:2026-11-29", 1)
+        self.db.gset(6, "report:2026-12-13", 1)
+        self.tick(self.SUN)
+        self.assertEqual((self.title(5), self.title(6)), ("📊 Отчёт с 29.11", "📊 Отчёт за неделю"))
+
+
 class RealMoney(unittest.TestCase):
     """С-229: торговля за игровую валюту — не сделка за реальные деньги."""
 
@@ -472,13 +486,35 @@ class RealMoney(unittest.TestCase):
                   "обменяю кк на usdt", "продам акк за 15 тыс руб", "продаю вирт за рубли", "продам 10кк за 5к руб"):
             self.assertIsNotNone(rx.search(t), t)
 
-    def test_discord_rule(self):
+    REAL = ("продам вирты за реальные", "продам вирты за реалку, пиши в лс", "куплю вирты за реальную валюту",
+            "продам вирты за бабки реальные", "продам вирты, оплата рублями", "продаю 10кк, цена в рублях",
+            "продам акк 100 000 руб", "продам вирты, курс в рублях договорный", "продам вирты, скину реквизиты карты",
+            "продам 10кк за 500 руб", "продам 10кк 500 руб", "продам 10кк по 300 руб", "продам 10кк = 1 500 руб",
+            "продам 10кк, 500 руб", "продам аккаунт 5000 рублей", "продам акк за 15 тыс руб", "куплю вирты за реал")
+    GAME = ("Продам бизнес за 50 лям, доход 300к руб в час", "Продам бизнес 50 лям, доход 45000 рублей в день",
+            "Куплю дом до 12 лям, доплачу 900 000 руб", "Продам машину 3 лям, налог 15 000 руб",
+            "Обменяю дом + 5 лям на бизнес, продукты на 200к рублей", "Продам лямборгини за 5000000 руб",
+            "Куплю дом 10 лям или за 9500000 руб", "Продам 10кк за 5 000 000 руб", "Продам бизнес за 50 лям руб",
+            "куплю дом за 10кк, реально срочно", "продам машину 2 лям 500 000 руб", "куплю дом за 2 лям 500 тыс руб",
+            "продам дом 10 лям за реальную цену", "Продаю аккуратный дом, 500 руб за осмотр", "50 лям руб", "реально срочно")
+
+    # слово перед «за/по» шаблоном без просмотра назад не исключить — это различает только сам бот
+    BOT_ONLY = ("продам бизнес за 30 лям, доход по 5000 руб", "продам дом за 10 лям, осмотр за 500 руб")
+
+    def test_both_ways(self):
+        """С-229 (находки 1–2): настоящие деньги ловят и бот, и AutoMod, торговлю за игровые — ни тот, ни другой."""
         import re
-        (rx,) = mod.AM_KEYWORD["сделки за реал"][1]
-        self.assertLessEqual(len(rx), 260)  # предел Discord на один шаблон
-        for t, want in (("Продам бизнес за 50 лям руб", False), ("куплю дом за 10кк, реально срочно", False),
-                        ("продам 10кк за 500 руб", True), ("куплю вирты за реал", True)):
-            self.assertEqual(bool(re.search(rx, t)), want, t)
+        rx = next(r[3] for r in mod.RULES if r[0] == "realmoney")
+        am = [re.compile(p) for p in mod.AM_KEYWORD["сделки за реал"][1]]
+        for p in am:
+            self.assertLessEqual(len(p.pattern), 260)  # предел Discord на один шаблон
+            self.assertNotRegex(p.pattern, r"\(\?<?[=!]")  # просмотров вперёд и назад в Discord нет
+        self.assertLessEqual(len(am), 10)
+        for want, texts in ((True, self.REAL), (False, self.GAME)):
+            for t in texts:
+                self.assertEqual((bool(rx.search(t)), any(p.search(t) for p in am)), (want, want), t)
+        for t in self.BOT_ONLY:
+            self.assertIsNone(rx.search(t), t)
 
 
 class EmptyAi(unittest.TestCase):
@@ -519,6 +555,76 @@ class EmptyAi(unittest.TestCase):
             m.content = "плохое"
         asyncio.run(cog.check_batch(NS(name="s"), batch))
         self.assertEqual(len(seen), mod.BATCH_TRIES)
+
+
+def family_ai(keys, answer):
+    """Настоящий AI с подменённой сетью → (ai, список позванных моделей)."""
+    ai, calls = AI(DB(":memory:"), keys=keys, scope=5), []
+
+    async def post(url, payload, headers, timeout=30):
+        calls.append(url.split("/")[-1].split(":")[0] if "google" in url else payload["model"])
+        return answer(payload)
+    ai._post = post
+    return ai, calls
+
+
+class Blocked(unittest.TestCase):
+    """Находка 3: запрос, не принятый фильтром Gemini, не гоняем по всем его моделям, а пустые ответы считаем."""
+
+    def test_next_provider_and_counted(self):
+        def answer(p):
+            if "contents" in p:
+                return {"promptFeedback": {"blockReason": "PROHIBITED_CONTENT"}}
+            return {"choices": [{"message": {"content": "ок"}}]}
+        ai, calls = family_ai({"gemini": "k", "groq": "k"}, answer)
+        ai.provider, ai.models, ai.backups = "gemini", ["gemini-3.5-flash-lite", "gemini-3.5-flash"], ["groq"]
+        self.assertEqual(asyncio.run(ai.ask("s", "p", light=True)), "ок")
+        self.assertEqual([c.startswith("gemini") for c in calls], [True, False])
+        self.assertEqual(ai.used_today(), 2)
+
+    def test_moderation_retries_one_model(self):
+        ai, calls = family_ai({"gemini": "k"}, lambda p: {"candidates": [{"finishReason": "MAX_TOKENS"}]})
+        cog = mod.Moderation.__new__(mod.Moderation)
+        cog.bot = MagicMock()
+        cog.bot.brand, cog.bot.ai_for.return_value = lambda g, t: t, ai
+        batch = [MagicMock(content="ок") for _ in range(40)]
+        for m in batch:
+            m.channel.name, m.author.display_name = "чат", "Петя"
+        asyncio.run(cog.check_batch(NS(name="s"), batch))
+        self.assertEqual(len(calls), len(ai.models) + mod.BATCH_TRIES - 1)  # все модели — только на целую пачку
+        self.assertEqual(set(calls[len(ai.models):]), {ai.models[0]})
+        self.assertEqual(ai.used_today(), len(calls))
+
+
+class ClaudeRefusal(unittest.TestCase):
+    """Находка 4: отказ Claude — пустой ответ: пачка делится (но частей меньше, чем у бесплатных), расход записан."""
+
+    def test_batch_in_parts(self):
+        def answer(p):
+            rows = [x for x in p["messages"][0]["content"][-1]["text"].splitlines() if x.startswith("{")]
+            if any("плохое" in x for x in rows):
+                return {"stop_reason": "refusal", "content": [], "usage": {"input_tokens": 1000}}
+            found = [{"i": json.loads(x)["i"], "severity": "low"} for x in rows if "ругань" in x]
+            return {"stop_reason": "end_turn", "usage": {"input_tokens": 1000},
+                    "content": [{"type": "text", "text": json.dumps({"violations": found})}]}
+        ai, calls = family_ai({"claude": "k"}, answer)
+        cog = mod.Moderation.__new__(mod.Moderation)
+        cog.flag, cog.bot = AsyncMock(), MagicMock()
+        cog.bot.feature.return_value, cog.bot.brand, cog.bot.ai_for.return_value = False, lambda g, t: t, ai
+        batch = [MagicMock(content=t) for t in ["плохое"] + ["ок"] * 20 + ["ругань"] + ["ок"] * 18]
+        for m in batch:
+            m.channel.name, m.author.display_name = "чат", "Петя"
+        asyncio.run(cog.check_batch(NS(name="s"), batch))
+        self.assertEqual([c.args[0] for c in cog.flag.await_args_list], [batch[21]])
+        self.assertEqual(len(calls), mod.BATCH_TRIES_PAID)
+        self.assertLess(mod.BATCH_TRIES_PAID, mod.BATCH_TRIES)
+        self.assertEqual(ai.used_today(), len(calls))
+        self.assertEqual(ai.db.one("SELECT calls FROM ai_usage WHERE day=?", ai._claude_key())["calls"], len(calls))
+        self.assertTrue(ai.db.all("SELECT * FROM ai_cost"))
+        for data in ({"stop_reason": "refusal"}, {"stop_reason": "max_tokens", "content": []}):
+            ai._post = AsyncMock(return_value=data)
+            with self.assertRaises(EmptyAnswer):
+                asyncio.run(ai._claude("m", "s", "p", 10))
 
 
 class ImportLimits(unittest.TestCase):
