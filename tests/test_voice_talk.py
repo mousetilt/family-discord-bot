@@ -479,8 +479,8 @@ class Cache(unittest.IsolatedAsyncioTestCase):
             def __init__(self, *a, **k):
                 pass
 
-            async def save(self, path):
-                Path(path).write_bytes(b"half")
+            async def stream(self):
+                yield {"type": "audio", "data": b"half"}
                 await asyncio.sleep(5)
         with tempfile.TemporaryDirectory() as d, patch.object(m.tempfile, "gettempdir", return_value=d), \
                 patch.dict("sys.modules", edge_tts=NS(Communicate=Slow)):

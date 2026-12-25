@@ -2792,8 +2792,9 @@ class Assistant(commands.Cog):
                         except Exception as e:  # noqa: BLE001 — объявление уже вышло, об этом и говорим
                             out.append(f"⚠️ Прочитать голосом не вышло: {self.trouble('say', e)}")
                 elif t == "alarm" and music:
-                    await music.alarm(g, str(a.get("text", "Тревога!"))[:300])
-                    out.append("🚨 Тревога поднята.")
+                    report = {}
+                    ok = await music.alarm(g, str(a.get("text", "Тревога!"))[:300], report)
+                    out.append(("🚨 Тревога поднята. " + music.alarm_gaps(report)).strip() if ok else "❌ Тревогу голосом поднять не вышло.")
                 elif t in ("mute", "unmute"):
                     mins, _note = self.mute_minutes(a)
                     found = self.find_members(message.guild, a)
