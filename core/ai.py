@@ -22,7 +22,7 @@ import time
 
 import aiohttp
 
-from . import config
+from . import aicost, config
 
 log = logging.getLogger("family-bot.ai")
 
@@ -49,7 +49,7 @@ WEB_TOOLS = ({"type": "web_search_20260318", "response_inclusion": "excluded",
               "user_location": {"type": "approximate", "timezone": "Europe/Moscow"}}, {"type": "web_search_20250305"})
 # модели, где включаем серверный запасной вариант при отказе (refusal) — без него запрос просто останавливается
 CLAUDE_FALLBACK_BETA = "server-side-fallback-2026-07-01"
-CLAUDE_FALLBACK_MODELS = ("claude-sonnet-5-5", "claude-opus-5-5", "claude-opus-5", "claude-fable-5-1",
+CLAUDE_FALLBACK_MODELS = ("claude-sonnet-5-6", "claude-opus-5-6", "claude-sonnet-5-5", "claude-opus-5-5", "claude-opus-5", "claude-fable-5-1",
                           "claude-fable-5-2")
 
 
@@ -201,6 +201,12 @@ class AI:
     def claude_left(self):
         """Сколько вызовов Claude осталось на сегодня (None — без лимита)."""
         return None if not self.claude_limit else max(0, self.claude_limit - self.claude_used())
+
+    def _spend(self, data, model, kind="ask"):
+        """Записать, во сколько обошёлся ответ Claude — до разбора: отказ и обрыв тоже платные (core/aicost)."""
+        if isinstance(data, dict):
+            aicost.record(self.db, self.claude_scope or self.scope, data.get("model") or model, data.get("usage"), kind,
+                          own=self.keys.get("claude", "") != (config.ANTHROPIC_KEY or "").strip())
 
     async def probe(self, provider):
         """Проверка ключа одним крошечным запросом → None (всё ок) или текст ошибки."""
@@ -489,7 +495,9 @@ class AI:
     async def research(self, system, prompt, max_tokens=2500, searches=3, images=None):
         """Вопрос обо всём на свете: Claude сам решает, искать ли в интернете (веб-поиск Anthropic, платный — за каждый поиск).
         → (текст, [(название, ссылка)]). Нет ключа Claude, лимит, сбой — AIUnavailable: пусть отвечает бесплатный ИИ."""
-        model, now_ = config.CLAUDE_MODEL_SMART, time.monotonic()
+        ladder = self.tier_models("claude", smart=True)
+        model, now_ = next((m for m in ladder if ("claude", m) not in self.dead), ladder[-1]), time.monotonic()
+        asked = system, prompt
         if not self.keys.get("claude"):
             raise AIUnavailable("Claude не подключён")
         self._check()
@@ -510,6 +518,7 @@ class AI:
             for _ in range(3):  # поиск затянулся (pause_turn) — просим продолжить, не больше двух раз
                 data = await self._web_post(payload, max(1, left))
                 self._bump(self._claude_key())
+                self._spend(data, model, "web")
                 left -= int(((data.get("usage") or {}).get("server_tool_use") or {}).get("web_search_requests") or 0)
                 for b in data.get("content") or []:
                     if b.get("type") == "server_tool_use":
@@ -526,6 +535,12 @@ class AI:
                 if (data.get("container") or {}).get("id"):
                     payload["container"] = data["container"]["id"]
             text = parts[-1] if parts else ""
+        except _ModelMissing as e:  # новой модели на этом ключе нет — спрашиваем следующую
+            self.dead.add(("claude", model))
+            log.warning("Модель %s недоступна (%s) — больше её не пробую", model, str(e)[:120])
+            if all(("claude", m) in self.dead for m in ladder):
+                raise AIUnavailable("Claude: ни одна модель не доступна на этом ключе") from e
+            return await self.research(*asked, max_tokens, searches, images)
         except _RateLimited as e:
             self.cool[("claude", model)] = now_ + retry_after(str(e))
             raise AIUnavailable("Claude: лимит исчерпан, попробуй через несколько минут") from e
@@ -563,6 +578,59 @@ class AI:
                 log.warning("Claude: веб-поиск не принят — %s. %s", str(e)[:200], "Пробую прежнюю версию" if self.web_tool < len(WEB_TOOLS) else
                             "Отвечаю без него: включи веб-поиск в Claude Console (Settings → Capabilities)")
 
+    async def tools(self, model, system, messages, tools, max_tokens=6000, effort="low", wait=60, last=False):
+        """Один шаг Claude с инструментами (core/steps) → ответ API как есть: content, stop_reason, usage. Переписку не меняем:
+        метку кэша ставим на копию последнего сообщения. last — инструменты больше не звать (сам список остаётся: он в кэше).
+        Запасную модель на стороне API (fallbacks) не просим: её ответ нельзя вернуть в переписку как есть. Сбой — AIUnavailable."""
+        now_ = time.monotonic()
+        if not self.keys.get("claude"):
+            raise AIUnavailable("Claude не подключён")
+        self._check()
+        if self.claude_left() == 0:
+            raise AIUnavailable("Дневной лимит Claude исчерпан")
+        if ("claude", model) in self.dead:
+            raise AIUnavailable(f"Claude: модели {model} нет")
+        for r in (self.rest.get("claude"), self.rest.get(("claude", model))):
+            if r and r[0] > now_:
+                raise AIUnavailable(f"Claude: {r[1]}")
+        if self.cool.get(("claude", model), 0) > now_:
+            raise AIUnavailable("Claude: лимит исчерпан, попробуй через несколько минут")
+        mark = {"cache_control": {"type": "ephemeral"}}
+        tail = messages[-1]
+        payload = {"model": model, "max_tokens": max_tokens, "system": [{"type": "text", "text": system, **mark}],
+                   "messages": [*messages[:-1], {**tail, "content": [*tail["content"][:-1], {**tail["content"][-1], **mark}]}],
+                   "output_config": {"effort": effort}}
+        if tools:
+            payload["tools"] = [*tools[:-1], {**tools[-1], **mark}]
+            payload["tool_choice"] = {"type": "none" if last else "auto"}
+        try:
+            data = await self._post(CLAUDE_URL, payload, {"x-api-key": self.keys["claude"], "anthropic-version": CLAUDE_VERSION}, timeout=wait)
+        except _RateLimited as e:
+            self.cool[("claude", model)] = now_ + retry_after(str(e))
+            raise AIUnavailable("Claude: лимит исчерпан, попробуй через несколько минут") from e
+        except _ModelMissing as e:  # следующую выберет steps.pick
+            self.dead.add(("claude", model))
+            log.warning("Модель %s недоступна (%s) — больше её не пробую", model, str(e)[:120])
+            raise AIUnavailable(f"Claude: модели {model} нет") from e
+        except _Refused as e:
+            self.rest["claude"], self.refused["claude"] = (now_ + REFUSED_SEC, str(e)), str(e)
+            raise
+        except (asyncio.CancelledError, aiohttp.ClientError, asyncio.TimeoutError, json.JSONDecodeError) as e:
+            self._bump(self._claude_key())  # не дождались или остановили на полпути — запрос всё равно могли посчитать
+            if not isinstance(e, aiohttp.ClientConnectorError):  # до Anthropic он хотя бы дошёл
+                size = len(json.dumps(payload, ensure_ascii=False))
+                self._spend({"usage": aicost.guess(size, max_tokens, time.monotonic() - now_)}, model, "steps")
+            if isinstance(e, asyncio.CancelledError):
+                raise
+            raise _Paid(f"Claude не ответил ({type(e).__name__})") from e
+        self._spend(data, model, "steps")
+        self._bump(self._claude_key())
+        self._bump(self._day_key())
+        self.refused.pop("claude", None)
+        self.good.add("claude")
+        self.ok_ts, self.fail_since = time.time(), None
+        return data
+
     async def _ollama(self, model, system, prompt, max_tokens):
         payload = {"model": model, "stream": False, "options": {"num_predict": max_tokens},
                    "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}]}
@@ -590,6 +658,7 @@ class AI:
             headers["anthropic-beta"] = CLAUDE_FALLBACK_BETA
             payload["fallbacks"] = "default"
         data = await self._post(CLAUDE_URL, payload, headers, timeout=90 if smart else 45)
+        self._spend(data, model)
         if data.get("stop_reason") == "refusal":
             raise AIUnavailable("Claude отказался отвечать на этот запрос")
         text = "".join(b.get("text", "") for b in data.get("content") or [] if b.get("type") == "text")

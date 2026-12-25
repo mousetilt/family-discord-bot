@@ -35,7 +35,7 @@ from discord import app_commands
 from discord.ext import commands
 from yarl import URL
 
-from core import addressing, layout, livepanel, secret, sitepost, uploads, webform
+from core import addressing, aicost, layout, livepanel, secret, sitepost, uploads, webform
 from core.botcore import owner_ids, safe_dm
 from core.parse import as_id
 from core.webform import form as read_form
@@ -77,7 +77,7 @@ AUDIT_SCHEMA = """CREATE TABLE IF NOT EXISTS web_audit(
     id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, user_id INTEGER, user_name TEXT, text TEXT,
     ts INTEGER NOT NULL);"""
 MOD_NUMBERS = {  # числа, которые показываем прямо в карточке модуля (вкладка «Модули»)
-    "assistant": ("follow_sec", "claude_daily", "image_daily", "image_person"),
+    "assistant": ("follow_sec", "claude_daily", "steps_cents", "image_daily", "image_person"),
     "persona": ("visit_from", "visit_to", "alone_min", "greet_hours"),
     "hr": ("probation_days", "warn_limit", "warn_days", "exam_questions", "exam_pass", "exam_time", "exam_retry",
            "app_ping_hours", "auto_idle_days"),
@@ -2205,7 +2205,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         inner = (f'<div class="card"><h2>Сейчас работает: {esc(ai.name if ai.on else "ИИ выключен")}</h2>'
                  f'<label class="f">Основной ИИ</label><select name="primary">{popts}</select>'
                  f'<p class="muted small">Лимит Claude в день — вкладка «Числа». Кончится лимит или деньги — бот сам '
-                 f'перейдёт на бесплатный.</p></div><div class="card"><h2>🔑 Ключи семьи</h2><p class="muted small">'
+                 f'перейдёт на бесплатный.</p><p class="small">💵 {esc(aicost.line(self.bot.db, g.id))}</p></div><div class="card"><h2>🔑 Ключи семьи</h2><p class="muted small">'
                  'Ключ проверяется перед сохранением. Хранится только у бота, на сайте показывается замаскированным.'
                  f'</p>{"".join(rows)}</div>' + self.cf_block(g))
         return self.form(g, sess, "ai", inner, "Ключи проверяются — это займёт пару секунд")

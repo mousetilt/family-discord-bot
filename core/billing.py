@@ -137,6 +137,14 @@ def claude_cap(db):
         return 300
 
 
+def steps_cap(db):
+    """Сколько центов в день семья на ключе хоста может отдать «шагам» Швейцара (число владельца бота на /admin/billing)."""
+    try:
+        return max(0, int(db.get("bill:steps_cap") or 100))
+    except ValueError:
+        return 100
+
+
 # ---------- подписка ----------
 def row(db, gid):
     return db.one("SELECT * FROM subs WHERE guild_id=?", int(gid))
