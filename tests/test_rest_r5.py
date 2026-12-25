@@ -161,6 +161,22 @@ class OldPassword(ForumBase):
         self.fw.creds = lambda g: ("бот", "старый")
         self.fw.drop_client, self.fw.alert = AsyncMock(), AsyncMock()
 
+    def test_chat_request_does_not_retry(self):
+        """«Проверь меня прямо сейчас» с отвергнутым паролем не стучится на форум; то же предупреждение второй раз не шлём."""
+        f = MagicMock(forum_page=AsyncMock(side_effect=LoginError("неверный пароль")))
+        self.fw.client = lambda g, c: f
+        self.bot.spawn = MagicMock()
+
+        async def go():
+            await self.fw.check_safe(self.g, manual=True)  # команда руководства отметку обходит
+            self.db.gset(5, "forum:last", 1)
+            said = self.fw.fresh_later(self.g, MagicMock(), None)
+            self.assertIn("/форум вход", said)
+            await self.fw.check_safe(self.g, manual=True)
+        asyncio.run(go())
+        self.bot.spawn.assert_not_called()
+        self.assertEqual((f.forum_page.await_count, self.fw.alert.await_count), (2, 1))
+
     def test_one_try_for_all(self):
         f = MagicMock(document=AsyncMock(side_effect=LoginError("неверный пароль")), thread=AsyncMock())
         self.fw.client = lambda g, creds: f
