@@ -4,7 +4,9 @@
 С-103 — test_fix_d2 (apps-4) и test_accept."""
 import asyncio
 import datetime as dt
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -22,7 +24,7 @@ from core.forum import LoginError, NotNow, analyze, surname_rx
 from tests.test_billing import T0, D, Site, mkdb
 from tests.test_billing import w as web_cog
 from tests.test_fix_d3 import Cycle, FakeForum, ForumBase, meta, post
-from tests.test_fix_d4 import JarvisCase, Man
+from tests.test_fix_d4 import JarvisCase, Man, music_cog
 
 
 def http_error(cls, code):
@@ -102,6 +104,53 @@ class WhoIsDefendant(Cycle):
             c = self.db.one("SELECT * FROM forum_cases")
             self.assertEqual(c["role"], said, title)
             self.fw.post_card.assert_not_awaited()
+
+
+class OneTextOnce(unittest.IsolatedAsyncioTestCase):
+    """Выбранный голос завис или ошибся — фразу не переозвучиваем ни на проверке, ни в каждом следующем войсе."""
+
+    async def run_announce(self, stuck):
+        M, m = music_cog()
+        calls = []
+
+        class Edge:
+            def __init__(self, text, voice, **k):
+                calls.append(voice)
+                self.voice = voice
+
+            async def stream(self):
+                if stuck:
+                    yield {"type": "audio", "data": b"x"}
+                    await asyncio.sleep(3600)
+                if self.voice == "ru-RU-DmitryNeural":
+                    raise ConnectionError("403")
+                yield {"type": "audio", "data": b"x"}
+
+        def gtts(text, **k):
+            calls.append("google")
+            return NS(save=lambda p: Path(p).write_bytes(b"g"))
+
+        vc = MagicMock(disconnect=AsyncMock())
+        vc.is_playing.return_value = False
+        m.voice_chain = lambda g=None: ["ru-RU-DmitryNeural", "en-US-AndrewMultilingualNeural"]
+        m.dn = MagicMock()
+        m.dn.is_ready.return_value = True
+        m.dn.get_channel = {i: MagicMock(id=i) for i in (1, 2, 3)}.get
+        m.go, m._play_file, m.vc = AsyncMock(), AsyncMock(), lambda g: vc
+        m.recording, m.sounding = lambda *a: None, lambda g: False
+        folder = tempfile.mkdtemp()
+        with patch.dict("sys.modules", edge_tts=NS(Communicate=Edge), gtts=NS(gTTS=gtts)), \
+                patch.object(M.tempfile, "gettempdir", return_value=folder), patch.object(M, "VOICE_SEC", 0.05), \
+                patch.object(M.asyncio, "sleep", AsyncMock() if not stuck else asyncio.sleep):
+            self.assertTrue(await m.announce(MagicMock(id=5), [1, 2, 3], "Тревога, все на территорию.", priority=True))
+        self.assertEqual(m._play_file.await_count, 3)
+        return calls
+
+    async def test_stuck_voice(self):
+        self.assertEqual(await self.run_announce(True), ["ru-RU-DmitryNeural", "google"])
+
+    async def test_broken_voice(self):
+        self.assertEqual(await self.run_announce(False), ["ru-RU-DmitryNeural", "en-US-AndrewMultilingualNeural"])
 
 
 class OldPassword(ForumBase):

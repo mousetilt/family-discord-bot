@@ -90,6 +90,7 @@ class Voice(unittest.IsolatedAsyncioTestCase):
             yield {"type": "audio", "data": b"good"}
         self.stream = fine
         self.m.voice_down.clear()  # сервис ожил — говорит выбранный голос, а не сохранённый Google
+        self.m.said.clear()  # и прошли те пару минут, что помним, чем сказали фразу
         self.assertEqual((await self.m.tts("Раз")).read_bytes(), b"good")
 
 

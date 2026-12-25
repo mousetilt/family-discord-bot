@@ -51,6 +51,7 @@ LOOP_NAMES = {"off": "выкл", "track": "трек", "queue": "очередь"}
 DUD_SEC = 3           # поток кончился раньше — это не песня, а сбой: сайт дал ссылку, но не дал звук
 DUDS = 3              # столько таких подряд — музыку останавливаем
 VOICE_SEC = 5         # столько ждём от нейроголоса первый звук
+SAID_SEC = 120  # столько помним, каким запасным голосом сказана фраза
 FADE = 15             # сообщение бота о музыке в канале удаляется само через столько секунд
 WHISPER_SEC = 14 * 60  # столько Discord даёт отвечать человеку скрытно на его команду
 BURIED = 8            # столько сообщений под панелью — со следующей песней ставим её заново внизу
@@ -446,6 +447,7 @@ class Music(commands.Cog):
         self.locks = {}
         self.hold = {}  # guild_id -> channel_id: голосовой Швейцар слушает — из войса не выходим
         self.voice_fails, self.voice_down = {}, {}
+        self.said = {}  # имя файла выбранного голоса → чем фраза сказана вместо него и до какого момента это помним
         self.greeted = {}
         self.thrown = {}  # (guild_id, Player.gen) -> когда бот последний раз пропал из войса: ждём, не вернётся ли связь
         self.yt = Pool()  # поиск — в отдельных процессах, см. core/ytworker.py
@@ -1431,9 +1433,19 @@ class Music(commands.Cog):
 
         def ready(p):
             return p.exists() and p.stat().st_size > 0
-        path = place(chain[0])
+        path = wanted = place(chain[0])
         if ready(path):
             return path
+        other, until = self.said.get(wanted, (None, 0))
+        if time.monotonic() < until and ready(other):
+            return other  # выбранный голос только что не смог эту фразу — второй раз его не ждём
+
+        def spare(p):
+            if p != wanted:
+                now_ = time.monotonic()
+                self.said = {k: v for k, v in self.said.items() if now_ < v[1]}
+                self.said[wanted] = (p, now_ + SAID_SEC)
+            return p
         raw = tmp / f"{path.stem}_{secrets.token_hex(4)}.mp3"  # готовое переименуем: оборвали на середине — в кэше обрывка не останется
         self.tts_made = getattr(self, "tts_made", 0) + 1
         if self.tts_made % 20 == 1:  # чистим старую озвучку, чтобы не забить диск хостинга
@@ -1459,7 +1471,7 @@ class Music(commands.Cog):
                     continue
                 path, sound = place(voice), bytearray()
                 if ready(path):
-                    return path
+                    return spare(path)
                 try:
                     # пять секунд — на первый звук; пошёл — даём времени по длине текста
                     async with asyncio.timeout(VOICE_SEC) as limit, \
@@ -1473,7 +1485,7 @@ class Music(commands.Cog):
                         self.voice_fails[voice] = 0
                         await asyncio.to_thread(raw.write_bytes, sound)
                         os.replace(raw, path)
-                        return path
+                        return spare(path)
                 except asyncio.TimeoutError:
                     if sound:  # сервис жив, застряла одна фраза: её скажет Google, остальные семьи ни при чём
                         log.info("Нейроголос не договорил фразу — скажу её через Google")
@@ -1488,13 +1500,13 @@ class Music(commands.Cog):
                     log.info("Голос %s не ответил (%s) — пробую следующий", voice, type(e).__name__)
             path = place("google")
             if ready(path):
-                return path
+                return spare(path)
             from gtts import gTTS
             # без таймаута зависший запрос к Google держал замок объявлений — замолкал весь голос бота
             await asyncio.wait_for(asyncio.to_thread(lambda: gTTS(text, lang="ru", timeout=10).save(str(raw))),
                                    timeout=15)
             os.replace(raw, path)
-            return path
+            return spare(path)
         finally:
             try:
                 raw.unlink(missing_ok=True)
@@ -1511,6 +1523,7 @@ class Music(commands.Cog):
         self.bot.db.gset(inter.guild, "tts:voice", voice.value)  # голос — у каждой семьи свой
         self.voice_fails.clear()
         self.voice_down.clear()
+        self.said.clear()
         here = inter.user.voice.channel if inter.user.voice else None
         await inter.response.send_message(f"🗣 Голос бота: **{voice.name}**." + (" Сейчас скажу пару слов." if here else
                                           " Зайди в войс и повтори команду, чтобы послушать."), ephemeral=True)
@@ -1578,9 +1591,9 @@ class Music(commands.Cog):
             s.paused = False
             vc.resume()
 
-    async def _speak(self, guild, parts, play, talk):
+    async def _speak(self, guild, parts, play, talk, first=None):
         """Части речи по очереди: пока звучит одна, готовится следующая. → прозвучала ли хоть одна."""
-        path, following, said = await self.tts(parts[0], guild), None, False
+        path, following, said = first or await self.tts(parts[0], guild), None, False
         try:
             for n in range(len(parts)):
                 if talk.off:
@@ -1677,10 +1690,10 @@ class Music(commands.Cog):
             elif p.starting and not priority and not (vc and vc.channel and vc.channel.id in channel_ids):
                 return False  # идёт подбор трека (пауза между песнями) — в чужой войс не уводим
             music_ch = vc.channel.id if vc and vc.channel and (p.current or p.queue or p.starting) else None
-            parts = speech_parts(text) if text else []
+            parts, first = speech_parts(text) if text else [], None
             if parts:
                 try:
-                    await self.tts(parts[0], guild)  # голос молчит — в войс не заходим вовсе
+                    first = await self.tts(parts[0], guild)  # голос молчит — в войс не заходим вовсе
                 except Exception as e:
                     log.warning("Озвучка не удалась: %s", e)
                     parts = []
@@ -1714,7 +1727,7 @@ class Music(commands.Cog):
                     if siren:
                         await self._play_file(self.vc(guild), config.ASSETS / "siren.wav")
                         spoke = True
-                    if parts and await self._speak(guild, parts, play, talk):
+                    if parts and await self._speak(guild, parts, play, talk, first):
                         spoke = report["text"] = True
                 except Exception as e:
                     report["missed"].append(cid)
