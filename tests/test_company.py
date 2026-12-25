@@ -88,3 +88,10 @@ class Core(unittest.TestCase):
         per, eta = co.pace(self.db, 1, T + 86401)
         self.assertEqual(per, 4.0)
         self.assertEqual(round((eta - T - 86401) / 86400), 13)  # 53 контракта по четыре в день
+
+    def test_texts(self):
+        r = co.done(self.db, 1, "fish", 10, now=T + 1)
+        self.assertEqual(co.done_text(r, "fish"), f"✅ «Дары реки» сдан: +8 XP, теперь **56** из 500. Снова можно брать в <t:{T + 1 + co.REST}:t>.")
+        self.assertIn("уже отметили", co.done_text(co.done(self.db, 1, "fish", 11, now=T + 2), "fish", stamp=False))
+        self.assertEqual(co.clock(T + 1, T), co.clock(T, T))
+        self.assertIn(" в ", co.clock(T + 2 * 86400, T))

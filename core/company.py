@@ -259,3 +259,21 @@ def state(db, gid, now=None):
     return {"xp": value, "cls": cls, "next": nxt, "need": need, "left": left(value), "contracts": items,
             "today": count(db, gid, day_start(now)), "week": count(db, gid, now - 7 * 86400), "top": top(db, gid, now - 7 * 86400),
             "pace": per, "eta": eta, "licences": licences(db, gid)}
+
+
+# ---------- слова ----------
+def clock(ts, now=None):
+    """Время по Москве: «01:55», не сегодня — «26.12 в 01:55» (для картинки и голоса; в чате — метка Discord)."""
+    d, today = dt.datetime.fromtimestamp(ts, MSK), dt.datetime.fromtimestamp(now or time.time(), MSK).date()
+    return f"{d:%H:%M}" if d.date() == today else f"{d:%d.%m} в {d:%H:%M}"
+
+
+def done_text(res, key, stamp=True):
+    """Что ответить человеку, который отметил контракт (res — ответ done). stamp — время меткой Discord, иначе словами."""
+    c, need = CONTRACTS[key], rank(res["xp"])[2]
+    when = f"<t:{res['ready']}:t>" if stamp else clock(res["ready"])
+    if res["what"] == "same":
+        return f"Ты уже отмечен: «{c.name}». Снова можно брать в {when}."
+    if res["what"] == "mate":
+        return f"🤝 «{c.name}» уже отметили, добавил тебя в участники. Снова можно брать в {when}."
+    return f"✅ «{c.name}» сдан: +{XP} XP, теперь **{res['xp']}**{f' из {need}' if need else ''}. Снова можно брать в {when}."
