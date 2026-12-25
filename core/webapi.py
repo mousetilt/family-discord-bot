@@ -14,7 +14,6 @@ SHA-256 — `web:api_hash`, чей — `web:api_user`). Ключ действу�
   POST /api/v1/drafts/<id>/fix         — {title?, text?}: исправить уже опубликованное в том же сообщении
   GET  /api/v1/design[?all=1]          — запросы семей на дизайн; /<id> — переписка; /<id>/file/<имя> — картинка
   POST /api/v1/design/<id>/reply       — ответ {text, theme?, panels?, images?: [base64 | {data, as: image|emblem}]}
-  GET/POST /api/v1/tg                  — журнал онлайна Telegram (core/tgonline.py)
 Черновик также приходит владельцу в ЛС с кнопками «Опубликовать»/«Отменить» (`apid:pub|del:<id>`)."""
 import asyncio
 import base64
@@ -349,8 +348,6 @@ class ApiPages:
             health = {"mem_mb": round((used or 0) / 1e6), "limit_mb": round(limit / 1e6) if limit else None, "ears": localears.ears.state()}
             return jok(health=health, user=uid, families=fams, image_modes=list(IMAGE_MODES), pings=list(PINGS),
                        arts={k: v[0] for k, v in newsart.ART.items()})
-        if what == "tg":  # журнал онлайна Telegram с ПК владельца (core/tgonline.py)
-            return await self.api_tg(request, uid, body)
         if what == "design":  # запросы семей на оформление (core/webdesign.py)
             return await self.api_design(request, uid, body)
         if what != "drafts":

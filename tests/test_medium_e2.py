@@ -477,15 +477,6 @@ class JournalRows(unittest.TestCase):
         self.assertEqual([db.one(f"SELECT COUNT(*) n FROM {t}")["n"] for t in ("member_log", "voice_ev", "meetings")], [0, 0, 1])
         self.assertEqual(db.one("SELECT status FROM meetings")["status"], "done")
 
-    def test_presence_prune_after_downtime(self):
-        """М-60: полночь бот пролежал — журнал присутствия чистится при первом же проходе."""
-        from cogs import onlinewatch
-        cog = MagicMock(bot=self.bot)
-        with patch.object(onlinewatch.pr, "prune") as prune:
-            for _ in range(2):
-                asyncio.run(onlinewatch.OnlineWatch.beat.coro(cog))
-        prune.assert_called_once()
-
 
 class Tables(unittest.TestCase):
     def test_csv_formulas(self):

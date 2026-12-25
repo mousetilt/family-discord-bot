@@ -687,17 +687,8 @@ flags — состояние при входе; снимки `snap`+`here` ра�
   Наша семья — `ga.our` (по названию или `game:family`). Канал `game` «🎮・события-игры». Речь — `assistant.GAME_ACTS`
   (price · market · rating · orgs · zones · changes · wars · arena; `ACT_GAME` в промпте только при подключённом ключе), остальные вопросы —
   аналитик, таблицы `game_*`. `ga.OPTIONAL` (арена, войны, особняки): отказ не считается плохим ключом, войны без раздела — по смене зон. Форматы ответов взяты из документации. Тесты — `tests/test_game.py`.
-- **Слежка за онлайном** (`core/presence.py` + `cogs/onlinewatch.py`, `/бот онлайн`): ТОЛЬКО владелец бота (владелец главного +
-  `dev:user`), всё ephemeral, списки у каждого свои (`watch_targets`). Пишется только смена статуса Discord у отслеживаемых
-  (`presence_log`: статус, устройство, игра; 90 дней), простой бота — `unknown` (метка `presence:alive`), ЛС «зашёл в сеть» по
-  желанию. ЛС о событиях (`presence.KINDS`: online · voice · message · edit · delete · member, колонка `events`) — пачкой
-  раз в 20 с (`flush`), только с серверов, где следящий есть сам, и из каналов, которые он видит (`sees`). Таблицы вырезаются из копий базы семьям (`strip_foreign`), в аналитика НЕ добавлять. На сайте — `/admin/watch` (`core/webwatch.py`, `WatchPages`: только
-  `owner_ids`, список — вошедшего; кнопка в `/admin`). Тесты — `tests/test_presence.py`, `test_web.test_watch_owner_only`.
-- **Мой онлайн: Telegram + Discord** (`core/tgonline.py` + `core/webtg.py`, `/admin/tg`, `/бот телеграм`): ТОЛЬКО владелец бота. В Telegram входит
-  лишь программа на его ПК (`C:/Users/kingq/tg-online`, вне репозитория), сюда шлёт отрезки «зашёл — вышел» через `POST /api/v1/tg`
-  (тот же ключ, что у объявлений; сервер отвечает `have` — с какого места слать дальше). Сессию Telegram, номер и имя аккаунта на
-  хост НЕ переносить. Простой программы — `tg_gaps`. Время показываем по часам ПК владельца (`tg_state.tz`), не МСК; заходы с паузой <10 мин — один период (`groups`). Discord — второй полосой: только СВОИ аккаунты владельца
-  (`tg_state.discord`, отмечает на странице; он подтвердил 2026.12.16, что Telegram и Discord в журнале — его), итог — `union`. Вырезается из копий базы, в аналитика не добавлять. Тесты — `tests/test_tgonline.py`.
+- **Слежка за чужим онлайном и журнал Telegram удалены** 2026.12.25 по решению владельца («отключать можешь, не пользуюсь»): не возвращать. Таблицы `presence_log`, `watch_targets`, `tg_*`
+  в его базе пока лежат нетронутыми — стереть их (`db.DROPPED_TABLES`) можно только после его отдельного «да».
 - **Обложки новостей** (`core/newsart.py`, тумблер `auto:covers`): `poster` — Pillow 1280×720 (фон: фото/ИИ/градиент,
   плашка «семья · вид», заголовок Montserrat, дата); `cover(bot, g, title, text, mode)` — ai · photo · plain, не вышло — градиент.
   Ретранслятор: фото источника (`message_image`, RSS `feed_image`) → `relay_posts.image`, обложка — файл `relay_posts.cover`
@@ -714,10 +705,6 @@ flags — состояние при входе; снимки `snap`+`here` ра�
   повторяет последние 3 (`covers:recent`). Качество: `tech_check` (резкость — отношение краёв после лёгкого размытия;
   <4 — «мутная»), `ai_check` (ИИ со зрением, `CHECK_SYSTEM`: лица, текст, тема); до `TRIES`=3 попыток, берётся лучшая;
   итог — `info` (API отдаёт `image_check`). Перед показом владельцу Claude сам смотрит картинку.
-- **Вся статистика слежки в ЛС** (`core/watchdm.py`, `OnlineWatch.send_full/daily`): то же, что `/admin/watch` и `/admin/tg`, текстом; каждое
-  утро после 9:00 по часам владельца; каждый заход отдельной строкой с секундами (`visits`, не склеивать — просил владелец), файл `full_log` за 90 дней (`watch:daily:<uid>`; не задано — только пока бот на ПК, `SHVEICAR_PC`), кнопки `watchdm:now|on|off`,
-  «📬» в `/бот онлайн`. Событие `offline` (сколько пробыл), выход из Telegram — `tg.just_left`. На ПК сайт слушает только 127.0.0.1:26076 — приём
-  журнала Telegram (программа сама идёт туда, если хостинг лежит), `Web.started` остаётся None. Тесты — `tests/test_watchdm.py`.
 - **Объявления через Claude** (`core/webapi.py`, `ApiPages`): ключ — `/admin` → «🤖 Ключ для Claude» (файл
   `shveicar_api_key.txt` скачивается один раз, в базе `web:api_hash` + `web:api_user`), Bearer-API `/api/v1/me|drafts…`
   (только `owner_ids` и только где `can_manage`), таблица `api_drafts`, превью в ЛС с кнопками `apid:pub|del:<id>`.
