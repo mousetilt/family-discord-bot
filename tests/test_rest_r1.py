@@ -191,6 +191,27 @@ class Terms(unittest.TestCase):
         self.update([], [newbie])
         self.assertEqual([self.row(i)["status"] for i in (fresh, mine)], ["left", "active"])
 
+    def test_left_server_and_returned(self):
+        """Ушёл с сервера и вернулся: роль выдали руками — срок новый, с сегодняшнего дня; прежний не оживает."""
+        newbie = self.p.roles["newbie"]
+        for before in ("ушёл новичком", "сначала сняли роль"):
+            self.bot.db.q("DELETE FROM mentorships")
+            self.nb.roles = [newbie]
+            rid = self.term(days=10, due=-3)
+            if before != "ушёл новичком":
+                self.update([newbie], [])
+                self.assertEqual(self.row(rid)["role_off"], 1)
+            asyncio.run(self.cog.on_member_remove(self.nb))
+            self.assertEqual((self.row(rid)["status"], self.row(rid)["role_off"]), ("left", 0))
+            self.bot.db.q("UPDATE mentorships SET closed_at=? WHERE id=?", (now() - dt.timedelta(days=9)).isoformat(), rid)
+            self.update([], [newbie])
+            self.assertEqual(self.row(rid)["status"], "left", before)
+            fresh = self.bot.db.one("SELECT * FROM mentorships WHERE status='active'")
+            self.assertGreater(fresh["id"], rid)
+            self.assertLess(abs((now() - dt.datetime.fromisoformat(fresh["started_at"])).total_seconds()), 60)
+            self.assertGreater(dt.datetime.fromisoformat(fresh["due_at"]), now() + dt.timedelta(days=1))
+            self.assertIn("новый испытательный срок", self.bot.log.await_args.args[1])
+
     def test_asked_twice_and_promoted(self):
         """Спросили уже дважды, а роль сменили без бота — срок закрывается, а не висит вечно."""
         rid = self.term(asked=1, asks=2, asked_ts=1)
