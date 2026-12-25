@@ -457,11 +457,15 @@ class Activity(commands.Cog):
             return
         if t.date() != due.date() and not db.one("SELECT 1 FROM guild_settings WHERE guild_id=? AND key LIKE 'report:2%' LIMIT 1", g.id):
             return  # семья подключилась посреди недели — первый отчёт в её первое воскресенье
+        prev = db.one("SELECT MAX(key) k FROM guild_settings WHERE guild_id=? AND key LIKE 'report:2%'", g.id)["k"]
+        title = "📊 Отчёт за неделю"
+        if prev and (since := dt.date.fromisoformat(prev.removeprefix("report:"))) < due.date() - dt.timedelta(days=7):
+            title = f"📊 Отчёт с {since:%d.%m}"  # прошлые недели не закрывались — в счётчиках накопилось больше
         c = self.bot.ch(g, "reports")
         if c and self.bot.feature(g, "reports:weekly"):  # отчёт можно выключить, а неделю обнулять надо всегда
             text = await self.build_report(g)
             try:
-                await c.send(embed=self.bot.embed("📊 Отчёт за неделю", text[:4000], config.GOLD, g))
+                await c.send(embed=self.bot.embed(title, text[:4000], config.GOLD, g))
             except discord.DiscordServerError:
                 raise  # сбой на стороне Discord — через час ещё раз
             except discord.HTTPException as e:  # нет прав писать: ждать нечего, неделю всё равно закрываем

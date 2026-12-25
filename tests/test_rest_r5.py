@@ -326,6 +326,19 @@ class Week(unittest.TestCase):
         self.assertEqual((self.left(5), self.left(6)), (0, 5))  # вторая семья ещё ни одной недели не закрывала
 
 
+class LongWeek(Week):
+    """Находка 7: недели не закрывались — отчёт честно говорит, с какого дня цифры."""
+
+    def title(self, gid):
+        return self.cog.bot.embed.call_args_list[0 if gid == 5 else 1].args[0]
+
+    def test_title(self):
+        self.db.gset(5, "report:2026-11-29", 1)
+        self.db.gset(6, "report:2026-12-13", 1)
+        self.tick(self.SUN)
+        self.assertEqual((self.title(5), self.title(6)), ("📊 Отчёт с 29.11", "📊 Отчёт за неделю"))
+
+
 class RealMoney(unittest.TestCase):
     """С-229: торговля за игровую валюту — не сделка за реальные деньги."""
 
