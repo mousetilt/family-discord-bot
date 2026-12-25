@@ -411,7 +411,8 @@ class Journal(commands.Cog):
                                    f"«{quote(after.nick or after.name, 60)}»{self.by(actor, after)}", after, actor, icon="✏️")
         added = [r for r in after.roles if r not in before.roles]
         removed = [r for r in before.roles if r not in after.roles]
-        if added or removed:
+        mute = str(self.bot.db.gget(g.id, "role:n_contracts") or "")  # «📋 Контракты» бот раздаёт всей семье сразу: журнал этим не забиваем
+        if any(str(r.id) != mute for r in added + removed):
             actor = await self.actor(g, A.member_role_update, after.id)
             parts = ([f"+ {', '.join(r.mention for r in added)}"] if added else []) + \
                     ([f"− {', '.join(r.mention for r in removed)}"] if removed else [])

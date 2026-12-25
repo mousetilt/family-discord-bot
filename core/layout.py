@@ -70,6 +70,11 @@ def chan_off(db, g, key):
     return bool(db.gget(gid(g), f"choff:{key}"))
 
 
+def role_idle(bot, g, key):
+    """Роль нужна только включённому модулю, а он выключен: не создаём, не предлагаем и пропажей не считаем."""
+    return key in config.ROLE_MODULE and not bot.feature(g, config.ROLE_MODULE[key])
+
+
 def bind_only(db, g):
     return (db.gget(gid(g), "build:roles") or "create") == "bind"
 

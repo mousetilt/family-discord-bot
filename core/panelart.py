@@ -645,7 +645,8 @@ def notify(look, d):
     """Уведомления. d: items [(название, сколько подписано, значок)], total, updated."""
     b = Board(look, "Уведомления", "bell", "Выбери, о чём тебя звать: кнопки под картинкой", "selfroles", 560,
               "Нажал кнопку — подписался, нажал ещё раз — отписался", d.get("updated"))
-    items, gap, total = d["items"], 16, max(1, int(d.get("total") or 1))
+    items, total = d["items"], max(1, int(d.get("total") or 1))
+    gap = 16 if len(items) < 6 else 10  # шесть карточек: иначе «Мероприятия» не помещаются
     w = (W - 2 * PAD - gap * (len(items) - 1)) / max(1, len(items))
     for i, (name, n, ic) in enumerate(items):
         x0, x1 = int(PAD + i * (w + gap)), int(PAD + i * (w + gap) + w)
@@ -653,7 +654,8 @@ def notify(look, d):
         c, im = (x0 + x1) / 2, icon(ic, 92, b.t)
         if im is not None:
             b.im.paste(im, (int(c - 46), b.top + 22), im)
-        b.d.text((c, b.top + 146), fitted(name, bold, (26, 24, 21), w - 20)[1], font=fitted(name, bold, (26, 24, 21), w - 20)[0], fill=b.t.text, anchor="mm")
+        font, text = fitted(name, bold, (26, 24, 21), w - gap)
+        b.d.text((c, b.top + 146), text, font=font, fill=b.t.text, anchor="mm")
         b.d.text((c, b.top + 212), str(n), font=heavy(66), fill=b.t.gold, anchor="mm")
         b.d.text((c, b.top + 264), plural(n, "подписан", "подписаны", "подписано") if n else "пока никто", font=medium(21), fill=b.t.muted, anchor="mm")
         b.progress(x0 + 24, b.top + 304, x1 - 24, n / total, thick=16)

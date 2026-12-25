@@ -231,7 +231,7 @@ class LayoutPages:
         for k, name, about in layout.ACCESS:
             if not any(g.get_role(x) for x in layout.key_ids(db, g, k)):
                 missing.append((k, name, about))
-        service = [x for x in layout.SERVICE if not any(g.get_role(i) for i in layout.key_ids(db, g, x[0]))]
+        service = [x for x in layout.SERVICE if not any(g.get_role(i) for i in layout.key_ids(db, g, x[0])) and not layout.role_idle(self.bot, g, x[0])]
         missing += service
         mk = "".join(f'<label><input type="checkbox" name="mk" value="{k}"'
                      f'{"" if layout.role_off(db, g, k) else " checked"}><span><b>{esc(n)}</b><br><span class="muted '

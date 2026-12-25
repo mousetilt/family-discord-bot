@@ -391,7 +391,7 @@ class BuildAndOffRoles(unittest.TestCase):
         self.assertEqual((db.gget(5, "role:newbie"), db.gget(5, "roleoff:newbie")), (None, "1"))
         own[7777].edit.assert_not_called()
         self.assertIn("не использую: " + name, said)
-        self.assertIn("Роли (20)", said)
+        self.assertIn("Роли (21)", said)
 
     def test_taken_role_is_seen(self):
         from core import config
