@@ -19,7 +19,7 @@ from PIL import Image
 
 from cogs import hub
 from cogs import web as w
-from core import design, design_demo, livepanel, panelart, portable, privacy, uploads, webapi, webdesign
+from core import design, design_demo, designai, livepanel, panelart, portable, privacy, uploads, webapi, webdesign
 from core.db import DB
 from tests.test_web import LEAD, OWNER, STRANGER, make_bot
 from tools import design as tool
@@ -424,6 +424,176 @@ class Tab(Base):
         async def fn(c, post):
             self.cog.avatar_block = lambda g, sess: "<div>Аватар Швейцара здесь</div>"
             self.assertIn("Аватар Швейцара здесь", await (await c.get("/g/5?tab=design")).text())
+        self.run_as(fn)
+
+
+def variant(name="Мороз", **theme):
+    return {"name": name, "why": "холодно и строго", "theme": {"bg": "#0a1a3a", "bg2": "#050b18", "accent": "#4fc3f7", "box": "#0b1c45", "ornament": "stars", **theme}}
+
+
+class Ideas(Base):
+    def setUp(self):
+        super().setUp()
+        self.ai = MagicMock(on=True, ask_json=AsyncMock(return_value={"variants": [variant(), variant("Лава", bg="#3a0a0a", accent="#ff5522")]}))
+        self.bot.ai_for.side_effect = lambda g: self.ai
+
+    async def ask(self, c, post, wish="зима"):
+        """→ чем кончилось: ответ на отправку, если отказали сразу, иначе итог из /job."""
+        j = await (await post("/g/5/design", True, do="ideas", wish=wish)).json()
+        if j.get("err"):
+            return j
+        await until(lambda: not self.cog.dz_thinking(self.g))
+        return await (await c.get(f"/g/5/design/job?j={j['job']}")).json()
+
+    def test_answer_is_checked(self):
+        """Чужое, нечитаемое и пустое из ответа ИИ до семьи не доходит."""
+        got = designai.parse({"variants": [
+            variant("<b>Мороз</b>" * 9, text="#0a1a3a", ornament="flora", image="bg-0123456789abcdef.jpg", crest="own", title="Взлом", radius=900, own={"help": "ic-0123456789abcdef.png"}),
+            variant(), {"name": "Мало цветов", "theme": {"bg": "#111111", "accent": "#222222", "box": "red"}}, "мусор", {"theme": 5}, variant("Лава", bg="#3a0a0a")]}, "#d9b25f")
+        self.assertEqual(len(got), 2)  # второй — копия первого, у третьего два цвета
+        self.assertEqual({tuple(x["theme"]) for x in got}, {design.LOOK})  # ни картинок, ни герба, ни заголовка, ни значков
+        t = got[0]["theme"]
+        self.assertEqual((t["ornament"], t["radius"], len(got[0]["name"]) <= designai.NAME_MAX), ("diag", 32, True))
+        self.assertGreater(design.contrast(design.rgb(t["text"]), design.rgb(t["box"])), 6)  # тёмное на тёмном подправили
+        self.assertEqual(designai.parse([variant(ornament="flora")], home=True)[0]["theme"]["ornament"], "flora")
+        for bad in (None, "x", {"variants": None}, [], {"variants": [variant(bg="x", bg2=None, box=5)]}):
+            self.assertEqual(designai.parse(bad), [])
+
+    def test_prompt_follows_the_theme(self):
+        """Добавили в тему цвет или выбор — описание для ИИ обязано про них знать."""
+        self.assertEqual(set(designai.HINTS), set(design.COLORS))
+        self.assertEqual({*designai.HINTS, *designai.CHOOSE, *designai.RANGES}, set(design.LOOK))
+        s = designai.system()
+        for word in (*design.COLORS, *(v for k in designai.CHOOSE for v in design.CHOICES[k] if v != design.HOME_ONLY)):
+            self.assertIn(f'"{word}"', s)
+        self.assertNotIn(design.HOME_ONLY, s)
+        self.assertIn(design.HOME_ONLY, designai.system(True))
+
+    def test_ask_show_apply(self):
+        async def fn(c, post):
+            own, _ = uploads.save_design(5, "bg", pic())
+            icon, _ = uploads.save_design(5, "ic", pic())
+            design.save(self.db, 5, {"image": own, "own": {"help": icon}})
+            hist = self.db.gget(5, design.HIST)
+            j = await self.ask(c, post, "зима <script>")
+            self.assertEqual(len(j["styles"]), 2)
+            key = next(iter(j["styles"]))
+            self.assertEqual(self.ai.ask_json.await_args.kwargs.get("smart"), True)
+            for html in (j["html"], await (await c.get("/g/5?tab=design")).text()):  # и сразу, и после обновления страницы
+                self.assertIn("Мороз", html)
+                self.assertIn(f'data-style="{key}"', html)
+                self.assertNotIn("зима <script>", html)
+            self.assertEqual(self.db.gget(5, design.HIST), hist)  # пока не применили, в историю ничего не попало
+            r = await c.get(f"/g/5/design/idea/{key[5:]}")
+            self.assertEqual((r.status, r.content_type), (200, "image/jpeg"))
+            for bad in ("0-0", key[5:-1] + "9", "x"):
+                self.assertEqual((await c.get(f"/g/5/design/idea/{bad}")).status, 404)
+            r = await post("/g/5/design", do=key, p="")  # без скриптов — применяется сразу
+            self.assertIn("saved=", r.headers["Location"])
+            t = design.saved(self.db, 5)
+            self.assertEqual((t["bg"], t["ornament"], t["image"], t["own"]), ("#0a1a3a", "stars", own, {"help": icon}))  # своё сохранилось
+            await post("/g/5/design", do="undo")
+            self.assertEqual(design.saved(self.db, 5), {"image": own, "own": {"help": icon}})
+            self.assertTrue(designai.load(self.db, 5)["list"])  # отмена оформления варианты не трогает
+            self.assertIn("err=", (await post("/g/5/design", do="idea:1-0", p="")).headers["Location"])  # карточка со старой страницы
+            await post("/g/5/design", do=key, p="jobs")
+            self.assertEqual((design.saved(self.db, 5, "jobs")["bg"], design.saved(self.db, 5).get("bg")), ("#0a1a3a", None))  # только этой панели
+            self.assertNotIn(designai.KEY, portable.export(self.db, 5)["settings"])
+            self.assertNotIn("зима", json.dumps(portable.export(self.db, 5), ensure_ascii=False))
+        self.run_as(fn)
+
+    def test_limits_and_failures(self):
+        async def fn(c, post):
+            self.assertIn("Опиши", (await self.ask(c, post, " "))["err"])
+            self.ai.ask_json.return_value = {"variants": [{"name": "x", "theme": {}}]}
+            self.assertIn("непонятно", (await self.ask(c, post))["err"])
+            self.ai.ask_json.side_effect = webdesign.AIUnavailable("лимит на сегодня")
+            self.assertIn("лимит на сегодня", (await self.ask(c, post))["err"])
+            self.assertEqual(designai.left(self.db, 5), designai.DAY_MAX)  # неудачи в счёт не идут
+            gate = asyncio.Event()
+
+            async def slow(*a, **k):
+                await gate.wait()
+                return {"variants": [variant()]}
+            self.ai.ask_json.side_effect = slow
+            first = await (await post("/g/5/design", True, do="ideas", wish="раз")).json()
+            self.assertIn("дождись", (await (await post("/g/5/design", True, do="ideas", wish="два")).json())["err"])
+            self.assertEqual(await (await c.get(f"/g/5/design/job?j={first['job']}")).json(), {})
+            self.assertIn(first["job"], await (await c.get("/g/5?tab=design")).text())  # обновили страницу — ждём дальше
+            gate.set()
+            await until(lambda: not self.cog.dz_thinking(self.g))
+            for _ in range(designai.DAY_MAX - 1):
+                self.assertIn("styles", await self.ask(c, post))
+            self.assertIn("На сегодня хватит", (await self.ask(c, post))["err"])
+            self.assertEqual(designai.left(self.db, 6), designai.DAY_MAX)  # у другой семьи — свой счёт
+            self.assertIn("перезапускался", (await (await c.get("/g/5/design/job?j=i1")).json())["err"])
+            self.ai.on = False
+            self.assertIn("ключ", (await self.ask(c, post))["err"])
+            t = await (await c.get("/g/5?tab=design")).text()
+            self.assertIn("?tab=ai", t.split("Готовые стили")[0])
+            self.assertNotIn('value="ideas"', t)
+        self.run_as(fn)
+
+
+class Icons(Base):
+    def put(self, c, name, raw=None, js=True, file="i.png"):
+        d = aiohttp.FormData()
+        for k, v in (("csrf", self.csrf), ("do", "icon"), ("ic", name)):
+            d.add_field(k, v)
+        d.add_field("f_icon", pic() if raw is None else raw, filename=file)
+        return c.post("/g/5/design", data=d, headers={"X-Design": "1"} if js else {}, allow_redirects=False)
+
+    def test_replace_and_return(self):
+        async def fn(c, post):
+            design.save(self.db, 5, {"bg": "#102030"})
+            self.want_set.reset_mock()
+            j = await (await self.put(c, "treasury")).json()
+            self.assertIn("Казна", j["saved"])
+            file = design.saved(self.db, 5)["own"]["treasury"]
+            self.assertIn(file, j["html"])
+            self.want_set.assert_called_with(self.bot, self.g)  # кнопки — тоже
+            r = await c.get(f"/g/5/design/file/{file}")
+            self.assertEqual((r.status, r.content_type), (200, "image/png"))
+            r = await self.put(c, "lock", js=False)  # без скриптов
+            self.assertIn("saved=", r.headers["Location"])
+            t = await (await c.get("/g/5?tab=design")).text()
+            for word in ("Свои значки", "noicon:treasury", "noicon:lock", file):
+                self.assertIn(word, t)
+            await post("/g/5/design", do="apply", **self.fields(bg="#445566"))  # «Применить» значки не сбрасывает
+            self.assertEqual((design.saved(self.db, 5)["bg"], set(design.saved(self.db, 5)["own"])), ("#445566", {"treasury", "lock"}))
+            look = await livepanel.look(self.bot, self.g, "jobs")
+            self.assertEqual(look["own"]["treasury"], uploads.read_design(5, file))
+            await post("/g/5/design", True, do="noicon:treasury")
+            self.assertEqual(set(design.saved(self.db, 5)["own"]), {"lock"})
+            await post("/g/5/design", do="undo")
+            self.assertEqual(design.saved(self.db, 5)["own"]["treasury"], file)
+            self.assertNotIn("noicon:", await (await c.get("/g/5?tab=design&p=jobs")).text())  # у отдельной панели своих значков нет
+        self.run_as(fn)
+
+    def test_refusals(self):
+        async def fn(c, post):
+            for name, raw, why in (("нет", None, "Такого значка нет"), ("help", b"<script>", "не картинка"), ("help", b"", "Выбери")):
+                self.assertIn(why, (await (await self.put(c, name, raw)).json())["err"])
+            self.assertEqual(design.saved(self.db, 5), {})
+            await self.put(c, "help")
+            await self.put(c, "home")
+            with patch.object(design, "OWN_MAX", 2):
+                self.assertIn("уже 2", (await (await self.put(c, "lock")).json())["err"])
+                self.assertIn("saved", await (await self.put(c, "help")).json())  # заменить уже заменённый можно
+            alien, _ = uploads.save_design(6, "ic", pic())
+            self.assertEqual(self.cog.dz_mine(self.g, {"own": {"help": alien}})["own"], {})  # чужой файл в заготовке
+        self.run_as(fn)
+
+    def test_draft_keeps_icons(self):
+        """Семья применила заготовку дизайнера — свои значки остались."""
+        async def fn(c, post):
+            await self.put(c, "help")
+            own = design.saved(self.db, 5)["own"]
+            self.db.q("INSERT INTO design_req(guild_id, user_id, status, ts, upd) VALUES(5,?,'draft',1,1)", LEAD)
+            self.db.q("INSERT INTO design_msg(req_id, guild_id, who, text, theme, ts) VALUES(1,5,'studio','x',?,1)", json.dumps({"theme": {"bg": "#111111"}, "panels": []}))
+            self.assertEqual((await c.get("/g/5/design/draft/1")).status, 200)
+            await post("/g/5/design/take", m=1)
+            self.assertEqual(design.saved(self.db, 5), {"bg": "#111111", "own": own})
         self.run_as(fn)
 
 

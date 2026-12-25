@@ -23,6 +23,7 @@ CHOICES = {
 }
 LIMITS = {"strength": (0.0, 1.0, 0.5), "dark": (0.0, 0.9, 0.5), "blur": (0, 20, 6), "radius": (0, 32, 20), "alpha": (0.3, 1.0, 0.78)}
 FLAGS = {"icons": True}
+LOOK = (*COLORS, "ornament", "strength", "font", "frame", "tile", "fill", "glyph", "radius", "alpha")  # что меняет готовый стиль и вариант от ИИ
 TEXTS = {"title": 40, "sub": 90}  # только у отдельной панели
 HOME_ONLY = "flora"  # роспись главного сервера другим не отдаём
 ICONS = {  # значок (assets/glyphs, appemoji.LIST) → как назвать его человеку; семья может заменить любой своей картинкой — поле own общей темы

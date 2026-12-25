@@ -473,6 +473,7 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
         self.con_ver, self.con_typing = {}, {}  # пульт: канал → версия; канал → кто печатает
         self.ears, self.ear_notes = {}, {}  # кто слушает войс с пульта; предупреждения людям в войсе
         self.rec_ts = {}  # сервер → когда ИИ придумывал вопросы (вкладка «Набор»)
+        self.dz_think = {}  # оформление: сервер → просьба к ИИ придумать варианты
         self.dz_jobs, self.dz_next, self.dz_style = {}, {}, asyncio.Lock()  # оформление: сервер → рисование картинки; человек → когда можно следующий просмотр
         self.updating = None  # задача «обновиться и перезапуститься» (кнопка на главной)
         self.scan = {"on": False, "done": 0, "total": 0, "found": 0}  # поиск старых переписок
