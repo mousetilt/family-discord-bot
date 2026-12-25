@@ -45,6 +45,10 @@ class LoginError(Exception):
     """Не удалось войти на форум (неверные данные, двухфакторка, капча) — без смены данных не повторяем."""
 
 
+class LoginLater(LoginError):
+    """Форум не показал форму входа (сбой, работы): пароль ни при чём, можно попробовать позже."""
+
+
 class Stopped(LoginError):
     """Аккаунт отключили или сменили, пока шла проверка: этим клиентом больше не ходим."""
 
@@ -287,6 +291,12 @@ def _nearest(near):
     return best
 
 
+def _labelled(text, start):
+    """Имя стоит в строке «Ответчик: …» или после «vs»."""
+    before = text[text.rfind("\n", 0, start) + 1:start]
+    return bool(":" in before and DEF_LABEL.search(before.split(":")[0]) or re.search(r"\bvs\b", before, re.I))
+
+
 def _role_at(text, start, end):
     line_start = text.rfind("\n", 0, start) + 1
     line_end = text.find("\n", end)
@@ -527,7 +537,8 @@ def find_person(people, text, rx=None):
 
 def analyze(title, text, author, rx, people=(), head_rx=None, ignore=()):
     """Есть ли в теме член семьи и в какой роли. → None (нет) или {role, who (запись из people или None), name (как написано),
-    head (дело против Главы по должности/имени), unsure (под имя подходят несколько — надо уточнить)}."""
+    head (дело против Главы по должности/имени), unsure (под имя подходят несколько — надо уточнить), sure (ответчик назван прямо:
+    строкой «Ответчик:», в заголовке или по статику — мнение ИИ это не отменяет)}."""
     full = norm(title) + "\n" + norm(text)
     low = full.lower()
     if any(w and norm(w).lower() in low for w in ignore):
@@ -555,13 +566,16 @@ def analyze(title, text, author, rx, people=(), head_rx=None, ignore=()):
         name = full[max(0, s - 25):e].split("\n")[-1].split(":")[-1].strip()
         if near and near[-1][:1].isupper() and full[e:].lstrip(" ,-(«[\"“„'").startswith(near[-1]):
             name += " " + near[-1]  # «Ульянов Сергей»
-        cands.append({"role": _role_at(full, s, e), "who": who, "name": name, "head": by_title or bool(who and who.get("head")),
+        role = _role_at(full, s, e)
+        sure = role == "defendant" and bool(preset or e <= len(norm(title)) or _labelled(full, s))
+        cands.append({"role": role, "sure": sure, "who": who, "name": name, "head": by_title or bool(who and who.get("head")),
                       "unsure": unsure and not who, "static": bool(preset),
                       "named": not who and any(w[:1].isupper() for w in near)})  # рядом чьё-то имя, но не из наших
     rank = max(ROLE_RANK[c["role"]] for c in cands)
     top = [c for c in cands if ROLE_RANK[c["role"]] == rank]
     # точнее всего статик, потом узнанное имя, потом — первое упоминание
     best = next((c for c in top if c["static"]), None) or next((c for c in top if c["who"]), None) or top[0]
+    best["sure"] = any(c["sure"] for c in top)
     if best["role"] != "defendant" and author and rx and rx.search(norm(author)):
         best["role"] = "plaintiff" if best["role"] == "mention" else best["role"]  # тему подал сам член семьи
     if best["who"] is None and not best["head"]:
@@ -570,7 +584,7 @@ def analyze(title, text, author, rx, people=(), head_rx=None, ignore=()):
         others = [p for i, p in enumerate(others) if p not in others[:i]]
         if len(others) == 1:
             best.update(who=others[0], head=bool(others[0].get("head")), unsure=False)
-    return {k: best[k] for k in ("role", "who", "name", "head", "unsure")}
+    return {k: best[k] for k in ("role", "who", "name", "head", "unsure", "sure")}
 
 
 SELF_WORDS = {"я", "меня", "мне", "себя", "самого себя"}
@@ -699,7 +713,7 @@ class ForumClient:
             return
         tok = BeautifulSoup(html, "html.parser").select_one("input[name=_xfToken]")
         if not tok or not tok.get("value"):
-            raise LoginError("форум не отдал форму входа — попробую позже")
+            raise LoginLater("форум не отдал форму входа — попробую позже")
         await self._pause()
         data = {"login": self.login, "password": self.password, "remember": "1", "_xfToken": tok["value"],
                 "_xfRedirect": f"{BASE}/"}

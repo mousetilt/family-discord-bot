@@ -83,6 +83,23 @@ def same_order(db, gid, quote, provider):
                   1 if is_test(db, provider) else 0)
 
 
+def promo_busy(db, gid, code):
+    """Скидка уже стоит в выставленном и ещё не оплаченном счёте: одноразовый код во второй раз не даём. → причина или None."""
+    p = B.promo(db, code) if code else None
+    if not p:
+        return None
+    t = int(time.time())
+    held = db.all("SELECT o.guild_id, o.promo, p.first_only FROM pay_orders o JOIN promos p ON p.code=o.promo WHERE "
+                  "(o.status='open' AND o.created>?) OR (o.status='new' AND o.created>?)", t - ORDER_TTL, t - 600)
+    mine = [o for o in held if o["guild_id"] == int(gid)]
+    if p["per_guild"] and any(o["promo"] == p["code"] for o in mine) or p["first_only"] and any(o["first_only"] for o in mine):
+        return ("Скидка уже стоит в счёте, который ваша семья ещё не оплатила. Оплати его (те же тариф, срок и способ оплаты) или "
+                "подожди около часа, пока он истечёт")
+    if p["max_uses"] and B.uses(db, p["code"]) + sum(o["promo"] == p["code"] for o in held) >= p["max_uses"]:
+        return "Последнее использование промокода сейчас в чужом неоплаченном счёте. Попробуй через час"
+    return None
+
+
 def too_many(db, gid):
     return db.one("SELECT COUNT(*) n FROM pay_orders WHERE guild_id=? AND status IN ('new','open') AND created>?",
                   int(gid), int(time.time()) - REUSE_SEC)["n"] >= MAX_OPEN

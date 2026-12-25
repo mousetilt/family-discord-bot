@@ -77,6 +77,10 @@ class AIUnavailable(Exception):
     pass
 
 
+class EmptyAnswer(AIUnavailable):
+    """ИИ на связи, но текста не дал: запрос заблокирован его фильтром или не хватило места на ответ."""
+
+
 class AI:
     def __init__(self, db, keys=None, scope=None, primary=None):
         """keys=None — ключи из окружения хоста (домашняя семья). keys={'groq': .., 'gemini': .., 'claude': ..} —
@@ -342,7 +346,7 @@ class AI:
                 raise AIUnavailable("Лимит бесплатного ИИ исчерпан — попробуй через несколько минут или завтра")
             raise AIUnavailable(f"Лимит исчерпан ({', '.join(SHORT[p] for p in sorted(limited))}) — попробуй через несколько минут")
         if why:
-            raise AIUnavailable("ИИ не ответил. " + "; ".join([f"{SHORT[p]}: {t}" for p, t in why.items()] + [
+            raise (EmptyAnswer if isinstance(last_err, EmptyAnswer) else AIUnavailable)("ИИ не ответил. " + "; ".join([f"{SHORT[p]}: {t}" for p, t in why.items()] + [
                 f"{SHORT[p]}: лимит исчерпан, попробуй через несколько минут" for p in sorted(limited - set(why))]))
         raise AIUnavailable(f"Ни одна модель не ответила: {str(last_err)[:150]}")
 
@@ -416,7 +420,10 @@ class AI:
             payload.pop("response_format")
             data = await self._post("https://api.groq.com/openai/v1/chat/completions", payload, headers)
         text = data["choices"][0]["message"].get("content") or ""
-        return re.sub(r"<think>.*?</think>", "", text, flags=re.S)  # qwen думает вслух — мысли отрезаем
+        text = re.sub(r"<think>.*?</think>", "", text, flags=re.S)  # qwen думает вслух — мысли отрезаем
+        if not text.strip():
+            raise EmptyAnswer(f"Groq вернул пустой ответ ({data['choices'][0].get('finish_reason') or 'без причины'})")
+        return text
 
     async def _gemini(self, model, system, prompt, max_tokens, json_mode=False, images=None):
         parts = [{"inline_data": {"mime_type": mime, "data": base64.b64encode(raw).decode("ascii")}}
@@ -430,7 +437,11 @@ class AI:
                                 payload, {"x-goog-api-key": self.keys.get("gemini", "")})
         cands = data.get("candidates") or []
         parts = (cands[0].get("content") or {}).get("parts", []) if cands else []
-        return "".join(p.get("text", "") for p in parts if not p.get("thought"))
+        text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
+        if not text.strip():  # запрос заблокирован фильтром или не хватило места на ответ — пусть отвечает следующий
+            why = (data.get("promptFeedback") or {}).get("blockReason") or (cands[0].get("finishReason") if cands else "")
+            raise EmptyAnswer(f"Gemini вернул пустой ответ ({why or 'без причины'})")
+        return text
 
     EMBED_MODEL = "gemini-embedding-001"
     EMBED_DIM = 256  # укороченные векторы: в 3 раза меньше памяти и счёта, точность для поиска по правилам та же

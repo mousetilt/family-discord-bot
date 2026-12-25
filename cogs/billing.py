@@ -71,16 +71,20 @@ class Billing(commands.Cog):
             if not g or self.is_home(g) or db.gget(g.id, "bill:warned") == str(r["until"]):
                 continue
             db.gset(g.id, "bill:warned", r["until"])
-            grace = (f" Если не продлить, ещё {billing.GRACE_DAYS} дн. всё будет работать, потом — бесплатный тариф."
-                     if r["source"] == "pay" else "")
+            then = f"снова {billing.tier_name(r['base'])} (он у вас навсегда)" if r["base"] else "бесплатный тариф"
+            grace = (f" Если не продлить, ещё {billing.GRACE_DAYS} дн. всё будет работать, потом — {then}."
+                     if r["source"] == "pay" else f" Потом — {then}." if r["base"] else "")
             await self.tell(g, f"🎩 Тариф {billing.tier_name(r['tier'])} закончится "
                                f"{billing.fmt_until(r['until'])}.{grace}")
         for r in billing.ended(db):
-            billing.revoke(db, r["guild_id"], note="срок кончился")
+            back = billing.expire(db, r["guild_id"])
             self.bot._ai_cache.pop(r["guild_id"], None)
             g = self.bot.get_guild(r["guild_id"])
             log.info("Подписка %s кончилась: %s", r["guild_id"], r["tier"])
-            if g and not self.is_home(g):
+            if g and not self.is_home(g) and back:
+                await self.tell(g, f"🎩 Тариф {billing.tier_name(r['tier'])} закончился — снова действует ваш "
+                                   f"{billing.tier_name(back)}, он навсегда.")
+            elif g and not self.is_home(g):
                 await self.tell(g, f"🎩 Тариф {billing.tier_name(r['tier'])} закончился — семья на бесплатном. "
                                    "Все данные и настройки на месте; ИИ работает на ваших ключах (/ии ключ), "
                                    "если они есть.")
