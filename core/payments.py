@@ -26,6 +26,7 @@ from core import secret
 # когда семья заплатила), через месяц перестаём — столько счета не живут
 ORDER_TTL, ORDER_SLOW, ORDER_KEEP = 24 * 3600, 3600, 30 * 86400
 REUSE_SEC, MAX_OPEN = 50 * 60, 3  # счёт у сервиса живёт час: тот же заказ — та же ссылка; неоплаченных на семью — не больше
+INVOICE_LIFE = 65 * 60  # столько счёт, о котором сервис не спросить (ключи удалены, другой режим), держит промокод
 SCHEMA = """CREATE TABLE IF NOT EXISTS pay_orders(
     id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, user_id INTEGER, tier TEXT, months INTEGER,
     days INTEGER, currency TEXT, amount REAL, promo TEXT, provider TEXT, ext_id TEXT, url TEXT,
@@ -91,8 +92,10 @@ def promo_busy(db, gid, code):
     if not p:
         return None
     t = int(time.time())
-    held = db.all("SELECT o.guild_id, o.promo, p.first_only FROM pay_orders o JOIN promos p ON p.code=o.promo WHERE "
-                  "(o.status='open' AND o.created>?) OR (o.status='new' AND o.created>?)", t - ORDER_TTL, t - 600)
+    held = [o for o in db.all(
+        "SELECT o.*, p.first_only FROM pay_orders o JOIN promos p ON p.code=o.promo WHERE (o.status='open' AND o.created>?) "
+        "OR (o.status='new' AND o.created>?)", t - ORDER_TTL, t - 600)
+        if o["status"] == "new" or o["created"] > t - INVOICE_LIFE or _askable(db, o)]
     mine = [o for o in held if o["guild_id"] == int(gid)]
     if p["per_guild"] and any(o["promo"] == p["code"] for o in mine) or p["first_only"] and any(o["first_only"] for o in mine):
         return ("Скидка уже стоит в счёте, который ваша семья ещё не оплатила. Оплати его (те же тариф, срок и способ оплаты) или "

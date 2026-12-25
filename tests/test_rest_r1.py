@@ -80,6 +80,19 @@ class Payments(unittest.TestCase):
         self.assertIn("зачтён", asyncio.run(BillingPages.bill_order(web, {"oid": str(o["id"])}, {})))
         self.assertEqual(B.tier_of(db, 1), "plus")
 
+    def test_promo_not_held_by_dead_invoice(self):
+        """Ключи удалены — счёт не проверить: код занят не дольше жизни счёта."""
+        db = e3.mkdb()
+        B.create_promo(db, "SALE", "percent", 20, max_uses=1)
+        o = self.order(db)
+        db.q("UPDATE pay_orders SET promo='SALE' WHERE id=?", o["id"])
+        P.set_conf(db, "fake", None)
+        self.assertIsNotNone(P.promo_busy(db, 2, "SALE"))  # счёт ещё может быть жив
+        db.q("UPDATE pay_orders SET created=created-4000 WHERE id=?", o["id"])
+        self.assertIsNone(P.promo_busy(db, 2, "SALE"))
+        P.set_conf(db, "fake", {"token": "good", "test": False})
+        self.assertIsNotNone(P.promo_busy(db, 2, "SALE"))  # проверить есть чем — ждём ответа сервиса
+
 
 if __name__ == "__main__":
     unittest.main()
