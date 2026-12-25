@@ -11,9 +11,11 @@ import discord
 from discord.ext import commands, tasks
 
 from core import config, livepanel
+from core.ai import EmptyAnswer
 from core.botcore import ONLY_USERS, guarded, now, now_iso, role_why, safe_dm, warn_note
 
 log = logging.getLogger("family-bot.mod")
+BATCH_TRIES = 8  # запросов к ИИ на одну пачку сообщений, если он на неё не отвечает
 
 RULES = [  # (флаг в /настройки, категория, тяжесть, шаблон)
     ("invites", "Реклама другого сервера", "medium",
@@ -21,8 +23,11 @@ RULES = [  # (флаг в /настройки, категория, тяжест�
     ("scam", "Скам / фишинг", "high",
      re.compile(r"(free\s*nitro|бесплатн\w*\s*нитро|steamcommunity\.(?!com)\w+|dlscord|disc0rd|discorcl)", re.I)),
     ("realmoney", "Сделка за реальные деньги (PermBan на проекте!)", "medium",
-     re.compile(r"(прода[мю]|куплю|покупаю|продаю|обменяю)[^\n]{0,40}(вирт|валют|акк|аккаунт|кк\b|лям)[^\n]{0,60}"
-                r"(руб|₽|реал|карт[уыа]|сбер|тиньк|киви|qiwi|usdt|крипт|донат\s*за)", re.I)),
+     # рубль — игровая валюта: «за 50 лям руб» — цена в игре, а «10кк за 500 руб» — настоящие деньги
+     re.compile(r"(прода[мюё]|куплю|покупаю|продаю|обменяю)[^\n]{0,40}(вирт|валют|\bакк(?:[аи]|ов|аунт\w*)?\b|кк\b|лям)[^\n]{0,60}?"
+                r"((?<![\d.,])(?<!\d )(?!\d{1,3}(?:[ .]?\d{3}){2})(?:(?<!кк )(?<!лям )(?<!лямов )(?<!ляма )|(?!\d{3} ?(?:к|т|\d{3})))\d+(?:[ .,]\d+)*"
+                r" ?(?:к|т|тыс\w*)? ?(?:руб|₽)|\bза\s+руб|\bреал(?:а|ом|у|ы)?\b|реальн\w*\s+(?:деньг|денег|бабл|бабк|руб)|"
+                r"\b(?:на|по)\s+карт[уые]\b|банковск|сбер|тиньк|киви|qiwi|usdt|крипт|донат\s*за)", re.I)),
 ]
 INVITE_RX = re.compile(r"(?:discord\.gg/|discord(?:app)?\.com/invite/)([\w-]+)", re.I)
 SEVERITY_COLOR = {"low": 0xFDD835, "medium": 0xFB8C00, "high": 0xE53935}
@@ -38,7 +43,7 @@ AM_KEYWORD = {  # название → (тумблер moderation:<…>, regex-�
                              r"(?:[abd-z]|c[a-np-z]|co[a-ln-z]|c\b|co\b|com[a-z-]|com\.[a-z]))"],
                     "Похоже на скам-ссылку — сообщение не отправлено."),
     "сделки за реал": ("realmoney", [r"(?i)(прода[мюё]|куплю|покупаю|обменяю)[^\n]{0,40}(вирт|валют|акк|кк|лям)[^\n]{0,60}"
-                        r"(руб|₽|реал|карт|сбер|тиньк|qiwi|usdt|крипт)"],
+                        r"(\bза ?\d+ ?(руб|₽)|\bреал\b|реальн\S* ден|на карт|сбер|тиньк|qiwi|usdt|крипт)"],
                        "Сделки за реальные деньги запрещены правилами проекта."),
 }
 
@@ -297,9 +302,21 @@ class Moderation(commands.Cog):
                     log.exception("ИИ-модерация «%s»", batch[0].guild.name)
 
     async def check_batch(self, g, batch):
+        """Проверить пачку. ИИ промолчал (обычно из-за одного сообщения) — делим её пополам, чтобы проверить остальные."""
         ai = self.bot.ai_for(g)
         if not ai.on:
             return
+        parts, tries = [batch], BATCH_TRIES
+        while parts and tries:
+            part, tries = parts.pop(0), tries - 1
+            if not await self.check_part(g, ai, part) and len(part) > 1:
+                half = (len(part) + 1) // 2
+                parts += [part[:half], part[half:]]
+        if parts:
+            log.warning("ИИ-модерация «%s»: не проверено сообщений — %s", g.name, sum(map(len, parts)))
+
+    async def check_part(self, g, ai, batch):
+        """→ False, если ИИ на связи, но на эту пачку не ответил: стоит попробовать меньшими частями."""
         # каждое сообщение — строка JSON: перенос строки в чужом тексте остаётся внутри кавычек и чужой строкой не притворится
         lines = [json.dumps({"i": i, "channel": m.channel.name, "author": m.author.display_name, "text": m.content[:400]},
                             ensure_ascii=False) for i, m in enumerate(batch)]
@@ -317,10 +334,15 @@ class Moderation(commands.Cog):
                   'нет нарушений и споров — {"violations":[],"conflicts":[]}.')
         try:
             data = await ai.ask_json(system, "\n".join(lines), max_tokens=700, light=True)
+        except EmptyAnswer as e:
+            data = None
+            log.info("ИИ-модерация: %s", e)
         except Exception as e:
             log.warning("ИИ-модерация: %s", e)
-            return
-        for v in (data or {}).get("violations", []) if isinstance(data, dict) else []:
+            return True
+        if not isinstance(data, dict):  # фильтр ИИ не пропустил пачку или ответ не разобрать
+            return False
+        for v in data.get("violations") or []:
             try:
                 m = batch[int(v.get("i"))]
             except (TypeError, ValueError, IndexError):
@@ -328,12 +350,13 @@ class Moderation(commands.Cog):
             await self.flag(m, str(v.get("category", "нарушение"))[:60], str(v.get("severity", "low")),
                             str(v.get("reason", ""))[:300], True)
         if self.bot.feature(g, "moderation:conflicts"):
-            for c in (data or {}).get("conflicts", []) if isinstance(data, dict) else []:
+            for c in data.get("conflicts") or []:
                 try:
                     m = batch[int(c.get("i"))]
                 except (TypeError, ValueError, IndexError, AttributeError):
                     continue
                 await self.conflict(g, m, c, batch)
+        return True
 
     def note_conflict(self, g, m, c, batch):
         """Кто участвовал в споре — для сводки старшему составу на сайте (flags, status='conflict': не в очереди

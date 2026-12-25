@@ -18,7 +18,7 @@ from core import config, projects
 from core.ai import AIUnavailable
 from core.kb import (SHARED_PROJECT, outdated, FetchBlocked, LoginRequired, NoAccess, fetch_url, forum_rest, new_session,
                      read_file)
-from core.forum import SECTIONS, thread_id
+from core.forum import SECTIONS, LoginError, thread_id
 from core.family import text as family_text
 from core.vision import read_images
 from core.legal import SECTION_TEMPLATE, TEMPLATES, change_report, pick_template, topic_hints, topic_words, verify
@@ -319,7 +319,7 @@ class Lawyer(commands.Cog):
             if not (fw and tid):
                 raise ValueError("практику обновляет форум-монитор")
             return await fw.practice_doc(g, tid)
-        got = await fw.fetch_doc(g, r["url"]) if acct and fw and tid else None
+        got = await fw.fetch_doc(g, r["url"]) if acct and fw and tid and fw.can_login(g) else None
         got = got or await self.fetch(g, r["url"], session=session)
         return got[1]
 
@@ -1054,6 +1054,9 @@ class Lawyer(commands.Cog):
                                 await asyncio.sleep(max(60, forum_rest() + 5))
                                 continue
                             errs.setdefault("⏳ форум не пустил (анти-флуд) — повтори позже", []).append(r)
+                        except LoginError:
+                            errs.setdefault("🔑 вход на форум не работает — владелец сервера: `/форум вход`", []).append(r)
+                            break
                         except LoginRequired:
                             errs.setdefault("🔒 тема закрыта, аккаунта форума нет (`/форум вход`)", []).append(r)
                             break

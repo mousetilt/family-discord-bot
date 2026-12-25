@@ -257,6 +257,31 @@ class Money(e3.Billing):
         self.assertEqual(len(told), 1)
         self.assertEqual(B.tier_of(db, 3 - told[0]), "pro")
 
+    def test_end_returns_forever_plan(self):
+        """М-36 и С-62 вместе: под «Про» был «Плюс навсегда» — семье говорим о нём; оплатила заново — молчим."""
+        from cogs.billing import Billing as Cog
+        db = e3.mkdb()
+        old = int(time.time()) - 90 * B.DAY
+        for g in (1, 2):
+            B.grant(db, g, "plus", 0, at=old)
+            B.grant(db, g, "pro", 30, at=old)
+        B.grant(db, 3, "plus", 30, at=old)
+        c = Cog.__new__(Cog)
+        c.bot = MagicMock(db=db, home_id=99, _ai_cache={})
+        c.bot.get_guild.side_effect = lambda i: types.SimpleNamespace(id=i)
+        told = {}
+
+        async def tell(g, text):
+            told[g.id] = text
+            if len(told) == 1:
+                B.grant(db, 3 - g.id, "pro", 30)  # пока пишем первой, вторая продлила
+        c.tell = tell
+        asyncio.run(c.loop.coro(c))
+        self.assertEqual(len(told), 2)
+        self.assertIn("навсегда", next(iter(told.values())))
+        self.assertIn("на бесплатном", told[3])
+        self.assertEqual(sorted(B.tier_of(db, i) for i in (1, 2, 3)), ["free", "plus", "pro"])
+
     def test_late_payment(self):
         """С-122: бот лежал больше суток или способ выключили — оплаченное всё равно зачисляется."""
         db = e3.mkdb()
