@@ -410,6 +410,45 @@ class EmptyAi(unittest.TestCase):
         self.assertEqual(len(seen), mod.BATCH_TRIES)
 
 
+def family_ai(keys, answer):
+    """Настоящий AI с подменённой сетью → (ai, список позванных моделей)."""
+    ai, calls = AI(DB(":memory:"), keys=keys, scope=5), []
+
+    async def post(url, payload, headers, timeout=30):
+        calls.append(url.split("/")[-1].split(":")[0] if "google" in url else payload["model"])
+        return answer(payload)
+    ai._post = post
+    return ai, calls
+
+
+class Blocked(unittest.TestCase):
+    """Находка 3: запрос, не принятый фильтром Gemini, не гоняем по всем его моделям, а пустые ответы считаем."""
+
+    def test_next_provider_and_counted(self):
+        def answer(p):
+            if "contents" in p:
+                return {"promptFeedback": {"blockReason": "PROHIBITED_CONTENT"}}
+            return {"choices": [{"message": {"content": "ок"}}]}
+        ai, calls = family_ai({"gemini": "k", "groq": "k"}, answer)
+        ai.provider, ai.models, ai.backups = "gemini", ["gemini-3.5-flash-lite", "gemini-3.5-flash"], ["groq"]
+        self.assertEqual(asyncio.run(ai.ask("s", "p", light=True)), "ок")
+        self.assertEqual([c.startswith("gemini") for c in calls], [True, False])
+        self.assertEqual(ai.used_today(), 2)
+
+    def test_moderation_retries_one_model(self):
+        ai, calls = family_ai({"gemini": "k"}, lambda p: {"candidates": [{"finishReason": "MAX_TOKENS"}]})
+        cog = mod.Moderation.__new__(mod.Moderation)
+        cog.bot = MagicMock()
+        cog.bot.brand, cog.bot.ai_for.return_value = lambda g, t: t, ai
+        batch = [MagicMock(content="ок") for _ in range(40)]
+        for m in batch:
+            m.channel.name, m.author.display_name = "чат", "Петя"
+        asyncio.run(cog.check_batch(NS(name="s"), batch))
+        self.assertEqual(len(calls), len(ai.models) + mod.BATCH_TRIES - 1)  # все модели — только на целую пачку
+        self.assertEqual(set(calls[len(ai.models):]), {ai.models[0]})
+        self.assertEqual(ai.used_today(), len(calls))
+
+
 class ImportLimits(unittest.TestCase):
     def test_bad_file(self):
         """М-19: испорченный файл настроек не пишет в базу ничего негодного."""

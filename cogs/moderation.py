@@ -328,13 +328,14 @@ class Moderation(commands.Cog):
         parts, tries = [batch], BATCH_TRIES
         while parts and tries:
             part, tries = parts.pop(0), tries - 1
-            if not await self.check_part(g, ai, part) and len(part) > 1:
+            # повторы частей — только младшей моделью: перебирать все на каждой части — тратить бесплатный лимит
+            if not await self.check_part(g, ai, part, small=len(part) < len(batch)) and len(part) > 1:
                 half = (len(part) + 1) // 2
                 parts += [part[:half], part[half:]]
         if parts:
             log.warning("ИИ-модерация «%s»: не проверено сообщений — %s", g.name, sum(map(len, parts)))
 
-    async def check_part(self, g, ai, batch):
+    async def check_part(self, g, ai, batch, small=False):
         """→ False, если ИИ на связи, но на эту пачку не ответил: стоит попробовать меньшими частями."""
         # каждое сообщение — строка JSON: перенос строки в чужом тексте остаётся внутри кавычек и чужой строкой не притворится
         lines = [json.dumps({"i": i, "channel": m.channel.name, "author": m.author.display_name, "text": m.content[:400]},
@@ -352,7 +353,7 @@ class Moderation(commands.Cog):
                   '"who":["имена"],"summary":"суть спора в 1-2 предложениях"}]}; '
                   'нет нарушений и споров — {"violations":[],"conflicts":[]}.')
         try:
-            data = await ai.ask_json(system, "\n".join(lines), max_tokens=700, light=True)
+            data = await ai.ask_json(system, "\n".join(lines), max_tokens=700, light=True, small=small)
         except EmptyAnswer as e:
             data = None
             log.info("ИИ-модерация: %s", e)
