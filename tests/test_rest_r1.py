@@ -4,7 +4,7 @@ import asyncio
 import datetime as dt
 import re
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import discord
 
@@ -63,6 +63,7 @@ class Payments(unittest.TestCase):
         from core.webbilling import BillingPages
         db = e3.mkdb()
         o, other = self.order(db), self.order(db, tier="pro")
+        P.set_conf(db, "fake", None)  # ключ убрали: спросить сервис об этих счетах уже нельзя
         web = MagicMock(bot=MagicMock(db=db))
         web.pick_gid.return_value = 1
         web.guild_label.return_value = "Семья"
@@ -70,6 +71,31 @@ class Payments(unittest.TestCase):
         said = asyncio.run(BillingPages.bill_payment(web, data, {"u": 5}))
         self.assertIn("Закрыл неоплаченных счетов: 1", said)
         self.assertEqual([P.order(db, x["id"])["status"] for x in (o, other)], ["byhand", "open"])
+
+    def test_live_order_after_manual(self):
+        """Живой счёт ручная оплата не закрывает: оплатили и его — второй раз не зачислено, владельцу одно письмо."""
+        from cogs.billing import Billing
+        from core.webbilling import BillingPages
+        for months in ("1", "3"):
+            db = e3.mkdb()
+            o = self.order(db)
+            web = MagicMock(bot=MagicMock(db=db))
+            web.pick_gid.return_value, web.guild_label.return_value = 1, "Семья"
+            data = {"tier": "plus", "currency": "RUB", "months": months, "amount": "249", "once": "1"}
+            said = asyncio.run(BillingPages.bill_payment(web, data, {"u": 5}))
+            self.assertNotIn("Закрыл", said)
+            self.assertEqual("напишу тебе" in said, months == "1")
+            self.assertEqual(P.order(db, o["id"])["status"], "open")
+            until = B.row(db, 1)["until"]
+            e3.FakePay.state = {"status": "paid", "amount": o["amount"], "currency": "RUB"}
+            c = Billing.__new__(Billing)
+            c.bot, c.refused, c.tell_owners, c.paid = MagicMock(db=db, home_id=99), {}, AsyncMock(), AsyncMock()
+            for _ in range(2):
+                asyncio.run(Billing.pay_loop.coro(c))
+            self.assertEqual((P.order(db, o["id"])["status"], B.row(db, 1)["until"]), ("byhand", until))
+            c.tell_owners.assert_awaited_once()
+            self.assertIn("Второй раз НЕ выдал", c.tell_owners.await_args.args[0])
+            c.paid.assert_not_awaited()
 
     def test_button_for_old_open(self):
         """«Зачесть» есть и у открытого счёта старше суток, свежий ждёт сервис."""

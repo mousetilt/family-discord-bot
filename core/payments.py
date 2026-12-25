@@ -157,10 +157,14 @@ def paid_by_hand(db, o):
 
 
 def close_by_hand(db, gid, tier, months):
-    """Владелец отметил оплату вручную: неоплаченные счета семьи на то же самое закрываем. → сколько закрыли.
-    told=1 — ему об этом скажет сама форма, отдельное письмо не нужно."""
-    return db.q("UPDATE pay_orders SET status='byhand', told=1 WHERE guild_id=? AND tier=? AND months=? AND status='open'",
-                int(gid), tier, int(months)).rowcount
+    """Владелец отметил оплату вручную: неоплаченные счета семьи на то же самое, о которых сервис уже не спросить, закрываем.
+    → (сколько закрыли, сколько ещё проверяем). Живой счёт семья ещё может оплатить: settle второй раз не зачислит и сообщит
+    владельцу. told=1 — о закрытых скажет сама форма, отдельное письмо не нужно."""
+    rows = db.all("SELECT * FROM pay_orders WHERE guild_id=? AND tier=? AND months=? AND status='open'", int(gid), tier, int(months))
+    gone = [o for o in rows if not _askable(db, o) or o["created"] <= time.time() - ORDER_KEEP]  # старше месяца — уже не спрашиваем
+    closed = sum(db.q("UPDATE pay_orders SET status='byhand', told=1 WHERE id=? AND status='open'", o["id"]).rowcount for o in gone)
+    fresh = time.time() - ORDER_TTL
+    return closed, sum(o["created"] > fresh for o in rows if o not in gone)
 
 
 def by_owner(o, at=None):
