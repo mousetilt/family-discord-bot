@@ -27,6 +27,7 @@ DECISIONS = {
     "extend": ("Продлить на 3 дня", "⏳", discord.ButtonStyle.secondary),
     "fail": ("Не прошёл — исключить", "❌", discord.ButtonStyle.danger),
 }
+REOPEN_DAYS = 30    # вернули роль новичка: срок, закрытый из-за снятой роли не раньше этого, открываем снова
 SETTLE_SEC = 60     # роль новичка сняли руками: столько ждём, не выдадут ли следом другую
 BULK_MAX = 50       # за один массовый перевод — не больше (лимиты Discord на роли)
 ASK_AGAIN = 3 * 86400  # решение по новичку так и не приняли — напоминаем раз в столько секунд
@@ -433,12 +434,16 @@ class Mentorship(commands.Cog):
                                if status == "done" else "🚪 Новичок исключён из семьи. Ветка закрыта.")
 
     async def close_terms(self, guild, uid, status, text):
-        """Закрыть идущий срок человека и его ветку. Роли не трогаем."""
+        """Закрыть идущий срок человека и его ветку. Роли не трогаем. → сколько закрыли без ветки (там об этом не узнают)."""
+        silent = 0
         for row in self.bot.db.all("SELECT * FROM mentorships WHERE guild_id=? AND newbie_id=? AND status='active'",
                                    guild.id, uid):
-            self.bot.db.q("UPDATE mentorships SET status=?, closed_at=? WHERE id=?", status, now_iso(), row["id"])
+            if not self.bot.db.q("UPDATE mentorships SET status=?, closed_at=? WHERE id=? AND status='active'",
+                                 status, now_iso(), row["id"]).rowcount:
+                continue  # пока закрывали соседний, этот уже закрыли
             row = self.bot.db.one("SELECT * FROM mentorships WHERE id=?", row["id"])
             th = await self.get_thread(guild, row["thread_id"])
+            silent += not th
             if th:
                 try:
                     if row["message_id"]:
@@ -447,14 +452,43 @@ class Mentorship(commands.Cog):
                     await th.edit(archived=True, locked=True)
                 except discord.HTTPException:
                     pass
+        return silent
 
     async def not_newbie(self, guild, m):
         """Роль сменили мимо бота (в Discord или на сайте) — срок закрываем по тому, что стало. → что сказать человеку."""
         up = wears(m, set().union(*(role_ids(self.bot, guild, k) for k in ["member", "senior", *config.LEAD])))
         text = ("🎓 Испытательный срок закрыт: роль уже сменили вручную." if up else
                 "🚪 Испытательный срок закрыт: роль новичка сняли вручную.")
-        await self.close_terms(guild, m.id, "done" if up else "left", text)
+        if await self.close_terms(guild, m.id, "done" if up else "left", text):
+            await self.bot.log(guild, f"<@{m.id}>: {text}", "hrlog", 0xFB8C00)
         return text
+
+    async def reopen(self, guild, uid):
+        """Роль новичка вернули руками: срок, закрытый из-за снятой роли, идёт дальше с прежними датами. Ждём, как и в settle:
+        роли меняют по одной, а бот, выдавший роль сам, уже завёл новый срок."""
+        await asyncio.sleep(SETTLE_SEC)
+        m, db = guild.get_member(uid), self.bot.db
+        if not m or not self.is_newbie(guild, m) or (guild.id, uid) in self._assigning:
+            return
+        row = db.one("SELECT * FROM mentorships WHERE guild_id=? AND newbie_id=? ORDER BY id DESC LIMIT 1", guild.id, uid)
+        if not row or row["status"] != "left" or not row["closed_at"] \
+                or now() - parse_dt(row["closed_at"]) > dt.timedelta(days=REOPEN_DAYS):
+            return
+        db.q("UPDATE mentorships SET status='active', closed_at=NULL, asked=0, asked_ts=0, asks=0 WHERE id=?", row["id"])
+        text = "🎓 Роль новичка вернули — испытательный срок идёт дальше, даты прежние."
+        th = await self.get_thread(guild, row["thread_id"])
+        if th:
+            try:
+                await th.edit(archived=False, locked=False)
+                if row["message_id"]:
+                    fresh = db.one("SELECT * FROM mentorships WHERE id=?", row["id"])
+                    await th.get_partial_message(row["message_id"]).edit(embed=self.card(guild, fresh), view=self.view(fresh))
+                await th.send(text)
+            except discord.HTTPException as e:
+                log.info("Ветку срока №%s не открыл снова: %s", row["id"], e)
+        await self.bot.log(guild, f"<@{uid}>: {text}", "hrlog", 0x26A69A)
+        if row["mentor_id"] and not guild.get_member(row["mentor_id"]):  # наставник за это время ушёл
+            await self.reassign_from(guild, row["mentor_id"], "ушёл с сервера")
 
     async def settle(self, guild, uid):
         """Роль новичка пропала. В Discord роли меняют по одной, поэтому ждём, чем всё кончится."""
@@ -671,6 +705,10 @@ class Mentorship(commands.Cog):
         if before.roles != after.roles and self.is_newbie(g, before) and not self.is_newbie(g, after) and self.bot.db.one(
                 "SELECT 1 FROM mentorships WHERE guild_id=? AND newbie_id=? AND status='active'", g.id, after.id):
             self.bot.spawn(self.settle(g, after.id), name="mentor-settle")
+        rookie = role_ids(self.bot, g, "newbie") or role_ids(self.bot, g, "member")
+        if not wears(before, rookie) and wears(after, rookie) and self.bot.db.one(
+                "SELECT 1 FROM mentorships WHERE guild_id=? AND newbie_id=? AND status='left'", g.id, after.id):
+            self.bot.spawn(self.reopen(g, after.id), name="mentor-reopen")
         mentor, vac = self.bot.role(g, "mentor"), self.bot.role(g, "vacation")
         lost = mentor and mentor in before.roles and mentor not in after.roles
         away = vac and vac not in before.roles and vac in after.roles

@@ -1,12 +1,17 @@
 # -*- coding: utf-8 -*-
 """Разбор исправлений «сайт, деньги, кадры»: двойные выплаты и оплаты, письма разработчику, сроки новичков, «Набор»."""
 import asyncio
+import datetime as dt
 import unittest
 from unittest.mock import MagicMock, patch
 
+import discord
+
 from core import billing as B
 from core import payments as P
+from core.botcore import now
 from tests import test_audit_r4 as r4
+from tests import test_medium_e2 as e2
 from tests import test_medium_e3 as e3
 
 
@@ -118,6 +123,44 @@ class Tickets(unittest.TestCase):
     def test_second_owner_at_once(self):
         self.assertEqual(self.send(lambda u, n: "closed" if u == 1 else None), [(1, 0), (2, 0)])
         self.assertEqual(self.send(lambda u, n: "сбой" if u == 1 and n < 3 else None), [(1, 0), (2, 0), (1, 60), (1, 660)])
+
+
+class Terms(unittest.TestCase):
+    setUp, term, row = e2.Mentors.setUp, e2.Mentors.term, e2.Mentors.row
+
+    def update(self, before, after):
+        """Смена ролей → задачи, которые она запустила, выполнены."""
+        jobs = []
+        self.bot.is_family = MagicMock(return_value=True)
+        self.bot.spawn = MagicMock(side_effect=lambda c, name=None: jobs.append(c))
+        b = MagicMock(spec=discord.Member, id=7, roles=before)
+        self.nb.roles = after
+        with patch("cogs.mentorship.SETTLE_SEC", 0):
+            asyncio.run(self.cog.on_member_update(b, self.nb))
+            for job in jobs:
+                asyncio.run(job)
+
+    def test_role_taken_and_returned(self):
+        """Срок без ветки закрылся — кадры об этом узнают; вернули роль — идёт дальше с прежними датами."""
+        rid, newbie = self.term(due=5), self.p.roles["newbie"]
+        due = self.row(rid)["due_at"]
+        self.update([newbie], [])
+        self.assertEqual(self.row(rid)["status"], "left")
+        self.assertIn("сняли вручную", self.bot.log.await_args.args[1])
+        self.assertEqual(self.bot.log.await_args.args[2], "hrlog")
+        self.update([], [newbie])
+        self.assertEqual((self.row(rid)["status"], self.row(rid)["due_at"], self.row(rid)["closed_at"]), ("active", due, None))
+
+    def test_no_reopen(self):
+        """Старый закрытый и уже начатый ботом срок не трогаем."""
+        newbie = self.p.roles["newbie"]
+        old = self.term(status="left", closed_at=(now() - dt.timedelta(days=31)).isoformat())
+        self.update([], [newbie])
+        self.assertEqual(self.row(old)["status"], "left")
+        fresh = self.term(status="left", closed_at=now().isoformat())
+        mine = self.term(due=5)
+        self.update([], [newbie])
+        self.assertEqual([self.row(i)["status"] for i in (fresh, mine)], ["left", "active"])
 
 
 if __name__ == "__main__":
