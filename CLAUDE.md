@@ -275,6 +275,12 @@
   Картинки — `uploads.save_design/read_design` (`uploads/<семья>/design`; не больше `DESIGN_HOUR` в час и `DESIGN_ALL` на семью, лишние убирает `tidy_design`, из закрытых заказов —
   через `TALK_DAYS`). Новая живая панель: строка в `design_demo.PANELS`, её ключ — в `livepanel.picture(..., data, "ключ")` и `livepanel.style(bot, guild, "ключ")` в `livepanel.same`,
   иначе смена стиля её не перерисует (держит тест; `livepanel.build` делает это сам). Сменили оформление — `livepanel.repaint` + `appemoji.want_set`.
+- **Варианты дизайна от ИИ** (`core/designai.py`): `system()` собирает описание полей из `design.COLORS/CHOICES/LIMITS`; новый цвет или выбор темы — дописать и в `HINTS/CHOOSE/RANGES` (держит тест).
+  Ответ — только через `parse` (clean + readable, поля `design.LOOK`). Последние варианты — ключ `design:ideas`: это НЕ оформление, в экспорт, историю отмены и «свои панели» не входит; выборки по теме —
+  `design.BASE`/`PANEL`/`HIST`, не `LIKE 'design:%'`. Просьба в фоне — `Web.dz_think`, счёт — `ai_usage` `design:<день>:<сервер>` (5 удачных в сутки).
+- **Свои значки семьи** — поле `own` общей темы {значок: `ic-….png`}, до `design.OWN_MAX`; меняются сразу (`dz_icon`), мимо «Применить»: любое новое сохранение общей темы обязано сохранить `own`
+  (`Web.dz_own`). На панелях — `panelart.icon` → `iconart.own` (RGBA — целиком без плитки, RGB — по форме плитки); на кнопках — отдельные эмодзи `o<хэш>_<имя>` (`appemoji.owns`), набор не перезаливается.
+- Новый значок бота — `appemoji.LIST` + `design.ICONS` (русское название) + `assets/glyphs` + `assets/emoji` (держит тест). Имя картинки оформления проверять только `uploads.DESIGN_RX`.
 - **Заказ дизайна**: `design_req`/`design_msg` (заготовка — JSON `{"theme", "panels"}`), владелец бота — `/admin/design`, Claude — `/api/v1/design`. **В начале сессии проверять запросы:**
   `python tools/design.py list` → `show N` → `file` (примеры) → `preview theme.json папка` (посмотреть глазами) → `send N --text … --theme theme.json [--panels …]` только после «да»
   владельца. Тесты — `tests/test_webdesign.py`.
