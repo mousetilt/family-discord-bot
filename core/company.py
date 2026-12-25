@@ -1,0 +1,261 @@
+# -*- coding: utf-8 -*-
+"""Компания семьи в игре («Россия Онлайн», обновление 25.12.2026): контракты, перерывы, рейтинг. Без Discord и сети.
+
+В официальном API игры компаний нет (проверено 25.12.2026), поэтому счёт ведём сами: сдали контракт — нажали кнопку.
+Цифры сняты с экрана игры и продиктованы Главой, правятся здесь. Рейтинг: последнее число, которое назвало руководство
+(company:xp на момент company:xp_ts), плюс 8 за каждый контракт, отмеченный после. Всё по guild_id."""
+import datetime as dt
+import math
+import time
+from typing import NamedTuple
+
+XP = 8              # рейтинга за один контракт
+REST = 8 * 3600     # перерыв: раньше тот же контракт снова не взять
+SHARE = 25          # доля компании с награды, %; остальное — участникам по вкладу
+MSK = dt.timezone(dt.timedelta(hours=3))
+CLASSES = (("C−", 0), ("C", 500), ("C+", 1100), ("B−", 1750), ("B", 3500))
+START = ("fish", "herbs", "city", "build")  # открыты у новой компании бесплатно
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS company_done(id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL,
+    contract TEXT NOT NULL, ts INTEGER NOT NULL, by_id INTEGER);
+CREATE INDEX IF NOT EXISTS company_done_i ON company_done(guild_id, contract, ts);
+CREATE TABLE IF NOT EXISTS company_who(done_id INTEGER NOT NULL, guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+    ts INTEGER NOT NULL, PRIMARY KEY(done_id, user_id));
+"""
+
+
+class Contract(NamedTuple):
+    key: str
+    icon: str
+    name: str
+    short: str          # подпись кнопки
+    cls: str            # с какого класса доступен
+    goal: str           # что сделать
+    need: int
+    unit: str           # «кг», «шт» — сдаём товар; «₽» — засчитывается заработок
+    reward: int
+    licence: int        # цена лицензии, если контракт не открыт сразу
+    words: tuple        # начала слов, по которым узнаём контракт в речи
+    goods: tuple = ()   # что можно купить на маркетплейсе (названия как в игре)
+
+
+CONTRACTS = {c.key: c for c in (
+    Contract("fish", "🎣", "Дары реки", "Рыба", "C−", "сдать 35 кг рыбы", 35, "кг", 70_000, 0, ("рыб", "рек", "улов"),
+             ("Жерех", "Кумжа", "Язь", "Ленок", "Судак обыкновенный", "Арктический голец", "Таймень", "Голавль",
+              "Обыкновенная щука", "Сом обыкновенный")),
+    Contract("herbs", "🌿", "Травы и ягоды", "Травы", "C−", "сдать 65 трав или ягод", 65, "шт", 95_000, 0,
+             ("трав", "ягод", "клубник"), ("Травы", "Клубника")),
+    Contract("city", "🚕", "Городские перевозки", "Перевозки", "C−", "заработать 15 000 ₽ в такси, на автобусе или мусоровозе",
+             15_000, "₽", 65_000, 0, ("перевоз", "такси", "таксова", "автобус", "мусор")),
+    Contract("build", "⛏", "Стройка и шахта", "Стройка", "C−", "заработать 15 000 ₽ на стройке или в карьере",
+             15_000, "₽", 55_000, 0, ("стройк", "строит", "шахт", "карьер")),
+    Contract("scrap", "🔩", "Вторсырьё", "Вторсырьё", "C", "сдать 120 находок металлоискателя", 120, "шт", 135_000, 675_000,
+             ("вторсыр", "металлоиск", "находк"), ("Бракованная батарейка",)),
+    Contract("crop", "🌾", "Урожай", "Урожай", "C", "сдать 125 шт урожая", 125, "шт", 145_000, 725_000,
+             ("урожа", "пшениц", "картош", "капуст"), ("Пшеница", "Картошка", "Капуста")),
+    Contract("shroom", "🍄", "Тихая охота", "Грибы", "C+", "сдать 400 грибов", 400, "шт", 170_000, 850_000,
+             ("гриб", "тихая", "тихую", "тихой", "шампиньон"),
+             ("Шампиньон обыкновенный", "Вёшенка обыкновенная", "Подболотник")),
+    Contract("ore", "🪨", "Руда", "Руда", "C+", "сдать 700 шт руды", 700, "шт", 210_000, 1_000_000, ("руда", "руду", "руды", "рудой"),
+             ("Кремниевая руда", "Хромовая руда", "Марганцевая руда", "Железная руда", "Серебряная руда")),
+    Contract("wood", "🪵", "Лесозаготовка", "Лес", "B−", "сдать 200 брёвен", 200, "шт", 245_000, 1_220_000,
+             ("лес", "бревн", "брёвн", "древес"), ("Сосновое бревно", "Дубовое бревно", "Березовое бревно", "Кленовое бревно")),
+    Contract("post", "📦", "Доставка", "Доставка", "B−", "заработать 65 000 ₽ почтальоном, инкассатором или дальнобойщиком",
+             65_000, "₽", 145_000, 725_000, ("достав", "почт", "инкасс", "дальнобо")),
+    Contract("service", "🚒", "Городские службы", "Службы", "B", "заработать 55 000 ₽ электриком или пожарным",
+             55_000, "₽", 120_000, 600_000, ("служб", "электрик", "пожарн")),
+)}
+
+
+def ensure(db):
+    db.c.executescript(SCHEMA)
+
+
+def find(text):
+    """Контракт по словам человека: «сдали рыбу», «закрыл перевозки». → ключ, None — не понял или назвали несколько."""
+    words = [w.strip("«»\"'.,!?;:()—-") for w in str(text or "").lower().replace("ё", "е").split()]
+    hits = {k for k, c in CONTRACTS.items() for w in words for s in c.words if w.startswith(s.replace("ё", "е"))}
+    return hits.pop() if len(hits) == 1 else None
+
+
+# ---------- деньги ----------
+def pay(key):
+    """Сколько достаётся участникам (всем вместе)."""
+    return CONTRACTS[key].reward * (100 - SHARE) // 100
+
+
+def ceiling(key):
+    """До какой цены за штуку (кг) можно покупать товар, чтобы участник не ушёл в минус. None — контракт на заработок."""
+    c = CONTRACTS[key]
+    return None if c.unit == "₽" else pay(key) // c.need
+
+
+def offers(db, gid, key, min_sold=100):
+    """Чем выгодно закрыть контракт по ценам маркетплейса: [(товар, цена, останется участникам)], лучшие первыми. У рыбы
+    цена за штуку, а сдаём килограммы — «останется» None. Нет данных игры — пусто."""
+    c, out = CONTRACTS[key], []
+    for name in c.goods:
+        try:
+            r = db.one("SELECT avg, sold FROM game_prices WHERE guild_id=? AND kind='items' AND name=? ORDER BY day DESC LIMIT 1",
+                       int(gid), name)
+        except Exception:  # noqa: BLE001 — модуля «Данные из игры» нет: таблицы нет
+            return []
+        if r and r["avg"] and (r["sold"] or 0) >= min_sold:
+            out.append((name, int(r["avg"]), None if c.unit == "кг" else pay(key) - int(r["avg"]) * c.need))
+    return sorted(out, key=lambda x: x[1])
+
+
+# ---------- рейтинг и класс ----------
+def xp(db, gid):
+    base, ts = int(db.gget(gid, "company:xp") or 0), int(db.gget(gid, "company:xp_ts") or 0)
+    return base + XP * db.one("SELECT COUNT(*) n FROM company_done WHERE guild_id=? AND ts>?", int(gid), ts)["n"]
+
+
+def set_xp(db, gid, value, now=None):
+    """Руководство назвало число из игры: дальше считаем от него (отметки до этого момента в нём уже учтены)."""
+    db.gset(gid, "company:xp", max(0, min(1_000_000, int(value))))
+    db.gset(gid, "company:xp_ts", int(now or time.time()))
+
+
+def rank(value):
+    """→ (класс, следующий класс или None, сколько рейтинга для него нужно или None)."""
+    cur, nxt = CLASSES[0][0], None
+    for name, need in CLASSES:
+        if value >= need:
+            cur = name
+        elif nxt is None:
+            nxt = (name, need)
+    return cur, *(nxt or (None, None))
+
+
+def left(value):
+    """Сколько контрактов до следующего класса (0 — дальше класса не знаем)."""
+    need = rank(value)[2]
+    return math.ceil((need - value) / XP) if need else 0
+
+
+def opened(db, gid):
+    """Какие контракты у компании открыты: отмечает руководство, у новой — четыре бесплатных."""
+    raw = db.gget(gid, "company:open")
+    keys = [k for k in str(raw).split(",") if k in CONTRACTS] if raw else []
+    return keys or list(START)
+
+
+def set_opened(db, gid, keys):
+    db.gset(gid, "company:open", ",".join(k for k in CONTRACTS if k in set(keys)) or ",".join(START))
+
+
+def licences(db, gid):
+    """Что по классу уже можно купить, но ещё не открыто: [(ключ, цена)]."""
+    order = [n for n, _ in CLASSES]
+    now, have = order.index(rank(xp(db, gid))[0]), set(opened(db, gid))
+    return [(k, c.licence) for k, c in CONTRACTS.items() if k not in have and order.index(c.cls) <= now]
+
+
+# ---------- отметки ----------
+def last(db, gid, key):
+    return db.one("SELECT * FROM company_done WHERE guild_id=? AND contract=? ORDER BY ts DESC, id DESC LIMIT 1", int(gid), key)
+
+
+def ready_at(db, gid, key, now=None):
+    """Когда контракт можно брать снова (время unix); 0 — уже можно."""
+    r = last(db, gid, key)
+    return r["ts"] + REST if r and r["ts"] + REST > int(now or time.time()) else 0
+
+
+def mates(db, done_id):
+    return [r["user_id"] for r in db.all("SELECT user_id FROM company_who WHERE done_id=? ORDER BY ts, rowid", int(done_id))]
+
+
+def done(db, gid, key, uid, again=False, now=None):
+    """Человек отметил: контракт сдан. → словарь: what — new (новая сдача, +8) · mate (его уже отметили в этот перерыв, человек
+    добавлен в участники) · same (он уже отмечен); id, ready, xp. again — сдали ещё раз, хотя перерыв по нашему счёту не прошёл."""
+    if key not in CONTRACTS:
+        raise ValueError(key)
+    now = int(now or time.time())
+    with db.tx():
+        r = last(db, gid, key)
+        if r and not again and r["ts"] + REST > now:
+            what, did = ("same" if uid in mates(db, r["id"]) else "mate"), r["id"]
+        else:
+            what = "new"
+            did = db.q("INSERT INTO company_done(guild_id, contract, ts, by_id) VALUES(?,?,?,?)", int(gid), key, now, int(uid)).lastrowid
+        if what != "same":
+            db.q("INSERT OR IGNORE INTO company_who(done_id, guild_id, user_id, ts) VALUES(?,?,?,?)", did, int(gid), int(uid), now)
+    return {"what": what, "id": did, "ready": ready_at(db, gid, key, now), "xp": xp(db, gid)}
+
+
+def undo(db, gid, done_id, uid):
+    """Человек ошибся: убрать его отметку. Больше никто не отмечен — сдачи не было вовсе. → ключ контракта или None."""
+    with db.tx():
+        r = db.one("SELECT * FROM company_done WHERE id=? AND guild_id=?", int(done_id), int(gid))
+        if not r or not db.q("DELETE FROM company_who WHERE done_id=? AND user_id=?", r["id"], int(uid)).rowcount:
+            return None
+        if not mates(db, r["id"]):
+            db.q("DELETE FROM company_done WHERE id=?", r["id"])
+    return r["contract"]
+
+
+def drop(db, gid, done_id):
+    """Руководство убирает сдачу целиком. → была ли такая."""
+    with db.tx():
+        n = db.q("DELETE FROM company_done WHERE id=? AND guild_id=?", int(done_id), int(gid)).rowcount
+        if n:
+            db.q("DELETE FROM company_who WHERE done_id=?", int(done_id))
+    return bool(n)
+
+
+# ---------- сводка ----------
+def day_start(now=None):
+    d = dt.datetime.fromtimestamp(now or time.time(), MSK).replace(hour=0, minute=0, second=0, microsecond=0)
+    return int(d.timestamp())
+
+
+def count(db, gid, since):
+    return db.one("SELECT COUNT(*) n FROM company_done WHERE guild_id=? AND ts>=?", int(gid), int(since))["n"]
+
+
+def top(db, gid, since, limit=10):
+    """Кто сколько контрактов сдавал: [(user_id, число)]."""
+    return [(r["user_id"], r["n"]) for r in db.all(
+        "SELECT w.user_id, COUNT(*) n, MAX(d.ts) t FROM company_who w JOIN company_done d ON d.id=w.done_id "
+        "WHERE d.guild_id=? AND d.ts>=? GROUP BY w.user_id ORDER BY n DESC, t LIMIT ?", int(gid), int(since), limit)]
+
+
+def recent(db, gid, limit=10):
+    """Последние сдачи: [(строка company_done, [участники])]."""
+    return [(r, mates(db, r["id"])) for r in db.all(
+        "SELECT * FROM company_done WHERE guild_id=? ORDER BY ts DESC, id DESC LIMIT ?", int(gid), limit)]
+
+
+def pace(db, gid, now=None):
+    """Темп: контрактов в день за последние трое суток (или с первой отметки, если она позже) → (темп, когда будет следующий
+    класс — unix) либо (None, None), пока отметок мало."""
+    now = int(now or time.time())
+    since = now - 3 * 86400
+    first = db.one("SELECT MIN(ts) t FROM company_done WHERE guild_id=?", int(gid))["t"]
+    n = count(db, gid, since)
+    if n < 4 or not first:
+        return None, None
+    per = n / max(0.5, (now - max(since, first)) / 86400)
+    need = left(xp(db, gid))
+    return round(per, 1), int(now + need / per * 86400) if need else None
+
+
+def state(db, gid, now=None):
+    """Всё для панели и справок одним словарём (имена людей подставляет ког)."""
+    now = int(now or time.time())
+    value = xp(db, gid)
+    cls, nxt, need = rank(value)
+    per, eta = pace(db, gid, now)
+    items = []
+    for k in opened(db, gid):
+        c, r = CONTRACTS[k], last(db, gid, k)
+        best = offers(db, gid, k)[:1]
+        items.append({"key": k, "icon": c.icon, "name": c.name, "short": c.short, "goal": c.goal, "unit": c.unit, "pay": pay(k),
+                      "ready": ready_at(db, gid, k, now), "last": r["ts"] if r else 0, "mates": mates(db, r["id"]) if r else [],
+                      "ceiling": ceiling(k), "offer": best[0] if best else None})
+    return {"xp": value, "cls": cls, "next": nxt, "need": need, "left": left(value), "contracts": items,
+            "today": count(db, gid, day_start(now)), "week": count(db, gid, now - 7 * 86400), "top": top(db, gid, now - 7 * 86400),
+            "pace": per, "eta": eta, "licences": licences(db, gid)}
