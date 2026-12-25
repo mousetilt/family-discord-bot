@@ -11,6 +11,7 @@
 записанное на ПК не пропало (это же — в журнале run_pc.log)."""
 import datetime as dt
 import glob
+import hashlib
 import os
 import sqlite3
 import subprocess
@@ -24,6 +25,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DB = os.path.join(ROOT, "family.db")
 HOST = os.getenv("SHVEICAR_URL", "https://shveicar.apps.bot-hosting.cloud") + "/status"
 LOG = os.path.join(ROOT, "run_pc.log")
+LIBS = os.path.join(ROOT, ".local", "pc_libs.sha")  # какой requirements.txt уже поставлен на этом ПК
 FRESH_DAYS = 1
 OLD_KEY = "--old-base"
 
@@ -223,6 +225,30 @@ def update():
         launcher.sync_git()
     except Exception as e:  # noqa: BLE001 — нет сети: запускаемся на том, что есть
         say(f"код не обновился: {e}")
+    libs()
+
+
+def libs():
+    """Библиотеки под этот код: на хостинге их ставит загрузчик, а здесь — мы. Запоминаем список, который точно встал: сорвалась
+    установка (сеть, место) — при следующем запуске попробуем снова."""
+    try:
+        with open(os.path.join(ROOT, "requirements.txt"), "rb") as f:
+            want = hashlib.sha256(f.read()).hexdigest()
+        try:
+            with open(LIBS, encoding="utf-8") as f:
+                if f.read().strip() == want:
+                    return
+        except OSError:
+            pass  # ещё ни разу не ставили
+        say("ставлю библиотеки из requirements.txt…")
+        p = subprocess.run([sys.executable, "-m", "pip", "install", "--disable-pip-version-check", "-r", "requirements.txt"], cwd=ROOT, timeout=900)
+        if p.returncode:
+            return note(f"⚠️ библиотеки не поставились (код {p.returncode}) — запускаюсь на прежних, в следующий раз попробую снова")
+        os.makedirs(os.path.dirname(LIBS), exist_ok=True)
+        with open(LIBS, "w", encoding="utf-8") as f:
+            f.write(want)
+    except (OSError, subprocess.SubprocessError) as e:
+        note(f"⚠️ библиотеки не поставились: {e}")
 
 
 def main():

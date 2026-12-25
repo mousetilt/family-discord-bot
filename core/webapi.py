@@ -59,6 +59,9 @@ def token_hash(token):
     return hashlib.sha256(str(token).encode("utf-8", "replace")).hexdigest()
 
 
+DRAFT_IS = {"posted": "Черновик уже опубликован", "sending": "Черновик уже публикуется", "cancel": "Черновик уже отменён"}
+
+
 def jerr(msg, status=400):
     return web.json_response({"ok": False, "error": msg}, status=status, dumps=lambda o: json.dumps(o, ensure_ascii=False))
 
@@ -227,13 +230,20 @@ class ApiPages:
         except discord.HTTPException as ex:
             log.info("API: превью в ЛС не ушло — %s", ex)
 
+    def api_cancel(self, d):
+        """Отменить черновик, если его ещё не публикуют. → вышло ли."""
+        if not self.bot.db.q("UPDATE api_drafts SET status='cancel' WHERE id=? AND status='draft'", d["id"]).rowcount:
+            return False
+        uploads.drop_post(d["guild_id"], d["image_file"])
+        return True
+
     async def api_publish(self, uid, d):
         """→ (ссылка, None) или (None, ошибка)."""
         g = self.bot.get_guild(d["guild_id"])
         if not g or not self.can_manage(g, uid):
             return None, "Нет доступа к этому серверу"
         if d["status"] != "draft":
-            return None, f"Черновик уже {'опубликован' if d['status'] == 'posted' else 'отменён'}"
+            return None, DRAFT_IS.get(d["status"], DRAFT_IS["cancel"])
         ch = g.get_channel(d["channel_id"]) if d["channel_id"] else None
         me = g.get_member(uid)
         if not ch or not me or not ch.permissions_for(me).send_messages:
@@ -249,10 +259,17 @@ class ApiPages:
         f = self.api_file(g, d)
         if f:
             e.set_image(url=f"attachment://{f.filename}")
+        # занимаем черновик до отправки: второе нажатие (или publish через API в ту же секунду) объявление не повторит
+        if not self.bot.db.q("UPDATE api_drafts SET status='sending' WHERE id=? AND status='draft'", d["id"]).rowcount:
+            return None, DRAFT_IS.get((self.api_draft(uid, d["id"]) or {}).get("status"), DRAFT_IS["cancel"])
+        m = None
         try:
             m = await ch.send(content=content, embed=e, allowed_mentions=allowed, **({"file": f} if f else {}))
         except discord.HTTPException as ex:
             return None, f"Discord не дал отправить ({ex.status}) — проверь права бота в канале"
+        finally:
+            if m is None:
+                self.bot.db.q("UPDATE api_drafts SET status='draft' WHERE id=?", d["id"])
         self.bot.db.q("UPDATE api_drafts SET status='posted', message_url=? WHERE id=?", m.jump_url, d["id"])
         uploads.drop_post(g.id, d["image_file"])
         try:
@@ -301,15 +318,17 @@ class ApiPages:
         if not d or inter.user.id not in self.owner_ids():
             return await inter.response.send_message("Это не твой черновик.", ephemeral=True)
         if a == "del":
-            if d["status"] == "draft":
-                self.bot.db.q("UPDATE api_drafts SET status='cancel' WHERE id=?", did)
-                uploads.drop_post(d["guild_id"], d["image_file"])
+            if not self.api_cancel(d) and d["status"] in ("sending", "posted"):
+                return await inter.response.send_message(DRAFT_IS[d["status"]] + ".", ephemeral=True)
             return await inter.response.edit_message(content=f"✖️ Черновик №{did} отменён.", view=None)
         await inter.response.defer()
         url, err = await self.api_publish(inter.user.id, d)
         if url:
             return await inter.edit_original_response(content=f"📢 Опубликовано: {url}", view=None)
-        still = (self.api_draft(inter.user.id, did) or {}).get("status") == "draft"
+        cur = self.api_draft(inter.user.id, did) or {}
+        if cur.get("status") in ("sending", "posted"):  # опубликовало другое нажатие — его итог и останется в сообщении
+            return await inter.followup.send(f"{DRAFT_IS[cur['status']]}.", ephemeral=True)
+        still = cur.get("status") == "draft"
         # не вышло, но черновик цел — кнопки остаются: поправил права и нажал ещё раз
         await inter.edit_original_response(content=f"❌ {err}" + (". Черновик цел — нажми ещё раз." if still else ""),
                                            **({} if still else {"view": None}))
@@ -425,9 +444,7 @@ class ApiPages:
                     pass
             return jok(url=url)
         if act == "cancel":
-            self.bot.db.q("UPDATE api_drafts SET status='cancel' WHERE id=?", d["id"])
-            uploads.drop_post(g.id, d["image_file"])
-            return jok()
+            return jok() if self.api_cancel(d) else jerr("Черновик уже опубликован или отменён", 409)
         return jerr("Нет такого действия", 404)
 
     def api_apply(self, g, uid, d, body):

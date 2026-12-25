@@ -17,7 +17,7 @@ from core.layout import gives_power, may_give
 log = logging.getLogger("family-bot.security")
 
 SPAM_MSGS, SPAM_WINDOW = 6, 5          # 6 сообщений за 5 секунд
-DUP_COUNT = 4                          # 4 одинаковых сообщения подряд
+DUP_COUNT, DUP_WINDOW = 4, 60          # 4 одинаковых сообщения подряд, между соседними — не больше минуты
 MASS_MENTIONS = 6                      # упоминаний в одном сообщении
 RAID_JOINS, RAID_WINDOW = 8, 30        # 8 входов за 30 секунд → режим рейда
 RAID_MIN_AGE_DAYS = 7                  # в рейд выкидываем аккаунты младше 7 дней
@@ -69,7 +69,8 @@ class Security(commands.Cog):
         self.bot = bot
         # всё — по серверу: бот обслуживает несколько семей, рейд/флуд на одном сервере не касается других
         self.msgs = defaultdict(deque)       # (guild_id, user_id) -> времена сообщений
-        self.last_text = {}                  # (guild_id, user_id) -> (текст, сколько подряд)
+        self.last_text = {}                  # (guild_id, user_id) -> (текст, сколько подряд, когда последнее)
+        self.counted = deque(maxlen=1000)    # id записей аудита, которые уже засчитаны: правка вебхука — не новый вебхук
         self.joins = defaultdict(deque)      # guild_id -> (время входа, участник)
         self.raid_until = {}                 # guild_id -> monotonic, до какого момента режим рейда
         self.actions = defaultdict(deque)    # (guild_id, user_id) -> времена «разрушительных» действий
@@ -88,18 +89,21 @@ class Security(commands.Cog):
             old.cancel()
         if on:
             self.raid_until[guild.id] = time.monotonic() + seconds
-            if guild.verification_level < discord.VerificationLevel.high:
+            if not self.bot.db.gget(guild, "raid:until"):  # первое включение, а не продление: запоминаем, как было
                 self.bot.db.gset(guild, "raid:prev_level", guild.verification_level.value)
-            level = discord.VerificationLevel.high
+            level = max(guild.verification_level, discord.VerificationLevel.high)  # «самую высокую» не понижаем
             self.bot.db.gset(guild, "raid:until", int(time.time() + seconds))  # переживёт перезапуск бота
             self._raid_tasks[guild.id] = asyncio.create_task(self._raid_timer(guild, seconds))
         else:
             self.raid_until.pop(guild.id, None)
+            level = guild.verification_level
+            if self.bot.db.gget(guild, "raid:until"):  # рейда не было — проверку входа не трогаем
+                try:
+                    level = discord.VerificationLevel(int(self.bot.db.gget(guild, "raid:prev_level") or level.value))
+                except ValueError:
+                    pass
             self.bot.db.gdel(guild, "raid:until")
-            try:
-                level = discord.VerificationLevel(int(self.bot.db.gget(guild, "raid:prev_level") or 2))
-            except ValueError:
-                level = discord.VerificationLevel.medium
+            self.bot.db.gdel(guild, "raid:prev_level")
         try:
             if guild.verification_level != level:
                 await guild.edit(verification_level=level, reason=reason)
@@ -176,9 +180,9 @@ class Security(commands.Cog):
         while q and t - q[0] > SPAM_WINDOW:
             q.popleft()
         text = (message.content or "").strip().lower()
-        prev, count = self.last_text.get(key, ("", 0))
-        count = count + 1 if text and text == prev else 1
-        self.last_text[key] = (text, count)
+        prev, count, last = self.last_text.get(key, ("", 0, t))
+        count = count + 1 if text and text == prev and t - last <= DUP_WINDOW else 1  # «+» раз в день под сборами — не спам
+        self.last_text[key] = (text, count, t)
         mentions = len(message.mentions) + len(message.role_mentions)
         reason = None
         if mentions >= MASS_MENTIONS:
@@ -190,7 +194,7 @@ class Security(commands.Cog):
         if not reason:
             return
         q.clear()
-        self.last_text[key] = ("", 0)
+        self.last_text[key] = ("", 0, t)
         try:
             await message.channel.purge(limit=15, check=lambda x: x.author.id == m.id,
                                         after=discord.utils.utcnow() - dt.timedelta(seconds=30))
@@ -291,13 +295,16 @@ class Security(commands.Cog):
         """kind — что сделали (для сообщения). Находим виновника через журнал аудита."""
         if not self.bot.feature(guild, "moderation:nuke"):
             return
+        fresh = []
         try:
-            entry = None
-            async for e in guild.audit_logs(limit=1, action=action):
-                entry = e
-            if not entry or (now() - entry.created_at).total_seconds() > 15:
-                return
-            user = entry.user
+            for wait in (0, 2):  # запись в журнале появляется чуть позже самого события
+                await asyncio.sleep(wait)
+                async for e in guild.audit_logs(limit=10, action=action):
+                    if e.id not in self.counted and (now() - e.created_at).total_seconds() <= 15:
+                        self.counted.append(e.id)
+                        fresh.append(e)
+                if fresh:
+                    break
         except livepanel.NET:
             t = time.monotonic()
             if self.count((guild.id, 0), NUKE_LIMIT) and t - self.nameless.get((guild.id, kind), float("-inf")) > NAMELESS_SEC:
@@ -306,7 +313,8 @@ class Security(commands.Cog):
                                  "журнал аудита мне закрыт. **Остановить не могу** — проверьте его сами и дайте мне право "
                                  "«Просмотр журнала аудита».")
             return
-        await self.strike(guild, user, kind, NUKE_LIMIT)
+        for e in fresh:
+            await self.strike(guild, e.user, kind, NUKE_LIMIT)
 
     def count(self, key, limit):
         """Ещё одно действие за последнюю минуту. → True, если набрался предел (счёт начинается заново)."""
@@ -410,7 +418,7 @@ class Security(commands.Cog):
         e = self.bot.embed("🛡 Защита сервера",
                            f"**Режим рейда:** {'🔴 ВКЛЮЧЁН' if raid else '🟢 выключен'}\n"
                            f"**Проверка входа:** {inter.guild.verification_level.name}\n\n"
-                           f"• Анти-спам: {SPAM_MSGS} сообщений за {SPAM_WINDOW} сек, {DUP_COUNT} одинаковых подряд, "
+                           f"• Анти-спам: {SPAM_MSGS} сообщений за {SPAM_WINDOW} сек, {DUP_COUNT} одинаковых подряд за минуту, "
                            f"{MASS_MENTIONS}+ упоминаний → мут 10 мин\n"
                            f"• Анти-рейд: {RAID_JOINS} входов за {RAID_WINDOW} сек → режим рейда\n"
                            f"• Анти-нюк: {NUKE_LIMIT} удаления каналов/ролей или бана (или {KICK_LIMIT} киков) за минуту → снятие ролей\n"

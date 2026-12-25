@@ -365,7 +365,7 @@ class Log(Base):
         a.relay_answer = AsyncMock(return_value=True)
         page = MagicMock()
         self.bot.get_cog.side_effect = lambda n: page if n == "Web" else None
-        m = MagicMock(content="ок", reference=None)
+        m = MagicMock(content="ок", reference=None, author=MagicMock(id=PETYA))
         for paused, calls in ((True, 0), (False, 1)):
             page.dm_paused.return_value = paused
             asyncio.run(a.on_dm(m))
