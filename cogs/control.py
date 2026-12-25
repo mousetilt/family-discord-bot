@@ -112,6 +112,10 @@ def module_changed(bot, guild, mod):
         jb = bot.get_cog("Jobs")
         if jb and jb.on(guild):
             bot.spawn(jb.refresh(guild), name="jobs-refresh")
+    elif mod == "company":  # включили — канал и панель появляются сразу
+        cog = bot.get_cog("Company")
+        if cog:
+            bot.spawn(cog.appear(guild), name="company-appear")
     elif mod == "hr":  # «Подать заявку» показывает шаги: экзамен могли выключить
         apps = bot.get_cog("Applications")
         if apps:

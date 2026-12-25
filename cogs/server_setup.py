@@ -119,8 +119,8 @@ def find_category(bot, guild, cat):
 # Каналы, добавленные после первой сборки сервера: при старте бот создаёт их сам (один раз, без «Собрать сервер»).
 # Значение — модуль, без которого канал не нужен. Удалили канал руками — второй раз не создаём (флаг auto:<key>).
 AUTO_CHANNELS = {"panel": None, "lead_panel": None, "app_archive": None, "treasury_log": "treasury", "garage": "garage", "jobs": "jobs", "audit": "journal", "voice_log": "journal",
-                 "forumwatch": "forum", "friends_voice": None, "stream_creator": None, "meeting": None, "quest": "hr:quest", "game": "game"}
-OPTIONAL_CHANNELS = {"forumwatch": "forum", "quest": "hr:quest", "game": "game"}  # при сборке сервера — только если модуль включён
+                 "forumwatch": "forum", "friends_voice": None, "stream_creator": None, "meeting": None, "quest": "hr:quest", "game": "game", "company": "company:board"}
+OPTIONAL_CHANNELS = {"forumwatch": "forum", "quest": "hr:quest", "game": "game", "company": "company:board"}  # при сборке сервера — только если модуль включён
 
 
 async def ensure_new_channels(bot, guild):
