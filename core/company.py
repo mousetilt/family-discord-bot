@@ -11,7 +11,7 @@ from typing import NamedTuple
 
 XP = 8              # рейтинга за один контракт
 REST = 8 * 3600     # перерыв: раньше тот же контракт снова не взять
-REST_MAX = 24 * 3600  # дальше этого конец перерыва руками не поставить: в игре он 8 часов
+REST_MAX = REST     # дальше этого конец перерыва руками не поставить: «в 16:30», сказанное в 18:00, — это не завтра, а ошибка
 EARLIER = 720       # «сдали раньше»: не больше чем на столько минут
 SHARE = 25          # доля компании с награды, %; остальное — участникам по вкладу
 MSK = dt.timezone(dt.timedelta(hours=3))
@@ -195,8 +195,19 @@ def set_rest(db, gid, key, ready, now=None):
     with db.tx():
         end, did = rest(db, gid, key)
         going, r = end > now, last(db, gid, key)
+        # «сейчас» по ошибке и тут же поправили: перерыв всё ещё о той же сдаче, а не о забытой
+        fixed = bool(did and r and did == r["id"] and r["ts"] + REST > now and now - end <= 600)
         if going or ready > now:  # перерыва нет и не нужен — менять нечего
-            db.gset(gid, f"company:rest:{key}", f"{max(ready, 0)}:{did if going else 0}:{r['id'] if r else 0}")
+            did = did if going or fixed else 0
+            old = str(db.gget(gid, f"company:rest:{key}") or "").split(":")
+            forgot = f":{old[3]}" if did and len(old) == 4 and old[1] == str(did) else ""  # время старше самой отметки
+            db.gset(gid, f"company:rest:{key}", f"{max(ready, 0)}:{did}:{r['id'] if r else 0}{forgot}")
+
+
+def owner(db, done_id):
+    """Кто может сказать «сдали раньше»: записавший сдачу, а убрал себя — первый из оставшихся. Перерыв общий на всю семью."""
+    r, who = db.one("SELECT by_id FROM company_done WHERE id=?", int(done_id)), mates(db, done_id)
+    return (r["by_id"] if r["by_id"] in who else who[0]) if r and who else None
 
 
 def shift(db, gid, done_id, uid, minutes):
@@ -207,7 +218,7 @@ def shift(db, gid, done_id, uid, minutes):
         return "range"
     with db.tx():
         r = db.one("SELECT * FROM company_done WHERE id=? AND guild_id=?", int(done_id), int(gid))
-        if not r or uid not in mates(db, r["id"]):
+        if not r or uid != owner(db, r["id"]):
             return "gone"
         two = db.all("SELECT id, ts FROM company_done WHERE guild_id=? AND contract=? ORDER BY ts DESC, id DESC LIMIT 2", int(gid), r["contract"])
         ts = r["ts"] - int(minutes) * 60
@@ -220,9 +231,14 @@ def shift(db, gid, done_id, uid, minutes):
 
 
 def _forget_rest(db, gid, key, done_id):
-    """Сдачу убрали — вместе с ней и время, которое к ней поставили."""
-    if str(db.gget(gid, f"company:rest:{key}") or "").split(":")[1:2] == [str(int(done_id))]:
-        db.gdel(gid, f"company:rest:{key}")
+    """Сдачу убрали — вместе с ней и время, которое к ней поставили. Но если руководство поставило его раньше отметки (кнопку забыли),
+    перерыв в игре идёт и без неё: время остаётся, сдача снова «забытая»."""
+    old = str(db.gget(gid, f"company:rest:{key}") or "").split(":")
+    if old[1:2] == [str(int(done_id))]:
+        if len(old) == 4:
+            db.gset(gid, f"company:rest:{key}", f"{old[0]}:0:{old[3]}")
+        else:
+            db.gdel(gid, f"company:rest:{key}")
 
 
 def mates(db, done_id):
@@ -249,7 +265,7 @@ def done(db, gid, key, uid, again=False, now=None, leave=0):
             if leave and r and r["id"] == leave and set(mates(db, leave)) - {uid}:
                 db.q("DELETE FROM company_who WHERE done_id=? AND user_id=?", leave, int(uid))
             if forgot:  # иначе время прошлой сдачи само теряет силу (own_rest), а отменят эту — снова верно
-                db.gset(gid, f"company:rest:{key}", f"{end}:{did}:{did}")
+                db.gset(gid, f"company:rest:{key}", f"{end}:{did}:{did}:{r['id'] if r else 0}")
         if what != "same":
             db.q("INSERT OR IGNORE INTO company_who(done_id, guild_id, user_id, ts) VALUES(?,?,?,?)", did, int(gid), int(uid), now)
     return {"what": what, "id": did, "ready": ready_at(db, gid, key, now), "xp": xp(db, gid)}

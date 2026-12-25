@@ -67,10 +67,11 @@ def follow(db, gid, at):
     return due
 
 
-def call_text(keys, role, place):
-    """Само сообщение. place — канал компании (None — его нет)."""
+def call_text(keys, role, place, free=()):
+    """Само сообщение. place — канал компании (None — его нет), free — что свободно ещё (прошлое сообщение мы удаляем)."""
     rows = [f"{c.icon} {c.name}: {c.goal}, участникам {money(co.pay(c.key))} ₽" for c in (co.CONTRACTS[k] for k in keys)]
     return "\n".join([*([role.mention] if role else []), "📋 **Контракты снова можно брать:**", *rows,
+                      *([f"Ещё свободны: {', '.join(f'{co.CONTRACTS[k].icon} {co.CONTRACTS[k].name}' for k in free)}"] if free else []),
                       *([f"Сдали — жмите кнопку в {place.mention}"] if place else [])])
 
 
@@ -270,7 +271,9 @@ class CompanyCall(commands.Cog):
         elif role:
             self.solved(guild, "ping")
         order = list(co.CONTRACTS)
-        text = call_text(sorted((k for k, *_ in due), key=order.index), role, self.bot.ch(guild, "company"))
+        keys = {k for k, *_ in due}
+        free = [k for k in co.opened(db, guild.id) if k not in keys and not co.ready_at(db, guild.id, k, at)]
+        text = call_text(sorted(keys, key=order.index), role, self.bot.ch(guild, "company"), free)
         try:
             msg = await chat.send(text, allowed_mentions=discord.AllowedMentions(everyone=False, users=False, roles=[role] if role else False))
         except livepanel.NET as e:

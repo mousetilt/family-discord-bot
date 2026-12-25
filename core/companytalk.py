@@ -171,14 +171,16 @@ def refuse(db, gid, a):
         if sec is None:
             return "Не понял, через сколько можно брать. Скажи, например: «поставь КД на рыбу 3 часа», «… до 21:30» или «рыбу можно брать сейчас»."
         if sec > co.REST_MAX:
-            return "Дальше чем на сутки вперёд перерыв не ставлю: в игре он 8 часов."
+            return "Перерыв длиннее 8 часов не ставлю: в игре он не бывает дольше. Уже кончился — скажи «можно брать сейчас»."
     return None
 
 
 def rest_sec(m, at):
     """Через сколько секунд контракт можно брать (поля minutes или at действия) или None. Модель может прислать в minutes и слова."""
+    if at and (sec := parse_left(at)) is not None:
+        return sec  # названо время на часах — оно точнее: рядом с ним модель иногда пишет minutes: 0
     if m is None or isinstance(m, bool) or str(m).strip() == "":
-        return parse_left(at) if at else None
+        return None
     s = str(m).strip()
     return round(float(s) * 60) if re.fullmatch(r"\d{1,6}(?:\.\d+)?", s) else parse_left(s)
 

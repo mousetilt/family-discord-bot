@@ -103,7 +103,7 @@ class Core(unittest.TestCase):
         self.assertEqual(self.ready(T + 5002), 0)
         # дольше восьми часов — тоже к той же сдаче
         d = co.done(self.db, 1, "city", 10, now=T + 100)
-        co.set_rest(self.db, 1, "city", T + 100 + 10 * 3600, now=T + 200)
+        co.set_rest(self.db, 1, "city", T + 100 + 12 * 3600, now=T + 100 + 7 * 3600)
         self.assertEqual(co.done(self.db, 1, "city", 11, now=T + 100 + 9 * 3600)["id"], d["id"])
 
     def test_rest_of_a_forgotten_contract(self):
@@ -119,7 +119,33 @@ class Core(unittest.TestCase):
         co.undo(self.db, 1, a["id"], 10)
         self.assertEqual(self.ready(T + 301), T + 9000)  # второй участник остался — остаётся и время
         co.undo(self.db, 1, a["id"], 11)
-        self.assertEqual((self.ready(T + 301), self.db.gget(1, "company:rest:fish")), (0, None))
+        # отметка была ошибкой, но время руководство поставило раньше неё: в игре перерыв идёт, сдача снова «забытая»
+        self.assertEqual((self.ready(T + 301), co.xp(self.db, 1)), (T + 9000, 48))
+        self.assertEqual(co.done(self.db, 1, "fish", 12, now=T + 400)["what"], "new")
+
+    def test_misclick_now_is_corrected(self):
+        """«Сейчас» по ошибке и тут же «ещё 5 часов»: это та же сдача, следующий — участник, а не лишние +8."""
+        a = co.done(self.db, 1, "fish", 10, now=T + 1)
+        co.set_rest(self.db, 1, "fish", T + 60, now=T + 60)
+        co.set_rest(self.db, 1, "fish", T + 18_000, now=T + 90)
+        b = co.done(self.db, 1, "fish", 11, now=T + 100)
+        self.assertEqual((b["what"], b["id"], b["xp"], b["ready"]), ("mate", a["id"], 56, T + 18_000))
+
+    def test_lead_edits_after_the_mark(self):
+        """Забытая сдача отмечена, руководство поправило время ещё раз, отметку отменили — время руководства остаётся."""
+        co.set_rest(self.db, 1, "fish", T + 9000, now=T)
+        a = co.done(self.db, 1, "fish", 10, now=T + 10)
+        co.set_rest(self.db, 1, "fish", T + 7000, now=T + 20)
+        self.assertTrue(co.drop(self.db, 1, a["id"]))
+        self.assertEqual(self.ready(T + 30), T + 7000)
+
+    def test_only_the_first_one_moves_the_time(self):
+        """Перерыв общий: сдвигает его тот, кто отметил сдачу первым, а не каждый участник."""
+        a = co.done(self.db, 1, "fish", 10, now=T + 40_000)
+        co.done(self.db, 1, "fish", 11, now=T + 40_010)
+        self.assertEqual((co.shift(self.db, 1, a["id"], 11, 300), co.shift(self.db, 1, a["id"], 10, 30)), ("gone", ""))
+        co.undo(self.db, 1, a["id"], 10)
+        self.assertEqual(co.shift(self.db, 1, a["id"], 11, 5), "")  # первый себя убрал — теперь он
 
     def test_rest_right_after_the_end(self):
         """Перерыв только что кончился, контракт снова сдали и забыли нажать: это новая сдача, а не участие в прошлой."""
@@ -129,7 +155,7 @@ class Core(unittest.TestCase):
         b = co.done(self.db, 1, "fish", 11, now=end + 5)
         self.assertEqual((b["what"], b["ready"], b["xp"]), ("new", end + 7000, 64))
         self.assertTrue(co.drop(self.db, 1, b["id"]))
-        self.assertEqual(self.ready(end + 6), 0)
+        self.assertEqual(self.ready(end + 6), end + 7000)  # время руководство поставило раньше отметки
         self.assertEqual(co.last(self.db, 1, "fish")["id"], a["id"])
 
     def test_rest_now(self):
@@ -139,9 +165,9 @@ class Core(unittest.TestCase):
         for at in (T + 20, T + 30):  # второе «сейчас» не возвращает расчётный перерыв
             co.set_rest(self.db, 1, "fish", at, now=at)
             self.assertEqual(self.ready(at + 1), 0)
-        co.set_rest(self.db, 1, "fish", T + 4000, now=T + 40)  # потом сдали и забыли
-        self.assertEqual(self.ready(T + 41), T + 4000)
-        self.assertEqual(co.done(self.db, 1, "fish", 10, now=T + 50)["what"], "new")
+        co.set_rest(self.db, 1, "fish", T + 4000, now=T + 900)  # потом сдали и забыли
+        self.assertEqual(self.ready(T + 901), T + 4000)
+        self.assertEqual(co.done(self.db, 1, "fish", 10, now=T + 950)["what"], "new")
         co.set_rest(self.db, 1, "herbs", T + 4000, now=T + 40)
         co.set_rest(self.db, 1, "herbs", T + 60, now=T + 60)
         self.assertEqual((self.ready(T + 61, "herbs"), co.done(self.db, 1, "herbs", 10, now=T + 70)["ready"]), (0, T + 70 + co.REST))

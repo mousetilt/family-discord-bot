@@ -204,6 +204,10 @@ class Live(unittest.IsolatedAsyncioTestCase):
         await self.say(HAND, "мы сдали рыбу ещё раз")  # был в прошлой, и прошёл час — верим
         self.assertEqual((len(self.rows()), co.xp(self.db, GID)), (2, 64))
 
+    async def test_time_beats_minutes(self):
+        self.assertEqual(ct.rest_sec(0, "2 часа"), 7200)  # модель прислала оба поля: верим названному времени
+        self.assertEqual((ct.rest_sec(40, None), ct.rest_sec(None, None)), (2400, None))
+
     async def test_nothing_to_undo(self):
         await self.say(HAND, "мы сдали рыбу")
         co.drop(self.db, GID, co.last(self.db, GID, "fish")["id"])  # руководство уже убрало
@@ -262,7 +266,7 @@ class Live(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Готово", self.out[0])
         self.assertIn("company_rest", self.asked.await_args.args[0])
         for a, part in (({"contract": "рыба"}, "Не понял, через сколько"), ({"minutes": 5}, "У какого контракта"), ({"contract": "руда", "minutes": 5}, "не открыт"),
-                        ({"contract": "рыба", "minutes": 5000}, "на сутки")):
+                        ({"contract": "рыба", "minutes": 5000}, "длиннее 8 часов")):
             self.asked.return_value = {"reply": "Готово!", "actions": [{"type": "company_rest", **a}]}
             await self.say(BOSS, "поправь там это самое")
             self.assertIn(part, self.out[0])

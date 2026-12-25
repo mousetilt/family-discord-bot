@@ -370,7 +370,7 @@ class Fix(Case):
     async def test_rest_not_understood(self):
         co.done(self.db, GID, "fish", ANN)
         before = co.ready_at(self.db, GID, "fish")
-        for words, part in (("когда-нибудь", "3 часа 20 минут"), ("3", "Не понял"), ("30 часов", "на сутки")):
+        for words, part in (("когда-нибудь", "3 часа 20 минут"), ("3", "Не понял"), ("30 часов", "длиннее 8 часов"), ("9 часов", "длиннее 8 часов")):
             self.assertIn(part, await self.rest(words))
         self.assertEqual((co.ready_at(self.db, GID, "fish"), self.db.gget(GID, "company:rest:fish")), (before, None))
         self.assertNotIn("перерыв", self.journal())

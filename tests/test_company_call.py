@@ -291,7 +291,9 @@ class Call(Case):
         await self.tick(T + 8 * H)
         body = self.said()[0]
         self.assertEqual(body["content"], f"<@&{self.role().id}>\n📋 **Контракты снова можно брать:**\n"
-                                          f"🎣 Дары реки: сдать 35 кг рыбы, участникам 52 500 ₽\nСдали — жмите кнопку в <#{BOARD}>")
+                                          f"🎣 Дары реки: сдать 35 кг рыбы, участникам 52 500 ₽\n"
+                                          "Ещё свободны: 🌿 Травы и ягоды, 🚕 Городские перевозки, ⛏ Стройка и шахта\n"
+                                          f"Сдали — жмите кнопку в <#{BOARD}>")
         self.assertEqual(body["allowed_mentions"], {"parse": [], "roles": [self.role().id]})
         self.assertFalse(body.get("flags"))
         await self.tick(T + 9 * H)
@@ -384,7 +386,17 @@ class Call(Case):
         await self.tick(T + 8 * H)
         co.drop(self.db, GID, num)
         await self.tick(T + 8 * H + 300)
-        self.assertNotIn("Дары реки", self.said()[0]["content"])
+        self.assertNotIn("Дары реки: сдать", self.said()[0]["content"])  # сдачи не было — не зовём, только «ещё свободны»
+
+    async def test_others_still_free_are_named(self):
+        """Прошлое сообщение удаляется, поэтому в новом видно и то, о чём звали раньше и что ещё не взяли."""
+        self.done("herbs", T + H)
+        await self.rest()
+        await self.tick(T + 8 * H)
+        await self.tick(T + 9 * H)
+        text = self.said()[-1]["content"]
+        self.assertIn("🌿 Травы и ягоды: сдать", text)
+        self.assertIn("Ещё свободны: 🎣 Дары реки", text)
 
     async def test_second_mark_cancelled_first_still_rests(self):
         self.done()

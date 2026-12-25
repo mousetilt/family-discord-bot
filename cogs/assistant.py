@@ -790,7 +790,8 @@ class Assistant(commands.Cog):
         """Последнее, что человек сделал через помощника, — отметка контракта (и ничего больше)."""
         st = getattr(self, "undo", {}).get((getattr(getattr(member, "guild", None), "id", 0), member.id)) or []
         return bool(st and time.monotonic() - st[-1][0] <= self.UNDO_SEC and st[-1][1]
-                    and all(isinstance(fn, companytalk.Back) for _, fn in st[-1][1]))
+                    and all(type(fn) is companytalk.Back or isinstance(fn, companytalk.BackRest) and self.bot.has(member, PERMS["company_rest"])
+                            for _, fn in st[-1][1]))
 
     def can_enter(self, member, channel, connect=True):
         """Мог бы человек сам зайти в этот войс (connect=False — хотя бы видит его). Руководству открыто всё:
