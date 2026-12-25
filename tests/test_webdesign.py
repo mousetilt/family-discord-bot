@@ -135,6 +135,10 @@ class Look(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(await build())
         design.save(self.bot.db, 5, {"font": "cormorant"})
         self.assertIsNotNone(await build())
+        design.save(self.bot.db, 5, {"font": "cormorant", "own": {"crown": "ic-0123456789abcdef.png"}})
+        self.assertIsNotNone(await build())  # заменили один значок — панель уже другая
+        with patch.object(uploads, "read_design", lambda gid, name: b"x" if name and name.startswith("ic-") else None):
+            self.assertEqual((await livepanel.look(self.bot, self.g, "roster"))["own"], {"crown": b"x"})
 
     async def test_every_cog_passes_its_panel(self):
         """Ни одна панель не рисуется без ключа: иначе её своё оформление не подействует."""
@@ -198,6 +202,55 @@ class Pictures(Base):
         self.assertIsNotNone(uploads.save_design(5, "em", pic(size=(20, 20)))[1])
         clear, _ = uploads.save_design(5, "em", pic((0, 0, 0, 0), (100, 100), mode="RGBA"))
         self.assertTrue(clear)
+
+    def test_icon_file(self):
+        """Свой значок: PNG, прозрачность цела, поля вокруг рисунка срезаны, не больше 256 точек."""
+        im = Image.new("RGBA", (900, 900), (0, 0, 0, 0))
+        im.paste((250, 10, 10, 255), (300, 300, 600, 500))
+        b = io.BytesIO()
+        im.save(b, "PNG")
+        name, err = uploads.save_design(5, "ic", b.getvalue())
+        self.assertIsNone(err)
+        self.assertRegex(name, r"^ic-[0-9a-f]{16}\.png$")
+        with Image.open(io.BytesIO(uploads.read_design(5, name))) as got:
+            self.assertEqual((got.format, got.mode, got.width), ("PNG", "RGBA", 256))
+            self.assertLess(abs(got.width / got.height - 1.5), 0.05)
+        self.assertEqual((uploads.list_design(5, "ic"), uploads.has_design(5, name), uploads.has_design(6, name)), ([name], True, False))
+        self.assertIn("пустая", uploads.save_design(5, "ic", pic((0, 0, 0, 0), (100, 100), mode="RGBA"))[1])
+        solid, _ = uploads.save_design(5, "ic", pic(size=(40, 40)))  # для значка хватит и маленькой
+        with Image.open(io.BytesIO(uploads.read_design(5, solid))) as got:
+            self.assertEqual(got.mode, "RGB")
+        webdesign.ensure(self.db)
+        design.save(self.db, 5, {"own": {"help": name}})
+        design.save(self.db, 5, {})
+        os.utime(uploads.folder(5) / "design" / name, (1000, 1000))
+        os.utime(uploads.folder(5) / "design" / solid, (1000, 1000))
+        with patch.object(uploads, "DESIGN_KEEP", 0):
+            uploads.tidy_design(5, webdesign.used(self.db, 5))
+        self.assertEqual(uploads.list_design(5, "ic"), [name])  # стоит в истории — «Вернуть прошлый» её ещё покажет
+
+    def test_own_icon_on_the_board(self):
+        """Прозрачный значок — без плитки, снимок — по форме плитки темы."""
+        im = Image.new("RGBA", (200, 200), (0, 0, 0, 0))
+        im.paste((0, 255, 0, 255), (80, 0, 120, 200))
+        b = io.BytesIO()
+        im.save(b, "PNG")
+        cut, photo = (uploads.read_design(5, uploads.save_design(5, "ic", x)[0]) for x in (b.getvalue(), pic((0, 255, 0), (200, 200))))
+        theme = design.full(False, None, {"tile": "circle", "ornament": "none", "frame": "none"})
+
+        def at(own, x, y):
+            with Image.open(io.BytesIO(design_demo.render(theme, "ch_review", own=own))) as im:
+                return im.convert("RGB").getpixel((x, y))
+        green = [at({"apps": x}, 90, 84)[1] > 200 and at({"apps": x}, 90, 84)[0] < 60 for x in (cut, photo)]
+        self.assertEqual(green, [True, True])
+        self.assertLess(at({"apps": cut}, 60, 84)[1], 90)  # слева от рисунка — фон панели, а не плитка
+        self.assertGreater(at({"apps": photo}, 60, 84)[1], 200)
+        self.assertLess(at({"apps": photo}, 50, 45)[1], 90)  # угол снимка срезан кругом
+        self.assertEqual(at({"apps": b"musor"}, 90, 84), at(None, 90, 84))  # битый файл — обычный значок
+        self.assertEqual(design.clean({"own": {"apps": "ic-0123456789abcdef.png", "нет": "ic-0123456789abcdef.png", "help": "../x.png", "ok": 5}}),
+                         {"own": {"apps": "ic-0123456789abcdef.png"}})
+        self.assertEqual(design.clean({"own": {"apps": "ic-0123456789abcdef.png"}}, True), {})  # только в общей теме
+        self.assertEqual(len(design.clean({"own": dict.fromkeys(design.ICONS, "ic-0123456789abcdef.png")})["own"]), design.OWN_MAX)
 
     def test_tidy_keeps_what_is_used(self):
         names = [uploads.save_design(5, "bg", pic())[0] for _ in range(4)]
@@ -506,8 +559,10 @@ class Moves(Base):
         design.save(self.db, 5, {"bg": "#101112", "image": name, "ornament": "flora"}, home=True)
         design.save(self.db, 5, {"title": "Общак"}, "ch_treasury_log")
         design.save(self.db, 5, {"image": name}, "jobs")
+        design.save(self.db, 5, {**design.saved(self.db, 5, home=True), "own": {"help": "ic-0123456789abcdef.png"}}, home=True)
         out = portable.export(self.db, 5)["settings"]
         self.assertNotIn(name, json.dumps(out))
+        self.assertNotIn("ic-0123", json.dumps(out))
         self.assertNotIn("design:hist", out)
         self.assertNotIn("design:panel:jobs", out)
         n = portable.apply(self.db, 6, {**out, "design:panel:нет": '{"bg": "#000000"}', "design:base": json.dumps({"bg": "#101112", "image": name, "ornament": "flora"})})

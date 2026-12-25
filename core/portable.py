@@ -158,7 +158,7 @@ def _design(key, v):
     panel = key[len(design.PANEL):] if key.startswith(design.PANEL) else None
     if panel is not None and panel not in design_demo.PANELS:
         raise ValueError("такой панели нет")
-    t = {k: x for k, x in design.clean(json.loads(v), panel is not None).items() if k not in ("image", "emblem")}
+    t = {k: x for k, x in design.clean(json.loads(v), panel is not None).items() if k not in ("image", "emblem", "own")}
     if not t:
         raise ValueError("пусто")
     return json.dumps(t, ensure_ascii=False)

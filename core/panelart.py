@@ -40,6 +40,7 @@ class Theme:
         self.radius, self.alpha, self.dark, self.blur = int(d["radius"]), float(d["alpha"]), float(d["dark"]), int(d["blur"])
         self.icons, self.title, self.sub = bool(d["icons"]), d.get("title") or "", d.get("sub") or ""
         self.icon_key = None if d.get("fill") == "gold" and d.get("tile") == "rounded" and d.get("glyph") == "color" else iconart.look(d)
+        self.tile, self.own = d["tile"], look.get("own") or {}  # own — свои значки семьи: имя → байты
         self.head = {"ruslan": ruslan, "cormorant": cormorant}.get(d["font"], heavy)
         self.back = design.mix(self.box, design.mix(self.base, self.deep, 0.5), self.alpha)  # что под текстом на плашке
 
@@ -113,7 +114,10 @@ def _round(w, h, r):
 
 
 def icon(name, size, t=None):
-    """Значок: золотая плитка главного сервера или в стиле темы t."""
+    """Значок: свой у семьи, золотая плитка главного сервера или в стиле темы t."""
+    mine = iconart.own(t.own.get(name), t.tile, size) if t is not None else None
+    if mine is not None:
+        return mine
     return iconart.tile(name, t.icon_key, size) if t is not None and t.icon_key else _gold(name, size)
 
 

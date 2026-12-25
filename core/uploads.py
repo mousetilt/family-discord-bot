@@ -229,11 +229,28 @@ def drop_post(gid, name):
 
 
 # ---------- картинки оформления панелей (сайт → «Оформление»): фон, герб, примеры из переписки ----------
-DESIGN_KINDS = {"bg": 1600, "em": 512, "msg": 1600}  # что это → предел точек по стороне: больше панели не нужно
-DESIGN_RX = re.compile(r"(bg|em|msg)-[0-9a-f]{16}\.jpg")
-DESIGN_KEEP, DESIGN_SHOW = 40, 24  # столько лишних (нигде не стоящих) картинок храним · столько держим в памяти
+DESIGN_KINDS = {"bg": 1600, "em": 512, "msg": 1600, "ic": 256}  # что это → предел точек по стороне: больше панели не нужно; ic — свой значок
+DESIGN_RX = re.compile(r"(?:bg|em|msg)-[0-9a-f]{16}\.jpg|ic-[0-9a-f]{16}\.png")  # значки — PNG: у них бывает прозрачность
+DESIGN_KEEP, DESIGN_SHOW = 40, 60  # столько лишних (нигде не стоящих) картинок храним · столько держим в памяти
 DESIGN_HOUR, DESIGN_ALL = 30, 200  # столько картинок семья загрузит за час · столько у неё всего: диск общий, на полном бот не запустится
 _pics: OrderedDict = OrderedDict()  # (сервер, имя) → байты; имя у каждой картинки новое, поэтому устареть они не могут
+
+
+def _files(d):
+    """Все картинки оформления в папке семьи."""
+    return [p for p in d.iterdir() if DESIGN_RX.fullmatch(p.name)] if d.exists() else []
+
+
+def _icon(im):
+    """Свой значок: прозрачный — без пустых полей (иначе на кнопке он мельче остальных), обычный — без лишнего канала. Прозрачность
+    дальше узнаём по режиму картинки: RGBA — вырезан, RGB — прямоугольный снимок."""
+    im = im.convert("RGBA")
+    solid = im.getchannel("A").point(lambda v: 255 if v > 24 else 0)
+    if sum(solid.histogram()[:128]) < im.width * im.height * 0.01:
+        return im.convert("RGB")
+    if not solid.getbbox():
+        raise ValueError("картинка пустая: непрозрачных точек в ней нет")
+    return im.crop(solid.getbbox())
 
 
 def save_design(gid, kind, data: bytes):
@@ -246,24 +263,27 @@ def save_design(gid, kind, data: bytes):
     try:
         with Image.open(io.BytesIO(data)) as src:
             im: Image.Image = ImageOps.exif_transpose(shrink(src, side))
-            if min(im.size) < 64:
+            if min(im.size) < (32 if kind == "ic" else 64):
                 return None, f"картинка {im.width}×{im.height} слишком маленькая"
+            if kind == "ic":
+                im.thumbnail((side * 4, side * 4), Image.Resampling.LANCZOS)  # поля вокруг рисунка срезаем до того, как уменьшать
+                im = _icon(im)
             im.thumbnail((side, side), Image.Resampling.LANCZOS)
-            if im.mode != "RGB":  # прозрачное — на тёмном: JPEG его не умеет, а круг герба тёмный
+            if kind != "ic" and im.mode != "RGB":  # прозрачное — на тёмном: JPEG его не умеет, а круг герба тёмный
                 im = im.convert("RGBA")
                 im = Image.alpha_composite(Image.new("RGBA", im.size, (18, 20, 28, 255)), im).convert("RGB")
             buf = io.BytesIO()
-            im.save(buf, "JPEG", quality=90)
+            im.save(buf, "PNG" if kind == "ic" else "JPEG", quality=90, optimize=kind == "ic")
     except Exception as e:  # noqa: BLE001 — файл повреждён или в нём сотни миллионов точек
         return None, str(e) if isinstance(e, ValueError) and "точек" in str(e) else "не получилось открыть картинку — файл повреждён?"
     d = folder(gid) / "design"
     d.mkdir(parents=True, exist_ok=True)
-    have = [p.stat().st_mtime for p in d.glob("*.jpg")]
+    have = [p.stat().st_mtime for p in _files(d)]
     if sum(t > time.time() - 3600 for t in have) >= DESIGN_HOUR:
         return None, f"за час загружено уже {DESIGN_HOUR} картинок — подожди немного"
     if len(have) >= DESIGN_ALL:
         return None, f"у семьи уже {DESIGN_ALL} картинок оформления — закрой старые запросы на дизайн, и место освободится"
-    name = f"{kind}-{secrets.token_hex(8)}.jpg"
+    name = f"{kind}-{secrets.token_hex(8)}.{'png' if kind == 'ic' else 'jpg'}"
     (d / name).write_bytes(buf.getvalue())
     return name, None
 
@@ -291,14 +311,14 @@ def has_design(gid, name):
 def list_design(gid, kind):
     """Имена картинок семьи этого вида, новые первыми."""
     d = folder(gid) / "design"
-    files = [p for p in d.glob(f"{kind}-*.jpg") if DESIGN_RX.fullmatch(p.name)] if d.exists() else []
+    files = [p for p in _files(d) if p.name.startswith(f"{kind}-")]
     return [p.name for p in sorted(files, key=lambda p: -p.stat().st_mtime)]
 
 
 def tidy_design(gid, used):
     """Убрать старые картинки, которые нигде не стоят (used — имена, что нужны теме, истории и переписке)."""
     d = folder(gid) / "design"
-    extra = sorted((p for p in d.glob("*.jpg") if p.name not in used), key=lambda p: -p.stat().st_mtime) if d.exists() else []
+    extra = sorted((p for p in _files(d) if p.name not in used), key=lambda p: -p.stat().st_mtime)
     for p in extra[DESIGN_KEEP:]:
         if time.time() - p.stat().st_mtime > 3600:  # только что загруженную человек ещё не успел применить
             try:

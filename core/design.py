@@ -25,6 +25,16 @@ LIMITS = {"strength": (0.0, 1.0, 0.5), "dark": (0.0, 0.9, 0.5), "blur": (0, 20, 
 FLAGS = {"icons": True}
 TEXTS = {"title": 40, "sub": 90}  # только у отдельной панели
 HOME_ONLY = "flora"  # роспись главного сервера другим не отдаём
+ICONS = {  # значок (assets/glyphs, appemoji.LIST) → как назвать его человеку; семья может заменить любой своей картинкой — поле own общей темы
+    "shveicar": "Швейцар", "home": "Главная", "help": "Помощь", "apps": "Заявки", "staff": "Кадры", "stats": "Статистика", "shield": "Защита",
+    "diplo": "Дипломатия", "treasury": "Казна", "salary": "Зарплаты", "fine": "Штрафы", "books": "База знаний", "car": "Автопарк",
+    "settings": "Настройки", "me": "Человек", "vacation": "Отпуск", "room": "Войс", "market": "Рынок", "learn": "Обучение", "lawyer": "Юрист",
+    "voice": "Микрофон", "news": "Объявления", "events": "Сборы", "jobs": "Работа", "ai": "ИИ", "search": "Поиск", "site": "Сайт", "crown": "Корона",
+    "star": "Звезда", "newbie": "Новичок", "music": "Музыка", "gift": "Подарок", "premium": "Премиум", "bell": "Напоминание", "scroll": "Свиток",
+    "ok": "Галочка", "good": "Зелёный кружок", "no": "Крестик", "bad": "Красный кружок", "live": "Прямой эфир", "warn": "Предупреждение",
+    "neutral": "Жёлтый кружок", "wait": "Ожидание", "lock": "Замок"}
+OWN_MAX = 20  # своих значков у семьи: каждый — ещё и эмодзи приложения, а их у бота 2000 на все семьи
+OWN_RX = re.compile(r"ic-[0-9a-f]{16}\.png")  # такие имена даёт uploads.save_design
 KEEP = 10  # столько прошлых оформлений можно вернуть
 _HEX = re.compile(r"#?([0-9a-fA-F]{6})")
 
@@ -125,6 +135,10 @@ def clean(raw, panel=False, home=False):
             out[k] = str(raw[k])
         elif k in raw and not raw[k]:
             out[k] = ""
+    if not panel and isinstance(raw.get("own"), dict):  # свои значки — одни на все панели: они же стоят на кнопках
+        own = {k: v for k, v in raw["own"].items() if k in ICONS and isinstance(v, str) and OWN_RX.fullmatch(v)}
+        if own:
+            out["own"] = dict(list(own.items())[:OWN_MAX])
     if panel:
         for k, n in TEXTS.items():
             t = " ".join(str(raw.get(k) or "").split())[:n]
@@ -155,7 +169,7 @@ def default(home, accent=None):
 
 def full(home, accent, *layers):
     """Основа + слои → полная тема, готовая для рисования."""
-    t = {**{k: v[2] for k, v in LIMITS.items()}, **FLAGS, "image": "", "emblem": "", **default(home, accent)}
+    t = {**{k: v[2] for k, v in LIMITS.items()}, **FLAGS, "image": "", "emblem": "", "own": {}, **default(home, accent)}
     for x in layers:
         t.update(x or {})
     return readable(t)
