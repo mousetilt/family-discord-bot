@@ -588,6 +588,8 @@ class AI:
         self._check()
         if self.claude_left() == 0:
             raise AIUnavailable("Дневной лимит Claude исчерпан")
+        if ("claude", model) in self.dead:
+            raise AIUnavailable(f"Claude: модели {model} нет")
         for r in (self.rest.get("claude"), self.rest.get(("claude", model))):
             if r and r[0] > now_:
                 raise AIUnavailable(f"Claude: {r[1]}")
@@ -606,7 +608,9 @@ class AI:
         except _RateLimited as e:
             self.cool[("claude", model)] = now_ + retry_after(str(e))
             raise AIUnavailable("Claude: лимит исчерпан, попробуй через несколько минут") from e
-        except _ModelMissing as e:
+        except _ModelMissing as e:  # следующую выберет steps.pick
+            self.dead.add(("claude", model))
+            log.warning("Модель %s недоступна (%s) — больше её не пробую", model, str(e)[:120])
             raise AIUnavailable(f"Claude: модели {model} нет") from e
         except _Refused as e:
             self.rest["claude"], self.refused["claude"] = (now_ + REFUSED_SEC, str(e)), str(e)
@@ -617,6 +621,7 @@ class AI:
         except (aiohttp.ClientError, asyncio.TimeoutError, json.JSONDecodeError) as e:
             self._bump(self._claude_key())
             raise _Paid(f"Claude не ответил ({type(e).__name__})") from e
+        self._spend(data, model, "steps")
         self._bump(self._claude_key())
         self._bump(self._day_key())
         self.refused.pop("claude", None)

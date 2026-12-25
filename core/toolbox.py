@@ -57,7 +57,7 @@ POST = _e(*config.STAFF_POSTS)
 SIGNS = {"rank": ROLE, "post": POST, "exam": _b("сдал экзамен"), "inactive_days": _n(1, 365, "не появлялся N+ дней"), "active": _b(),
          "probation_done": _b("отбыл срок новичка"), "in_voice": _b("сейчас в войсе"), "warns": _b("есть выговоры"),
          "dues": _e("paid", "unpaid", about="взнос"), "at_risk": _b("на грани неактива")}
-FILTER = {"type": "object", "properties": SIGNS, "description": "часть семьи по признаку, вместо users"}
+FILTER = {"type": "object", "properties": SIGNS, "description": "часть семьи ровно по признаку, вместо users; условие точнее — сначала people, потом names"}
 
 TOOLS: dict[str, Tool] = {}
 
@@ -293,3 +293,20 @@ def action(name, args) -> dict | None:
         if isinstance(first := out["users"][0], int):  # часть действий смотрит на user: «кому», а не «себе»
             out["user"] = first
     return out
+
+
+def _blank(v):
+    if isinstance(v, (list, tuple, dict)):
+        return all(map(_blank, v.values() if isinstance(v, dict) else v))
+    return v is None or isinstance(v, str) and v.strip().lower() in EMPTY
+
+
+def wrong(args, raw, act) -> str | None:
+    """Что не так с полями вызова (текст для модели) или None. raw — после action(), act — он же после assistant.tidy(). Молча терять
+    поле нельзя: без суммы «поставь ставку» значит «убери её», без отбора «напиши новичкам» ушло бы всей семье."""
+    tool = TOOLS[raw["type"]]
+    lost = [k for k in tool.fields if isinstance(args, dict) and k in args and k not in raw and not _blank(args[k])]
+    if lost:
+        return f"Не понял значение полей: {', '.join(lost)} — сверь их с описанием «{tool.name}»."
+    short = [k for k in tool.required if act.get(k) in (None, "", []) and not (k == "names" and act.get("users"))]
+    return f"Не хватает полей: {', '.join('names или users' if k == 'names' else k for k in short)}." if short else None

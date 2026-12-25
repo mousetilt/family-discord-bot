@@ -67,7 +67,7 @@ class Job:
 
     def __init__(self, ctx, request, send, ai):
         self.ctx, self.request, self.send, self.ai = ctx, request, send, ai
-        self.model = config.CLAUDE_MODEL_SMART if agent.multi_step(request) or len(request) > LONG else config.CLAUDE_MODEL_FAST
+        self.model = pick(ai, agent.multi_step(request) or len(request) > LONG)
         self.system, self.tools, self.messages = "", [], []
         self.step, self.spent, self.out, self.chars = 0, 0.0, OUT, 0
         self.wait, self.did, self.keys, self.types, self.docs = [], [], set(), set(), []
@@ -84,6 +84,12 @@ class Job:
     def touched(self):
         """Уже что-то сделали или показали карточку: начинать просьбу заново нельзя."""
         return bool(self.ran or self.wait or self.asked)
+
+
+def pick(ai, smart):
+    """Модель шага: сильная или быстрая; нет её на этом ключе (AI.dead) — другая."""
+    ladder = ai.tier_models("claude", smart=True)[::1 if smart else -1]
+    return next((m for m in ladder if ("claude", m) not in ai.dead), ladder[-1])
 
 
 def core_text(core):
@@ -132,6 +138,8 @@ def allowed(cog, ctx):
 async def start(cog, ctx, request, send, ai, prompt, nsfw=False):
     """Вести просьбу по шагам. → итог для озвучки или None: ничего не сделано, пусть отвечает прежний путь."""
     from cogs import assistant as base
+    if cog.bot.num(ctx.guild, "steps_cents") <= 0:  # семья выключила шаги числом: это не «деньги кончились», молчим
+        return None
     if aicost.steps_left(cog.bot, ctx.guild) <= 0:
         await poor(cog, ctx, send)
         return None
@@ -231,17 +239,17 @@ async def think(cog, job):
             await asyncio.wait({ask, halt}, return_when=asyncio.FIRST_COMPLETED)
             if not ask.done():
                 return None
-            data = ask.result()
-            aicost.record(cog.bot.db, job.gid, job.model, data.get("usage") or {}, kind="steps")
+            data = ask.result()  # деньги за него уже записаны (AI.tools → aicost)
             if data.get("stop_reason") in ("refusal", "schema_enforcement_failed", "model_context_window_exceeded"):
                 raise AIUnavailable(f"Claude отказался отвечать ({data['stop_reason']})")
             return data
         except AIUnavailable as e:
             job.spent += time.monotonic() - begun
-            if job.model == config.CLAUDE_MODEL_SMART or limit(cog, job):
+            model = pick(job.ai, True)
+            if model == job.model or limit(cog, job):
                 raise
-            log.info("Шаги: быстрая модель не справилась (%s) — зову сильную", str(e)[:120])
-            job.model = config.CLAUDE_MODEL_SMART
+            log.info("Шаги: %s не справилась (%s) — зову %s", job.model, str(e)[:120], model)
+            job.model = model
         finally:
             for t in (ask, halt):
                 if not t.done():
@@ -270,7 +278,7 @@ async def use(cog, job, calls):
         out.append({"type": "tool_result", "tool_use_id": c.get("id"), "content": base.data_block("результат", text),
                     **({} if ok else {"is_error": True})})
     if bad:
-        job.model = config.CLAUDE_MODEL_SMART  # разбираться с ошибкой — сильной модели
+        job.model = pick(job.ai, True)  # разбираться с ошибкой — сильной модели
     if job.step + 1 >= MAX_STEPS:
         out.append({"type": "text", "text": "[Бот: шаги кончились, инструментов больше не будет. Подведи итог по тому, что вышло.]"})
     job.messages.append({"role": "user", "content": out})
@@ -289,14 +297,13 @@ async def one(cog, job, name, args):
     ctx, me, g = job.ctx, job.ctx.author, job.ctx.guild
     if name not in allowed(cog, ctx):  # не из списка или права сняли по ходу дела
         return f"Нельзя: у автора нет прав на «{name}», этого нет у семьи или так здесь не делают.", False
-    try:
-        act = toolbox.action(name, args if isinstance(args, dict) else {})
-    except (TypeError, ValueError, KeyError) as e:
-        return f"Не понял поля: {str(e)[:200]}", False
+    act = toolbox.action(name, args)
     plan = base.tidy([act], me.id)
-    if len(plan) != 1 or plan[0]["type"] != name:
+    if act is None or len(plan) != 1:
         return "Не понял вызов.", False
     a = plan[0]
+    if bad := toolbox.wrong(args, act, a):
+        return f"{bad} Ничего не сделано — исправь вызов, а чего не знаешь — спроси автора.", False
     if name == "profile" and not cog.bot.has(me, base.USERS):  # чужие профили — только тем, у кого есть права
         a = {"type": "profile", "user": me.id, "users": [me.id]}
     if two := cog.ambiguous(g, a):
