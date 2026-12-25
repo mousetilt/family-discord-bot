@@ -67,7 +67,7 @@ def alike(a, b):
         return s
     wa, wb = a.split(), b.split()
     if wa and len(wa) == len(wb) and all(map(_one_name, wa, wb)) and any(_sound(x) in _GROUP for x in wa):
-        return 1.0  # одно имя по-разному: есть в семье и «Витя», и «Витёк» — подойдут оба, и бот переспросит
+        return max(s, 0.97)  # одно имя по-разному: чуть ниже точного — названный точно выигрывает, а подошли только такие двое — бот переспросит
     if s < 0.8:
         return s
     if len(wa) > 1 and len(wa) == len(wb):  # «Паша Ульянов» и «Саша Ульянов»: фамилия не прячет разные имена

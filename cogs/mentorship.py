@@ -27,7 +27,7 @@ DECISIONS = {
     "extend": ("Продлить на 3 дня", "⏳", discord.ButtonStyle.secondary),
     "fail": ("Не прошёл — исключить", "❌", discord.ButtonStyle.danger),
 }
-REOPEN_DAYS = 30    # вернули роль новичка: срок, закрытый из-за снятой роли не раньше этого, открываем снова
+REOPEN_DAYS = 30    # вернули роль новичка: срок, закрытый из-за снятой роли не раньше этого, открываем снова, иначе — новый
 SETTLE_SEC = 60     # роль новичка сняли руками: столько ждём, не выдадут ли следом другую
 BULK_MAX = 50       # за один массовый перевод — не больше (лимиты Discord на роли)
 ASK_AGAIN = 3 * 86400  # решение по новичку так и не приняли — напоминаем раз в столько секунд
@@ -459,22 +459,29 @@ class Mentorship(commands.Cog):
         up = wears(m, set().union(*(role_ids(self.bot, guild, k) for k in ["member", "senior", *config.LEAD])))
         text = ("🎓 Испытательный срок закрыт: роль уже сменили вручную." if up else
                 "🚪 Испытательный срок закрыт: роль новичка сняли вручную.")
+        if not up:  # отметка — до закрытия: пока закрываем ветку, роль могут вернуть
+            self.bot.db.q("UPDATE mentorships SET role_off=1 WHERE guild_id=? AND newbie_id=? AND status='active'", guild.id, m.id)
         if await self.close_terms(guild, m.id, "done" if up else "left", text):
             await self.bot.log(guild, f"<@{m.id}>: {text}", "hrlog", 0xFB8C00)
         return text
 
     async def reopen(self, guild, uid):
-        """Роль новичка вернули руками: срок, закрытый из-за снятой роли, идёт дальше с прежними датами. Ждём, как и в settle:
-        роли меняют по одной, а бот, выдавший роль сам, уже завёл новый срок."""
+        """Роль новичка вернули руками: срок, закрытый из-за снятой роли, идёт дальше с прежними датами, а вернувшемуся после
+        ухода с сервера — новый, с сегодняшнего дня. Ждём, как и в settle: роли меняют по одной, а бот, выдавший роль сам, уже
+        завёл новый срок."""
         await asyncio.sleep(SETTLE_SEC)
         m, db = guild.get_member(uid), self.bot.db
         if not m or not self.is_newbie(guild, m) or (guild.id, uid) in self._assigning:
             return
         row = db.one("SELECT * FROM mentorships WHERE guild_id=? AND newbie_id=? ORDER BY id DESC LIMIT 1", guild.id, uid)
-        if not row or row["status"] != "left" or not row["closed_at"] \
-                or now() - parse_dt(row["closed_at"]) > dt.timedelta(days=REOPEN_DAYS):
+        if not row or row["status"] != "left":
             return
-        db.q("UPDATE mentorships SET status='active', closed_at=NULL, asked=0, asked_ts=0, asks=0 WHERE id=?", row["id"])
+        if not row["role_off"] or not row["closed_at"] or now() - parse_dt(row["closed_at"]) > dt.timedelta(days=REOPEN_DAYS):
+            if fresh := await self.assign(guild, m):
+                await self.bot.log(guild, f"<@{uid}>: 🎓 Роль новичка выдали снова — начат новый испытательный срок, до "
+                                          f"{discord.utils.format_dt(parse_dt(fresh['due_at']), 'D')}.", "hrlog", 0x26A69A)
+            return
+        db.q("UPDATE mentorships SET status='active', role_off=0, closed_at=NULL, asked=0, asked_ts=0, asks=0 WHERE id=?", row["id"])
         text = "🎓 Роль новичка вернули — испытательный срок идёт дальше, даты прежние."
         th = await self.get_thread(guild, row["thread_id"])
         if th:
@@ -724,6 +731,8 @@ class Mentorship(commands.Cog):
             await self.reassign_from(member.guild, member.id, "ушёл с сервера")
         except Exception:
             log.exception("Переназначение наставника")
+        # ушёл — и срок, закрытый раньше из-за снятой роли, уже не продолжится: дни вне сервера сроком не считаются
+        self.bot.db.q("UPDATE mentorships SET role_off=0 WHERE guild_id=? AND newbie_id=? AND role_off=1", member.guild.id, member.id)
         for row in self.bot.db.all("SELECT * FROM mentorships WHERE guild_id=? AND newbie_id=? AND status='active'",
                                    member.guild.id, member.id):
             self.bot.db.q("UPDATE mentorships SET status='left', closed_at=? WHERE id=?", now_iso(), row["id"])

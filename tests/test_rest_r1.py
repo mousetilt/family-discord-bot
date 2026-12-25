@@ -4,7 +4,7 @@ import asyncio
 import datetime as dt
 import re
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import discord
 
@@ -63,6 +63,7 @@ class Payments(unittest.TestCase):
         from core.webbilling import BillingPages
         db = e3.mkdb()
         o, other = self.order(db), self.order(db, tier="pro")
+        P.set_conf(db, "fake", None)  # ключ убрали: спросить сервис об этих счетах уже нельзя
         web = MagicMock(bot=MagicMock(db=db))
         web.pick_gid.return_value = 1
         web.guild_label.return_value = "Семья"
@@ -70,6 +71,31 @@ class Payments(unittest.TestCase):
         said = asyncio.run(BillingPages.bill_payment(web, data, {"u": 5}))
         self.assertIn("Закрыл неоплаченных счетов: 1", said)
         self.assertEqual([P.order(db, x["id"])["status"] for x in (o, other)], ["byhand", "open"])
+
+    def test_live_order_after_manual(self):
+        """Живой счёт ручная оплата не закрывает: оплатили и его — второй раз не зачислено, владельцу одно письмо."""
+        from cogs.billing import Billing
+        from core.webbilling import BillingPages
+        for months in ("1", "3"):
+            db = e3.mkdb()
+            o = self.order(db)
+            web = MagicMock(bot=MagicMock(db=db))
+            web.pick_gid.return_value, web.guild_label.return_value = 1, "Семья"
+            data = {"tier": "plus", "currency": "RUB", "months": months, "amount": "249", "once": "1"}
+            said = asyncio.run(BillingPages.bill_payment(web, data, {"u": 5}))
+            self.assertNotIn("Закрыл", said)
+            self.assertEqual("напишу тебе" in said, months == "1")
+            self.assertEqual(P.order(db, o["id"])["status"], "open")
+            until = B.row(db, 1)["until"]
+            e3.FakePay.state = {"status": "paid", "amount": o["amount"], "currency": "RUB"}
+            c = Billing.__new__(Billing)
+            c.bot, c.refused, c.tell_owners, c.paid = MagicMock(db=db, home_id=99), {}, AsyncMock(), AsyncMock()
+            for _ in range(2):
+                asyncio.run(Billing.pay_loop.coro(c))
+            self.assertEqual((P.order(db, o["id"])["status"], B.row(db, 1)["until"]), ("byhand", until))
+            c.tell_owners.assert_awaited_once()
+            self.assertIn("Второй раз НЕ выдал", c.tell_owners.await_args.args[0])
+            c.paid.assert_not_awaited()
 
     def test_button_for_old_open(self):
         """«Зачесть» есть и у открытого счёта старше суток, свежий ждёт сервис."""
@@ -164,6 +190,27 @@ class Terms(unittest.TestCase):
         mine = self.term(due=5)
         self.update([], [newbie])
         self.assertEqual([self.row(i)["status"] for i in (fresh, mine)], ["left", "active"])
+
+    def test_left_server_and_returned(self):
+        """Ушёл с сервера и вернулся: роль выдали руками — срок новый, с сегодняшнего дня; прежний не оживает."""
+        newbie = self.p.roles["newbie"]
+        for before in ("ушёл новичком", "сначала сняли роль"):
+            self.bot.db.q("DELETE FROM mentorships")
+            self.nb.roles = [newbie]
+            rid = self.term(days=10, due=-3)
+            if before != "ушёл новичком":
+                self.update([newbie], [])
+                self.assertEqual(self.row(rid)["role_off"], 1)
+            asyncio.run(self.cog.on_member_remove(self.nb))
+            self.assertEqual((self.row(rid)["status"], self.row(rid)["role_off"]), ("left", 0))
+            self.bot.db.q("UPDATE mentorships SET closed_at=? WHERE id=?", (now() - dt.timedelta(days=9)).isoformat(), rid)
+            self.update([], [newbie])
+            self.assertEqual(self.row(rid)["status"], "left", before)
+            fresh = self.bot.db.one("SELECT * FROM mentorships WHERE status='active'")
+            self.assertGreater(fresh["id"], rid)
+            self.assertLess(abs((now() - dt.datetime.fromisoformat(fresh["started_at"])).total_seconds()), 60)
+            self.assertGreater(dt.datetime.fromisoformat(fresh["due_at"]), now() + dt.timedelta(days=1))
+            self.assertIn("новый испытательный срок", self.bot.log.await_args.args[1])
 
     def test_asked_twice_and_promoted(self):
         """Спросили уже дважды, а роль сменили без бота — срок закрывается, а не висит вечно."""

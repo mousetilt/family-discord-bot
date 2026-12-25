@@ -669,10 +669,11 @@ class BillingPages:
         until = B.apply_payment(self.bot.db, "manual", ext, gid, tier, months, amount, cur, sess["u"], code, days)
         if until is None:
             return AGAIN
-        closed = P.close_by_hand(self.bot.db, gid, tier, months)
+        closed, live = P.close_by_hand(self.bot.db, gid, tier, months)
         now = B.state_text(self.bot.db, gid)
         self.bot.spawn(self.tell_family(gid, f"💎 Оплата получена — {now}. Спасибо! 🎩"), name="bill-pay")
-        return f"Зачислено: {self.guild_label(gid)} — {now}" + (f". Закрыл неоплаченных счетов: {closed}" if closed else "")
+        return f"Зачислено: {self.guild_label(gid)} — {now}" + (f". Закрыл неоплаченных счетов: {closed}" if closed else "") + (
+            f". Ещё не оплачено счетов: {live} — если семья оплатит и их, второй раз не зачислю и напишу тебе" if live else "")
 
     async def bill_prices(self, data, sess):
         db = self.bot.db

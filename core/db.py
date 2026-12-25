@@ -121,8 +121,10 @@ MIGRATIONS = {
                     "asked_ts": "INTEGER DEFAULT 0",  # когда последний раз просили решить судьбу новичка
                     # сколько раз напоминали о решении и где стоит последняя карточка с кнопками
                     "asks": "INTEGER DEFAULT 0", "card_ch": "INTEGER", "card_msg": "INTEGER",
+                    # role_off: 1 — срок закрыт, потому что сняли роль новичка (вернут — пойдёт дальше); уход с сервера — 0
                     # вопрос новичка ждёт наставника: ответить в (unix; 0 — вопросов нет) и id первого вопроса без ответа
-                    "ask_at": "INTEGER DEFAULT 0", "ask_msg": "INTEGER"},
+                    "ask_at": "INTEGER DEFAULT 0", "ask_msg": "INTEGER",
+                    "role_off": "INTEGER DEFAULT 0"},
     "warns": {"closed": "TEXT"},  # почему не действует: removed — сняло руководство, expired — сгорел сам; пусто — старая запись
     "events": {"created_at": "TEXT"},
     # private: 1 — закрытый стрим, пусто — комната старше этой колонки; panel_id: сообщение с кнопками, пусто — ещё не
