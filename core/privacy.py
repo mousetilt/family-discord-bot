@@ -10,7 +10,7 @@ ERASE = {
     "msg_cache": ("author_id",), "member_log": ("user_id",), "flags": ("user_id",), "meeting_lines": ("user_id",),
     "persona": ("user_id",), "quest_answers": ("user_id",), "quest_state": ("user_id",), "dm_ask_answers": ("user_id",),
     "dm_relay": ("recipient_id", "sender_id"), "member_jobs": ("user_id",), "pictures": ("user_id",), "probes": ("user_id",),
-    "presence_log": ("user_id",), "quiz_answers": ("user_id",), "web_tickets": ("user_id",),
+    "quiz_answers": ("user_id",), "web_tickets": ("user_id",),
     "design_req": ("user_id",), "design_msg": ("user_id",), "company_who": ("user_id",), "company_role": ("user_id",),
 }
 # запись нужна семье (по сданным контрактам считается рейтинг компании) — остаётся без имени
