@@ -37,18 +37,39 @@ def similarity(a, b):
     return difflib.SequenceMatcher(None, a, b).ratio()
 
 
+# одно и то же имя, которое похожестью букв не узнать: «Лёха» — это «Лёша», «Димон» — «Дима». Паши с Сашей тут нет и быть не должно.
+_SAME = ("лёха лёша lyoha lyosha", "дима димон димка", "саша саня санёк санька sanyok", "рома ромка", "тоха тоша", "ваня ванёк ванька vanyok",
+         "даня данька", "вадим вадик", "витя витёк витька vityok", "хасан khasan")
+# кириллица → латиница (ей же помощник сравнивает имена с никами)
+TRANSLIT = {"а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ж": "zh", "з": "z", "и": "i", "й": "y", "к": "k",
+            "л": "l", "м": "m", "н": "n", "о": "o", "п": "p", "р": "r", "с": "s", "т": "t", "у": "u", "ф": "f", "х": "h",
+            "ц": "ts", "ч": "ch", "ш": "sh", "щ": "sch", "ъ": "", "ы": "y", "ь": "", "э": "e", "ю": "yu", "я": "ya"}
+
+
 def _sound(w):
     """Одно имя, записанное латиницей по-разному: Yulia/Yulya, Sergei/Sergey, Yegor/Egor, Annna/Ana."""
     return re.sub(r"(.)\1+", r"\1", re.sub(r"^ye", "e", w.replace("i", "y").replace("j", "y")))
+
+
+_GROUP = {_sound("".join(TRANSLIT.get(c, c) for c in n.replace("ё", "е"))): i for i, g in enumerate(_SAME) for n in g.split()}
+
+
+def _one_name(x, y):
+    a, b = _sound(x), _sound(y)
+    return a == b or (a in _GROUP and _GROUP[a] == _GROUP.get(b))
 
 
 def alike(a, b):
     """similarity для имён людей (латиницей). В коротком имени одна буква — уже другой человек: «Паша» и «Саша», «Оля» и «Коля»,
     «Маша» и «Миша» похожи на 0.8–0.9, но это не они: таким — не больше 0.79. «Вова» → «Vovan» — по-прежнему он."""
     s = similarity(a, b)
-    if s >= 1 or s < 0.8:
+    if s >= 1:
         return s
     wa, wb = a.split(), b.split()
+    if wa and len(wa) == len(wb) and all(map(_one_name, wa, wb)) and any(_sound(x) in _GROUP for x in wa):
+        return 1.0  # одно имя по-разному: есть в семье и «Витя», и «Витёк» — подойдут оба, и бот переспросит
+    if s < 0.8:
+        return s
     if len(wa) > 1 and len(wa) == len(wb):  # «Паша Ульянов» и «Саша Ульянов»: фамилия не прячет разные имена
         same = all(_sound(x) == _sound(y) or alike(x, y) >= 0.8 for x, y in zip(wa, wb, strict=True))
         return s if same else 0.79
@@ -69,7 +90,7 @@ def forms(word):
         return frozenset(out)
     if _MORPH is not None:
         try:
-            for p in _MORPH.parse(w)[:3]:
+            for p in _MORPH.parse(w):  # все разборы: у «Толе» и «Коле» нужное имя — не в первых трёх
                 out.add(p.normal_form.replace("ё", "е"))
         except Exception:  # noqa: BLE001
             pass

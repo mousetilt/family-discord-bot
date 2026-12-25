@@ -431,9 +431,12 @@ class ForumWatch(commands.Cog):
 
     async def login_failed(self, g, e):
         """Форум не пустил аккаунт: дальше никто не пробует, пока владелец не введёт данные заново."""
-        self.bot.db.gset(g, "forum:auth_fail", str(e)[:200])
+        why = str(e)[:200]
+        told = self.bot.db.gget(g, "forum:auth_fail") == why  # о той же причине уже сказали
+        self.bot.db.gset(g, "forum:auth_fail", why)
         await self.drop_client(g.id)
-        await self.alert(g, f"⚖️ Форум-монитор остановлен: {e}.\nПоправь данные: `/форум вход`.")
+        if not told:
+            await self.alert(g, f"⚖️ Форум-монитор остановлен: {e}.\nПоправь данные: `/форум вход`.")
 
     @contextlib.asynccontextmanager
     async def signed_in(self, g):
@@ -1640,6 +1643,10 @@ class ForumWatch(commands.Cog):
                     report=None):
         """«Посвежее»: проверка форума в фоне, потом — новый ответ в тот же канал. report — свой отчёт (сводка по
         семье), иначе отчёт по человеку."""
+        db = self.bot.db
+        if db.gget(g, "forum:auth_fail") and (self.creds(g) or db.gget(g, "forum:login")):
+            # просьбой из чата отвергнутый пароль не пробуем: за это аккаунт заблокируют
+            return "⚠️ Свежую проверку не делаю: вход на форум не работает — владелец сервера: `/форум вход`."
         if self.net_lock.locked():
             return "⏳ Форум как раз проверяется — если что-то всплывёт, придёт в канал дел."
         if forum_rest():

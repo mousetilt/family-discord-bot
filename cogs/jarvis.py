@@ -1957,6 +1957,12 @@ class Jarvis(commands.Cog):
                 if r["id"] not in self.sending]
 
     async def resend(self, guild, row, why="бот перезапускался"):
+        # список собран заранее: пока писали отчёт по прошлому собранию, этот мог уйти по «/собрание отчёт».
+        # Между проверкой и отметкой — никаких await, иначе оба отправят его
+        now_row = self.bot.db.one("SELECT * FROM meetings WHERE id=? AND guild_id=?", row["id"], guild.id)
+        if not now_row or now_row["status"] != "closing" or row["id"] in self.sending:
+            return "Отчёт по этому собранию уже отправлен или отправляется."
+        row = now_row
         self.sending.add(row["id"])
         try:
             return await self.close_report(guild, row, why)

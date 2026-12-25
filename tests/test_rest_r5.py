@@ -4,7 +4,9 @@
 С-103 — test_fix_d2 (apps-4) и test_accept."""
 import asyncio
 import datetime as dt
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -22,7 +24,7 @@ from core.forum import LoginError, NotNow, analyze, surname_rx
 from tests.test_billing import T0, D, Site, mkdb
 from tests.test_billing import w as web_cog
 from tests.test_fix_d3 import Cycle, FakeForum, ForumBase, meta, post
-from tests.test_fix_d4 import JarvisCase, Man
+from tests.test_fix_d4 import JarvisCase, Man, music_cog
 
 
 def http_error(cls, code):
@@ -58,6 +60,121 @@ class RoleStays(Cycle):
         self.assertFalse(analyze("Обращение", "видел Ульянова", "Вася", rx)["sure"])
 
 
+class WhoIsDefendant(Cycle):
+    """«sure» — только когда ответчик назван однозначно: фамилия в заголовке или статик рядом ещё ничего не значат."""
+    RX = surname_rx("Ульянов")
+    PEOPLE = [{"name": "Ваня Ульянов", "static": "64524", "user_id": 7}]
+
+    def read(self, title, text="суть", author="Вася Петров"):
+        return analyze(title, text, author, self.RX, self.PEOPLE)
+
+    def test_named_directly(self):
+        for title, text in (("Жалоба на Ульянова Ваню", "суть"), ("Жалоба на Ваню Ульянова", "суть"), ("Иск к Ульянову", "суть"),
+                            ("Иванов против Ульянова", "суть"), ("Мавроди vs Ульянов", "суть"), ("Иск №5", "Ответчик: Ваня Ульянов"),
+                            ("Жалоба", "1. Ник нарушителя: Ульянов_Ваня"), ("Жалоба", "Ответчики: Петров Иван, Ульянов Ваня"),
+                            ("Жалоба", "Ответчик: [64524]\nответчик — Ульянов")):
+            r = self.read(title, text)
+            self.assertEqual((r["role"], r["sure"]), ("defendant", True), (title, text))
+
+    def test_not_direct(self):
+        for title, text in (("Жалоба на судью по делу Ульянова Вани", "суть"), ("Обжалование приговора Ульянова Вани", "суть"),
+                            ("Жалоба на Петрова Ивана", "Прошу наказать его за нападение на Ваню Ульянова [64524]"),
+                            ("Жалоба на адвоката Ульянова Никиты", "суть"), ("Иск к МВД в интересах Ульянова", "суть"),
+                            ("Жалоба на действия против Ульянова", "суть"), ("Жалоба на сотрудника, задержавшего Ульянова", "суть"),
+                            ("Жалоба", "обвинил 64524 в краже"), ("Жалоба", "Нарушитель: Петров, напавший на Ульянова")):
+            self.assertFalse(self.read(title, text)["sure"], (title, text))
+
+    def test_own_author_is_never_sure(self):
+        self.assertFalse(self.read("Жалоба на Ульянова Ваню", author="Петя Ульянов")["sure"])
+
+    def test_not_a_case_against_ours(self):
+        """Без ИИ и с ИИ: такие темы не становятся делом против нашего."""
+        for title, author, text, said in (
+                ("Жалоба на судью по делу Ульянова Вани", "Ваня Ульянов", "Прошу проверить судью Петрова.", "plaintiff"),
+                ("Обжалование приговора Ульянова Вани", "Адвокат Сидоров", "Подаю в интересах Вани Ульянова.", "plaintiff"),
+                ("Жалоба на Петрова Ивана", "Вася", "Прошу наказать его за нападение на Ваню Ульянова [64524]", "witness")):
+            self.assertNotEqual(self.read(title, text, author)["role"], "defendant", title)
+            self.db.q("DELETE FROM forum_cases")
+            self.db.q("DELETE FROM forum_threads")
+            self.bot.ai_for = lambda g, said=said: NS(on=True, ask_json=AsyncMock(return_value={"role": said, "summary": "суть"}))
+            f = FakeForum({1513: [{"id": 100, "title": title, "author": author, "last_ts": self.now, "prefix": "", "locked": False}]},
+                          {100: (meta(title), [post(1, author, text, self.now)])})
+            self.fw.post_card = AsyncMock()
+            self.check(f)
+            c = self.db.one("SELECT * FROM forum_cases")
+            self.assertEqual(c["role"], said, title)
+            self.fw.post_card.assert_not_awaited()
+
+
+class OneTextOnce(unittest.IsolatedAsyncioTestCase):
+    """Выбранный голос завис или ошибся — фразу не переозвучиваем ни на проверке, ни в каждом следующем войсе."""
+
+    async def run_announce(self, stuck):
+        M, m = music_cog()
+        calls = []
+
+        class Edge:
+            def __init__(self, text, voice, **k):
+                calls.append(voice)
+                self.voice = voice
+
+            async def stream(self):
+                if stuck:
+                    yield {"type": "audio", "data": b"x"}
+                    await asyncio.sleep(3600)
+                if self.voice == "ru-RU-DmitryNeural":
+                    raise ConnectionError("403")
+                yield {"type": "audio", "data": b"x"}
+
+        def gtts(text, **k):
+            calls.append("google")
+            return NS(save=lambda p: Path(p).write_bytes(b"g"))
+
+        vc = MagicMock(disconnect=AsyncMock())
+        vc.is_playing.return_value = False
+        m.voice_chain = lambda g=None: ["ru-RU-DmitryNeural", "en-US-AndrewMultilingualNeural"]
+        m.dn = MagicMock()
+        m.dn.is_ready.return_value = True
+        m.dn.get_channel = {i: MagicMock(id=i) for i in (1, 2, 3)}.get
+        m.go, m._play_file, m.vc = AsyncMock(), AsyncMock(), lambda g: vc
+        m.recording, m.sounding = lambda *a: None, lambda g: False
+        folder = tempfile.mkdtemp()
+        with patch.dict("sys.modules", edge_tts=NS(Communicate=Edge), gtts=NS(gTTS=gtts)), \
+                patch.object(M.tempfile, "gettempdir", return_value=folder), patch.object(M, "VOICE_SEC", 0.05), \
+                patch.object(M.asyncio, "sleep", AsyncMock() if not stuck else asyncio.sleep):
+            self.assertTrue(await m.announce(MagicMock(id=5), [1, 2, 3], "Тревога, все на территорию.", priority=True))
+        self.assertEqual(m._play_file.await_count, 3)
+        return calls
+
+    async def test_stuck_voice(self):
+        self.assertEqual(await self.run_announce(True), ["ru-RU-DmitryNeural", "google"])
+
+    async def test_broken_voice(self):
+        self.assertEqual(await self.run_announce(False), ["ru-RU-DmitryNeural", "en-US-AndrewMultilingualNeural"])
+
+
+class OneReport(JarvisCase):
+    """Два незаконченных отчёта: пока meet_tick пишет первый, «/собрание отчёт» отправил второй — второй раз он не уходит."""
+
+    async def test_not_twice(self):
+        ids = [self.mins.open_meeting(self.db, 5, 10, 1, True, [1]) for _ in range(2)]
+        for i in ids:
+            self.db.q("UPDATE meetings SET status='closing', ended_at=1 WHERE id=?", i)
+        sent = []
+
+        async def deliver(g, row, *a, **k):
+            sent.append(row["id"])
+            await asyncio.sleep(0.05)
+            return "ок"
+        self.jv.deliver = deliver
+
+        async def by_command():
+            await asyncio.sleep(0.02)
+            await self.jv.last_report(self.g, self.boss)
+        await asyncio.gather(self.jv.meet_tick(self.g), by_command())
+        self.assertEqual(sorted(sent), ids)
+
+
 class OldPassword(ForumBase):
     """С-25: пароль форума сменили — юрист не стучится с прежним на каждый документ."""
 
@@ -65,6 +182,22 @@ class OldPassword(ForumBase):
         super().setUp()
         self.fw.creds = lambda g: ("бот", "старый")
         self.fw.drop_client, self.fw.alert = AsyncMock(), AsyncMock()
+
+    def test_chat_request_does_not_retry(self):
+        """«Проверь меня прямо сейчас» с отвергнутым паролем не стучится на форум; то же предупреждение второй раз не шлём."""
+        f = MagicMock(forum_page=AsyncMock(side_effect=LoginError("неверный пароль")))
+        self.fw.client = lambda g, c: f
+        self.bot.spawn = MagicMock()
+
+        async def go():
+            await self.fw.check_safe(self.g, manual=True)  # команда руководства отметку обходит
+            self.db.gset(5, "forum:last", 1)
+            said = self.fw.fresh_later(self.g, MagicMock(), None)
+            self.assertIn("/форум вход", said)
+            await self.fw.check_safe(self.g, manual=True)
+        asyncio.run(go())
+        self.bot.spawn.assert_not_called()
+        self.assertEqual((f.forum_page.await_count, self.fw.alert.await_count), (2, 1))
 
     def test_one_try_for_all(self):
         f = MagicMock(document=AsyncMock(side_effect=LoginError("неверный пароль")), thread=AsyncMock())
