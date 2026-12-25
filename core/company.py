@@ -41,7 +41,7 @@ class Contract(NamedTuple):
 
 
 CONTRACTS = {c.key: c for c in (
-    Contract("fish", "🎣", "Дары реки", "Рыба", "C−", "сдать 35 кг рыбы", 35, "кг", 70_000, 0, ("рыб", "рек", "улов"),
+    Contract("fish", "🎣", "Дары реки", "Рыба", "C−", "сдать 35 кг рыбы", 35, "кг", 70_000, 0, ("рыб", "река", "реки", "реке", "реку", "улов"),
              ("Жерех", "Кумжа", "Язь", "Ленок", "Судак обыкновенный", "Арктический голец", "Таймень", "Голавль",
               "Обыкновенная щука", "Сом обыкновенный")),
     Contract("herbs", "🌿", "Травы и ягоды", "Травы", "C−", "сдать 65 трав или ягод", 65, "шт", 95_000, 0,
@@ -268,12 +268,19 @@ def clock(ts, now=None):
     return f"{d:%H:%M}" if d.date() == today else f"{d:%d.%m} в {d:%H:%M}"
 
 
+def at_clock(ts, now=None):
+    """Для голоса: «в 01:55», «завтра в 01:55», «26.12 в 01:55»."""
+    now = now or time.time()
+    d, today = dt.datetime.fromtimestamp(ts, MSK), dt.datetime.fromtimestamp(now, MSK).date()
+    return f"завтра в {d:%H:%M}" if d.date() - today == dt.timedelta(days=1) else ("в " if d.date() == today else "") + clock(ts, now)
+
+
 def done_text(res, key, stamp=True):
     """Что ответить человеку, который отметил контракт (res — ответ done). stamp — время меткой Discord, иначе словами."""
     c, need = CONTRACTS[key], rank(res["xp"])[2]
-    when = f"<t:{res['ready']}:t>" if stamp else clock(res["ready"])
+    when = f"в <t:{res['ready']}:t>" if stamp else at_clock(res["ready"])
     if res["what"] == "same":
-        return f"Ты уже отмечен: «{c.name}». Снова можно брать в {when}."
+        return f"Ты уже отмечен: «{c.name}». Снова можно брать {when}."
     if res["what"] == "mate":
-        return f"🤝 «{c.name}» уже отметили, добавил тебя в участники. Снова можно брать в {when}."
-    return f"✅ «{c.name}» сдан: +{XP} XP, теперь **{res['xp']}**{f' из {need}' if need else ''}. Снова можно брать в {when}."
+        return f"🤝 «{c.name}» уже отметили, добавил тебя в участники. Снова можно брать {when}."
+    return f"✅ «{c.name}» сдан: +{XP} XP, теперь **{res['xp']}**{f' из {need}' if need else ''}. Снова можно брать {when}."
