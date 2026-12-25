@@ -264,18 +264,20 @@ class Copies(unittest.TestCase):
             path = os.path.join(d, "family.db")
             db = DB(path)
             db.set(webmcp.HASH, "отпечаток-ключа")
+            db.set(webapi.HASH, "старый-отпечаток-объявлений")  # у ключа объявлений была та же слабость
             db.set(webmcp.USER, 98)
             z = zipfile.ZipFile(daily.make_backup(path))
             out = os.path.join(d, "copy.db")
             with open(out, "wb") as f:
                 f.write(z.read(z.namelist()[0]))
             c = sqlite3.connect(out)
-            self.assertEqual(c.execute("SELECT COUNT(*) FROM settings WHERE key LIKE 'web:mcp%'").fetchone()[0], 0)
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM settings WHERE key LIKE 'web:mcp%' OR key LIKE 'web:api%'").fetchone()[0], 0)
             c.close()
             old = daily.host_backup(path, folder=os.path.join(d, "backups"))  # копия на хосте — с ключом
-            db.q("DELETE FROM settings WHERE key IN (?,?)", webmcp.HASH, webmcp.USER)
+            db.q("DELETE FROM settings WHERE key IN (?,?,?)", webmcp.HASH, webmcp.USER, webapi.HASH)
             daily.restore_into(db.c, old)
             self.assertIsNone(db.get(webmcp.HASH))  # отозванный ключ из старой копии не вернулся
+            self.assertIsNone(db.get(webapi.HASH))
             db.c.close()
 
 

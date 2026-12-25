@@ -259,7 +259,7 @@ class RestoreConfirm(discord.ui.View):
 SECRET_GUILD_KEYS = ("forum:pass", "forum:cookies", "ai:groq", "ai:gemini", "ai:claude", "ai:cloudflare", "dev:gh_token", "game:key")
 # что относится к самому секрету: пароль форума без своего логина и сессии бесполезен, отметка «не пускает» — о нём же
 SECRET_WITH = {"forum:pass": ("forum:login", "forum:cookies", "forum:auth_fail"), "game:key": ("game:bad", "game:bad_ts")}
-ACCESS_KEYS = ("web:mcp_hash", "web:mcp_user")  # ключ «бот в твоём Claude»: его отпечаток и хозяин
+ACCESS_KEYS = ("web:mcp_hash", "web:mcp_user", "web:api_hash", "web:api_user")  # ключи «бот в твоём Claude» и объявлений: отпечаток и хозяин
 SECRET_KEYS = ("dev:gh_token", "forum:pass", "forum:cookies", "web:secret", "bill:cryptopay", "bill:polar", *ACCESS_KEYS)
 
 
