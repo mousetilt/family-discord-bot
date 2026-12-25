@@ -748,7 +748,8 @@ class Site(unittest.TestCase):
             t = await (await x.c.get("/g/5?tab=recruit")).text()
             for part in ("Как человек попадает в семью", "Игровой банковский счёт", "Придумать вопросы с ИИ", "Что говорит бот"):
                 self.assertIn(part, t)
-            self.assertIn("saved", await x.post("stages", **{"s:quest": "1", "n:about_questions": "0", "n:exam_questions": "5"}))
+            self.assertIn("saved", await x.post("stages", **{"s:quest": "1", "n:about_questions": "0", "n:exam_questions": "5",
+                                                     "was:s:quest": "0", "was:s:exam": "1"}))  # какими были при открытии
             self.assertTrue(fam.feature(x.db, 5, "hr:quest"))
             self.assertFalse(fam.feature(x.db, 5, "hr:exam"))  # галочку сняли — этап выключен
             self.assertEqual(fam.number(x.db, 5, "about_questions"), 0)
