@@ -153,6 +153,28 @@ class OneTextOnce(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.run_announce(False), ["ru-RU-DmitryNeural", "en-US-AndrewMultilingualNeural"])
 
 
+class OneReport(JarvisCase):
+    """Два незаконченных отчёта: пока meet_tick пишет первый, «/собрание отчёт» отправил второй — второй раз он не уходит."""
+
+    async def test_not_twice(self):
+        ids = [self.mins.open_meeting(self.db, 5, 10, 1, True, [1]) for _ in range(2)]
+        for i in ids:
+            self.db.q("UPDATE meetings SET status='closing', ended_at=1 WHERE id=?", i)
+        sent = []
+
+        async def deliver(g, row, *a, **k):
+            sent.append(row["id"])
+            await asyncio.sleep(0.05)
+            return "ок"
+        self.jv.deliver = deliver
+
+        async def by_command():
+            await asyncio.sleep(0.02)
+            await self.jv.last_report(self.g, self.boss)
+        await asyncio.gather(self.jv.meet_tick(self.g), by_command())
+        self.assertEqual(sorted(sent), ids)
+
+
 class OldPassword(ForumBase):
     """С-25: пароль форума сменили — юрист не стучится с прежним на каждый документ."""
 
