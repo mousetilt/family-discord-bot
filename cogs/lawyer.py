@@ -573,6 +573,7 @@ class Lawyer(commands.Cog):
         ai = bot.ai_for(gid)
         res = {"text": "", "sources": [], "ai": False, "mode": mode, "questions": []}
         if not ai.on:
+            await bot.kb.prepare(gid)
             hits = bot.kb.search(gid, question, k=3)
             if not hits:
                 res["text"] = ("В базе знаний ничего не нашлось по этому вопросу. Руководство может добавить документы: "
@@ -611,6 +612,7 @@ class Lawyer(commands.Cog):
         more = await self.plan_queries(gid, ai, query)
         # смысл + слова; без Gemini — по словам
         # маленькая база идёт в запрос целиком; из большой правила проекта достаём отдельно: среди сотен статей законов они теряются
+        await bot.kb.prepare(gid)
         lead = bot.kb.rules(gid, [query, *topic_words(query), *more]) if bot.kb.big(gid) else None
         context, sources, _ = await bot.kb.context_smart(gid, query, ai, **({"extra": more} if more else {}), **({"lead": lead} if lead and lead[0] else {}))
         own = family_text(bot.db, gid, "lawyer")
@@ -627,7 +629,8 @@ class Lawyer(commands.Cog):
         # Claude пишет документ целиком (дороже, но это и есть его работа); бесплатным — прежний объём
         tokens = (3500 if getattr(ai, "is_claude", False) else 1600) if long else 1400
         reply = await ai.ask(system, question, max_tokens=tokens, smart=True, cache=True, images=images)
-        text, missing = verify(reply or "ИИ не дал ответа, попробуй переформулировать.", bot.kb.docs(gid, actual=True))
+        text, missing = await asyncio.to_thread(verify, reply or "ИИ не дал ответа, попробуй переформулировать.",
+                                                bot.kb.docs(gid, actual=True))
         if missing:  # самопроверка: ссылок, которых нет в базе, ИИ мог выдумать
             text += ("\n\n⚠️ Не нашёл в базе: " + ", ".join(missing[:6]) +
                      " — эти ссылки могут быть неточными, сверь с первоисточником.")
@@ -847,13 +850,16 @@ class Lawyer(commands.Cog):
     async def kb_find(self, inter: discord.Interaction, query: str):
         if not self.may_ask(inter.user):
             return await inter.response.send_message(GUEST_NO, ephemeral=True)
-        hits = self.bot.kb.search(inter.guild.id, query, k=4)
+        await inter.response.defer(ephemeral=True)  # после обновления законов поиск собирается несколько секунд
+        gid = inter.guild_id or 0
+        await self.bot.kb.prepare(gid)
+        hits = self.bot.kb.search(gid, query, k=4)
         if not hits:
-            return await inter.response.send_message("Ничего не нашлось.", ephemeral=True)
+            return await inter.followup.send("Ничего не нашлось.", ephemeral=True)
         e = self.bot.embed(f"🔎 {query[:200]}", None, config.COLOR, inter.guild)
         for h in hits:
             e.add_field(name=f"📄 {h['title'][:240]}", value=quote(h["text"], 900)[:1024], inline=False)
-        await inter.response.send_message(embed=e, ephemeral=True)
+        await inter.followup.send(embed=e, ephemeral=True)
 
     @kb.command(name="квиз", description="Запустить квиз по законам и правилам прямо сейчас (итоги через 3 дня)")
     async def kb_quiz(self, inter: discord.Interaction):

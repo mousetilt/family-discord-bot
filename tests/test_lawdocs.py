@@ -14,6 +14,9 @@ from core.db import DB  # noqa: E402
 
 
 class FakeKB:
+    async def prepare(self, gid):
+        pass
+
     async def context_smart(self, gid, q, ai):
         return "=== УК РО ===\nСтатья 12. Превышение полномочий.", [("УК РО", "")], False
 

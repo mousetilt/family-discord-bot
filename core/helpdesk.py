@@ -41,17 +41,42 @@ SYSTEM = """Ты — справочная бота «Швейцар» (Discord-�
 Верни JSON: {"answer": "ответ (до 1200 знаков, можно **жирный** и списки)", "human": true|false}"""
 
 
-def knowledge(bot=None, commands=None):
-    """Текст базы знаний (≈ до 9 тыс. знаков): FAQ, вкладки, модули, команды."""
-    from . import family, webpub
+def pick(rows, question, budget):
+    """rows — [(название, полная строка)]. Подробно — подходящие к вопросу, дальше по порядку, пока есть место. → (строки, прочие названия)."""
+    from .kb import tokens
+    ask = set(tokens(question or ""))
+    order = sorted(range(len(rows)), key=lambda i: (-len(ask & set(tokens(rows[i][1]))), i))
+    full, used = set(), 0
+    for i in order:
+        if used + len(rows[i][1]) <= budget:
+            full.add(i)
+            used += len(rows[i][1]) + 1
+    return [rows[i][1] for i in sorted(full)], [n for i, (n, _) in enumerate(rows) if i not in full]
+
+
+def names_line(names):
+    """«бот статус», «бот копия» → «/бот: статус, копия» — так весь список команд короткий."""
+    groups = {}
+    for n in names:
+        root, _, sub = n.partition(" ")
+        groups.setdefault(root, []).append(sub)
+    return "; ".join(f"/{root}" + (": " + ", ".join(s for s in subs if s) if any(subs) else "") for root, subs in groups.items())
+
+
+def knowledge(bot=None, commands=None, question=""):
+    """Текст базы знаний: FAQ, тарифы, вкладки, модули, команды. Подробности — про то, о чём спросили; названия модулей и
+    команд — все: чего нет в базе, помощник называть не вправе."""
+    from . import billing, family, webpub
     faq = "\n".join(f"В: {q}\nО: {re.sub(r'<[^>]+>', '', a)}" for q, a in webpub.FAQ)
     tabs = "\n".join(f"- {k}: {v}" for k, v in TABS_HELP.items())
-    mods = "\n".join(f"- {title}: " + "; ".join(acts.values()) for _m, (title, acts) in family.MODULES.items())
-    cmds = ""
+    plans = "\n".join(f"- {billing.TIERS[t][1]}: " + "; ".join(x) for t, x in billing.PERKS.items())
+    mods, rest = pick([(title, f"- {title}: " + "; ".join(acts.values())) for title, acts in family.MODULES.values()], question, 2500)
+    text = (f"ЧАСТЫЕ ВОПРОСЫ:\n{faq}\n\nТАРИФЫ:\n{plans}\n\nВКЛАДКИ САЙТА (/g/<сервер>?tab=ключ):\n{tabs}\n\nМОДУЛИ:\n"
+            + "\n".join(mods) + (f"\nЕщё модули: {', '.join(rest)}" if rest else ""))
     if commands:
-        cmds = "\n".join(f"/{n} — {d}" for n, d, _a in commands)[:3500]
-    return (f"ЧАСТЫЕ ВОПРОСЫ:\n{faq}\n\nВКЛАДКИ САЙТА (/g/<сервер>?tab=ключ):\n{tabs}\n\nМОДУЛИ:\n{mods[:2500]}"
-            + (f"\n\nКОМАНДЫ DISCORD:\n{cmds}" if cmds else ""))
+        cmds, rest = pick([(n, f"/{n} — {d}") for n, d, _a in commands], question, 3500)
+        text += "\n\nКОМАНДЫ DISCORD:\n" + "\n".join(cmds) + (f"\nЕщё команды (без описаний): {names_line(rest)}" if rest else "")
+    return text
 
 
 def family_state(bot, g):

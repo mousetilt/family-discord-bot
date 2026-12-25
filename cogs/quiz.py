@@ -119,6 +119,7 @@ class Quiz(commands.Cog):
         ai = self.bot.ai_for(guild)
         if not ai.on:
             return False, "ИИ не подключён — квизу нужен бесплатный ключ (/ии ключ)."
+        await self.bot.kb.prepare(guild.id)
         text = self.bot.kb.sample(guild.id, CATS, max_chars=18000)
         if len(text) < 300:
             return False, "База юриста почти пустая — загрузите законы и правила: /база."

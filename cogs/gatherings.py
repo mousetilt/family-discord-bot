@@ -99,11 +99,18 @@ class RsvpButton(discord.ui.DynamicItem[discord.ui.Button], template=r"rsvp:(?P<
         d = json.loads(row["data"])
         if d.get("checked") == "cancelled":
             return await inter.response.send_message("Этот сбор отменён.", ephemeral=True)
+        if is_over(d):
+            return await inter.response.send_message("Сбор уже прошёл — отметки больше не меняются.", ephemeral=True)
         err = mark(d, inter.user.id, self.k)
         if err:
             return await inter.response.send_message(err, ephemeral=True)
         db.q("UPDATE events SET data=? WHERE message_id=?", json.dumps(d), inter.message.id)
         await inter.response.edit_message(embed=event_embed(inter.client, d, inter.guild))
+
+
+def is_over(d):
+    """Явка отмечена или пора её отмечать: менять «Иду» поздно — иначе прогул стирается задним числом."""
+    return bool(d.get("checked") or (d.get("ts") and now().timestamp() > d["ts"] + CHECK_AFTER))
 
 
 def mark(d, uid, k):
@@ -138,7 +145,7 @@ class DmRsvp(discord.ui.DynamicItem[discord.ui.Button], template=r"gdm:(?P<mid>\
         d = json.loads(row["data"])
         if d.get("checked") == "cancelled":
             return await inter.response.edit_message(content="Этот сбор отменён.", view=None)
-        if d.get("checked") or (d.get("ts") and now().timestamp() > d["ts"] + CHECK_AFTER):
+        if is_over(d):
             return await inter.response.edit_message(content="Сбор уже прошёл.", view=None)
         err = mark(d, inter.user.id, self.k)
         if err:
@@ -533,7 +540,7 @@ class Gatherings(commands.Cog):
                                      and not (afk and m.voice.channel.id == afk.id)]
                         if msg:
                             try:
-                                await msg.edit(embed=event_embed(self.bot, d, g))
+                                await msg.edit(embed=event_embed(self.bot, d, g), view=None)  # отмечаться больше не на что
                             except discord.HTTPException:
                                 pass
                             if self.bot.feature(g, "events:results"):

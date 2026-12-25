@@ -100,6 +100,9 @@ class Interviews(commands.Cog):
             db.q("UPDATE applications SET reviewer_id=?, status='interview' WHERE id=? AND status IN ('new','taken','interview')", recruiter.id, app["id"])
         elif app and app["status"] == "new":
             db.q("UPDATE applications SET status='interview' WHERE id=? AND status IN ('new','taken','interview')", app["id"])
+        cards = self.bot.get_cog("Applications")
+        if app and cards:  # на карточке в «заявках» — новый статус и рекрутёр, иначе заявку возьмёт кто-то ещё
+            self.bot.spawn(cards.redraw(cand.guild, app["id"]))
         hr = self.bot.ch(cand.guild, "hr_chat") or self.bot.ch(cand.guild, "review")
         num = f" · заявка №{app['id']}" if app else " · заявка уже закрыта" if gone else ""
         if hr:  # вдогонку: сообщение кадрам не должно держать очередь

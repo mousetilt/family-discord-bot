@@ -35,8 +35,9 @@ CREATE INDEX IF NOT EXISTS ix_hr_actions_g ON hr_actions(guild_id, ts);
 
 
 class RecruitPayView(discord.ui.View):
-    def __init__(self, cog, author_id, pairs, until):
+    def __init__(self, cog, author_id, pairs, since, until):
         super().__init__(timeout=300)
+        self.since = since
         self.cog, self.author_id, self.pairs, self.until = cog, author_id, pairs, until
 
     async def interaction_check(self, inter):
@@ -54,7 +55,7 @@ class RecruitPayView(discord.ui.View):
         await inter.response.edit_message(content="💸 Выплачиваю…", view=None)
         # отметка «оплачено до» ставится самой выплатой — и сразу, и после второго подтверждения (если платит себе)
         text = await tr.payout(inter.guild, inter.user, self.pairs, "рекрутёрам по статистике",
-                               after={"recruit:paid_ts": self.until})
+                               after={"recruit:paid_ts": self.until}, seen={"recruit:paid_ts": self.since})
         await inter.edit_original_response(content=text)
 
     @discord.ui.button(label="Отмена", style=discord.ButtonStyle.secondary)
@@ -194,7 +195,7 @@ class Recruit(commands.Cog):
         text += f"\nПериод: с {f'<t:{since}:f>' if since else 'начала учёта'} по сейчас."
         if gone:
             text += f"\n⚠️ Ушли с сервера, им не платим: {len(gone)} чел."
-        await inter.response.send_message(text[:1900], view=RecruitPayView(self, inter.user.id, pairs, until),
+        await inter.response.send_message(text[:1900], view=RecruitPayView(self, inter.user.id, pairs, since, until),
                                           ephemeral=True)
 
 
