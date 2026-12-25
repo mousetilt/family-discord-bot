@@ -48,6 +48,9 @@ if not FFMPEG:
 PERSON_GAP, GUILD_WAIT = 5, 4   # пауза между поисками одного человека, с; сколько поисков ждут очереди на сервере
 BEFORE = "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 -nostdin"
 LOOP_NAMES = {"off": "выкл", "track": "трек", "queue": "очередь"}
+DUD_SEC = 3           # поток кончился раньше — это не песня, а сбой: сайт дал ссылку, но не дал звук
+DUDS = 3              # столько таких подряд — музыку останавливаем
+VOICE_SEC = 5         # столько ждём от нейроголоса первый звук
 FADE = 15             # сообщение бота о музыке в канале удаляется само через столько секунд
 WHISPER_SEC = 14 * 60  # столько Discord даёт отвечать человеку скрытно на его команду
 BURIED = 8            # столько сообщений под панелью — со следующей песней ставим её заново внизу
@@ -77,6 +80,7 @@ if disnake:
         def __init__(self, main):
             self.main, self.over, self.done, self.loop = main, None, None, None
             self.frames = 0  # сколько кусков самой музыки прозвучало
+            self.ended = False  # поток кончился сам (а не песню переключили)
             self.still = False  # музыка на паузе: фразу говорим, а дальше — тишина, пока не снимут с паузы
 
         @property
@@ -117,6 +121,7 @@ if disnake:
                 return SILENT
             data = self.main.read()
             self.frames += bool(data)
+            self.ended = not data
             return data
 
         def is_opus(self):
@@ -301,6 +306,7 @@ class Player:
         self.then = None  # нажали, пока он грузился: "pause" или "skip" — сделаем, как только пойдёт
         self.starting = None  # play_next уже подбирает/запускает трек — второй параллельный не нужен
         self.again = False  # пока шёл запуск, play_next звали ещё раз
+        self.duds = 0  # сколько треков подряд не дали звука
         self.kept = False  # связь оборвалась на старте трека — обещали оставить его в очереди
         self.gen = 0  # растёт при «стоп»/уходе/тревоге: долгие поиски, начатые до сброса, свой трек не включают
 
@@ -693,6 +699,20 @@ class Music(commands.Cog):
 
     async def _play_next(self, guild, p, failed):
         gen = p.gen
+        dud = p.current if failed else None
+        if dud:  # прошлый трек включился, но звука не дал: ни повторять его, ни возвращать в очередь
+            p.current, dud.dead = None, True
+            if failed >= DUDS:
+                left, p.duds = len(p.queue), 0
+                p.queue.clear()
+                await self.update_panel(guild)
+                self.schedule_leave(guild, 300)
+                return await self.tell(guild, f"⚠️ {DUDS} трека подряд не дали звука — похоже, сайт меня не пускает. Музыку остановил"
+                                              + (f", остальные ({left}) из очереди убрал." if left else "."), dud)
+            if not dud.auto:
+                await self.tell(guild, f"⚠️ **{dud.title}** — сайт не отдал звук, пропускаю.", dud)
+            elif not p.queue:
+                await self.add_related(guild, dud)
         while True:
             vc = self.vc(guild)
             if not vc or p.gen != gen:
@@ -743,7 +763,9 @@ class Music(commands.Cog):
         def after(err):
             if err:
                 log.warning("Ошибка плеера: %s", err)
-            asyncio.run_coroutine_threadsafe(self.play_next(guild), self.bot.loop)
+            dud = p.gen == gen and getattr(src, "ended", False) and src.frames < DUD_SEC * 50 and (track.duration or 60) > 10
+            p.duds = p.duds + 1 if dud else 0
+            asyncio.run_coroutine_threadsafe(self.play_next(guild, p.duds), self.bot.loop)
 
         # Пока грузили трек, могло случиться: «стоп» (gen), обрыв связи (ждём переподключения до 5 с),
         # чужой звук — объявление/фраза (ждём, пока договорит, до 2 мин).
@@ -1403,8 +1425,14 @@ class Music(commands.Cog):
         """Озвучка текста бесплатно: нейроголоса Microsoft Edge; Google — только если не ответил ни один."""
         tmp = Path(tempfile.gettempdir())
         chain = self.voice_chain(guild)
-        path = tmp / f"tts_{hashlib.md5(f'{chain[0]}|{text}'.encode()).hexdigest()[:16]}.mp3"  # md5 — одинаков после рестарта
-        if path.exists() and path.stat().st_size > 0:
+
+        def place(voice):  # каждому голосу — своё имя: сказанное запасным не выдаём потом за выбранный
+            return tmp / f"tts_{hashlib.md5(f'{voice}|{text}'.encode()).hexdigest()[:16]}.mp3"  # md5 — одинаков после рестарта
+
+        def ready(p):
+            return p.exists() and p.stat().st_size > 0
+        path = place(chain[0])
+        if ready(path):
             return path
         raw = tmp / f"{path.stem}_{secrets.token_hex(4)}.mp3"  # готовое переименуем: оборвали на середине — в кэше обрывка не останется
         self.tts_made = getattr(self, "tts_made", 0) + 1
@@ -1429,13 +1457,27 @@ class Music(commands.Cog):
             for voice in (chain if edge_ok else []):
                 if time.monotonic() < self.voice_down.get(voice, 0):
                     continue
+                path, sound = place(voice), bytearray()
+                if ready(path):
+                    return path
                 try:
-                    await asyncio.wait_for(edge_tts.Communicate(text, voice, rate="+4%").save(str(raw)), timeout=5)
-                    if raw.exists() and raw.stat().st_size > 0:
+                    # пять секунд — на первый звук; пошёл — даём времени по длине текста
+                    async with asyncio.timeout(VOICE_SEC) as limit, \
+                            contextlib.aclosing(edge_tts.Communicate(text, voice, rate="+4%").stream()) as stream:
+                        async for x in stream:
+                            if x["type"] == "audio":
+                                if not sound:
+                                    limit.reschedule(asyncio.get_running_loop().time() + VOICE_SEC + len(text) / 20)
+                                sound += x["data"]
+                    if sound:
                         self.voice_fails[voice] = 0
+                        await asyncio.to_thread(raw.write_bytes, sound)
                         os.replace(raw, path)
                         return path
                 except asyncio.TimeoutError:
+                    if sound:  # сервис жив, застряла одна фраза: её скажет Google, остальные семьи ни при чём
+                        log.info("Нейроголос не договорил фразу — скажу её через Google")
+                        break
                     self.voice_down["*"] = time.monotonic() + 180
                     log.info("Нейроголоса не отвечают — 3 минуты говорю через Google")
                     break
@@ -1444,6 +1486,9 @@ class Music(commands.Cog):
                     if fails >= 3:  # голос лежит — минуту не тратим на него время
                         self.voice_down[voice], self.voice_fails[voice] = time.monotonic() + 60, 0
                     log.info("Голос %s не ответил (%s) — пробую следующий", voice, type(e).__name__)
+            path = place("google")
+            if ready(path):
+                return path
             from gtts import gTTS
             # без таймаута зависший запрос к Google держал замок объявлений — замолкал весь голос бота
             await asyncio.wait_for(asyncio.to_thread(lambda: gTTS(text, lang="ru", timeout=10).save(str(raw))),
@@ -1555,9 +1600,10 @@ class Music(commands.Cog):
                 following.cancel()
         return said
 
-    async def announce(self, guild, channel_ids, text=None, siren=False, priority=False, firm=False):
+    async def announce(self, guild, channel_ids, text=None, siren=False, priority=False, firm=False, report=None):
         """Заходит в каналы по очереди и проигрывает сирену и/или озвученный текст. Музыку не ломает:
-        если играет музыка — объявление пропускается (кроме тревоги, она важнее). firm — перебить нельзя."""
+        если играет музыка — объявление пропускается (кроме тревоги, она важнее). firm — перебить нельзя.
+        report — словарь, куда записать подробности: missed — войсы, где не вышло, text — прозвучал ли сам текст."""
         if not self.dn or not self.dn.is_ready() or not channel_ids:
             return False
         lock = self.locks.setdefault(guild.id, asyncio.Lock())
@@ -1566,7 +1612,7 @@ class Music(commands.Cog):
             if not siren and not priority:  # тревогу перебить нельзя
                 self.speech = {**self.speech, guild.id: talk}
             try:
-                return await self._announce(guild, channel_ids, text, siren, priority, talk)
+                return await self._announce(guild, channel_ids, text, siren, priority, talk, report)
             finally:
                 vc = self.vc(guild)
                 if talk.over is not None:  # отменили посреди фразы поверх музыки
@@ -1608,7 +1654,9 @@ class Music(commands.Cog):
                 vc.pause()
                 src.still = talk.paused = False
 
-    async def _announce(self, guild, channel_ids, text, siren, priority, talk):
+    async def _announce(self, guild, channel_ids, text, siren, priority, talk, report=None):
+        report = {} if report is None else report
+        report.update(missed=[], text=False)
         if True:
             rec = self.recording(guild)
             if rec:  # идёт запись собрания: с неё не уходим — говорим только там (тревогу — в любом случае)
@@ -1655,6 +1703,7 @@ class Music(commands.Cog):
                 if talk.off:
                     break
                 if not ch or self.recording(guild, cid):  # запись могла начаться, пока говорили в прошлом войсе
+                    report["missed"].append(cid)
                     continue
                 try:
                     was = self.vc(guild)
@@ -1664,9 +1713,11 @@ class Music(commands.Cog):
                         await asyncio.sleep(0.8)  # только зашли: люди ещё не слышат. Уже сидим здесь — говорим сразу
                     if siren:
                         await self._play_file(self.vc(guild), config.ASSETS / "siren.wav")
-                    if (parts and await self._speak(guild, parts, play, talk)) or siren:
                         spoke = True
+                    if parts and await self._speak(guild, parts, play, talk):
+                        spoke = report["text"] = True
                 except Exception as e:
+                    report["missed"].append(cid)
                     log.warning("Объявление в %s: %s", cid, e)
             vc = self.vc(guild)
             hold = self.hold.get(guild.id)
@@ -1680,12 +1731,22 @@ class Music(commands.Cog):
                 await vc.disconnect()
             return spoke
 
-    async def alarm(self, guild, text, everywhere=True):
+    @staticmethod
+    def alarm_gaps(report):
+        """Чего тревоге не хватило: войсы, где не прозвучала, и сам текст → строка или пусто."""
+        out = []
+        if report.get("missed"):
+            out.append("⚠️ Не прозвучала в: " + ", ".join(f"<#{c}>" for c in report["missed"]) + ".")
+        if report.get("text") is False:
+            out.append("⚠️ Озвучка не ответила — была только сирена, без слов. Напиши текст в чат.")
+        return "\n".join(out)
+
+    async def alarm(self, guild, text, report=None):
         targets = [c.id for c in self.voice_targets(guild, limit=6)]
         main = self.bot.ch(guild, "main_voice")
         if not targets and main:
             targets = [main.id]
-        return await self.announce(guild, targets, text=text, siren=True, priority=True)
+        return await self.announce(guild, targets, text=text, siren=True, priority=True, report=report)
 
     @app_commands.command(name="тревога", description="Сирена и голосовое сообщение во всех войсах, где есть люди")
     @app_commands.rename(text="сообщение")
@@ -1694,7 +1755,8 @@ class Music(commands.Cog):
         if not self.bot.has(inter.user, config.LEAD):
             return await inter.response.send_message("⛔ Только руководство.", ephemeral=True)
         await inter.response.send_message("🚨 Поднимаю тревогу в голосовых каналах…", ephemeral=True)
-        ok = await self.alarm(inter.guild, f"Внимание! Тревога! {text}")
+        report: dict = {}
+        ok = await self.alarm(inter.guild, f"Внимание! Тревога! {text}", report)
         await self.bot.log(inter.guild, f"🚨 Тревога от {inter.user.mention}: {text}", color=0xE53935)
         rec = self.recording(inter.guild)
         if rec:
@@ -1702,7 +1764,9 @@ class Music(commands.Cog):
                                       if ok else f"🔴 Идёт запись собрания в <#{rec}> — тревогу голосом поднять не вышло.",
                                       ephemeral=True)
         elif not ok:
-            await inter.followup.send("Голосовой модуль не готов — попробуй через пару секунд.", ephemeral=True)
+            await inter.followup.send("❌ Тревога голосом не прозвучала — попробуй через пару секунд.", ephemeral=True)
+        if ok and (gaps := self.alarm_gaps(report)):
+            await inter.followup.send(gaps, ephemeral=True)
 
 
 async def setup(bot):

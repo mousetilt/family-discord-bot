@@ -32,6 +32,7 @@ AUTO_BATCH = 40      # авто-проверка базы: документов 
 BROKEN_BATCH = 5     # повреждённой практики за заход: чинится понемногу, места законов не занимает
 RETRY_H = (6, 24, 72, 168)  # документ не скачался — следующая попытка через столько часов (дальше — раз в неделю)
 HOST_REFUSALS = 3    # столько отказов подряд от одного сайта — остальное с него в другой раз
+REPORT_ROOM = 5800   # знаков в отчёте об изменениях базы: у Discord предел 6000 на всё сообщение вместе с названиями полей
 PRACTICE_BROKEN = "(category='practice' AND content NOT LIKE 'Раздел:%')"
 CHANGES_SCHEMA = """CREATE TABLE IF NOT EXISTS kb_changes(
     id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, doc_id INTEGER, title TEXT, url TEXT,
@@ -447,21 +448,33 @@ class Lawyer(commands.Cog):
             docs[r["doc_id"]] = r
         e = self.bot.embed(f"📚 Обновилась база юриста — изменено документов: {len(docs)}",
                            "Юрист уже отвечает по новой редакции. Что поменялось:", config.COLOR, g)
-        full, budget = [], 5000
+        full, cut = [], False
         for r in docs.values():
             name = f"[{r['title'][:80]}]({r['url']})" if r["url"] else r["title"][:80]
             body = r["report"]
             full.append(f"{r['title']}\n{r['url'] or ''}\n{body}\n")
-            if len(e.fields) < 20 and budget > 200:
-                val = (name + "\n" + body)[:min(1024, budget)]
-                e.add_field(name=f"📄 {r['title'][:240]}", value=val, inline=False)
-                budget -= len(val)
+            head, val = f"📄 {r['title'][:240]}", name + "\n" + body
+            room = min(1024, REPORT_ROOM - len(e) - len(head))  # Discord считает всё: и названия полей, и заголовок
+            if len(e.fields) >= 20 or room < 200:
+                cut = True
+                continue
+            cut = cut or len(val) > room
+            e.add_field(name=head, value=val[:room], inline=False)
+
+        def file():
+            return discord.File(io.BytesIO("\n".join(full).encode("utf-8")), filename="изменения-базы.txt")
         kw = {}
-        if len(e.fields) < len(docs) or budget <= 200:
+        if cut:
             e.set_footer(text="Полный список изменений — в файле")
-            kw["file"] = discord.File(io.BytesIO("\n".join(full).encode("utf-8")), filename="изменения-базы.txt")
+            kw["file"] = file()
         try:
-            await ch.send(embed=e, **kw)
+            try:
+                await ch.send(embed=e, **kw)
+            except discord.HTTPException as ex:
+                if ex.status != 400:
+                    raise
+                log.warning("Юрист: Discord не принял отчёт об изменениях базы (%s) — отправляю файлом", ex)
+                await ch.send(f"📚 Обновилась база юриста — изменено документов: {len(docs)}. Что поменялось — в файле.", file=file())
         except discord.HTTPException as ex:
             log.warning("Юрист: отчёт об изменениях базы не ушёл — %s", ex)
             return

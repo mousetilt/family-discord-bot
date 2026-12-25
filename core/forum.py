@@ -9,7 +9,8 @@ from urllib.parse import urlsplit
 
 from bs4 import BeautifulSoup
 
-from .kb import FORUM_HOST, LoginRequired, _clean_block, _get, _headers, forum_turn, new_session, parse_thread, stem
+from .kb import (FORUM_HOST, FetchBlocked, LoginRequired, _clean_block, _get, _headers, forum_turn, new_session, parse_thread,
+                 stem)
 
 BASE = "https://forum.russia.online"
 
@@ -43,6 +44,10 @@ KIND_ICON = {"жалоба": "📝", "иск": "⚖️", "апелляция": "
 
 class LoginError(Exception):
     """Не удалось войти на форум (неверные данные, двухфакторка, капча) — без смены данных не повторяем."""
+
+
+class NotNow(ConnectionError):
+    """Форум не впустил, но данные ни при чём (техработы, перегрузка, страница без формы входа) — попробуем в следующий раз."""
 
 
 class Stopped(LoginError):
@@ -699,15 +704,19 @@ class ForumClient:
             return
         tok = BeautifulSoup(html, "html.parser").select_one("input[name=_xfToken]")
         if not tok or not tok.get("value"):
-            raise LoginError("форум не отдал форму входа — попробую позже")
+            raise NotNow("форум не отдал форму входа — попробую позже")
         await self._pause()
         data = {"login": self.login, "password": self.password, "remember": "1", "_xfToken": tok["value"],
                 "_xfRedirect": f"{BASE}/"}
         async with self.session.post(f"{BASE}/login/login", data=data, allow_redirects=True,
                                      headers={**_headers(f"{BASE}/login/"), "Origin": BASE}) as r:
             body = await r.text(errors="replace")
-            where = str(r.url)
+            where, status = str(r.url), r.status
         self._alive()
+        if status == 429:
+            raise FetchBlocked(status)
+        if status >= 500:  # форум споткнулся, а не отверг пароль
+            raise NotNow(f"форум ответил на вход ошибкой {status} — попробую позже")
         if 'data-logged-in="true"' in body[:3000]:
             self.logged_in = True
             self.cookies = self.export_cookies()
@@ -723,7 +732,9 @@ class ForumClient:
         if "captcha" in low or "turnstile" in low:
             raise LoginError("форум попросил капчу — войди этим аккаунтом в браузере один раз и попробуй снова")
         err = BeautifulSoup(body, "html.parser").select_one(".blockMessage--error, .formRow-explain--error")
-        raise LoginError((err.get_text(" ", strip=True)[:200] if err else "") or "неверный логин или пароль")
+        if not err:  # отказа нет — значит, пароль никто и не проверял
+            raise NotNow("форум не ответил на вход — попробую позже")
+        raise LoginError(err.get_text(" ", strip=True)[:200] or "неверный логин или пароль")
 
     async def get(self, url):
         """Страница форума под аккаунтом (или гостем); вылетела сессия — один раз заходим заново паролем."""

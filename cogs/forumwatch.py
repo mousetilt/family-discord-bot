@@ -948,6 +948,8 @@ class ForumWatch(commands.Cog):
                         db.gset(g, f"forum:sec:{fid}", now)
                 if len(hidden) == len(SECTIONS):
                     raise LoginRequired("ни один раздел не виден")
+                if creds and st["lists"]:
+                    db.gdel(g, "forum:auth_fail")  # ручная проверка прошла — слежка продолжается сама
                 if hidden:
                     err = "аккаунту не видны разделы: " + ", ".join(SECTIONS[f][0] for f in hidden[:5])
                 if bad:

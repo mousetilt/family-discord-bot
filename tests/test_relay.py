@@ -18,7 +18,7 @@ class Relay(unittest.TestCase):
     def setUp(self):
         self.db = DB(":memory:")
         self.db.c.executescript(au.SCHEMA)
-        for c in ("image", "cover", "raw", "source", "reason", "tries"):
+        for c in ("image", "cover", "raw", "source", "reason", "tries", "shown"):
             self.db.c.execute(f"ALTER TABLE relay_posts ADD COLUMN {c}")
         self.cmd, self.news = MagicMock(send=AsyncMock()), MagicMock(send=AsyncMock())
         self.ai = types.SimpleNamespace(on=True, ask_json=AsyncMock(return_value={"title": "Фиксы", "text": "• бак"}))

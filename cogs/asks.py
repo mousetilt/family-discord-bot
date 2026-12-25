@@ -203,6 +203,8 @@ class Asks(commands.Cog):
         if not ask or not r:
             return await inter.response.send_message("Этот вопрос не тебе.", ephemeral=True)
         reason = " ".join(str(reason or "").split())[:500] or None
+        if (r["answer"], r["reason"]) == (ans, reason):  # та же кнопка ещё раз — автору второе письмо ни к чему
+            return await inter.response.send_message("Уже записал — руководство твой ответ видит.", ephemeral=inter.guild is not None)
         changed = r["answer"] in ("yes", "no") and r["answer"] != ans
         db.q("UPDATE dm_ask_answers SET answer=?, reason=?, ts=? WHERE ask_id=? AND user_id=?",
              ans, reason, int(time.time()), ask_id, inter.user.id)
