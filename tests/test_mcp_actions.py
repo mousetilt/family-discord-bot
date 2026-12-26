@@ -97,7 +97,7 @@ class Actions(unittest.IsolatedAsyncioTestCase):
         self.st.person(9, "Новенький")  # пришёл уже после карточки — ему не уйдёт
         await self.press()
         for _ in range(100):
-            if len(self.mails()) >= 3:
+            if self.job()["status"] != "run":  # письма уходят с паузой, за ними — сбор и объявление
                 break
             await asyncio.sleep(0.05)
         self.assertEqual(len(self.mails()), 3)

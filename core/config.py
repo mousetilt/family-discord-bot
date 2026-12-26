@@ -166,6 +166,7 @@ STRUCTURE = [
         ("voice", "meeting", "📋 Собрание", {"connect": FAMILY_RANKS, "speak": LEAD}),
         ("text", "chat", "💬・общий-чат", {}),
         ("text", "flood", "😂・флуд-и-мемы", {}),
+        ("text", "photo", "📸・общее-фото", {"topic": "Скинь сюда скриншот своего персонажа — собираем одну большую фотографию семьи. Кто ещё не скинул, видно в списке"}),
         ("text", "screens", "📸・скриншоты", {}),
         ("text", "clips", "🎬・клипы", {}),
         ("text", "gather", "📣・сборы", {"send": ORGANIZERS, "topic": "Сборы создаются командой /сбор"}),
@@ -374,6 +375,6 @@ EXTENSIONS = [
     "cogs.maintenance", "cogs.families", "cogs.control", "cogs.hub",
     "cogs.treasury", "cogs.recruit", "cogs.nickcheck",
     "cogs.automation", "cogs.garage", "cogs.errorwatch", "cogs.journal", "cogs.export",
-    "cogs.forumwatch", "cogs.quiz", "cogs.choices", "cogs.devrequests", "cogs.jobs", "cogs.company", "cogs.companycall", "cogs.asks", "cogs.web", "cogs.billing", "cogs.pictures", "cogs.quests", "cogs.game",
+    "cogs.forumwatch", "cogs.quiz", "cogs.choices", "cogs.devrequests", "cogs.jobs", "cogs.company", "cogs.companycall", "cogs.asks", "cogs.web", "cogs.billing", "cogs.pictures", "cogs.quests", "cogs.photos", "cogs.game",
     "cogs.livepanels",
 ]

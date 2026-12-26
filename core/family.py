@@ -117,6 +117,7 @@ MODULES = {
         "results": "Итоги сбора: кто пришёл, кто обещал и не пришёл + кнопка «Премия пришедшим»",
         "dm": "За час до сбора — ЛС отметившимся с кнопками «Приду» / «Не смогу»",
         "choice": "Распределение: объявление с кнопками выбора (кто куда идёт), автору — таблица в ЛС",
+        "photo": "Общее фото: канал, куда каждый кидает скриншот своего персонажа; кто не скинул, того бот отмечает, пока не скинет",
     }),
     "voice": ("🎙 Войсы", {
         "moved": "Перенесли человека в войс, куда ему нельзя (друга семьи — в семейный) — он может там говорить; "
@@ -167,6 +168,7 @@ NUMBERS = {
     "greet_hours": ("Встречать одного человека в войсе не чаще, часов", 4, 1, 48),
     "follow_sec": ("Продолжение разговора без «Швейцар», секунд", 90, 30, 600),
     "choice_remind_hours": ("Напоминание не выбравшим (распределение) не чаще, часов", 3, 1, 48),
+    "photo_hours": ("Общее фото: отмечать тех, кто не скинул, раз в, часов", 4, 1, 48),
 }
 # в одной группе не больше 5 чисел: окно Discord вмещает максимум 5 полей (иначе оно не откроется)
 NUMBER_GROUPS = {"discipline": ("⚖️ Дисциплина и новички", ["warn_limit", "warn_days", "probation_days",
@@ -178,7 +180,8 @@ NUMBER_GROUPS = {"discipline": ("⚖️ Дисциплина и новички",
                  "exam": ("🧠 Экзамен", ["exam_questions", "exam_pass", "exam_time", "exam_retry",
                                            "about_questions"]),
                  "ai": ("🤖 ИИ: Claude и картинки", ["claude_daily", "ask_daily", "ask_person", "image_daily", "image_person"]),
-                 "steps": ("🪜 Швейцар по шагам (Claude)", ["steps_cents"])}
+                 "steps": ("🪜 Швейцар по шагам (Claude)", ["steps_cents"]),
+                 "photo": ("📸 Общее фото", ["photo_hours"])}
 # Тексты семьи (/настройки → «📜 Тексты»): ключ text:<имя>. Пусто — текст по умолчанию из config (под семью).
 TEXTS = {
     "lawyer": ("⚖️ Инструкция юристу", "Как отвечать ИИ-юристу: порядок, стиль, ваши правила (можно из своего ИИ-чата)"),
@@ -238,7 +241,7 @@ def situational(db, gid):
     return out if len(out) >= 2 else list(config.SITUATIONAL)
 
 
-DEFAULT_OFF = {"assistant:steps", "assistant:steps_who", "hr:quest", "hr:sensor", "hr:auto", "hr:nick", "hr:surname", "game", "company", "auto:relay", "moderation:automod", "forum", "lawyer:quiz"}  # "модуль" или "модуль:действие", которые по умолчанию выключены
+DEFAULT_OFF = {"assistant:steps", "assistant:steps_who", "hr:quest", "hr:sensor", "hr:auto", "hr:nick", "hr:surname", "game", "company", "events:photo", "auto:relay", "moderation:automod", "forum", "lawyer:quiz"}  # "модуль" или "модуль:действие", которые по умолчанию выключены
 
 # старые ключи feat:* (до дерева) → новое место; старые значения читаются, если новое не задано
 LEGACY = {
