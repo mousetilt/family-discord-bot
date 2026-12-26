@@ -119,6 +119,10 @@ def module_changed(bot, guild, mod):
         call = bot.get_cog("CompanyCall")  # роль «📋 Контракты» и её кнопка в «уведомлениях»
         if call:
             bot.spawn(call.appear(guild), name="company-call")
+    elif mod == "events":  # включили сбор общего фото — канал и список появляются сразу
+        photos = bot.get_cog("Photos")
+        if photos:
+            bot.spawn(photos.appear(guild), name="photos-appear")
     elif mod == "hr":  # «Подать заявку» показывает шаги: экзамен могли выключить
         apps = bot.get_cog("Applications")
         if apps:

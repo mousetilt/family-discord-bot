@@ -289,6 +289,9 @@ class Stand:
         self._message(cid, mid)
         del self.messages[mid]
 
+    def r_react(self, cid, mid, _):
+        self._message(cid, mid)
+
     def r_history(self, cid, _):
         self._channel(cid)
         after, before, limit = (int(self.query.get(k) or 0) for k in ("after", "before", "limit"))
@@ -379,4 +382,5 @@ ROUTES = [("GET", C, Stand.r_get), ("PATCH", C, Stand.r_edit), ("DELETE", C, Sta
           ("POST", C + "/typing", lambda s, c, _: None),
           ("POST", C + "/messages", Stand.r_send), ("PATCH", M, Stand.r_edit_message), ("GET", M, Stand.r_get_message),
           ("DELETE", M, Stand.r_delete_message), ("GET", C + "/messages", Stand.r_history),
+          ("PUT", M + r"/reactions/[^/]+/@me", Stand.r_react),
           ("POST", "/users/@me/channels", lambda s, _: {"id": "1", "type": 1, "recipients": [s.people[BOT]["user"]]})]

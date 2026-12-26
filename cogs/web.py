@@ -83,7 +83,7 @@ MOD_NUMBERS = {  # числа, которые показываем прямо в
     "hr": ("probation_days", "warn_limit", "warn_days", "exam_questions", "exam_pass", "exam_time", "exam_retry",
            "app_ping_hours", "auto_idle_days"),
     "reports": ("digest_days",),
-    "events": ("choice_remind_hours",),
+    "events": ("choice_remind_hours", "photo_hours"),
     "journal": ("journal_days",),
 }
 TABS = (("overview", "🏠", "Обзор"), ("setup", "🚀", "Мастер"), ("check", "🩺", "Проверка"), ("modules", "🧩", "Модули"),
