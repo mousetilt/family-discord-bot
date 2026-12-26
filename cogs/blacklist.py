@@ -2,7 +2,8 @@
 """Чёрный список семьи: по Discord, Static ID или нику. Проверяется при заявке и при входе на сервер.
 • Закреплённая панель в канале «⛔・чёрный-список» (cogs/hub.CHANNEL_PANELS): Добавить · Убрать · Проверить · Список.
 • Внести и убрать — только `enter` и `take_out`: ими пользуются команда, кнопки, речь и карточка человека. Запись на одного
-  человека одна: внесли ещё раз — обновляются причина и срок."""
+  человека одна: внесли ещё раз — обновляются причина и срок. Discord у двух записей разный — это разные люди, даже если Static ID
+  один: чужую запись не переписываем (same_person), а о такой же говорим (twins)."""
 import datetime as dt
 import logging
 import re
@@ -14,6 +15,8 @@ from discord.ext import commands, tasks
 
 from core import boards, config
 from core.botcore import RoleError, guarded, norm_nick, now, now_iso, parse_dt, role_why, staff_only
+from core.family import keep
+from core.parse import MSK
 
 log = logging.getLogger("family-bot.blacklist")
 BL_STAFF = config.LEAD + ["hr_head"]
@@ -145,19 +148,39 @@ class Blacklist(commands.Cog):
                                                            and part in norm_nick(r["nick"])), None)) if q else None
 
     def same_person(self, guild, member, static, nick):
-        """Действующая запись на этого же человека: по Discord, по Static ID или по нику (если Static не спорят)."""
-        for r in boards.listed(self.bot.db, guild.id):
-            if (member is not None and r["discord_id"] == member.id) or (static and str(r["static_id"] or "").strip() == static):
-                return r
-            other = (static and r["static_id"]) or (member is not None and r["discord_id"])  # Static или Discord есть у обоих и разные
-            if nick and r["nick"] and norm_nick(r["nick"]) == norm_nick(nick) and not other:
-                return r
-        return None
+        """Действующая запись на этого же человека: по Discord, иначе по Static ID, иначе по нику (если Static не спорят).
+        Discord есть у обоих и разный — это другой человек, что бы ни совпало: его запись не переписываем."""
+        rows, uid = boards.listed(self.bot.db, guild.id), member.id if member is not None else None
+        if uid and (own := next((r for r in rows if r["discord_id"] == uid), None)):
+            return own
+        free = [r for r in rows if not (uid and r["discord_id"])]
+        return next((r for r in free if static and str(r["static_id"] or "").strip() == static), None) or \
+            next((r for r in free if nick and r["nick"] and norm_nick(r["nick"]) == norm_nick(nick) and not (static and r["static_id"])), None)
+
+    def traits(self, guild, member, static, nick):
+        """(Static ID, ник), с которыми человек попадёт в список: названные, а чего нет — из его заявки."""
+        was = self.known(guild, member) if member is not None else (None, None)
+        return str(static or was[0] or "").strip() or None, " ".join(str(nick or was[1] or "").split())[:40] or None
 
     def on_list(self, guild, member, static, nick):
         """Какую действующую запись обновит enter() с такими же данными (или None: будет новая)."""
-        was = self.known(guild, member) if member is not None else (None, None)
-        return self.same_person(guild, member, str(static or was[0] or "").strip() or None, " ".join(str(nick or was[1] or "").split())[:40] or None)
+        return self.same_person(guild, member, *self.traits(guild, member, static, nick))
+
+    def twins(self, guild, member, static, nick):
+        """Записи с таким же Static ID, но о другом человеке: enter() их не тронет, а руководству о них стоит знать."""
+        static, nick = self.traits(guild, member, static, nick)
+        own = self.same_person(guild, member, static, nick)
+        return [r for r in boards.listed(self.bot.db, guild.id)
+                if static and str(r["static_id"] or "").strip() == static and not (own and own["id"] == r["id"])]
+
+    def about(self, guild, r, safe=str):
+        """Запись одной строкой для окна «Подтверди»: чья она, прежние причина и срок. safe — см. Assistant.describe."""
+        m = guild.get_member(r["discord_id"]) if r["discord_id"] else None
+        who = [f"{safe(m.display_name)} (@{safe(m.name)})" if m else f"Discord {r['discord_id']}"] if r["discord_id"] else []
+        who += [safe(r["nick"])] if r["nick"] else []
+        who += [f"Static ID {safe(r['static_id'])}"] if r["static_id"] else []
+        until = f"до {parse_dt(r['until']).astimezone(MSK):%d.%m.%Y}" if r["until"] else "навсегда"
+        return f"№{r['id']} {' · '.join(who) or '—'}, причина: {safe(r['reason'] or 'не указана')}, {until}"
 
     def changed(self, guild):
         """Список изменился — обновить панель канала."""
@@ -171,7 +194,7 @@ class Blacklist(commands.Cog):
         if not c:
             return True
         try:
-            await c.send(embed=self.bot.embed(title, f"{bl_text(r)}\n\n{by}", color, guild))
+            await c.send(embed=self.bot.embed(title, f"{keep(self.bot.db, guild.id, bl_text(r))}\n\n{by}", color, guild))
             return True
         except NET as e:
             log.warning("ЧС на «%s»: карточка не ушла — %s", guild.name, str(e)[:150])
@@ -181,16 +204,15 @@ class Blacklist(commands.Cog):
         """Внести в ЧС (команда, кнопка, речь, карточка человека). Запись делаем первой: что бы ни случилось с Discord дальше,
         человек уже в списке. → (запись, [приписки к ответу])."""
         db, reason = self.bot.db, " ".join(str(reason or "").split())[:REASON_MAX] or "без причины"
-        if member is not None:
-            was = self.known(guild, member)
-            static, nick = static or was[0], nick or was[1]
-        static, nick = str(static or "").strip() or None, " ".join(str(nick or "").split())[:40] or None
+        twins = self.twins(guild, member, static, nick)
+        static, nick = self.traits(guild, member, static, nick)
         until = (now() + dt.timedelta(days=int(days))).isoformat() if days else None
         old, uid, notes = self.same_person(guild, member, static, nick), member.id if member is not None else None, []
         if old:
             db.q("UPDATE blacklist SET discord_id=COALESCE(?, discord_id), static_id=COALESCE(?, static_id), nick=COALESCE(?, nick), "
                  "reason=?, until=?, added_by=? WHERE id=?", uid, static, nick, reason, until, by.id, old["id"])
             notes.append("Человек уже был в списке, обновил причину и срок.")
+        notes += [f"Такой же Static ID уже в списке: {bl_text(x, 120)}. Это запись другого человека, её не трогал." for x in twins[:3]]
         bid = old["id"] if old else db.q("INSERT INTO blacklist(guild_id, discord_id, static_id, nick, reason, added_by, created_at, until) "
                                          "VALUES(?,?,?,?,?,?,?,?)", guild.id, uid, static, nick, reason, by.id, now_iso(), until).lastrowid
         r = db.one("SELECT * FROM blacklist WHERE id=?", bid)
@@ -212,9 +234,14 @@ class Blacklist(commands.Cog):
         r = self.bot.db.one("SELECT * FROM blacklist WHERE guild_id=? AND id=? AND active=1", guild.id, int(bl_id))
         if not r:
             return None
-        # до 2026.12.24.2 повторное внесение делало вторую запись — снимаем все, иначе «убранный» останется в списке
-        self.bot.db.q("UPDATE blacklist SET active=0 WHERE guild_id=? AND active=1 AND (id=? OR discord_id=? OR static_id=?)",
-                      guild.id, r["id"], r["discord_id"], r["static_id"] or None)
+        # до 2026.12.24.2 повторное внесение делало вторую запись — снимаем все записи этого человека, иначе «убранный» останется в списке.
+        # Static тот же, а Discord другой — это другой человек; записей по одному Static без Discord, под которым разные люди, — только её саму
+        rows, who = self.bot.db.all("SELECT * FROM blacklist WHERE guild_id=? AND active=1 AND (id=? OR discord_id=? OR static_id=?)",
+                                    guild.id, r["id"], r["discord_id"], r["static_id"] or None), r["discord_id"]
+        many = not who and len({x["discord_id"] for x in rows} - {None}) > 1
+        for x in rows:
+            if x["id"] == r["id"] or not many and (not who or x["discord_id"] in (who, None)):
+                self.bot.db.q("UPDATE blacklist SET active=0 WHERE id=?", x["id"])
         self.changed(guild)
         await self.publish(guild, "✅ Убран из чёрного списка", r, f"Убрал: {by.mention}", config.GREEN)
         await self.bot.log(guild, f"✅ Убран из ЧС №{r['id']}: {bl_text(r)} — {by.mention}", "hrlog", config.GREEN)
@@ -258,7 +285,8 @@ class Blacklist(commands.Cog):
             return await inter.response.send_message("Укажи ник/Static ID или участника.", ephemeral=True)
         hit = self.find(inter.guild, member, query)
         if hit:
-            await inter.response.send_message(embed=self.bot.embed("⛔ Найден в чёрном списке", bl_text(hit), 0x212121, inter.guild),
+            await inter.response.send_message(embed=self.bot.embed("⛔ Найден в чёрном списке", keep(self.bot.db, inter.guild.id, bl_text(hit)), 0x212121,
+                                                                    inter.guild),
                                               ephemeral=True)
         else:
             await inter.response.send_message("✅ В чёрном списке не найден.", ephemeral=True)
@@ -281,7 +309,7 @@ class Blacklist(commands.Cog):
             c = self.bot.ch(member.guild, "hrlog")
             if c:
                 await c.send(content=hr.mention if hr else None,
-                             embed=self.bot.embed("⛔ На сервер зашёл человек из ЧС", bl_text(r), 0x212121, member.guild),
+                             embed=self.bot.embed("⛔ На сервер зашёл человек из ЧС", keep(self.bot.db, member.guild.id, bl_text(r)), 0x212121, member.guild),
                              allowed_mentions=discord.AllowedMentions(roles=True))
 
     @tasks.loop(hours=6)

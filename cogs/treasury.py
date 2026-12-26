@@ -22,6 +22,7 @@ from discord.ext import commands, tasks
 
 from core import config, livepanel, panelart
 from core.botcore import answer_after, guarded, now, safe_dm
+from core.family import keep
 from core.parse import fmt_amount as fmt, is_zero, parse_amount  # noqa: F401 — их берут и другие коги
 
 log = logging.getLogger("family-bot.treasury")
@@ -720,7 +721,7 @@ class Treasury(commands.Cog):
         v.add_item(SecondConfirm("ok", pid))
         v.add_item(SecondConfirm("no", pid))
         who = " ".join(r.mention for r in (self.bot.role(guild, "treasurer"),) if r)
-        e = self.bot.embed(f"🧾 Заявка №{pid}: {'оплата штрафа' if fid else 'взнос'}", summary +
+        e = self.bot.embed(f"🧾 Заявка №{pid}: {'оплата штрафа' if fid else 'взнос'}", keep(db, guild.id, summary) +
                            "\n\nПроверь в игре и подтверди — бот проведёт сам. Ждёт 2 суток.", 0xFB8C00, guild)
         kw = {}
         if image:
@@ -806,7 +807,7 @@ class Treasury(commands.Cog):
         v.add_item(SecondConfirm("no", pid))
         who = " ".join(r.mention for r in (self.bot.role(guild, k) for k in ("leader", "deputy", "treasurer")) if r)
         e = self.bot.embed(f"🔐 Нужно второе подтверждение №{pid}",
-                           f"{actor.mention} проводит операцию **себе**:\n{summary}\n\n"
+                           f"{actor.mention} проводит операцию **себе**:\n{keep(self.bot.db, guild.id, summary)}\n\n"
                            "Подтвердить может любой другой человек с доступом к казне. Ждёт 2 суток.",
                            0xFB8C00, guild)
         try:
@@ -938,7 +939,7 @@ class Treasury(commands.Cog):
                 self.bot.db.gset(guild, k, v)
         fam = self.bot.family(guild)["name"]
         for m, a in pairs:
-            await self.tell(m, f"💸 Тебе выплата из казны семьи {fam}: **{fmt(a)}** — {reason}.")
+            await self.tell(m, f"💸 Тебе выплата из казны семьи {fam}: **{fmt(a)}** — {keep(self.bot.db, guild.id, reason)}.")
         bal = self.balance(guild.id)
         await self.journal(guild, f"💸 Выплата «{reason}»: {len(pairs)} чел. на **{fmt(total)}**\n"
                                   + ", ".join(f"{m.mention} {fmt(a)}" for m, a in pairs[:30])
@@ -963,7 +964,7 @@ class Treasury(commands.Cog):
                             guild.id, member.id, actor.id, int(amount), reason, int(now().timestamp()))
         fid = cur.lastrowid
         total = sum(int(r["amount"]) for r in self.unpaid(guild, member.id))
-        await self.tell(member, f"💸 Тебе штраф в семье {self.bot.family(guild)['name']}: **{fmt(amount)}** — {reason} "
+        await self.tell(member, f"💸 Тебе штраф в семье {self.bot.family(guild)['name']}: **{fmt(amount)}** — {keep(self.bot.db, guild.id, reason)} "
                                 f"(№{fid}).\nВсего неоплачено: {fmt(total)}. Сдай казначею или руководству.")
         await self.journal(guild, f"🧾 Штраф №{fid}: {member.mention} — **{fmt(amount)}** · {reason}\n"
                                   f"Выписал: {actor.mention} · всего на нём: {fmt(total)}", 0xE53935,
@@ -1058,7 +1059,7 @@ class Treasury(commands.Cog):
                     continue
                 await safe_dm(m, f"⏰ Напоминаю: на тебе неоплаченные штрафы в семье {fam} — "
                                  f"**{fmt(sum(int(r['amount']) for r in rs))}** ("
-                                 + "; ".join(f"№{r['id']} {r['reason'][:60]}" for r in rs[:5])
+                                 + "; ".join(f"№{r['id']} {keep(self.bot.db, g.id, r['reason'][:60])}" for r in rs[:5])
                                  + "). Сдай казначею или руководству.")
 
     async def remind_dues(self, g):
@@ -1094,28 +1095,53 @@ class Treasury(commands.Cog):
                 if (r["id"] in a["_fines"] if "_fines" in a else not a.get("id") or str(r["id"]) == str(a["id"]))]
 
     def fix(self, guild, a, who):
-        """Закрепить до «Выполнить» то, что за время ожидания могло бы измениться: какие штрафы оплачены (`_fines`) и сколько взнос."""
-        if a["type"] == "fine_paid" and who:
+        """Закрепить до «Выполнить» то, что за время ожидания могло бы измениться: какие штрафы оплачены (`_fines`), сколько взнос, кому и
+        сколько выплатить по ставкам или роли (`_pairs`): заплатим ровно показанным."""
+        if a["type"] in ("salary_ranks", "salary_role"):
+            a.pop("_pairs", None)
+            a["_pairs"] = [[m.id, n] for m, n in self.pay_pairs(guild, a)]
+        elif a["type"] == "fine_paid" and who:
             a["_fines"] = [r["id"] for r in self.owed(guild, a, who)]
         elif a["type"] == "treasury_due" and a.get("amount") in (None, "") and (need := self.dues(guild)[0]):
             a["amount"] = str(need)
 
     def pay_pairs(self, guild, a):
-        """Кому и сколько выплатит действие salary_*: [(человек, сумма)]."""
+        """Кому и сколько выплатит действие salary_*: [(человек, сумма)]. Закреплены (fix) — ровно эти."""
+        if "_pairs" in a:
+            return [(m, n) for i, n in a["_pairs"] if (m := guild.get_member(i))]
         t, amount = a.get("type"), parse_amount(a.get("amount"))
         if t == "salary_ranks":
             return self.payroll(guild)
         people = self.role_members(guild, a.get("role")) if t == "salary_role" else a.get("_members") or []
         return [(m, amount) for m in people] if amount and t in ("salary_role", "salary_pay") else []
 
-    def outflow(self, guild, a):
-        """На сколько действие уменьшит казну (приход — со знаком минус)."""
-        amount = parse_amount(a.get("amount")) or 0
-        sign = {"treasury_out": 1, "treasury_in": -1, "treasury_due": -1}.get(a.get("type"), 0)
+    def waits(self, guild, a, who=None):
+        """Операция «себе»: сразу не пройдёт, её проведёт другой человек из казны (second_confirm). a["_author"] — кто проводит."""
+        me, t = a.get("_author"), a.get("type")
+        if me is None:
+            return False
+        if t == "treasury_due":
+            return who is not None and who.id == me.id and self.second(guild, me)
+        return t == "fine_paid" and who is not None and who.id == me.id or any(m.id == me.id for m, _ in self.pay_pairs(guild, a))
+
+    def outflow(self, guild, a, who=None):
+        """На сколько действие сразу уменьшит казну (приход — со знаком минус). Любое действие помощника, не только казны."""
+        t, amount = a.get("type"), parse_amount(a.get("amount")) or 0
+        if t == "car_status":
+            return parse_amount(a.get("cost")) or 0
+        if self.waits(guild, a, who):
+            return 0
+        if t == "fine_paid" and who:
+            return -sum(int(r["amount"]) for r in self.owed(guild, a, who))
+        sign = {"treasury_out": 1, "treasury_in": -1, "treasury_due": -1}.get(t, 0)
         return sign * amount or sum(x for _, x in self.pay_pairs(guild, a))
 
     def describe(self, guild, a, who=None, safe=str):
         """Строка для окна «Подтверди». safe — чем обработать чужие слова (см. Assistant.describe)."""
+        text = self._describe(guild, a, who, safe)
+        return text + ("\n🔐 Операция себе: проведёт другой человек из казны" if self.waits(guild, a, who) else "")
+
+    def _describe(self, guild, a, who, safe):
         t = a.get("type")
         amount, spent, name = parse_amount(a.get("amount")), a.get("_spent") or 0, safe(who.display_name) if who else None
         s = fmt(amount) if amount else "❓сумма"
@@ -1147,7 +1173,7 @@ class Treasury(commands.Cog):
             key = a.get("role")
             return f"💸 Ставка «{config.ROLE_NAMES.get(key, '❓роль')}»: {'убрать' if self.no_rate(a) else s}"
         if t == "salary_ranks":
-            text = self.pay_preview(guild, self.payroll(guild), clean(a.get("reason"), 80) or "по ставкам", safe, spent)
+            text = self.pay_preview(guild, self.pay_pairs(guild, a), clean(a.get("reason"), 80) or "по ставкам", safe, spent)
             last = self.bot.db.gget(guild, "salary:last")
             if last and int(now().timestamp()) - int(last) < 6 * 86400:
                 text += f" ⚠️ по ставкам уже платили <t:{last}:R> — не задвоить бы"
@@ -1209,7 +1235,7 @@ class Treasury(commands.Cog):
             return self.rates_text(guild)
         amount = parse_amount(a.get("amount"))
         if t == "salary_ranks":
-            return await self.payout(guild, actor, self.payroll(guild), clean(a.get("reason"), 80) or "по ставкам",
+            return await self.payout(guild, actor, self.pay_pairs(guild, a), clean(a.get("reason"), 80) or "по ставкам",
                                      ranks=True, seen=a.get("_seen"))
         if t == "salary_rate_set":
             if a.get("role") not in RATE_ROLES:
@@ -1222,7 +1248,7 @@ class Treasury(commands.Cog):
         if t == "salary_role":
             if a.get("role") not in RATE_ROLES:
                 return "❌ Не понял, какой роли платить."
-            return await self.payout(guild, actor, [(m, amount) for m in self.role_members(guild, a["role"])],
+            return await self.payout(guild, actor, self.pay_pairs(guild, a),
                                      a.get("reason") or config.ROLE_NAMES[a["role"]])
         if t == "salary_pay":
             people = a.get("_members") or ([who] if who else [])

@@ -16,6 +16,7 @@ from discord.ext import commands
 
 from core import config
 from core.botcore import MAIL_NOW, mail_out, not_reached, safe_dm, staff_only
+from core.family import keep
 
 log = logging.getLogger("family-bot.asks")
 
@@ -173,9 +174,10 @@ class Asks(commands.Cog):
     async def deliver(self, guild, author, question, people, target, ask_id):
         """Сама рассылка и сводка автору: сколько дошло и до кого нет."""
         db = self.bot.db
+        words, target = keep(db, guild.id, question), keep(db, guild.id, target)
 
         async def one(m):
-            e = self.bot.embed(f"❓ Вопрос от руководства семьи {self.bot.family(guild)['name']}", question,
+            e = self.bot.embed(f"❓ Вопрос от руководства семьи {self.bot.family(guild)['name']}", words,
                                config.COLOR, guild)
             e.set_author(name=author.display_name, icon_url=author.display_avatar.url)
             e.set_footer(text="Ответь кнопкой ниже · передумаешь — нажми другую")
@@ -184,7 +186,7 @@ class Asks(commands.Cog):
         for m in closed:
             db.q("UPDATE dm_ask_answers SET answer='closed' WHERE ask_id=? AND user_id=?", ask_id, m.id)
         ok = len(people) - len(closed)
-        e = self.bot.embed("❓ Вопрос разослан", f"**{question[:500]}**\n\nКому: {target or 'выбранным'} · "
+        e = self.bot.embed("❓ Вопрос разослан", f"**{words[:500]}**\n\nКому: {target or 'выбранным'} · "
                                                  f"доставлено **{ok}** из {len(people)}.\n"
                                                  "Каждый ответ пришлю сюда в ЛС. Все сразу — кнопка «📊 Итоги».",
                            config.COLOR, guild)
@@ -228,8 +230,8 @@ class Asks(commands.Cog):
         mark = "✅ готов" if ans == "yes" else "❌ не может"
         desc = f"**{name}** {inter.user.mention} — {mark}" + (" *(передумал)*" if changed else "")
         if ans == "no":
-            desc += f"\n**Почему:** {reason or '—'}"
-        desc += f"\n\n❓ {ask['question'][:300]}\n\nГотовы **{yes}** · не могут **{no}** · ещё молчат **{wait}**"
+            desc += f"\n**Почему:** {keep(db, guild.id, reason) or '—'}"
+        desc += f"\n\n❓ {keep(db, guild.id, ask['question'][:300])}\n\nГотовы **{yes}** · не могут **{no}** · ещё молчат **{wait}**"
         e = self.bot.embed("💬 Ответ на твой вопрос", desc, config.GREEN if ans == "yes" else config.RED, guild)
         await safe_dm(author, embed=e, view=results_view(ask_id))
 
@@ -243,7 +245,7 @@ class Asks(commands.Cog):
         no = [f"{who(r['user_id'])} — {r['reason'] or '—'}" for r in rows if r["answer"] == "no"]
         wait = [who(r["user_id"]) for r in rows if r["answer"] not in ("yes", "no", "closed")]
         closed = [who(r["user_id"]) for r in rows if r["answer"] == "closed"]
-        e = self.bot.embed("📊 Итоги вопроса", f"❓ **{ask['question'][:600]}**\nКому: {ask['target'] or '—'}",
+        e = self.bot.embed("📊 Итоги вопроса", keep(self.bot.db, guild.id, f"❓ **{ask['question'][:600]}**\nКому: {ask['target'] or '—'}"),
                            config.GOLD, guild)
 
         def field(name, items, sep):

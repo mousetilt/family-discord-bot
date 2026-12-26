@@ -8,7 +8,7 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from core import config, uploads
-from core.family import quote
+from core.family import keep, quote
 from core.botcore import guarded, MONTHS_NOM, now, now_iso, parse_dt, ru_date, staff_only
 
 log = logging.getLogger("family-bot.chronicle")
@@ -29,13 +29,14 @@ class Chronicle(commands.Cog):
 
     async def record(self, guild, kind, text, user_id=None, image=None):
         bot = self.bot
-        text = bot.brand(guild, text)
+        by_hand = kind == "manual"  # написал человек — слово в слово; остальное — шаблоны бота «под Ульяновых»
+        text = text if by_hand else bot.brand(guild, text)
         bot.db.q("INSERT INTO chronicle(guild_id, kind, text, user_id, created_at) VALUES(?,?,?,?,?)", guild.id, kind,
                  text, user_id, now_iso())
         c = bot.ch(guild, "chronicle")
         if not c:
             return
-        e = bot.embed(f"📖 {ru_date(now())}", text, config.GOLD, guild)
+        e = bot.embed(f"📖 {ru_date(now())}", keep(bot.db, guild.id, text) if by_hand else text, config.GOLD, guild)
         if image:
             e.set_image(url=image)
         try:

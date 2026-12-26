@@ -157,9 +157,9 @@ class Garage(commands.Cog):
         if not amount:
             return None, f"⚠️ Сумму ремонта «{cost}» не понял — в казну не записал."
         if not tr or not self.bot.feature(guild, "treasury"):
-            return None, "💰 Казна выключена — расход на ремонт не записан."
+            return None, "⚠️ Казна выключена — расход на ремонт не записан."
         if not tr.allowed(actor):
-            return None, "💰 Расход на ремонт в казну проводит казначей или руководство — передай им сумму."
+            return None, "⚠️ Расход на ремонт не записал: его проводит казначей или руководство — передай им сумму."
         have = tr.balance(guild.id)
         if amount > have:  # лишний ноль в сумме — казна молча ушла бы в минус
             return None, (f"⚠️ Ремонт {fmt_amount(amount)}, а в казне {fmt_amount(have)} — расход не записал. Сумма верная? "
