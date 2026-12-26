@@ -2,6 +2,7 @@
 """Обложки новостей (core/newsart), фото из ретрансляции и RSS, API объявлений для Claude (core/webapi)."""
 import asyncio
 import io
+import json
 import os
 import time
 import types
@@ -157,6 +158,30 @@ class Api(unittest.TestCase):
                                LEAD, ping).lastrowid
                 self.assertEqual((await post(f"/{did}/publish"))[0], 200, ping)
                 self.assertEqual(news.send.await_args.kwargs["content"], want, ping)
+        self.run_app(fn)
+
+    def test_held_request_dies_with_the_key(self):
+        """Ключ утёк, чужой открыл запрос и придержал конец тела, а владелец сменил ключ: дослали — уже поздно."""
+        async def fn(c, bot, cog, g):
+            bot.db.set(webapi.HASH, webapi.token_hash("shv_old"))
+            bot.db.set(webapi.USER, LEAD)
+            body, gate = json.dumps({"guild_id": "5", "title": "Чужое", "text": "x", "image": "plain"}).encode(), asyncio.Event()
+
+            async def slow():
+                yield body[:10]
+                await gate.wait()
+                yield body[10:]
+            t = asyncio.create_task(c.post("/api/v1/drafts", data=slow(),
+                                           headers={"Authorization": "Bearer shv_old", "Content-Type": "application/json"}))
+            await asyncio.sleep(0.2)
+            bot.db.set(webapi.HASH, webapi.token_hash("shv_new"))
+            gate.set()
+            self.assertEqual((await t).status, 401)
+            self.assertEqual(bot.db.one("SELECT COUNT(*) n FROM api_drafts")["n"], 0)
+            with patch.object(webapi, "BODY_SEC", 0.1):
+                gate.clear()
+                r = await c.post("/api/v1/drafts", data=slow(), headers={"Authorization": "Bearer shv_new", "Content-Type": "application/json"})
+                self.assertEqual(r.status, 408)
         self.run_app(fn)
 
     async def flow(self, c, bot, cog, g):
