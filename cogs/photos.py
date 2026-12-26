@@ -3,7 +3,8 @@
 
 В канале «📸・общее-фото» один список: кто скинул, пропадает из него сам (правка никого не зовёт). Раз в `photo_hours` часов список встаёт
 вниз заново и отмечает каждого, кто в нём остался; ночью (QUIET) — нет. Кто в отпуске, того нет ни в списке, ни в напоминаниях. Скинули
-все или руководство закончило сбор (`photo:done`: all · stop) — больше никого не зовём. Сами фото не храним, только номер сообщения.
+все или руководство закончило сбор (`photo:done`: all · stop) — больше никого не зовём; после all сбор оживит только вернувшийся из
+отпуска без фото (`photo:away`) и кнопка «Продолжить сбор». Сами фото не храним, только номер сообщения.
 Действие `events:photo`, по умолчанию ВЫКЛ; у главного сервера включается само один раз (`photo:init`)."""
 import asyncio
 import contextlib
@@ -34,7 +35,7 @@ TITLE = "# 📸 Общее фото семьи\n"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS family_photos(guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL, message_id INTEGER NOT NULL,
-    by_id INTEGER, ts INTEGER NOT NULL, PRIMARY KEY(guild_id, user_id));
+    channel_id INTEGER, by_id INTEGER, ts INTEGER NOT NULL, PRIMARY KEY(guild_id, user_id));
 """  # message_id 0 — фото нет, засчитало руководство (by_id — кто)
 
 
@@ -44,9 +45,10 @@ def now():
 
 def has_photo(message):
     """Есть ли в сообщении картинка: приложена, переслана или дана ссылкой."""
-    files = [*message.attachments, *(a for s in message.message_snapshots for a in s.attachments)]
+    parts = [message, *message.message_snapshots]
+    files = [a for m in parts for a in m.attachments]
     return any((a.content_type or "").startswith("image/") or a.filename.lower().endswith(IMAGES) for a in files) \
-        or any(e.type == "image" for e in message.embeds)
+        or any(e.type == "image" for m in parts for e in m.embeds)
 
 
 def pages(head, names):
@@ -59,15 +61,19 @@ def pages(head, names):
     return out
 
 
-def texts(got, wait, rest, state, hours):
-    """Что написано в канале. got · wait · rest — скинули, ждём, в отпуске; state: "" — собираем, all — скинули все, stop — закончили."""
+def texts(got, hand, wait, rest, state, hours):
+    """Что написано в канале. got · hand · wait · rest — скинули, засчитаны без фото, ждём, в отпуске без фото; state: "" — собираем,
+    all — скинули все, stop — закончили."""
+    also = f" · ✋ без фото засчитано {len(hand)}" if hand else ""
     if state == "all":
-        return [f"{TITLE}🎉 **Скинули все!** Фото собрано: **{len(got)}**. Спасибо, дальше дело за фотографом."]
+        vac = f"\n🌴 В отпуске и без фото: {len(rest)}. Вернутся — позову." if rest else ""
+        return [f"{TITLE}🎉 **Скинули все!** Спасибо, дальше дело за фотографом.\nФото собрано: **{len(got)}**{also}{vac}"]
     if state:
-        return [f"{TITLE}🏁 **Сбор закончен.** Фото собрано: **{len(got)}**. Спасибо всем, кто скинул."]
+        return [f"{TITLE}🏁 **Сбор закончен.** Спасибо всем, кто скинул.\nФото собрано: **{len(got)}**{also}"]
     vac = f" · 🌴 в отпуске {len(rest)}, их не ждём" if rest else ""
-    return pages(f"{TITLE}Делаем одну большую фотографию, на ней должен быть **каждый из нас**. Скинь сюда скриншот своего персонажа: лучше "
-                 f"в полный рост, лицом к камере и без интерфейса.\n\n✅ Скинули: **{len(got)} из {len(got) + len(wait)}**{vac}\n"
+    return pages(f"{TITLE}Делаем одну большую фотографию, на ней должен быть **каждый из нас**. Скинь сюда скриншот своего персонажа "
+                 f"картинкой, не ссылкой: лучше в полный рост, лицом к камере и без интерфейса.\n\n"
+                 f"✅ Скинули: **{len(got)} из {len(got) + len(hand) + len(wait)}**{also}{vac}\n"
                  f"⏳ **Ещё ждём: {len(wait)}.** Скинул — пропал из списка, а остальных буду звать раз в {hours} ч:\n", [m.mention for m in wait])
 
 
@@ -134,7 +140,7 @@ class Photos(commands.Cog):
             if bot.db.gget(gid, f"mod:{FEATURE}") is None:
                 family.set_module(bot.db, gid, FEATURE, True)
         bot.add_view(PhotoView())
-        livepanel.register(KEY, self.refresh)
+        livepanel.register(KEY, self.redraw)
         self.loop.start()
 
     def cog_unload(self):
@@ -148,12 +154,12 @@ class Photos(commands.Cog):
 
     # ---------- кто скинул ----------
     def people(self, guild):
-        """Люди семьи: (скинули, ждём, в отпуске и не скинули)."""
-        have = {r["user_id"] for r in self.bot.db.all("SELECT user_id FROM family_photos WHERE guild_id=?", guild.id)}
-        away, got, wait, rest = quest.away(self.bot, guild), [], [], []
+        """Люди семьи: (скинули, засчитаны без фото, ждём, в отпуске и не скинули)."""
+        have = {r["user_id"]: r["message_id"] for r in self.bot.db.all("SELECT user_id, message_id FROM family_photos WHERE guild_id=?", guild.id)}
+        away, got, hand, wait, rest = quest.away(self.bot, guild), [], [], [], []
         for m in sorted(self.bot.family_members(guild), key=lambda m: m.display_name.casefold()):
-            (got if m.id in have else rest if m.id in away else wait).append(m)
-        return got, wait, rest
+            ((got if have[m.id] else hand) if m.id in have else rest if m.id in away else wait).append(m)
+        return got, hand, wait, rest
 
     async def accept(self, message):
         """Фото от человека из семьи → отметить его. False — это не фото или не наш человек."""
@@ -161,18 +167,31 @@ class Photos(commands.Cog):
         me = g.get_member(message.author.id)
         if me is None or me.bot or not self.bot.in_family(me) or not has_photo(message):
             return False
-        self.bot.db.q("INSERT OR REPLACE INTO family_photos(guild_id, user_id, message_id, ts) VALUES(?,?,?,?)", g.id, me.id, message.id, now())
+        self.bot.db.q("INSERT OR REPLACE INTO family_photos(guild_id, user_id, message_id, channel_id, ts) VALUES(?,?,?,?,?)",
+                      g.id, me.id, message.id, message.channel.id, now())
         livepanel.touch(self.bot, g, KEY, delay=2)
         with contextlib.suppress(*livepanel.NET):  # нельзя ставить реакции — фото всё равно засчитано
             await message.add_reaction("✅")
         return True
 
     async def scan(self, guild, ch):
-        """Найти в канале фото тех, кого в списке ещё ждём: скинули, пока бот лежал, или удалили одно из двух."""
-        have = {r["user_id"] for r in self.bot.db.all("SELECT user_id FROM family_photos WHERE guild_id=?", guild.id)}
-        async for m in ch.history(limit=SCAN):
-            if m.author.id not in have and await self.accept(m):
-                have.add(m.author.id)
+        """Сверить отметки с каналом: убрать тех, чьё фото удалили, и добавить фото, скинутые, пока бот лежал."""
+        if not ch.permissions_for(guild.me).read_message_history:
+            return  # Discord отдаст пустой канал — по нему судить нельзя
+        db, alive, last, n, oldest = self.bot.db, set(), {}, 0, 0
+        rows = db.all("SELECT user_id, message_id, channel_id FROM family_photos WHERE guild_id=?", guild.id)  # до чтения: новое фото не потеряем
+        async for m in ch.history(limit=SCAN):  # новые первыми
+            n, oldest = n + 1, m.id
+            if has_photo(m):
+                alive.add(m.id)
+                last.setdefault(m.author.id, m)
+        for r in rows:
+            if r["message_id"] and r["channel_id"] == ch.id and r["message_id"] not in alive and (n < SCAN or r["message_id"] > oldest):
+                db.q("DELETE FROM family_photos WHERE guild_id=? AND user_id=? AND message_id=?", guild.id, r["user_id"], r["message_id"])
+        have = {r["user_id"] for r in db.all("SELECT user_id FROM family_photos WHERE guild_id=?", guild.id)}
+        for uid, m in last.items():
+            if uid not in have:
+                await self.accept(m)
         self.scanned.add(guild.id)
 
     # ---------- список ----------
@@ -200,14 +219,58 @@ class Photos(commands.Cog):
                               allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False) if ping else NOBODY)
             new.append(m.id)
             self.bot.db.gset(guild, "photo:msg", ",".join(map(str, new + old)))
+            if ping:  # до уборки прежнего списка: сорвётся она — людей второй раз не дёргаем
+                self.bot.db.gset(guild, "photo:last", now())
         self.below[guild.id], self.shown[guild.id] = 0, (lines, state)
         await self.drop(guild, ch, new, old)
 
     async def drop(self, guild, ch, keep, extra):
+        """Убрать лишние сообщения списка. Discord не дал — номер помним и уберём в следующий раз."""
+        left = []
         for mid in extra:
-            with contextlib.suppress(discord.NotFound):  # уже удалили руками
+            try:
                 await ch.get_partial_message(mid).delete()
-        self.bot.db.gset(guild, "photo:msg", ",".join(map(str, keep)))
+            except discord.NotFound:
+                pass  # уже удалили руками
+            except livepanel.NET:
+                left.append(mid)
+        self.bot.db.gset(guild, "photo:msg", ",".join(map(str, keep + left)))
+
+    async def settle(self, guild, ch):
+        """Сбору выбрали другой канал: прежний список убрать там, где он стоит, и начать в новом."""
+        db, at = self.bot.db, int(self.bot.db.gget(guild, "photo:at") or 0)
+        if at == ch.id:
+            return
+        old, was = self.ids(guild), guild.get_channel(at)
+        db.gset(guild, "photo:at", ch.id)
+        if not at:
+            return
+        db.gset(guild, "photo:msg", "")
+        for box in (self.shown, self.below):
+            box.pop(guild.id, None)
+        self.scanned.discard(guild.id)
+        for mid in old if was else ():
+            with contextlib.suppress(*livepanel.NET):  # нет туда доступа — список там так и останется
+                await was.get_partial_message(mid).delete()
+
+    def state(self, guild, got, wait, rest):
+        """Идёт ли сбор: "" · all · stop. «Скинули все» решаем, только когда загружены все люди сервера."""
+        db, state = self.bot.db, self.bot.db.gget(guild, "photo:done") or ""
+        away = set(str(db.gget(guild, "photo:away") or "").split(","))
+        if state == "all" and any(str(m.id) in away for m in wait):  # вернулся из отпуска, а фото нет
+            state = ""
+        elif not state and got and not wait and guild.chunked:
+            state = "all"
+            db.gset(guild, "photo:away", ",".join(str(m.id) for m in rest))
+        db.gset(guild, "photo:done", state)
+        return state
+
+    async def redraw(self, guild):
+        """Правка из livepanel: отказ Discord — не ошибка кода."""
+        try:
+            await self.refresh(guild)
+        except livepanel.NET as e:
+            log.warning("Общее фото, «%s»: список не обновлён — %s", guild.name, str(e)[:150])
 
     async def refresh(self, guild, ping=False):
         """Привести список к нынешнему. ping — поставить вниз и отметить каждого, кто не скинул. → скольких позвали; None — недавно звали."""
@@ -215,23 +278,19 @@ class Photos(commands.Cog):
         if not ch or not self.bot.family_members(guild):  # людей сервера ещё не загрузили — не решаем, что скинули все
             return 0
         async with self.lock(guild):
-            db = self.bot.db
-            got, wait, rest = self.people(guild)
-            state = db.gget(guild, "photo:done") or ""
-            if got and not wait and not state:
-                state = "all"
-                db.gset(guild, "photo:done", state)
-            lines = texts(got, wait, rest, state, self.bot.num(guild, "photo_hours"))
+            await self.settle(guild, ch)
+            got, hand, wait, rest = self.people(guild)
+            state = self.state(guild, got + hand, wait, rest)
+            lines = texts(got, hand, wait, rest, state, self.bot.num(guild, "photo_hours"))
             if ping and wait and not state:
-                if now() - int(db.gget(guild, "photo:last") or 0) < AGAIN:
+                if now() - int(self.bot.db.gget(guild, "photo:last") or 0) < AGAIN:
                     return None
                 await self.post(guild, ch, lines, state, True)
-                db.gset(guild, "photo:last", now())
                 return len(wait)
             old = self.ids(guild)
             if not old or len(lines) > len(old) or self.below.get(guild.id, 0) >= BURIED:
                 await self.post(guild, ch, lines, state, False)
-            elif self.shown.get(guild.id) != (lines, state):
+            elif self.shown.get(guild.id) != (lines, state) or len(old) > len(lines):  # или прежний список не дали убрать
                 try:
                     for i, line in enumerate(lines):
                         await ch.get_partial_message(old[i]).edit(content=line, view=PhotoView(state) if i == 0 else None, allowed_mentions=NOBODY)
@@ -264,9 +323,11 @@ class Photos(commands.Cog):
             if not self.bot.ch(guild, KEY):
                 await self.place(guild)
             ch = self.bot.ch(guild, KEY)
-            if ch and self.due(guild):
+            if not ch:
+                self.later[guild.id] = time.monotonic() + RETRY  # создать не вышло или не нужен — не проверяем каждую минуту
+            elif self.due(guild):
                 await self.call(guild)
-            elif ch:
+            else:
                 if guild.id not in self.scanned:
                     await self.scan(guild, ch)
                 await self.refresh(guild)
@@ -321,38 +382,52 @@ class Photos(commands.Cog):
         await self.lost(payload, payload.message_ids)
 
     async def lost(self, payload, ids):
-        """Фото удалили — человек снова в списке, если другого его фото в канале нет. Сбор уже закончен — канал могут чистить."""
+        """Фото удалили — человек снова в списке, если другого его фото в канале нет. Сбор закончен — не трогаем: канал могут чистить, а
+        «Продолжить сбор» сверит всё сам. Удалили сам список — он встаёт заново, никого не отмечая."""
         g, db = self.bot.get_guild(payload.guild_id or 0), self.bot.db
-        if not self.ours(g, payload.channel_id) or db.gget(g, "photo:done"):
+        if not self.ours(g, payload.channel_id):
+            return
+        if set(ids) & set(self.ids(g)) and not self.lock(g).locked():  # замок занят — прежний список убирает сам бот
+            self.shown.pop(g.id, None)
+            livepanel.touch(self.bot, g, KEY, delay=2)
+        if db.gget(g, "photo:done"):
             return
         if sum(db.q("DELETE FROM family_photos WHERE guild_id=? AND message_id=?", g.id, i).rowcount for i in ids):
             livepanel.touch(self.bot, g, KEY, delay=2)
             await self.scan(g, self.bot.ch(g, KEY))
 
     # ---------- кнопки руководства ----------
-    async def press_call(self, inter):
+    async def answer(self, inter, work):
+        """Сделать и ответить нажавшему. Discord отказал — так и говорим."""
         await inter.response.defer(ephemeral=True, thinking=True)
-        g, state = inter.guild, self.bot.db.gget(inter.guild, "photo:done")
-        n = 0 if state else await self.call(g)
-        if n is None:
-            left = AGAIN - now() + int(self.bot.db.gget(g, "photo:last") or 0)
-            text = f"Только что звал — дай людям пару минут. Снова можно через {max(1, left // 60)} мин."
-        else:
-            text = f"🔔 Отметил всех, кто ещё не скинул: **{n}**." if n else "Звать некого: скинули все."
+        try:
+            text = await work(inter.guild)
+        except livepanel.NET as e:
+            log.warning("Общее фото, «%s»: кнопка — %s", inter.guild.name, str(e)[:150])
+            text = "⚠️ Discord не дал это сделать: нет прав в канале или оборвалась связь. Попробуй ещё раз через минуту."
         await inter.followup.send(text, ephemeral=True)
 
+    async def press_call(self, inter):
+        async def work(g):
+            n = await self.call(g)
+            if n is None:
+                left = AGAIN - now() + int(self.bot.db.gget(g, "photo:last") or 0)
+                return f"Только что звал — дай людям пару минут. Снова можно через {max(1, left // 60)} мин."
+            return f"🔔 Отметил всех, кто ещё не скинул: **{n}**." if n else "Звать некого."
+        await self.answer(inter, work)
+
     async def press_state(self, inter, state):
-        await inter.response.defer(ephemeral=True, thinking=True)
-        g = inter.guild
-        self.bot.db.gset(g, "photo:done", state)
-        await self.refresh(g)
-        if state:
-            text = "🏁 Сбор закончен, больше никого не зову. Передумаешь — «Продолжить сбор»."
-        elif self.bot.db.gget(g, "photo:done"):
-            text = "Скинули все — ждать больше некого."
-        else:
-            text = f"▶️ Продолжаем, ещё ждём: **{len(self.people(g)[1])}**."
-        await inter.followup.send(text, ephemeral=True)
+        async def work(g):
+            self.bot.db.gset(g, "photo:done", state)
+            if not state:
+                await self.scan(g, self.bot.ch(g, KEY))  # чьё фото удалили, тех снова ждём
+            await self.refresh(g)
+            if state:
+                return "🏁 Сбор закончен, больше никого не зову. Передумаешь — «Продолжить сбор»."
+            if self.bot.db.gget(g, "photo:done"):
+                return "Скинули все — ждать больше некого."
+            return f"▶️ Продолжаем, ещё ждём: **{len(self.people(g)[2])}**."
+        await self.answer(inter, work)
 
     async def press_mark(self, inter, people):
         g, db = inter.guild, self.bot.db
@@ -373,9 +448,13 @@ class Photos(commands.Cog):
                     done.append(m)
                 else:
                     alien.append(m)
+            if back and db.gget(g, "photo:done") == "all":  # кого-то снова ждём — сбор идёт дальше
+                db.gset(g, "photo:done", "")
         livepanel.touch(self.bot, g, KEY, delay=1)
-        await inter.response.edit_message(content="\n".join(f"{k}: {', '.join(m.mention for m in v)}" for k, v in out.items() if v),
-                                          allowed_mentions=NOBODY)
+        text = "\n".join(f"{k}: {', '.join(m.mention for m in v)}" for k, v in out.items() if v)
+        if have:
+            text += "\n-# Не то фото? Удали его сообщение, и человек вернётся в список."
+        await inter.response.edit_message(content=text, allowed_mentions=NOBODY)
 
 
 async def setup(bot):

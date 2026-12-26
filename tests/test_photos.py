@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """Общее фото семьи (cogs/photos): кто скинул, кто нет, кого и когда отмечаем. Без сети."""
+import asyncio
 import datetime as dt
 import re
 import sys
@@ -149,9 +150,10 @@ class List(Case):
 
     async def test_vacation_photo_counts_and_return_from_vacation(self):
         await self.tick()
-        await self.write(VAC)
+        mid = await self.write(VAC)
         self.assertIn("Скинули: **1 из 4**", self.text())
-        self.db.q("DELETE FROM family_photos")
+        await self.erase(mid)
+        self.assertIn("Скинули: **0 из 3**", self.text())
         self.db.q("DELETE FROM vacations")
         await self.tick(self.at + 60)
         self.assertEqual(self.named(), [ANN, BOB, VAC, LEAD])  # вернулся — ждём и его
@@ -170,6 +172,34 @@ class List(Case):
         self.s.messages.clear()
         await self.write(ANN)
         self.assertEqual((self.named(), len(self.calls())), ([BOB, LEAD], 1))
+
+    async def test_cleaned_channel_gets_its_list_back_at_once(self):
+        await self.tick()
+        for stop in ("", "stop"):
+            self.db.gset(GID, "photo:done", stop)
+            await self.tick()
+            gone = list(self.s.messages)
+            self.s.messages.clear()
+            await self.happen("message_delete_bulk", {"ids": [str(i) for i in gone], "channel_id": str(ROOM), "guild_id": str(GID)})
+            self.assertEqual((len(self.lists()), len(self.calls())), (1, 1), stop)
+
+    async def test_forwarded_link_counts(self):
+        await self.tick()
+        await self.write(BOB, files=(), message_reference={"type": 1, "channel_id": "1", "message_id": "2"}, message_snapshots=[
+            {"message": {"type": 0, "content": "https://i.example/a.png", "embeds": [{"type": "image", "url": "https://i.example/a.png"}],
+                         "attachments": [], "timestamp": "2026-01-01T00:00:00+00:00", "edited_timestamp": None, "flags": 0, "mentions": [],
+                         "mention_roles": []}}])
+        self.assertEqual(self.named(), [ANN, LEAD])
+
+    async def test_other_channel_chosen_for_the_photo(self):
+        await self.tick()
+        await self.write(ANN)
+        self.db.gset(GID, "ch:photo", 603)
+        with patch.object(self.mod.livepanel, "touch", self.soon):
+            await self.tick(DAY + 60)
+        here = [m for m in self.s.messages.values() if m["channel_id"] == "603" and "Общее фото" in m["content"]]
+        self.assertEqual((len(here), self.lists(), len(self.calls())), (1, [], 1))
+        self.assertIn("Скинули: **1 из 3**", here[0]["content"])  # фото из прежнего канала не пропало
 
     async def test_buried_list_moves_down_quietly(self):
         await self.tick()
@@ -230,11 +260,74 @@ class Reminders(Case):
         await self.erase(*[m for m, x in list(self.s.messages.items()) if x["author"].get("id") == str(ANN)])  # канал почистили
         self.assertIn("Фото собрано: **3**", self.text())
 
+    async def test_half_loaded_server_is_not_everybody_done(self):
+        await self.tick()
+        for uid in (ANN, BOB):
+            await self.write(uid)
+        self.g._member_count += 1  # один человек сервера ещё не загружен
+        await self.write(LEAD)
+        self.assertFalse(self.db.gget(GID, "photo:done"))
+        self.g._member_count -= 1
+        await self.tick(DAY + 60)
+        self.assertEqual(self.db.gget(GID, "photo:done"), "all")
+
+    async def test_back_from_vacation_after_all_done(self):
+        await self.tick()
+        for uid in (ANN, BOB, LEAD):
+            await self.write(uid)
+        self.assertIn("В отпуске и без фото: 1", self.text())
+        self.s.person(77, "Новенький")
+        await self.tick(DAY + 5 * H)
+        self.assertEqual(len(self.calls()), 1)
+        self.db.q("DELETE FROM vacations")  # вернулся
+        await self.tick(DAY + 6 * H)
+        await self.tick(DAY + 6 * H + 60)
+        self.assertEqual(self.calls()[1:], [[77, VAC]])  # раз сбор снова идёт, зовём и новичка
+
+    async def test_deleted_while_the_bot_was_down(self):
+        await self.tick()
+        mid = await self.write(ANN)
+        del self.s.messages[mid]
+        await self.reload()
+        await self.tick(DAY + 60)
+        await self.tick(DAY + 120)
+        self.assertEqual((self.named(), len(self.calls())), ([ANN, BOB, LEAD], 1))
+
+    async def test_no_history_right_forgets_nobody(self):
+        await self.tick()
+        await self.write(ANN)
+        with patch.object(discord.TextChannel, "permissions_for", return_value=discord.Permissions(send_messages=True)):
+            self.s.messages.clear()  # без права на историю Discord отдаёт пустой канал
+            await self.cog.scan(self.g, self.bot.ch(self.g, "photo"))
+        self.assertEqual(len(self.db.all("SELECT * FROM family_photos")), 1)
+
+    async def test_photo_that_came_while_reading_is_not_lost(self):
+        await self.tick()
+        real = discord.TextChannel.history
+
+        async def slow(ch, **kw):
+            async for m in real(ch, **kw):
+                yield m
+            await self.write(ANN)  # фото пришло, пока читали канал
+        with patch.object(discord.TextChannel, "history", slow):
+            await self.cog.scan(self.g, self.bot.ch(self.g, "photo"))
+        self.assertEqual([r["user_id"] for r in self.db.all("SELECT user_id FROM family_photos")], [ANN])
+
     async def test_nobody_loaded_is_not_everybody_done(self):
         with patch.object(self.bot, "family_members", return_value=[]):
             await self.tick()
         self.assertFalse(self.db.gget(GID, "photo:done"))
         self.assertEqual(self.lists(), [])
+
+    async def test_failed_cleaning_does_not_call_twice(self):
+        await self.tick()
+        self.s.broken[("DELETE", f"/channels/{ROOM}/messages")] = fail(503)
+        await self.tick(DAY + 4 * H)
+        self.assertEqual(len(self.calls()), 2)
+        self.s.broken.clear()
+        self.cog.later.clear()
+        await self.tick(DAY + 4 * H + 660)
+        self.assertEqual((len(self.calls()), len(self.lists())), (2, 1))  # лишний список убрали, никого не отметив
 
     async def test_discord_refused_and_later_works(self):
         self.s.broken[("POST", f"/channels/{ROOM}/messages")] = fail(403, 50013, "Missing Permissions")
@@ -304,6 +397,38 @@ class Buttons(Case):
         self.assertIn("Вернул в список", await self.s.click(LEAD, pick, [BOB]))
         await self.tick()
         self.assertEqual(self.named(), [BOB, LEAD])
+
+    async def test_wrong_photo_of_the_last_one(self):
+        await self.tick()
+        for uid in (ANN, BOB):
+            await self.write(uid)
+        meme = await self.write(LEAD)
+        self.assertIn("Скинули все!", self.text())
+        await self.erase(meme)
+        self.assertIn("**1**", await self.s.click(LEAD, "photo:go"))
+        self.assertEqual(self.named(), [LEAD])
+
+    async def test_mark_undone_after_all_and_counts(self):
+        await self.tick()
+        for uid in (ANN, LEAD):
+            await self.write(uid)
+        await self.s.click(LEAD, "photo:mark")
+        pick = next(c["custom_id"] for m in self.s.shown() for r in m["components"] for c in r["components"] if c["type"] == 5)
+        with patch.object(self.mod.livepanel, "touch", self.soon):
+            await self.s.click(LEAD, pick, [BOB])
+            self.assertIn("Фото собрано: **2** · ✋ без фото засчитано 1", self.text())
+            await self.s.click(LEAD, pick, [BOB])
+        self.assertIn("Скинули: **2 из 3**", self.text())
+        self.assertEqual(self.named(), [BOB])
+
+    async def test_refusal_is_said_to_the_one_who_pressed(self):
+        await self.tick()
+        self.at += 700
+        self.s.broken[("POST", f"/channels/{ROOM}/messages")] = fail(403, 50013, "Missing Permissions")
+        self.assertIn("Discord не дал", await self.s.click(LEAD, "photo:call"))
+        self.db.gset(GID, "photo:msg", "")
+        with self.assertLogs("family-bot.photos", "WARNING"):  # и правка по таймеру — не «сбой кода»
+            await self.cog.redraw(self.g)
 
     async def test_stop_and_go(self):
         await self.tick()
@@ -376,6 +501,20 @@ class Wiring(unittest.IsolatedAsyncioTestCase):
             await s.settle()
         said = [b for b, _ in s.sent("POST", f"/channels/{LOGS}/messages") if "общее-фото" in str(b)]
         self.assertEqual(len(said), 1)
+        tried = [b for b, _ in s.sent("POST", f"/guilds/{GID}/channels") if b["name"] == "📸・общее-фото"]
+        self.assertEqual(len(tried), 1)  # не пробуем каждую минуту
+
+    async def test_two_modules_at_once_make_one_channel(self):
+        s = Stand(discord.Permissions.all())
+        s.channels[650] = s.channel(650, 4, "💬 СЕМЬЯ")
+        await s.start()
+        self.addAsyncCleanup(s.stop)
+        await s.bot.load_extension("cogs.photos")
+        await asyncio.gather(*(server_setup.ensure_new_channels(s.bot, s.guild) for _ in range(3)))
+        self.assertEqual([b["name"] for b, _ in s.sent("POST", f"/guilds/{GID}/channels")].count("📸・общее-фото"), 1)
+
+    def test_number_label_fits_the_window(self):
+        self.assertLessEqual(len(family.NUMBERS["photo_hours"][0]), 45)
 
 
 if __name__ == "__main__":
