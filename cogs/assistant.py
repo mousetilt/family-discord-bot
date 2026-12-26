@@ -2650,6 +2650,8 @@ class Assistant(commands.Cog):
                         skipped, people = len(people) - len(keep), keep
                     n, done = 0, []
                     for m in people[:40]:
+                        if not m.voice:  # вышел, пока переключали остальных
+                            continue
                         was = m.voice.mute
                         try:
                             await m.edit(mute=(t == "voice_mute"), reason=f"Помощник: {me}")
@@ -2826,26 +2828,32 @@ class Assistant(commands.Cog):
                         if not self.can_enter(me, to):
                             out.append(f"⛔ В «{to.name}» тебе входа нет — и других туда по твоей просьбе не переношу.")
                             continue
-                    people = [m for m in self.targets(message, a) if m.voice and m.voice.channel != to]
+                    named = self.targets(message, a)
+                    people = [m for m in named if m.voice and m.voice.channel != to]
                     # себя — можно, старших по иерархии — нельзя (иначе рекрутёр мог бы выкинуть Главу из войса)
                     keep = [m for m in people if m.id == me.id or not self.protected(me, m)]
                     skipped, people = len(people) - len(keep), keep
                     if not people:
                         out.append("⛔ Этих людей трогать не могу — они не ниже тебя." if skipped else
+                                   "❌ Переносить некого: они не в войсе или уже там." if named and t == "move" else
+                                   "❌ Отключать некого: они не в войсе." if named else
                                    "❌ Не понял, кого переносить (или они не в войсе)." if t == "move"
                                    else "❌ Не понял, кого отключить.")
                         continue
                     if skipped:
                         out.append(f"⛔ Пропустил {skipped} чел. — они не ниже тебя.")
-                    n, where = 0, []
+                    n, gone, where = 0, 0, []
                     for m in people:
-                        src = m.voice.channel
+                        src = m.voice.channel if m.voice else None
+                        if src is None or src == to:  # вышел или перешёл сам, пока переносили остальных
+                            gone += 1
+                            continue
                         try:
                             await m.move_to(to, reason=f"Попросил {me.display_name}")
                             n += 1
                             where.append((m, src))
                         except discord.HTTPException:
-                            pass
+                            gone += not m.voice
                     if n and t == "move":
                         async def return_all(where=where):
                             for m, src in where:
@@ -2853,7 +2861,8 @@ class Assistant(commands.Cog):
                                     await m.move_to(src, reason="Отмена через помощника")
                         mark(f"перенос {n} чел. в «{to.name}»", return_all)
                     if not n:
-                        out.append("❌ Discord не дал " + ("никого перенести." if t == "move" else "никого отключить."))
+                        out.append(f"❌ {'Переносить' if t == 'move' else 'Отключать'} уже некого: вышли сами." if gone == len(people) else
+                                   "❌ Discord не дал " + ("никого перенести." if t == "move" else "никого отключить."))
                         continue
                     out.append(f"🔀 Перенёс {n} чел. в {to.mention}" if t == "move" else f"🔌 Отключил {n} чел.")
                 elif t == "say":

@@ -439,6 +439,39 @@ class Helper(unittest.TestCase):
         self.assertIn("Не понял, кого", self.do({"type": "disconnect"})[0])
         self.assertEqual([m.id for m in self.all if m.move_to.await_count], [2])
 
+    def test_left_while_others_were_moved(self):
+        """25.12.2026: «собрание закончено, перенеси всех в общий сбор» — кто-то вышел, пока бот переносил остальных, и он бросил дело
+        на полпути. Теперь вышедших пропускаем, остальных переносим, отмена возвращает перенесённых."""
+        room, hall = self.room(*self.all[1:6]), self.room()
+        hall.id, hall.name, hall.mention = 60, "Общий сбор", "<#60>"
+        two, three, four, five, six = self.all[1:6]
+
+        async def first(to, reason=None):
+            two.voice, three.voice, four.voice.channel = MagicMock(channel=to), None, hall  # один вышел, другой перешёл сам
+        two.move_to.side_effect = first
+        out = self.do({"type": "move", "source": "all", "to": 60})
+        self.assertIn("Перенёс 3 чел.", out[0])
+        self.assertEqual([m.id for m in self.all if m.move_to.await_count], [2, 5, 6])
+        for m in (five, six):
+            m.voice = None
+        self.assertIn("некого", self.do({"type": "move", "users": [5, 6], "to": 60})[0])
+        four.voice.channel = room
+
+        async def gone(to, reason=None):
+            four.voice = None
+            raise discord.HTTPException(MagicMock(status=400, reason="x"), "Target user is not connected to voice")
+        four.move_to.side_effect = gone
+        self.assertIn("вышли сами", self.do({"type": "move", "users": [4], "to": 60})[0])
+
+    def test_left_while_mics_were_switched(self):
+        self.room(*self.all[1:5])
+
+        async def first(**kw):
+            self.all[2].voice = None
+        self.all[1].edit.side_effect = first
+        self.assertIn("3 чел", self.do({"type": "voice_mute", "source": "all"})[0])
+        self.assertEqual([m.id for m in self.all if m.edit.await_count], [2, 4, 5])
+
     def ask(self, data, request="просьба", ai=None):
         ai = ai or MagicMock(on=True, is_claude=False, vision=False, tight=False)
         ai.ask_json = data if callable(data) else AsyncMock(return_value=data)
