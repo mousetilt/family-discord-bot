@@ -248,25 +248,26 @@ class BackRest(Back):
 
     def __init__(self, db, gid, key, old, after):
         super().__init__(db, gid, 0, 0, after)
-        self.key, self.old = key, old
+        self.key, self.old = key, old  # old — {настройка: прежнее значение или None}
         self.mine = self.now()
 
     def now(self):
         r = co.last(self.db, self.gid, self.key)
-        return self.db.gget(self.gid, f"company:rest:{self.key}"), r["id"] if r else 0
+        return *(self.db.gget(self.gid, f"company:{x}:{self.key}") for x in ("rest", "early")), r["id"] if r else 0
 
     async def __call__(self):
         if self.now() != self.mine:
             raise Gone("перерыв с тех пор уже изменился")
-        name = f"company:rest:{self.key}"
-        self.db.gdel(self.gid, name) if self.old is None else self.db.gset(self.gid, name, self.old)
+        with self.db.tx():
+            for name, was in self.old.items():
+                self.db.gdel(self.gid, name) if was is None else self.db.gset(self.gid, name, was)
         self.after()
 
 
 def set_rest(db, gid, key, sec, after, voice=False, now=None):
     """→ (ответ, строка для журнала, как вернуть прежнее)."""
     now = int(now or co.time.time())
-    old, was = db.gget(gid, f"company:rest:{key}"), co.ready_at(db, gid, key, now)
+    old, was = {k: db.gget(gid, k) for k in (f"company:rest:{key}", f"company:early:{key}")}, co.ready_at(db, gid, key, now)
     co.set_rest(db, gid, key, now + sec, now)
     return (co.rest_text(key, now + sec, now, not voice), co.rest_note(key, was, co.ready_at(db, gid, key, now)),
             BackRest(db, gid, key, old, after))
@@ -294,7 +295,7 @@ def many(n):
 
 
 def _when(ts, voice, now=None):
-    return co.at_clock(ts, now) if voice else f"в <t:{ts}:t>"
+    return co.about(ts, not voice, now)
 
 
 def _working(w, who, voice):

@@ -291,6 +291,75 @@ class Core(unittest.TestCase):
         co.set_rest(self.db, 1, "herbs", T + 2 * H, now=T + 2 * H)  # перерыва нет — работу не сбивает
         self.assertEqual(self.step(T + 2 * H, "herbs"), "в работе")
 
+    # ---------- взяли раньше срока ----------
+    def test_early_take_and_back(self):
+        """Верим человеку, а не счёту; сняли с работы — прежний перерыв вернулся сам."""
+        a = co.done(self.db, 1, "fish", 10, now=T)
+        end = T + co.REST
+        self.assertEqual(co.take(self.db, 1, "fish", 11, now=end - 2 * H)["what"], "rest")  # на слово — только в последний час
+        w = co.take(self.db, 1, "fish", 11, now=end - 2 * H, sure=True)
+        self.assertEqual((w["what"], w["early"], w["till"], self.step(end - H), self.ready(end - H)), ("taken", 2 * H, end - 2 * H + co.WORK, "в работе", 0))
+        self.assertEqual(self.step(end + H), "в работе")
+        self.assertEqual(co.take(self.db, 1, "fish", 12, now=end - H, sure=True)["what"], "busy")
+        self.assertTrue(co.untake(self.db, 1, "fish", w["id"], 11, now=end - H))
+        self.assertEqual((self.step(end - H), self.ready(end - H), co.last(self.db, 1, "fish")["id"]), ("перерыв", end, a["id"]))
+        self.assertEqual(co.take(self.db, 1, "fish", 12, now=end - 1800)["early"], 1800)
+
+    def test_early_take_then_sale(self):
+        end = co.done(self.db, 1, "fish", 10, now=T + 1)["ready"]
+        co.take(self.db, 1, "fish", 11, now=end - 600)
+        d = co.done(self.db, 1, "fish", 11, now=end - 300)
+        self.assertEqual((d["what"], d["xp"], d["ready"], self.step(end - 299)), ("new", 64, end - 300 + co.REST, "перерыв"))
+        co.undo(self.db, 1, d["id"], 11)  # сдачу отменили — снова в работе, а не на перерыве
+        self.assertEqual((self.step(end - 200), co.xp(self.db, 1)), ("в работе", 56))
+
+    def test_early_take_and_the_lead(self):
+        co.done(self.db, 1, "fish", 10, now=T)
+        end, at = T + co.REST, T + 7 * H
+        def again():
+            self.db.gdel(1, "company:rest:fish")
+            return co.take(self.db, 1, "fish", 11, now=at, sure=True)
+        again()
+        co.set_rest(self.db, 1, "fish", end + 1200, now=at + 60)  # нет, ещё не открылся: та же сдача
+        self.assertEqual((self.step(at + 61), co.rest(self.db, 1, "fish")), ("перерыв", (end + 1200, 1)))
+        again()
+        co.set_rest(self.db, 1, "fish", end, now=at + 60)  # то же самое время — тоже «нет»
+        self.assertEqual(self.step(at + 61), "перерыв")
+        w = again()
+        co.set_rest(self.db, 1, "fish", at + 60, now=at + 60)  # «можно брать сейчас» — работу не сбивает, а снимут — перерыва нет
+        self.assertEqual(self.step(at + 61), "в работе")
+        self.assertTrue(co.untake(self.db, 1, "fish", w["id"], now=at + 62))
+        self.assertEqual(self.step(at + 62), "свободен")
+        again()
+        co.set_rest(self.db, 1, "fish", at + 60 + 7 * H, now=at + 60)  # взяли, сдали и забыли нажать
+        d = co.done(self.db, 1, "fish", 11, now=at + 70)
+        self.assertEqual((d["what"], d["ready"]), ("new", at + 60 + 7 * H))
+
+    def test_early_take_survives_edits_of_the_past_sale(self):
+        a = co.done(self.db, 1, "fish", 10, now=T)["id"]
+        end = T + co.REST
+        w = co.take(self.db, 1, "fish", 11, now=end - 1800)["id"]
+        self.assertEqual(co.shift(self.db, 1, a, 10, 10), "")
+        self.assertEqual(self.step(end - 1700), "в работе")
+        co.untake(self.db, 1, "fish", w, now=end - 1700)
+        self.assertEqual(self.ready(end - 1700), end - 600)
+        co.take(self.db, 1, "fish", 11, now=end - 1600)
+        co.drop(self.db, 1, a)
+        self.assertEqual(self.step(end - 1500), "в работе")
+
+    def test_early_take_and_the_old_version(self):
+        """Прежняя версия признака не знает: у неё перерыв дойдёт до конца. Взяла по-своему — наш признак к тому взятию не подходит."""
+        co.done(self.db, 1, "fish", 10, now=T)
+        end = T + co.REST
+        co.take(self.db, 1, "fish", 11, now=end - 600)
+        self.assertEqual(co.counted(self.db, 1, "fish"), (end, 1))
+        self.db.q("DELETE FROM company_work")
+        self.db.q("INSERT INTO company_work(guild_id, contract, ts, by_id, after_id) VALUES(1,'fish',?,12,1)", end + 5)
+        self.assertEqual((self.step(end + 6), co.early(self.db, 1, "fish")), ("в работе", 0))
+        for bad in ("мусор", "1", ":", "9:x"):
+            self.db.gset(1, "company:early:herbs", bad)
+            self.assertEqual(self.step(T, "herbs"), "свободен", bad)
+
     def test_old_version_and_back(self):
         """Обновились с 2026.12.25.8 (таблицы взятий нет), откатились, сдали там, вернулись — всё сходится само."""
         self.db.c.execute("DROP TABLE company_work")
@@ -326,7 +395,7 @@ class Core(unittest.TestCase):
 
     def test_texts(self):
         r = co.done(self.db, 1, "fish", 10, now=T + 1)
-        self.assertEqual(co.done_text(r, "fish"), f"✅ «Дары реки» сдан: +8 XP, теперь **56** из 500. Снова можно брать в <t:{T + 1 + co.REST}:t>.")
+        self.assertEqual(co.done_text(r, "fish"), f"✅ «Дары реки» сдан: +8 XP, теперь **56** из 500. Снова можно брать примерно в <t:{T + 1 + co.REST}:t>.")
         self.assertIn("уже отметили", co.done_text(co.done(self.db, 1, "fish", 11, now=T + 2), "fish", stamp=False))
         self.assertEqual(co.clock(T + 1, T), co.clock(T, T))
         self.assertIn(" в ", co.clock(T + 2 * 86400, T))

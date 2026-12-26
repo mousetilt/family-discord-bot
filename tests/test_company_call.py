@@ -76,6 +76,17 @@ class Case(unittest.IsolatedAsyncioTestCase):
     def shown(self):
         return [m for m in self.s.messages.values() if m["channel_id"] == str(CHAT)]
 
+    def edits(self):
+        return [b for b, _ in self.s.sent("PATCH", f"/channels/{CHAT}/messages")]
+
+    def card(self):
+        """Последнее оповещение, как его видят в чате."""
+        return self.s.messages[int(self.db.gget(GID, "company:call_msg").split(",")[0].split(":")[1])]
+
+    def buttons(self):
+        """Кнопки последнего оповещения."""
+        return [c["custom_id"] for r in self.card().get("components") or [] for c in r["components"]]
+
     def logged(self, word):
         return [b for b, _ in self.s.sent("POST", f"/channels/{LOGS}/messages") if word in json.dumps(b, ensure_ascii=False)]
 
@@ -287,21 +298,30 @@ class Call(Case):
         await self.tick(at)
 
     async def test_text_mention_and_place(self):
+        """За 10 минут — одно сообщение с тегом; время пришло — молча правим его же; перезапуск ничего не повторяет."""
         await self.rest()
-        await self.tick(T + 8 * H - 1)
+        await self.tick(T + 8 * H - 601)
         self.assertEqual(self.said(), [])
-        await self.tick(T + 8 * H)
-        body = self.said()[0]
-        self.assertEqual(body["content"], f"<@&{self.role().id}>\n📋 **Контракты снова можно брать:**\n"
-                                          f"🎣 Дары реки: сдать 35 кг рыбы, участникам 52 500 ₽\n"
-                                          "Ещё свободны: 🌿 Травы и ягоды, 🚕 Городские перевозки, ⛏ Стройка и шахта\n"
-                                          f"Взяли — отметьте в <#{BOARD}>, сдали — нажмите ту же кнопку")
+        await self.tick(T + 8 * H - 600)
+        body, fish = self.said()[0], "🎣 Дары реки: сдать 35 кг рыбы, участникам 52 500 ₽"
+        free = "Ещё свободны: 🌿 Травы и ягоды, 🚕 Городские перевозки, ⛏ Стройка и шахта\n"
+        self.assertEqual(body["content"], f"<@&{self.role().id}>\n⏳ **Скоро можно брать:**\n{fish} — примерно <t:{T + 8 * H}:R>\n{free}"
+                                          "Время примерное: в игре контракт мог открыться раньше — проверьте. Взяли — жмите кнопку")
         self.assertEqual(body["allowed_mentions"], {"parse": [], "roles": [self.role().id]})
         self.assertFalse(body.get("flags"))
-        await self.tick(T + 9 * H)
+        self.assertEqual(self.buttons(), ["cmp:take:fish:1", "cmp:take:herbs", "cmp:take:city", "cmp:take:build"])
+        n = len(self.s.log)
+        for i in range(1, 9):
+            await self.tick(T + 8 * H - 600 + i * 60)
+        self.assertEqual(self.s.log[n:], [])  # ничего не изменилось — сообщение не трогаем
+        await self.reload()
+        await self.tick(T + 8 * H)
+        self.assertEqual(self.card()["content"], f"<@&{self.role().id}>\n📋 **Контракты снова можно брать:**\n{fish} — уже можно\n{free}"
+                                                     f"Взяли — жмите кнопку, сдали — отметьте в <#{BOARD}>")
+        self.assertEqual(self.edits()[0]["allowed_mentions"], {"parse": []})
         await self.reload()
         await self.tick(T + 9 * H)
-        self.assertEqual(len(self.said()), 1)
+        self.assertEqual((len(self.said()), len(self.edits())), (1, 1))
 
     async def test_nothing_taken_nothing_said(self):
         await self.tick()
@@ -309,41 +329,37 @@ class Call(Case):
         self.assertEqual(self.said(), [])
 
     async def test_together(self):
-        self.done("herbs", T + 500)
-        self.done("city", T + 1000)  # за пределами 10 минут от первого — отдельно
+        """В то же сообщение сразу кладём тех, кому осталось не больше 20 минут; позже — отдельно."""
+        self.done("herbs", T + 600)
+        self.done("city", T + 1300)
         await self.rest()
-        await self.tick(T + 8 * H)
-        await self.tick(T + 8 * H + 499)
-        self.assertEqual(self.said(), [])
-        await self.tick(T + 8 * H + 500)
+        await self.tick(T + 8 * H - 600)
         text = self.said()[0]["content"]
-        self.assertIn("Дары реки", text)
-        self.assertIn("Травы и ягоды", text)
+        self.assertIn("Дары реки: сдать", text)
+        self.assertIn(f"Травы и ягоды: сдать 65 трав или ягод, участникам 71 250 ₽ — примерно <t:{T + 8 * H + 600}:R>", text)
         self.assertNotIn("Городские", text)
-        await self.tick(T + 8 * H + 1001)
-        self.assertIn("Городские", self.said()[1]["content"])
+        await self.tick(T + 8 * H)  # до трав 10 минут — о них уже сказали
+        self.assertEqual(len(self.said()), 1)
+        self.assertIn("Дары реки: сдать 35 кг рыбы, участникам 52 500 ₽ — уже можно", self.card()["content"])
+        await self.tick(T + 8 * H + 700)
+        self.assertIn("Городские перевозки: заработать", self.said()[1]["content"])
+        self.assertIn("Ещё свободны: 🎣 Дары реки, 🌿 Травы и ягоды", self.said()[1]["content"])
         self.assertEqual([m["content"] for m in self.shown()], [self.said()[1]["content"]])  # висит только последнее
 
     async def test_awaited_one_was_taken_again(self):
         self.done("herbs", T + 500)
         await self.rest()
-        await self.tick(T + 8 * H)
-        self.done("herbs", T + 8 * H + 60, again=True)
-        await self.tick(T + 8 * H + 61)
+        self.done("herbs", T + 8 * H - 700, again=True)
+        await self.tick(T + 8 * H - 600)
         self.assertNotIn("Травы", self.said()[0]["content"])
 
     async def test_five_minutes_apart(self):
-        self.done("herbs", T + 700)
         await self.rest()
-        await self.tick(T + 8 * H + 650)  # заметили поздно: первый уже ждал
-        self.assertEqual(self.said(), [])
-        await self.tick(T + 8 * H + 700)
+        await self.tick(T + 8 * H - 600)
+        co.set_rest(self.db, GID, "city", T + 8 * H - 100, now=T + 8 * H - 550)  # забыли отметить — руководство вписало время
+        await self.tick(T + 8 * H - 301)
         self.assertEqual(len(self.said()), 1)
-        self.done("city", T + 8 * H + 701 - co.REST)
-        self.db.q("INSERT INTO company_wait VALUES(?,?,?,?)", GID, "city", co.last(self.db, GID, "city")["id"], T + 8 * H + 701)
-        await self.tick(T + 8 * H + 760)
-        self.assertEqual(len(self.said()), 1)
-        await self.tick(T + 8 * H + 1000)
+        await self.tick(T + 8 * H - 300)
         self.assertEqual(len(self.said()), 2)
 
     async def test_night(self):
@@ -382,13 +398,16 @@ class Call(Case):
         await self.tick(T + 9 * H)
         self.assertEqual(self.said(), [])
 
-    async def test_cancelled_while_waiting_for_others(self):
+    async def test_cancelled_after_the_call(self):
+        """Позвали, а сдачу отменили: контракт свободен, второй раз не зовём."""
         num = self.done()
         await self.rest("herbs", at=T + 300)
-        await self.tick(T + 8 * H)
+        await self.tick(T + 8 * H - 600)
         co.drop(self.db, GID, num)
-        await self.tick(T + 8 * H + 300)
-        self.assertNotIn("Дары реки: сдать", self.said()[0]["content"])  # сдачи не было — не зовём, только «ещё свободны»
+        await self.tick(T + 8 * H - 540)
+        self.assertIn("Дары реки: сдать 35 кг рыбы, участникам 52 500 ₽ — уже можно", self.card()["content"])
+        await self.tick(T + 9 * H)
+        self.assertEqual(len(self.said()), 1)
 
     async def test_others_still_free_are_named(self):
         """Прошлое сообщение удаляется, поэтому в новом видно и то, о чём звали раньше и что ещё не взяли."""
@@ -416,13 +435,13 @@ class Call(Case):
 
     async def test_taken_and_sold_waits_for_the_new_rest(self):
         await self.rest()
-        co.take(self.db, GID, "fish", BOB, now=T + 8 * H)
+        co.take(self.db, GID, "fish", BOB, now=T + 8 * H - 700)
         await self.tick(T + 8 * H + 5)
         self.done(at=T + 10 * H)
         await self.tick(T + 10 * H)
-        await self.tick(T + 18 * H - 1)
+        await self.tick(T + 18 * H - 601)
         self.assertEqual(self.said(), [])
-        await self.tick(T + 18 * H)
+        await self.tick(T + 18 * H - 600)
         self.assertEqual(len(self.said()), 1)
 
     async def test_second_mark_cancelled_first_still_rests(self):
@@ -444,21 +463,91 @@ class Call(Case):
         self.assertEqual(len(self.said()), 1)
 
     async def test_lead_sets_the_time(self):
-        """Руководство правит перерыв (company:rest, правит core/company.ready_at): «сейчас» — зовём сразу, другое время — ждём его."""
-        end = {"fish": T + 8 * H}
+        """До оповещения: ждём нового конца. «Сейчас» — зовём сразу. Про сдачу забыли, время просто вписали — тоже зовём."""
         await self.rest()
-        with patch.object(co, "ready_at", lambda db, gid, key, at=None: end.get(key, 0) if end.get(key, 0) > at else 0):
-            end["fish"] = T + 3 * H
-            await self.tick(T + 60)
-            await self.tick(T + 3 * H - 1)
-            self.assertEqual(self.said(), [])
-            end["fish"] = T + 2 * H  # «можно брать сейчас»
-            await self.tick(T + 3 * H - 1)
-            self.assertEqual(len(self.said()), 1)
-            end["herbs"] = T + 5 * H  # сдачи в счёте нет: про неё забыли, руководство просто вписало время
-            await self.tick(T + 4 * H)
-            await self.tick(T + 5 * H)
-        self.assertIn("Травы", self.said()[1]["content"])
+        co.set_rest(self.db, GID, "fish", T + 3 * H, now=T + 60)
+        await self.tick(T + 60)
+        await self.tick(T + 3 * H - 601)
+        self.assertEqual(self.said(), [])
+        co.set_rest(self.db, GID, "fish", T + 2 * H, now=T + 2 * H)
+        await self.tick(T + 2 * H)
+        self.assertIn("📋 **Контракты снова можно брать:**", self.said()[0]["content"])
+        co.set_rest(self.db, GID, "herbs", T + 5 * H, now=T + 3 * H)
+        await self.tick(T + 4 * H)
+        await self.tick(T + 5 * H - 600)
+        self.assertEqual(len(self.said()), 2)
+        self.assertIn("Травы и ягоды: сдать", self.said()[1]["content"])
+
+    async def test_lead_moves_the_time_after_the_call(self):
+        """Сдвинули не больше чем на 10 минут — только правим; больше — о новом конце зовём заново."""
+        await self.rest()
+        end = T + 8 * H
+        await self.tick(end - 600)
+        co.set_rest(self.db, GID, "fish", end + 600, now=end - 500)
+        await self.tick(end - 480)
+        self.assertIn(f"примерно <t:{end + 600}:R>", self.card()["content"])
+        await self.tick(end + 600)
+        self.assertEqual(len(self.said()), 1)
+        self.assertIn("уже можно", self.card()["content"])
+        co.set_rest(self.db, GID, "fish", end + 2 * H, now=end + 700)
+        await self.tick(end + 700)
+        self.assertIn("⏳ **Перерыв ещё идёт:**", self.card()["content"])
+        self.assertNotIn("cmp:take:fish", " ".join(self.buttons()))
+        await self.tick(end + 2 * H - 601)
+        self.assertEqual(len(self.said()), 1)
+        await self.reload()
+        await self.tick(end + 2 * H - 600)
+        self.assertEqual(len(self.said()), 2)
+        await self.tick(end + 2 * H)
+        self.assertEqual((len(self.said()), len(self.shown())), (2, 1))
+
+    async def test_forgotten_sale_marked_after_the_call(self):
+        """Прошлую сдачу отметили уже после оповещения: конец тот же — это не «сдали» и не новый повод звать."""
+        co.set_rest(self.db, GID, "fish", T + H, now=T)
+        await self.tick(T)
+        await self.tick(T + H - 600)
+        self.done(at=T + H - 500)
+        await self.tick(T + H - 480)
+        self.assertIn(f"примерно <t:{T + H}:R>", self.card()["content"])
+        self.assertIn("cmp:take:fish:1", self.buttons())
+        await self.tick(T + H)
+        self.assertEqual(len(self.said()), 1)
+
+    async def test_deleted_or_refused_edit(self):
+        await self.rest()
+        await self.tick(T + 8 * H - 600)
+        self.s.broken[("PATCH", "/messages/")] = fail(500)
+        await self.tick(T + 8 * H)
+        self.assertIn("Скоро", self.card()["content"])
+        self.s.broken.clear()
+        self.cog.later.clear()
+        await self.tick(T + 8 * H + 60)
+        self.assertIn("уже можно", self.card()["content"])
+        self.s.messages.clear()  # удалили руками — новых не шлём и не стучимся
+        co.take(self.db, GID, "fish", ANN, now=T + 8 * H + 60)
+        await self.tick(T + 8 * H + 120)
+        n = len(self.s.log)
+        await self.tick(T + 8 * H + 180)
+        self.assertEqual((self.s.log[n:], len(self.said())), ([], 1))
+
+    async def test_old_version_and_back(self):
+        """Прежняя версия после отправки стирает company_wait и пишет только call_msg; её строки и номера колонок — те же."""
+        await self.rest()
+        await self.tick(T + 8 * H - 600)
+        cols = [r["name"] for r in self.db.all("PRAGMA table_info(company_wait)")]
+        self.assertEqual(cols, ["guild_id", "contract", "done_id", "ready"])
+        self.assertEqual(self.db.one("SELECT done_id, ready FROM company_wait WHERE contract='fish'")["ready"], T + 8 * H)  # откатились — позовёт в срок
+        self.db.q("DELETE FROM company_wait")  # позвала прежняя версия: своё сообщение, наше удалила
+        old = self.card()["id"]
+        del self.s.messages[int(old)]
+        self.db.gset(GID, "company:call_msg", f"{CHAT}:999")
+        await self.reload()
+        await self.tick(T + 8 * H + 60)
+        self.assertEqual((len(self.said()), self.db.gget(GID, "company:call_card")), (1, None))
+        self.done(at=T + 9 * H)
+        await self.tick(T + 9 * H)
+        await self.tick(T + 17 * H - 600)
+        self.assertEqual(len(self.said()), 2)
 
     async def test_switched_off(self):
         for act in (None, "call"):
@@ -527,6 +616,117 @@ class Call(Case):
             await self.tick(T + (i + 8) * H)
             self.assertEqual(len(self.shown()), n)
             self.s.broken.clear()
+
+
+class Buttons(Case):
+    """Кнопка «Взяли» в оповещении: вместе с панелью компании, часы — свои."""
+    END = T + 8 * H
+
+    async def load(self):
+        for p in (patch.object(livepanel, "picture", AsyncMock(return_value=None)), patch("time.time", lambda: float(self.at))):
+            p.start()
+            self.addCleanup(p.stop)
+        await self.bot.load_extension("cogs.company")
+        sys.modules["cogs.company"].SOON = 0
+        co.set_xp(self.db, GID, 48, T - 9 * 86400)
+        await super().load()
+
+    async def call(self):
+        """Рыбу сдали, до конца перерыва 10 минут — позвали."""
+        self.done()
+        await self.tick(T)
+        await self.tick(self.END - 600)
+        self.assertEqual(len(self.said()), 1)
+
+    async def press(self, uid, cid, message=None):
+        out = await self.s.click(uid, cid, message=message)
+        await self.s.settle(0.05)
+        return out
+
+    def text(self):
+        return self.card()["content"]
+
+    async def test_taken_before_the_end(self):
+        await self.call()
+        self.at = self.END - 300
+        said = await self.press(BOB, "cmp:take:fish:1", self.card())
+        self.assertIn(f"▶️ «Дары реки» в работе до <t:{self.at + co.WORK}:t>. По нашему счёту перерыв шёл бы ещё 5 мин", said)
+        self.assertTrue(self.s.replies[-1]["flags"] & 64)
+        self.assertIn("cmp:untake:fish:1", json.dumps(self.s.replies[-1]["components"]))
+        self.assertIn(f"🔵 🎣 Дары реки — в работе, взял <@{BOB}>", self.text())  # сразу, не через минуту
+        self.assertNotIn("cmp:take:fish:1", self.buttons())
+        self.assertEqual(self.edits()[-1]["allowed_mentions"], {"parse": []})
+        await self.tick(self.END + 60)
+        self.at = self.END + H
+        self.assertEqual(co.done(self.db, GID, "fish", BOB)["xp"], 64)
+        await self.tick()
+        self.assertIn("✅ 🎣 Дары реки — сдали", self.text())
+        self.assertEqual(len(self.said()), 1)
+
+    async def test_mistake_brings_the_rest_back(self):
+        await self.call()
+        self.at = self.END - 400
+        await self.press(BOB, "cmp:take:fish:1", self.card())
+        said = await self.press(BOB, "cmp:untake:fish:1")
+        self.assertIn(f"вернулся прежний перерыв: снова можно брать примерно в <t:{self.END}:t>", said)
+        self.assertIn(f"примерно <t:{self.END}:R>", self.text())
+        self.assertIn("cmp:take:fish:1", self.buttons())
+        for at in (self.END - 60, self.END, self.END + 600, self.END + H):
+            await self.tick(at)
+        self.assertEqual(len(self.said()), 1)  # второй раз не зовём
+        self.assertIn("уже можно", self.text())
+
+    async def test_two_at_once(self):
+        await self.call()
+        shown = dict(self.card())
+        for uid in (ANN, BOB):
+            self.s._interaction(uid, 3, {"custom_id": "cmp:take:fish:1", "component_type": 2}, shown)
+        await self.s.settle(0.05)
+        self.assertEqual((self.db.one("SELECT COUNT(*) n FROM company_work")["n"], co.work(self.db, GID, "fish")["by_id"]), (1, ANN))
+        self.assertIn(f"уже в работе до <t:{self.at + co.WORK}:t>, взял <@{ANN}>", self.s.said())
+
+    async def test_stranger(self):
+        await self.call()
+        self.assertIn("только семья", await self.press(GUEST, "cmp:take:fish:1", self.card()))
+        self.assertTrue(self.s.replies[-1]["flags"] & 64)
+        self.assertIsNone(co.work(self.db, GID, "fish"))
+
+    async def test_old_button(self):
+        """Старое сообщение не удалилось, контракт с тех пор сдали: его кнопка новый перерыв не обрывает."""
+        await self.call()
+        old = json.loads(json.dumps(self.card()))
+        self.done(at=self.END + 60)
+        self.at = self.END + 90
+        self.assertIn(f"Кнопка устарела: «Дары реки» с тех пор уже сдали. Снова можно брать примерно в <t:{self.END + 60 + co.REST}:t>",
+                      await self.press(BOB, "cmp:take:fish:1", old))
+        self.assertIsNone(co.work(self.db, GID, "fish"))
+
+    async def test_everything_is_taken(self):
+        co.set_opened(self.db, GID, ["fish", "herbs"])
+        self.done("herbs", T + 60)
+        await self.call()
+        await self.press(ANN, "cmp:take:fish:2", self.card())
+        await self.press(BOB, "cmp:take:herbs:1", self.card())
+        self.assertIn("📋 **Контракты разобрали**\n🔵 🎣", self.text())
+        self.assertEqual(self.buttons(), [])
+
+    async def test_one_is_taken_others_are_free(self):
+        """Взяли один из четырёх: «разобрали» над списком свободных — неправда. То же, когда его сдали или закрыли."""
+        await self.call()
+        await self.press(BOB, "cmp:take:fish:1", self.card())
+        self.assertIn("📋 **Есть свободные контракты:**\n🔵 🎣", self.text())
+        self.assertIn("Ещё свободны: 🌿", self.text())
+        self.at += 600
+        co.done(self.db, GID, "fish", BOB)
+        await self.tick()
+        self.assertIn("📋 **Есть свободные контракты:**\n✅ 🎣", self.text())
+        co.set_opened(self.db, GID, ["herbs", "city"])
+        await self.tick()
+        self.assertIn("📋 **Есть свободные контракты:**\nЕщё свободны: 🌿", self.text())
+        for key in ("herbs", "city"):
+            co.take(self.db, GID, key, ANN)
+        await self.tick()
+        self.assertIn("📋 **Свободных контрактов сейчас нет**", self.text())
 
 
 class Foreign(Case):

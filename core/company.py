@@ -3,6 +3,8 @@
 
 В официальном API игры компаний нет (проверено 25.12.2026), поэтому счёт ведём сами: взяли контракт — отметили, сдали — отметили.
 Состояния контракта: свободен → в работе (work) → перерыв (ready_at). XP даёт только сдача, и в перерыв второй сдачи не бывает.
+Конец перерыва — примерный: в игре точного времени не видно, а «Сдали» жмут не сразу. Поэтому, если человек видит в игре, что контракт
+открылся, верим ему, а не счёту: «взяли раньше срока» (company:early).
 Цифры сняты с экрана игры и продиктованы Главой, правятся здесь. Рейтинг: последнее число, которое назвало руководство
 (company:xp на момент company:xp_ts), плюс 8 за каждый контракт, отмеченный после. Всё по guild_id."""
 import datetime as dt
@@ -14,6 +16,7 @@ XP = 8              # рейтинга за один контракт
 REST = 8 * 3600     # перерыв: раньше тот же контракт снова не взять
 WORK = 24 * 3600    # столько в игре даётся на взятый контракт
 REST_MAX = REST     # дальше этого конец перерыва руками не поставить: «в 16:30», сказанное в 18:00, — это не завтра, а ошибка
+TRUST = 3600        # до конца перерыва не больше часа — «взяли» словами принимаем сразу, раньше — только отдельной кнопкой
 EARLIER = 720       # «сдали раньше»: не больше чем на столько минут
 SHARE = 25          # доля компании с награды, %; остальное — участникам по вкладу
 MSK = dt.timezone(dt.timedelta(hours=3))
@@ -176,10 +179,33 @@ def own_rest(db, gid, key):
     return (end, did) if (n == did if did else not seen or n <= seen[0]) else None
 
 
-def rest(db, gid, key):
-    """Последний перерыв контракта → (когда кончается, номер сдачи; 0 — её не отметили). Время руководства главнее расчётного."""
+def counted(db, gid, key):
+    """Перерыв по нашему счёту → (когда кончается, номер сдачи; 0 — её не отметили). Время руководства главнее расчётного."""
     r = last(db, gid, key)
     return own_rest(db, gid, key) or ((r["ts"] + REST, r["id"]) if r else (0, 0))
+
+
+def early(db, gid, key):
+    """Контракт взяли раньше срока → когда взяли, иначе 0. Настройка company:early:<ключ> = «номер взятия:конец перерыва, который тогда шёл».
+    Перерыв сдвинуло руководство, контракт сдали, взятие сняли — признак сам теряет силу, а вернулось всё как было — снова верен."""
+    num, _, end = str(db.gget(gid, f"company:early:{key}") or "").partition(":")
+    if not (num.isdecimal() and end.isdecimal() and int(end) == counted(db, gid, key)[0]):
+        return 0
+    r = db.one("SELECT ts FROM company_work WHERE id=? AND guild_id=? AND contract=?", int(num), int(gid), key)
+    return r["ts"] if r else 0
+
+
+def _early_to(db, gid, key):
+    """Конец прошлого перерыва поправили, а новый контракт уже взяли раньше срока: взятие остаётся в силе."""
+    num = str(db.gget(gid, f"company:early:{key}") or "").partition(":")[0]
+    db.gset(gid, f"company:early:{key}", f"{num}:{counted(db, gid, key)[0]}")
+
+
+def rest(db, gid, key):
+    """Последний перерыв контракта → (когда кончается, номер сдачи; 0 — её не отметили). Взяли раньше срока — кончился тогда же."""
+    end, did = counted(db, gid, key)
+    took = early(db, gid, key)
+    return min(end, took) if took else end, did
 
 
 def ready_at(db, gid, key, now=None):
@@ -197,15 +223,20 @@ def set_rest(db, gid, key, ready, now=None):
     if ready > now + REST_MAX:
         raise ValueError(ready)
     with db.tx():
-        end, did = rest(db, gid, key)
-        going, r = end > now, last(db, gid, key)
+        (end, did), r, took = counted(db, gid, key), last(db, gid, key), early(db, gid, key)
+        # взяли раньше срока, а нового времени на целый час больше: это уже перерыв после следующей, забытой сдачи
+        going = end > now and not (took and ready > end + TRUST)
         # «сейчас» по ошибке и тут же поправили: перерыв всё ещё о той же сдаче, а не о забытой
-        fixed = bool(did and r and did == r["id"] and r["ts"] + REST > now and now - end <= 600)
+        fixed = bool(did and r and did == r["id"] and r["ts"] + REST > now and 0 <= now - end <= 600)
         if going or ready > now:  # перерыва нет и не нужен — менять нечего
             did = did if going or fixed else 0
             old = str(db.gget(gid, f"company:rest:{key}") or "").split(":")
             forgot = f":{old[3]}" if did and len(old) == 4 and old[1] == str(did) else ""  # время старше самой отметки
             db.gset(gid, f"company:rest:{key}", f"{max(ready, 0)}:{did}:{r['id'] if r else 0}{forgot}")
+            if took and ready <= now:  # «можно брать сейчас» — а его уже и взяли
+                _early_to(db, gid, key)
+            elif took and ready == end:  # руководство подтвердило прежнее время — значит, взятие было ошибкой
+                db.gdel(gid, f"company:early:{key}")
 
 
 def owner(db, done_id):
@@ -230,7 +261,10 @@ def shift(db, gid, done_id, uid, minutes):
             return "old"
         if len(two) > 1 and ts <= two[1]["ts"]:
             return "before"
+        took = early(db, gid, r["contract"])
         db.q("UPDATE company_done SET ts=? WHERE id=?", ts, r["id"])
+        if took:
+            _early_to(db, gid, r["contract"])
     return ""
 
 
@@ -283,21 +317,24 @@ def work(db, gid, key, now=None):
     return None if newer else r
 
 
-def take(db, gid, key, uid, now=None):
+def take(db, gid, key, uid, now=None, sure=False):
     """Человек отметил: контракт взяли. → словарь: what — taken · busy (уже в работе) · rest (перерыв); id, by, till (до какого времени
-    в работе либо когда кончится перерыв)."""
+    в работе либо когда кончится перерыв), early — сколько секунд перерыва ещё оставалось по нашему счёту. В последний час перерыва
+    верим на слово; sure — человек прямо сказал, что в игре контракт уже открылся: верим и раньше."""
     if key not in CONTRACTS:
         raise ValueError(key)
     now = int(now or time.time())
     with db.tx():
-        if ready := ready_at(db, gid, key, now):
-            return {"what": "rest", "id": 0, "by": None, "till": ready}
+        if (ready := ready_at(db, gid, key, now)) and not sure and ready - now > TRUST:
+            return {"what": "rest", "id": 0, "by": None, "till": ready, "early": 0}
         if r := work(db, gid, key, now):
-            return {"what": "busy", "id": r["id"], "by": r["by_id"], "till": r["ts"] + WORK}
+            return {"what": "busy", "id": r["id"], "by": r["by_id"], "till": r["ts"] + WORK, "early": 0}
         n = db.one("SELECT MAX(id) n FROM company_done WHERE guild_id=? AND contract=?", int(gid), key)["n"] or 0
         db.q("DELETE FROM company_work WHERE guild_id=? AND contract=?", int(gid), key)
         num = db.q("INSERT INTO company_work(guild_id, contract, ts, by_id, after_id) VALUES(?,?,?,?,?)", int(gid), key, now, int(uid), n).lastrowid
-    return {"what": "taken", "id": num, "by": int(uid), "till": now + WORK}
+        if ready:  # перерыв не стираем: снимут взятие — он вернётся сам
+            db.gset(gid, f"company:early:{key}", f"{num}:{ready}")
+    return {"what": "taken", "id": num, "by": int(uid), "till": now + WORK, "early": max(0, ready - now)}
 
 
 def untake(db, gid, key, num, uid=None, now=None):
@@ -310,6 +347,15 @@ def untake(db, gid, key, num, uid=None, now=None):
     return True
 
 
+def _delete(db, gid, key, done_id):
+    took = early(db, gid, key)
+    db.q("DELETE FROM company_done WHERE id=?", int(done_id))
+    db.q("DELETE FROM company_who WHERE done_id=?", int(done_id))
+    _forget_rest(db, gid, key, done_id)
+    if took:
+        _early_to(db, gid, key)
+
+
 def undo(db, gid, done_id, uid):
     """Человек ошибся: убрать его отметку. Больше никто не отмечен — сдачи не было вовсе. → ключ контракта или None."""
     with db.tx():
@@ -317,8 +363,7 @@ def undo(db, gid, done_id, uid):
         if not r or not db.q("DELETE FROM company_who WHERE done_id=? AND user_id=?", r["id"], int(uid)).rowcount:
             return None
         if not mates(db, r["id"]):
-            db.q("DELETE FROM company_done WHERE id=?", r["id"])
-            _forget_rest(db, gid, r["contract"], r["id"])
+            _delete(db, gid, r["contract"], r["id"])
     return r["contract"]
 
 
@@ -327,9 +372,7 @@ def drop(db, gid, done_id):
     with db.tx():
         r = db.one("SELECT contract FROM company_done WHERE id=? AND guild_id=?", int(done_id), int(gid))
         if r:
-            db.q("DELETE FROM company_done WHERE id=?", int(done_id))
-            db.q("DELETE FROM company_who WHERE done_id=?", int(done_id))
-            _forget_rest(db, gid, r["contract"], done_id)
+            _delete(db, gid, r["contract"], done_id)
     return bool(r)
 
 
@@ -391,6 +434,7 @@ def state(db, gid, now=None):
 
 # ---------- слова ----------
 WRONG = "Перерыв у бота неверный? Его поправят совет и старший состав."
+OPENED = "В игре уже открылся, взяли"  # подпись кнопки «взяли раньше срока»
 ONCE = ("В игре один и тот же контракт раньше чем через 8 часов снова не сдать, поэтому вторую сдачу не записываю. Перерыв у бота неверный — "
         "скажи совету или старшему составу: они правят его кнопкой «⚙️ Поправить».")
 
@@ -414,6 +458,11 @@ def span(sec):
     return " ".join(x for x in (f"{h} ч" if h else "", f"{m} мин" if m else "") if x)
 
 
+def about(ts, stamp=True, now=None):
+    """Конец перерыва — всегда «примерно»: «примерно в 01:55»."""
+    return "примерно " + (f"в <t:{int(ts)}:t>" if stamp else at_clock(ts, now))
+
+
 def rest_text(key, ready, now=None, stamp=True):
     """Что ответить тому, кто поменял перерыв."""
     now = int(now or time.time())
@@ -431,7 +480,7 @@ def rest_note(key, old, new):
 def done_text(res, key, stamp=True):
     """Что ответить человеку, который отметил контракт (res — ответ done). stamp — время меткой Discord, иначе словами."""
     c, need = CONTRACTS[key], rank(res["xp"])[2]
-    when = f"в <t:{res['ready']}:t>" if stamp else at_clock(res["ready"])
+    when = about(res["ready"], stamp)
     if res["what"] == "same":
         return f"Ты уже отмечен: «{c.name}». Снова можно брать {when}. {WRONG}"
     if res["what"] == "mate":
@@ -444,7 +493,9 @@ def take_text(res, key, stamp=True, who=None):
     c = CONTRACTS[key]
     when = f"<t:{res['till']}:t>" if stamp else clock(res["till"], res["till"])
     if res["what"] == "rest":
-        return f"⏳ «{c.name}» на перерыве, взять можно в {when}. {WRONG}"
+        return (f"⏳ «{c.name}» по нашему счёту ещё на перерыве, взять можно {about(res['till'], stamp)}. В игре уже открылся — нажми его кнопку "
+                f"на панели компании, а потом «{OPENED}».")
     if res["what"] == "busy":
-        return f"🔵 «{c.name}» уже в работе до {when}{f', взял {who}' if who else ''}. Сдадите — нажмите ту же кнопку или скажите мне."
-    return f"▶️ «{c.name}» в работе до {when}. Сдадите — нажмите ту же кнопку или скажите мне, тогда и будет +{XP} XP."
+        return f"🔵 «{c.name}» уже в работе до {when}{f', взял {who}' if who else ''}. Сдадите — нажмите его кнопку на панели компании или скажите мне."
+    ahead = f" По нашему счёту перерыв шёл бы ещё {span(res['early'])}, но игре виднее." if res["early"] else ""
+    return f"▶️ «{c.name}» в работе до {when}.{ahead} Сдадите — нажмите его кнопку на панели компании или скажите мне, тогда и будет +{XP} XP."
