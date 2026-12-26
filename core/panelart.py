@@ -950,7 +950,7 @@ def _pairs(b, x0, x1, y, step, rows):
 
 
 def company(look, d):
-    """Контракты компании. d: cls, xp, need, next, left, today, week, share, contracts [(название, короткое, «01:55» или None)], top [(имя, число)],
+    """Контракты компании. d: cls, xp, need, next, left, today, week, share, contracts [(название, короткое, перерыв до «01:55» или None, в работе до или None)], top [(имя, число)],
     prices [(название, короткое, потолок, товар сейчас, цена сейчас, выгодно)], updated. До пяти контрактов — цены внизу во всю ширину;
     больше — справа под людьми: выше 760 точек Discord картинку уменьшает."""
     deals, costs, top = list(d["contracts"]), list(d.get("prices") or []), list(d.get("top") or [])[:5]
@@ -967,7 +967,7 @@ def company(look, d):
         low = head + foot + (len(costs) - 1) * 30 if costs else 0
         high = max(head + foot + (len(deals) - 1) * step, low + (gap if costs else 0) + head + foot + 56)
         first = high
-    b = Board(look, "Контракты компании", "jobs", "Сдали контракт? Нажми его кнопку под картинкой", "company", 156 + tiles + gap + high + 66,
+    b = Board(look, "Контракты компании", "jobs", "Взяли контракт — нажми его кнопку, сдали — нажми ещё раз", "company", 156 + tiles + gap + high + 66,
               "За контракт 8 XP, перерыв 8 часов", d.get("updated"))
     t, y, xp, need = b.t, b.top, money(d["xp"]), d.get("need")
     x = PAD
@@ -982,8 +982,8 @@ def company(look, d):
     y += tiles + gap
     mid = PAD + (W - 2 * PAD - gap) // 2
     b.box(PAD, y, mid, y + first, "Контракты")
-    _pairs(b, PAD, mid, y + head, step, [([name, small], [f"перерыв до {till}" if till else "можно брать"], t.muted if till else GREEN)
-                                         for name, small, till in deals])
+    _pairs(b, PAD, mid, y + head, step, [([name, small], [f"перерыв до {till}" if till else f"в работе до {busy}" if busy else "можно брать"],
+                                          t.muted if till else BLUE if busy else GREEN) for name, small, till, busy in deals])
     x, title, none = mid + gap, "Кто сдаёт, за неделю", "Пока никто, будь первым"
     if wide:
         b.box(x, y, W - PAD, y + first, title)
