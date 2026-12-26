@@ -375,7 +375,7 @@ def clash(cog, ctx, plan):
                 elif x in RANKED and t in RANKED:
                     bad.append(f"«{x}» и «{t}» оба меняют место {name} в семье — сделай их разными карточками.")
         if t == "bl_add" and bl:
-            static, nick = bl.traits(g, cog.one(g, a), a.get("static"), a.get("nick"))
+            _, static, nick, _ = bl.entry(g, cog.one(g, a), a.get("static"), a.get("nick"))
             if any((static and static == s) or (nick and norm_nick(nick) == n) for s, n in black):
                 bad.append("два «bl_add» с одинаковым Static ID или ником: второй переписал бы первого — сделай их разными карточками.")
             black.append((static, norm_nick(nick) if nick else None))
@@ -430,7 +430,7 @@ def visible(s):
         if c in "\n\t" or kind == "Zs":
             out.append("\n" if c == "\n" else " ")
         elif n in GLUE:
-            out.append(c if out and (unicodedata.category(out[-1][-1]) in ("So", "Sk") or out[-1][-1] in "\ufe0f#*0123456789‼⁉") else f"⟨U+{n:04X}⟩")
+            out.append(c if out and (unicodedata.category(out[-1][-1]) in ("So", "Sk") or out[-1][-1] in "\ufe0f#*0123456789‼⁉ℹ↔◽◾〰") else f"⟨U+{n:04X}⟩")
         elif kind in ("Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp") or n in HOLLOW or marks > 2:
             out.append(f"⟨U+{n:04X}⟩")
         else:
@@ -744,7 +744,9 @@ class ActPages:
         t0, bag, res, got = time.monotonic(), [], [], []  # bag — «отмени» вернёт всю карточку, а не последний пункт
         for i, a in enumerate(plan):
             if i and (why := await self.mcp_go_on(cog, ctx, a, shown[i])):
-                res.append(f"⛔ Остановился: {why}\nНе сделано:\n" + "\n".join(f"{n}. {x['head']}" for n, x in enumerate(shown[i:], i + 1)))
+                left = range(i + 1, len(plan) + 1)  # номера — первыми: длинный список может не влезть
+                res.append(f"⛔ Остановился. Не сделано: пункт{'ы' if len(left) > 1 else ''} {', '.join(map(str, left))}. {why}\n"
+                           + "\n".join(f"{n}. {x['head']}" for n, x in enumerate(shown[i:], i + 1)))
                 break
             one = await cog.run(ctx, [a], bag=bag)
             res += one

@@ -2203,11 +2203,15 @@ class Assistant(commands.Cog):
             except (TypeError, ValueError):
                 days = 0
             q = (g, m, a.get("static"), a.get("nick"))
-            old, twins = (bl.on_list(*q), bl.twins(*q)) if bl else (None, [])
-            return (f"{LABEL[t]}: {who or s(a.get('nick') or a.get('static') or '?')} · {s(a.get('reason', ''))} · "
+            (old, static, nick, app), twins = (bl.entry(*q), bl.twins(*q)) if bl else ((None, q[2], q[3], ()), [])
+            traits = [f"{name} {s(v)}{' (из его заявки)' if k in app else ''}" for k, name, v in (("nick", "ник", nick), ("static", "Static ID", static)) if v]
+            new = [f", {name} {s(old[k])} → {s(v)}" for k, name, v in (("static_id", "Static ID", static), ("nick", "ник", nick))
+                   if old and old[k] and str(old[k]).strip() != str(v or "").strip()]
+            return (f"{LABEL[t]}: {' · '.join([*([who] if who else []), *traits]) or '?'} · {s(a.get('reason', ''))} · "
                     + (f"на {days} дн." if days else "навсегда") + (" + исключить из семьи" if m and self.bot.in_family(m) else "")
-                    + (f"\nуже в списке: {bl.about(g, old, s)} — заменю причину и срок" if old else "")
-                    + "".join(f"\n⚠️ такой же Static ID уже в списке: {bl.about(g, x, s)} — это другой человек, его запись не трону" for x in twins[:3]))
+                    + (f"\nуже в списке: {bl.about(g, old, s)} — заменю причину и срок{''.join(new)}" if old else "")
+                    + "".join(f"\n⚠️ такой же Static ID уже в списке: {bl.about(g, x, s)} — "
+                              + ("это другой человек, его запись не трону" if x["discord_id"] else "чья это запись, неизвестно, её не трону") for x in twins[:3]))
         if t == "raid":
             return f"{LABEL[t]}: {'включить' if a.get('on', True) is not False else 'выключить'}"
         if t == "slowmode":

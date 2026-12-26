@@ -537,7 +537,7 @@ class Helper(unittest.TestCase):
 
     def test_everyone_named(self):
         """С-113: «в ЧС обоих» — действие на каждого; кого не нашли, назван."""
-        bl = self.cogs["Blacklist"] = MagicMock(enter=AsyncMock(return_value=({"id": 1}, [])))
+        bl = self.cogs["Blacklist"] = MagicMock(enter=AsyncMock(return_value=({"id": 1}, [])), entry=lambda *a: (None, None, None, set()))
         plan = self.go({"type": "bl_add", "users": [6, 7], "reason": "крысы"})["view"].plan
         asyncio.run(self.cog.run(self.ctx, plan))
         self.assertEqual([c.args[3].id for c in bl.enter.await_args_list], [6, 7])

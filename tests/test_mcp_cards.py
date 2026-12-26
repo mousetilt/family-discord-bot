@@ -70,6 +70,7 @@ class Cards(base.Everything):
         said = self.job()["result"]
         for need in ("Из казны", "изменилось", "Не сделано", "2.", "3."):
             self.assertIn(need, said)
+        self.assertIn("Не сделано: пункты 2, 3.", said)  # коротко и сразу: длинный список может не влезть
         self.assertEqual(self.paid(), [])
         self.assertEqual(self.db.one("SELECT COUNT(*) n FROM chronicle WHERE kind='manual'")["n"], 0)
 
@@ -223,6 +224,54 @@ class Cards(base.Everything):
         self.db.q("INSERT INTO blacklist(guild_id, static_id, reason, created_at) VALUES(?,'777','старая','2026-01-01')", GID)
         await self.bl.take_out(self.g, self.me, 3)  # чья она — неизвестно: снимаем только её
         self.assertEqual([r[0] for r in self.black()], [1, 2])
+
+    def app(self, uid, nick, static):
+        self.db.q("INSERT INTO applications(guild_id, user_id, nick, static_id, status, created_at) VALUES(?,?,?,?,'denied','2026-12-01')", GID, uid, nick, static)
+
+    async def test_application_only_fills_the_gaps(self):
+        """Static и ник в заявке человек пишет сам: записанное руководством они не заменяют, а названное заново — видно, что на что."""
+        self.app(4, "Fake_Nick", "999")
+        await self.bl.enter(self.g, self.me, "слил семью", self.g.get_member(4), "111", "Petr_Zloy", 30, expel=False)
+
+        def row():
+            return tuple(self.db.one("SELECT static_id, nick, until IS NULL FROM blacklist WHERE active=1"))
+        ok, text = await self.card({"type": "bl_add", "users": ["4"], "reason": "теперь навсегда"})
+        self.assertTrue(ok, text)
+        self.assertIn("Static ID 111", text)
+        for lie in ("999", "Fake", "→"):
+            self.assertNotIn(lie, text)
+        self.assertEqual(await self.go(), "done", self.job()["result"])
+        self.assertEqual(row(), ("111", "Petr_Zloy", 1))
+        await self.bl.enter(self.g, self.me, "командой", self.g.get_member(4), expel=False)
+        self.assertEqual(row(), ("111", "Petr_Zloy", 1))
+        ok, text = await self.card({"type": "bl_add", "users": ["4"], "static": "222", "reason": "x"})
+        self.assertIn("Static ID 111 → 222", text)
+        self.assertEqual(await self.go(), "done")
+        self.assertEqual(row(), ("222", "Petr_Zloy", 1))
+
+    async def test_traits_from_the_application_are_shown(self):
+        """Вместе с человеком в список попадут Static и ник из его заявки, а они могут быть чужими: карточка их называет."""
+        self.app(5, "Klown_Pozornyy", "222")
+        ok, text = await self.card({"type": "bl_add", "users": ["5"], "reason": "спам"})
+        self.assertTrue(ok, text)
+        self.assertIn("Static ID 222 (из его заявки)", text)
+        self.assertIn("ник Klown\\_Pozornyy (из его заявки)", text)
+        self.db.q("UPDATE applications SET static_id='333'")
+        self.assertEqual(await self.go(), "refused")
+        self.assertEqual(self.black(), [])
+
+    async def test_nobodys_record_is_not_taken_out_with_him(self):
+        """Запись только по Static, без Discord: под этим Static двое — чья она, неизвестно, её не трогаем. Один — снимаем вместе с ним."""
+        await self.bl.enter(self.g, self.me, "а", self.g.get_member(5), "777", expel=False)
+        await self.bl.enter(self.g, self.me, "б", self.g.get_member(4), "777", expel=False)
+        self.db.q("INSERT INTO blacklist(guild_id, static_id, reason, created_at) VALUES(?,'777','старая','2026-01-01')", GID)
+        ok, text = await self.card({"type": "bl_add", "users": ["5"], "reason": "в"})
+        self.assertIn("это другой человек", text)
+        self.assertIn("чья это запись, неизвестно", text)
+        await self.bl.take_out(self.g, self.me, 1)
+        self.assertEqual([r[0] for r in self.black()], [2, 3])
+        await self.bl.take_out(self.g, self.me, 2)
+        self.assertEqual(self.black(), [])
 
     async def test_two_with_one_static_on_a_card(self):
         for a, b in (({"users": V, "static": "777"}, {"users": ["3"], "static": "777"}), ({"nick": "Vasya_Pupkin"}, {"users": ["3"], "nick": "vasya pupkin"}),
@@ -386,6 +435,12 @@ class Cards(base.Everything):
             self.assertNotIn("вслух", self.help.describe(self.g, a))
 
     # ---------- 10: карточки в самом Discord ----------
+    def test_plain_signs_stay_as_they_are(self):
+        """Цветной вид значка — не «невидимый знак»: «ℹ️», «↔️» на карточке целы, а такой же хвост у буквы виден."""
+        for x in ("ℹ️ Я и так не в войсе", "↔️ ◽️ 〰️ Ⓜ️ ©️ 1️⃣ ❤️ 👨‍👩‍👧"):
+            self.assertEqual(act.visible(x), x)
+        self.assertEqual(act.visible("бан\ufe0f"), "бан⟨U+FE0F⟩")
+
     async def test_chat_cards_hide_nothing(self):
         for t in ("warn", "ban", "nick", "bl_add", "treasury_out", "announce", "dm", "gather", "case_add", "relation_set", "chronicle"):
             a = {"type": t, **base.BASES[t][0]}

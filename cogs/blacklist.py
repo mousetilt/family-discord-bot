@@ -162,14 +162,19 @@ class Blacklist(commands.Cog):
         was = self.known(guild, member) if member is not None else (None, None)
         return str(static or was[0] or "").strip() or None, " ".join(str(nick or was[1] or "").split())[:40] or None
 
-    def on_list(self, guild, member, static, nick):
-        """Какую действующую запись обновит enter() с такими же данными (или None: будет новая)."""
-        return self.same_person(guild, member, *self.traits(guild, member, static, nick))
+    def entry(self, guild, member, static, nick):
+        """Что окажется в списке после enter(): (запись, которую он обновит, или None — будет новая; Static ID; ник; что из них взято
+        из заявки человека). Заявку он пишет сам, поэтому она только заполняет пустое: названное и уже записанное главнее."""
+        told = str(static or "").strip() or None, " ".join(str(nick or "").split())[:40] or None
+        app = self.traits(guild, member, static, nick)
+        old = self.same_person(guild, member, *app)
+        have = (str(old["static_id"] or "").strip() or None, old["nick"] or None) if old else (None, None)
+        static, nick = (t or h or a for t, h, a in zip(told, have, app, strict=True))
+        return old, static, nick, {k for k, t, h, v in zip(("static", "nick"), told, have, (static, nick), strict=True) if v and not t and not h}
 
     def twins(self, guild, member, static, nick):
         """Записи с таким же Static ID, но о другом человеке: enter() их не тронет, а руководству о них стоит знать."""
-        static, nick = self.traits(guild, member, static, nick)
-        own = self.same_person(guild, member, static, nick)
+        own, static, *_ = self.entry(guild, member, static, nick)
         return [r for r in boards.listed(self.bot.db, guild.id)
                 if static and str(r["static_id"] or "").strip() == static and not (own and own["id"] == r["id"])]
 
@@ -205,14 +210,15 @@ class Blacklist(commands.Cog):
         человек уже в списке. → (запись, [приписки к ответу])."""
         db, reason = self.bot.db, " ".join(str(reason or "").split())[:REASON_MAX] or "без причины"
         twins = self.twins(guild, member, static, nick)
-        static, nick = self.traits(guild, member, static, nick)
+        old, static, nick, _ = self.entry(guild, member, static, nick)
         until = (now() + dt.timedelta(days=int(days))).isoformat() if days else None
-        old, uid, notes = self.same_person(guild, member, static, nick), member.id if member is not None else None, []
+        uid, notes = member.id if member is not None else None, []
         if old:
-            db.q("UPDATE blacklist SET discord_id=COALESCE(?, discord_id), static_id=COALESCE(?, static_id), nick=COALESCE(?, nick), "
-                 "reason=?, until=?, added_by=? WHERE id=?", uid, static, nick, reason, until, by.id, old["id"])
+            db.q("UPDATE blacklist SET discord_id=COALESCE(?, discord_id), static_id=?, nick=?, reason=?, until=?, added_by=? WHERE id=?",
+                 uid, static, nick, reason, until, by.id, old["id"])
             notes.append("Человек уже был в списке, обновил причину и срок.")
-        notes += [f"Такой же Static ID уже в списке: {bl_text(x, 120)}. Это запись другого человека, её не трогал." for x in twins[:3]]
+        notes += [f"Такой же Static ID уже в списке: {bl_text(x, 120)}. " + (
+            "Это запись другого человека, её не трогал." if x["discord_id"] else "Чья это запись, неизвестно, её не трогал.") for x in twins[:3]]
         bid = old["id"] if old else db.q("INSERT INTO blacklist(guild_id, discord_id, static_id, nick, reason, added_by, created_at, until) "
                                          "VALUES(?,?,?,?,?,?,?,?)", guild.id, uid, static, nick, reason, by.id, now_iso(), until).lastrowid
         r = db.one("SELECT * FROM blacklist WHERE id=?", bid)
@@ -238,13 +244,14 @@ class Blacklist(commands.Cog):
         # Static тот же, а Discord другой — это другой человек; записей по одному Static без Discord, под которым разные люди, — только её саму
         rows, who = self.bot.db.all("SELECT * FROM blacklist WHERE guild_id=? AND active=1 AND (id=? OR discord_id=? OR static_id=?)",
                                     guild.id, r["id"], r["discord_id"], r["static_id"] or None), r["discord_id"]
-        many = not who and len({x["discord_id"] for x in rows} - {None}) > 1
+        alone, gone = len({x["discord_id"] for x in rows} - {None}) < 2, []
         for x in rows:
-            if x["id"] == r["id"] or not many and (not who or x["discord_id"] in (who, None)):
+            if x["id"] == r["id"] or who and x["discord_id"] == who or alone and (not who or x["discord_id"] is None):
                 self.bot.db.q("UPDATE blacklist SET active=0 WHERE id=?", x["id"])
+                gone.append(x["id"])
         self.changed(guild)
         await self.publish(guild, "✅ Убран из чёрного списка", r, f"Убрал: {by.mention}", config.GREEN)
-        await self.bot.log(guild, f"✅ Убран из ЧС №{r['id']}: {bl_text(r)} — {by.mention}", "hrlog", config.GREEN)
+        await self.bot.log(guild, f"✅ Убран из ЧС №{', №'.join(map(str, sorted(gone)))}: {bl_text(r)} — {by.mention}", "hrlog", config.GREEN)
         return r
 
     # ---------- команды ----------
