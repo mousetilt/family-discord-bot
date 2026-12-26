@@ -7,9 +7,11 @@
   • имена, войсы, время превращаются в точные id и даты ещё до карточки (freeze): кнопка сработает ровно над тем, что показано;
   • нажать может только хозяин ключа. Номер карточки сам по себе ничего не открывает — в кнопке ещё случайная метка (nonce);
   • строку очереди занимает условный UPDATE до первого await, поэтому второе нажатие ничего не делает;
-  • перед выполнением всё проверяется заново (changed): владелец ли, права, модули, люди на месте, та же ли картина;
+  • перед выполнением всё проверяется заново (changed): владелец ли, права, модули, люди на месте, та же ли картина. И не один раз, а перед
+    каждым пунктом: первое дело карточки могло изменить то, что показано у второго. Разошлось — дальше не делаем;
   • в копии базы карточек нет, из старой копии они не оживают (cogs/daily.drop_jobs).
 Тексты действий в журнал бота не пишем."""
+import contextvars
 import json
 import logging
 import re
@@ -21,13 +23,14 @@ import unicodedata
 
 import discord
 
-from . import config, listed, steps, toolbox
-from .botcore import MAIL_MAX, ONLY_USERS, present
+from . import config, listed, rooms, steps, toolbox
+from .botcore import MAIL_MAX, ONLY_USERS, norm_nick, present
 from .companytalk import rest_sec
 from .parse import MSK, fmt_amount, is_zero, parse_amount, parse_period, parse_when
 
 log = logging.getLogger("family-bot.mcpactions")
 
+KEY: contextvars.ContextVar = contextvars.ContextVar("mcp_key", default=None)  # отпечаток ключа, с которым пришёл этот запрос (core/webmcp.mcp_answer)
 READY = True    # замок: False — действий нет ни у Claude, ни на сайте, ждущие карточки не выполнить
 ACTS = ("actions", "prepare", "action_status")
 ACT = "web:mcp_act"   # «0» — готовить действия нельзя; нет ключа — можно
@@ -80,6 +83,11 @@ BLANK = {*TEXTS, "query", "reason", "summary", "url", "nick"}  # чего нет
 MANY_PEOPLE = {"dm", "ask_yesno", "move", "disconnect", "voice_mute", "voice_unmute", "mute", "unmute", "salary_pay"}
 # второй раз над тем же человеком на одной карточке: строка про второе дело описывала бы то, чего к нему уже нет
 ONCE = {"rank", "nick", "vacation", "vacation_end", "mentor_assign", "unwarn", "bl_add", "accept", "fine_paid", "treasury_due", "mute", "unmute"}
+# выплата «по ставкам» и «всем с ролью» стоит после такого дела — получили бы не те и не столько, как на карточке
+PAYDAY = {"salary_ranks", "salary_role"}
+MOVES = {"salary_rate_set", "rank", "accept", "promote_newbies", "vacation", "vacation_end", "expel", "bl_add", "kick", "ban", "post"}
+RANKED = {"rank", "expel", "accept", "promote_newbies", "bl_add"}  # меняют ранг, и строка их от него зависит: второе такое дело описало бы уже прошлый
+LAST = {"nick", "accept", "kick", "ban"}                 # после них у человека другое имя или его уже нет: над ним они — последнее дело
 VALUES = {"due": "взнос", "fine": "штраф", "lock": "закрыть", "unlock": "открыть", "hide": "скрыть", "show": "показать", "limit": "лимит людей",
           "name": "переименовать", True: "да", False: "нет"}
 WORDS = {"minutes": "минут", "days": "дней", "until": "до", "reason": "причина", "nick": "ник", "static": "Static ID", "note": "заметка",
@@ -194,6 +202,14 @@ def idle(cog, ctx, a):
         return both("minutes", "at")
     if t == "room" and a.get("op") in ("limit", "name") and not a.get("value"):
         return "для limit и name нужно value."
+    if t == "room" and a.get("op") == "limit" and not re.fullmatch(r"\d{1,2}", str(a["value"]).strip()):
+        return "лимит комнаты — целое число от 0 до 99, 0 — без лимита."
+    if t == "room" and a.get("op") == "name":
+        vr, vc = cog.bot.get_cog("VoiceRooms"), ctx.author.voice.channel if ctx.author.voice else None
+        row = vr.row(vc.id) if vr and vc else None
+        name, room = " ".join(rooms.bare_name(a["value"]).split()), rooms.bare_name(rooms.full_name("ы" * 200, bool(row and row["private"])))
+        if len(name) > len(room):
+            return f"название комнаты длиннее {len(room)} знаков — Discord обрежет. Сократи."
     if t == "room" and a.get("op") not in ("limit", "name") and a.get("value"):
         return "value нужно только для limit и name — убери."
     if t == "paid_claim" and a.get("what") == "fine" and a.get("amount"):
@@ -277,11 +293,9 @@ def freeze(cog, ctx, a):
     if t == "vacation" and a.get("until") and parse_period(a["until"]) is None:
         return "не понял срок until. Пример: «3 месяца», «15.03.2027», «бессрочно»."
     if t == "car_status" and a.get("cost"):  # не записал бы расход — а на карточке он есть
-        tr, cost = cog.bot.get_cog("Treasury"), parse_amount(a["cost"])
+        tr = cog.bot.get_cog("Treasury")
         if not tr or tr.why_not(g, ctx.author):
             return "расход на ремонт сейчас не записать: казна выключена или закрыта для тебя. Убери cost."
-        if cost and cost > tr.balance(g.id):
-            return f"в казне {fmt_amount(tr.balance(g.id))} — на ремонт за {fmt_amount(cost)} не хватит, расход бот не запишет. Убери cost."
     if t == "invite" and not a.get("text"):
         from cogs.assistant import INVITE_NOTE
         a["text"] = INVITE_NOTE
@@ -331,11 +345,44 @@ def one_action(cog, ctx, raw, why):
         if t not in MANY_PEOPLE and len(cog.find_members(g, a)) > 1:
             return None, f"«{t}» — для одного человека за раз: сделай отдельное действие на каждого."
         if (bad := freeze(cog, ctx, a)) or (bad := cog.problem(ctx, a)):
-            return None, f"«{t}»: {bad}"
+            return None, f"«{t}»: {bare(bad)}"
     steps.newbies(cog, ctx, plan)
     if any(a["type"] == "promote_newbies" and not a.get("_ids") for a in plan):
         return None, "«promote_newbies»: готовых к переводу новичков сейчас нет."
     return plan, None
+
+
+def clash(cog, ctx, plan):
+    """Дела, которые на одной карточке мешают друг другу: второе показали бы не таким, каким оно выйдет после первого. → [что не так].
+    Чего не заметили здесь, остановит сверка перед самим делом (changed), но тогда карточка выполнится наполовину."""
+    g, bad, black = ctx.guild, [], []
+    bl, tr = cog.bot.get_cog("Blacklist"), cog.bot.get_cog("Treasury")
+    done: list[tuple[str, set[int]]] = []
+    for a in cog.staged(g, plan, ctx.author):
+        t = a["type"]
+        who = {m.id for m in people_of(cog, g, a)} | {int(a[k]) for k in ("mentor", "report_to") if a.get(k)}
+        before = {x for x, _ in done}
+        if t in PAYDAY and before & MOVES:
+            bad.append(f"«{t}» стоит после «{sorted(before & MOVES)[0]}» — а оно меняет, кому и сколько платить. Поставь выплату раньше или сделай "
+                       "отдельной карточкой.")
+        if t == "salary_ranks" and t in before:
+            bad.append("«salary_ranks» на карточке дважды — оставь одно.")
+        for x, ids in done:
+            if both := ids & who:
+                name = plain(cog.name(g, min(both)))
+                if x in LAST:
+                    bad.append(f"«{x}» для {name} стоит перед «{t}» — после него это уже другое имя или человека нет. Поставь «{x}» последним.")
+                elif x in RANKED and t in RANKED:
+                    bad.append(f"«{x}» и «{t}» оба меняют место {name} в семье — сделай их разными карточками.")
+        if t == "bl_add" and bl:
+            static, nick = bl.traits(g, cog.one(g, a), a.get("static"), a.get("nick"))
+            if any((static and static == s) or (nick and norm_nick(nick) == n) for s, n in black):
+                bad.append("два «bl_add» с одинаковым Static ID или ником: второй переписал бы первого — сделай их разными карточками.")
+            black.append((static, norm_nick(nick) if nick else None))
+        if t == "car_status" and tr and (cost := parse_amount(a.get("cost"))) and cost > (have := tr.balance(g.id) - a["_spent"]):
+            bad.append(f"«{t}»: в казне к этому делу {fmt_amount(have)} — на ремонт за {fmt_amount(cost)} не хватит, расход бот не запишет. Убери cost.")
+        done.append((t, who))
+    return list(dict.fromkeys(bad))
 
 
 def build(cog, ctx, given, why):
@@ -357,6 +404,7 @@ def build(cog, ctx, given, why):
         if a["type"] in ONCE and key[1] and key in met:
             bad.append(f"«{a['type']}» для {cog.name(ctx.guild, key[1])} на карточке дважды — оставь одно.")
         met.add(key)
+    bad += [] if bad else clash(cog, ctx, plan)
     if bad:
         raise Say("Карточка НЕ отправлена, ничего не сделано. Исправь и позови prepare снова:\n" + "\n".join(bad))
     single = sum(a["type"] in listed.SINGLE for a in plan)
@@ -422,10 +470,8 @@ def people_of(cog, g, a):
     tr = cog.bot.get_cog("Treasury")
     if a.get("_ids"):
         return [m for m in map(g.get_member, a["_ids"]) if m]
-    if a["type"] == "salary_ranks" and tr:
-        return [m for m, _ in tr.payroll(g)]
-    if a["type"] == "salary_role" and tr:
-        return tr.role_members(g, a.get("role"))
+    if a["type"] in PAYDAY and tr:
+        return [m for m, _ in tr.pay_pairs(g, a)]
     return cog.find_members(g, a)
 
 
@@ -441,7 +487,7 @@ def show(cog, ctx, plan):
         if a.get("_group"):
             head = f"{base.LABEL[t]} — {safe(a['_group'])}, {len(who)} чел."
         else:
-            brief = {**a, **{k: "" for k in BLANK - told if k in a and not (t == "bl_add" and k == "nick")}}
+            brief = {**a, **{k: "" for k in BLANK - told if k in a and not (t in ("bl_add", "accept") and k == "nick")}}
             # \x01…\x00 — границы чужих слов: прибираем только пустые места бота, а не то, что написал человек
             head = str(cog.describe(g, brief, lambda v: f"\x01{s}\x00" if (s := safe(v)) else ""))
             head = re.sub(r"(\x01[^\x00]*\x00)|«» · | — «»", lambda m: m[1] or "", head)
@@ -494,10 +540,12 @@ def pieces(lines):
 
 
 def changed(cog, ctx, plan, shown):
-    """Перед выполнением: что стало не так с тех пор, как карточку показали. → причина или None."""
+    """Перед выполнением: что стало не так с тех пор, как карточку показали. → причина или None. Считаем на нынешнем состоянии, без
+    закреплённых сумм (_pairs): по ним платим, а сравнить надо с тем, что вышло бы сейчас."""
     from cogs import assistant as base
     g, can = ctx.guild, steps.allowed(cog, ctx)
-    for a, was, now_ in zip(plan, shown, show(cog, ctx, plan), strict=True):
+    live = [{k: v for k, v in a.items() if k != "_pairs"} for a in plan]
+    for a, was, now_ in zip(plan, shown, show(cog, ctx, live), strict=True):
         what = base.LABEL.get(a["type"], a["type"])
         if a["type"] not in can or is_read(a["type"]) or a["type"] in NOT_HERE:
             return f"{what}: у тебя на это уже нет прав или у семьи это выключено."
@@ -506,8 +554,8 @@ def changed(cog, ctx, plan, shown):
         if a.get("_at") and a["_at"] <= time.time():
             return f"{what}: названное время уже прошло."
         if why := cog.problem(ctx, a):
-            return why
-        same = all(now_[k].keys() == was[k].keys() for k in ("who", "also")) and now_["sums"] == was["sums"]
+            return bare(why)
+        same = all(now_[k].keys() == was[k].keys() for k in ("who", "also")) and all(now_[k] == was[k] for k in ("sums", "more", "text"))
         if not same or (now_["head"] != was["head"] and a["type"] != "company_rest"):
             return f"{what}: с тех пор изменилось. Было: {was['head']}. Стало: {now_['head']}."
     return None
@@ -571,7 +619,7 @@ class ActPages:
     async def mcp_prepare(self, g, me, actions, why=""):
         from core.webmcp import HASH, human, when
         cog, db, uid = self.mcp_helper(), self.bot.db, me.id
-        key = db.get(HASH)
+        key = KEY.get() or db.get(HASH)
         self.mcp_room(uid)
         why = scrub(plain(why))[:500]
         closed = Say("Личка владельца закрыта для бота — карточку показать негде, ничего не сделано. Пусть откроет ЛС и попросит ещё раз.")
@@ -693,14 +741,31 @@ class ActPages:
         ctx = context(g, me, channel, f"Карточка №{r['id']}")
         if why := changed(cog, ctx, plan, shown):
             return "refused", f"{why}\nНичего не сделано — попроси Claude подготовить заново."
-        t0 = time.monotonic()
-        res = await cog.run(ctx, plan)
+        t0, bag, res, got = time.monotonic(), [], [], []  # bag — «отмени» вернёт всю карточку, а не последний пункт
+        for i, a in enumerate(plan):
+            if i and (why := await self.mcp_go_on(cog, ctx, a, shown[i])):
+                res.append(f"⛔ Остановился: {why}\nНе сделано:\n" + "\n".join(f"{n}. {x['head']}" for n, x in enumerate(shown[i:], i + 1)))
+                break
+            one = await cog.run(ctx, [a], bag=bag)
+            res += one
+            got += one.got
         text = tame("\n".join(base.tick(x) for x in res)) or "Готово."
         last = (getattr(cog, "undo", {}).get((g.id, uid)) or [None])[-1]
         if last and last[0] >= t0 and any(fn for _, fn in last[1]):
             text += "\n↩️ Передумал — в течение 10 минут напиши «отмени»" + (" сюда." if self.bot.is_home(g) else " боту на сервере семьи.")
         bad = any(x.startswith(base.BAD) for x in res)
-        return ("fail" if not any(res.got) else "part" if bad or not all(res.got) else "done"), text
+        return ("fail" if not any(got) else "part" if bad or len(got) < len(plan) or not all(got) else "done"), text
+
+    async def mcp_go_on(self, cog, ctx, a, was):
+        """Между пунктами карточки: можно ли делать следующий. → почему нет или None."""
+        uid, g = ctx.author.id, ctx.guild
+        me = await present(ctx.author)
+        if me is None or uid not in self.owner_ids() or g not in self.api_guilds(uid):
+            return "ты больше не владелец бота или не руководишь этой семьёй."
+        if not self.mcp_acts_on():
+            return "действия через Claude выключили на сайте."
+        ctx.author = me
+        return changed(cog, ctx, [a], [was])
 
     # ---------- /admin ----------
     def mcp_drop_waiting(self):

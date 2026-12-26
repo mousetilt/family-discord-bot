@@ -425,7 +425,7 @@ async def one(cog, job, name, args):
         job.keys.add(key_of(x))
         job.wait.append(x)
     return "ЖДЁТ ПОДТВЕРЖДЕНИЯ (ещё НЕ сделано, автор нажмёт «Выполнить» в конце): " + \
-        "; ".join(str(cog.describe(g, {**x, "_author": me})) for x in plan), True
+        "; ".join(str(cog.describe(g, {**x, "_author": me}, str)) for x in plan), True
 
 
 def crowded(cog, job, plan):

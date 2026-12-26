@@ -495,7 +495,7 @@ class Helper(unittest.TestCase):
         self.assertIn("1440 мин (дольше суток", d)
         self.cogs["Garage"] = MagicMock()
         self.cogs["Garage"].find.return_value = {"id": 3, "model": "Elegy", "plate": "А001АА"}
-        self.assertIn("№3 Elegy [А001АА]", self.go({"type": "car_remove", "model": "elegy"})["embed"].description)
+        self.assertIn("№3 Elegy \\[А001АА\\]", self.go({"type": "car_remove", "model": "elegy"})["embed"].description)  # скобки погашены, на экране — «[»
         self.cogs["Garage"].find.return_value = None
         for a in ({"type": "car_remove", "model": "elegy"}, {"type": "dm", "names": ["Аристарх"], "text": "привет"},
                   {"type": "announce", "text": "x", "at": "когда-нибудь"}, {"type": "kick", "names": ["Аристарх"]}):

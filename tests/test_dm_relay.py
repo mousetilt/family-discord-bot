@@ -16,7 +16,7 @@ class Relay(unittest.TestCase):
         self.sender = MagicMock()
         self.sender.display_name = "Юлиан"
         self.sender.send = AsyncMock()
-        g = MagicMock()
+        g = MagicMock(id=1)
         g.get_member.side_effect = lambda uid: self.sender if uid == 1 else None
         self.bot.get_guild.return_value = g
         self.cog = asst.Assistant.__new__(asst.Assistant)

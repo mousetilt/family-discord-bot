@@ -22,6 +22,7 @@ from discord.ext import commands
 
 from core import addressing, agent, alive, analyst, anything, character, company, companytalk, config, family, imagine, listed, livepanel, musicwords, plots, pricechat, quest, steps, vision, warnlist
 from core.forum import forum_intent
+from core.mcpactions import safe as hush, tame
 
 # «дай ссылку на сайт», «скинь мой кабинет» — без ИИ: личная ссылка в ЛС (форум — не сюда). «Дай / скинь … сайт» — наш с любым
 # хвостом («в лс», «ещё раз»), кроме явно чужого. «Где … сайт» — только если на нём фраза кончается или сказано чей:
@@ -41,7 +42,7 @@ from core.names import alike, forms, short_names, similarity, TRANSLIT
 from core.webmanage import more_power, no_new_power
 from core.botcore import (MAIL_MAX, MAIL_NOW, ONLY_USERS, RoleError, fmt_hours, mail_out, not_reached, now, present,
                           parse_dt, role_why, safe_dm, warn_note)
-from core.parse import is_zero, parse_amount, parse_when
+from core.parse import fmt_amount, is_zero, parse_amount, parse_when
 
 log = logging.getLogger("family-bot.assistant")
 USERS = config.ORGANIZERS + config.HR + ["senior", "treasurer"]
@@ -121,6 +122,7 @@ NO_UNDO = {"expel", "kick", "ban", "bl_add", "announce", "alarm", "dm", "ask_yes
            "relation_set", "case_add", "purge", "poll", "raid", "slowmode", "chronicle", "protocol", "bot_request", "car_add", "car_give",
            "car_status", "car_remove", "disconnect", "vacation", "vacation_end", "treasury_in",
            "treasury_out", "treasury_due", "dues_set", "salary_rate_set", "salary_ranks", "salary_role", "salary_pay", "fine_add", "fine_paid"}
+MENTION = re.compile(r"<(@!?|@&|#)(\d+)>|<a?(:\w+:)\d+>")  # упоминание человека, роли, канала; свой эмодзи сервера
 NET = (discord.DiscordException, aiohttp.ClientError, OSError)  # Discord не ответил или отказал
 BAD = ("❌", "⛔", "⚠️", "ℹ️")  # ℹ️ — делать было нечего: «уже есть в списке»
 ONLY_ONE = {"nick", "invite", "treasury_in", "car_add", "car_give", "ask_voice"}  # по смыслу — про одного человека: остальных называем пропущенными
@@ -272,6 +274,13 @@ def tick(r):
     return r if r.startswith(BAD) or r.startswith("✅") else "✅ " + r
 
 
+def notes_apart(said):
+    """«Сделал\n⚠️ но вот это не вышло» → [«Сделал», «⚠️ но вот это не вышло»]: неудача рядом с удачей — своей строкой итога."""
+    lines = str(said).split("\n")
+    good = "\n".join(x for x in lines if not x.startswith("⚠️"))
+    return [*filter(None, [good]), *(x for x in lines if x.startswith("⚠️"))]
+
+
 def told(said, *good):
     """Ответ другого модуля: удачный начинается с good. Отказ без значка («Протокол сейчас не ведётся.») помечаем — иначе он сойдёт за сделанное."""
     return said if said.startswith((*good, *BAD)) else "❌ " + re.sub(r"^[^\w«]+", "", said)
@@ -296,7 +305,7 @@ def card_text(reply, lines, limit=4000):
             body += f"…и ещё {len(lines) - n + 1} — в окно не влезли, но тоже выполнятся"
             break
         body += f"• {x}\n"
-    room = limit - len(body) - 2
+    room, reply = limit - len(body) - 2, tame(reply or "")
     return (reply[:room] + "\n\n" if reply and room > 40 else "") + body.rstrip()
 
 
@@ -1255,8 +1264,8 @@ class Assistant(commands.Cog):
         text = (text or "без слов — см. файл")[:1500] + ("\n📎 Ссылки (скоро перестанут открываться): " + " · ".join(links) if links else "")
         q = " ".join(str(r["question"] or "").split())
         e = self.bot.embed(f"💬 Ответ от {message.author.display_name}",
-                           f"**Ты спрашивал:** {q[:300]}{'…' if len(q) > 300 else ''}\n\n"
-                           f"**Ответ:** {text}"[:3700], config.COLOR, g)
+                           family.keep(self.bot.db, g.id, f"**Ты спрашивал:** {q[:300]}{'…' if len(q) > 300 else ''}\n\n**Ответ:** {text}"[:3700]),
+                           config.COLOR, g)
         e.set_footer(text=f"{message.author} · ответить — напиши ему в ЛС или «Швейцар, напиши …»")
         ok = await safe_dm(sender, content=message.author.mention, embed=e, **({"files": files} if files else {}))
         await message.channel.send(f"✅ Передал {sender.display_name}." if ok else
@@ -1792,12 +1801,12 @@ class Assistant(commands.Cog):
     def pin(self, g, plan):
         """Имена → найденные люди: кнопка сработает ровно над теми, кого показали, даже если кто-то успел взять такой же ник.
         Зарплате по ставкам — отметка «когда платили» на этот момент (`_seen`): заплатят раньше нажатия — второй раз не уйдёт.
-        Оплате штрафов — их номера, взносу — сумма (Treasury.fix)."""
+        Оплате штрафов — их номера, взносу — сумма, выплате по ставкам и роли — точные пары «кому, сколько» (Treasury.fix)."""
         tr = self.bot.get_cog("Treasury")
         for a in plan:
             if a["type"] == "salary_ranks" and tr:
                 a["_seen"] = tr.marks(g, True)
-            if a["type"] in ("fine_paid", "treasury_due") and tr:
+            if a["type"] in ("fine_paid", "treasury_due", "salary_ranks", "salary_role") and tr:
                 tr.fix(g, a, self.one(g, a))
             if a.get("names") and a["type"] not in ASK and (found := self.find_members(g, a)):
                 a.pop("names")
@@ -2036,23 +2045,41 @@ class Assistant(commands.Cog):
                                g.id, m.id)["n"]
 
     def staged(self, g, plan, author):
-        """Те же действия для описания: каждое знает, что сделают стоящие перед ним, — второй выговор человеку уже «2 → 3», а не «1 → 2»."""
+        """Те же действия для описания: каждое знает, что сделают стоящие перед ним, — второй выговор человеку уже «2 → 3», а не «1 → 2».
+        Сойтись обязано с тем, что покажет описание перед самим выполнением: карточка коннектора их сверяет (core/mcpactions.changed)."""
         out, warns, spent, tr = [], {}, 0, self.bot.get_cog("Treasury")
         for a in plan:
             x, m = {**a, "_author": author, "_spent": spent}, self.one(g, a) if a["type"] in ("warn", "unwarn") else None
             if m is not None:
                 x["_warns"] = warns.get(m.id, self.active_warns(g, m))
                 warns[m.id] = x["_warns"] + 1 if a["type"] == "warn" else 0
-            if a["type"] in TREASURY_ACTS and tr:
-                spent += tr.outflow(g, {**a, "_members": self.find_members(g, a)})
+            if tr and (cost := tr.outflow(g, {**x, "_members": self.find_members(g, a)}, self.one(g, a))) and not (
+                    a["type"] == "car_status" and cost > tr.balance(g.id) - spent):  # на такой ремонт денег нет — расход не запишется
+                spent += cost
             out.append(x)
         return out
 
-    def describe(self, g, a, safe=str):
-        """Строка для окна «Подтверди». safe — чем обработать каждое чужое слово (ник, причину, название): карточка коннектора гасит
-        им разметку (core/mcpactions.safe). Новое чужое значение сюда — только через s()."""
-        s = safe
+    @staticmethod
+    def hush(g):
+        """Чем гасим чужие слова в окнах «Подтверди» здесь, в Discord: разметка не действует (спойлер и ссылка под словом ничего не
+        спрячут), а упоминания остаются именами, как их видно в чате."""
+        def name(m):
+            if m[3]:
+                return m[3]
+            i = int(m[2])
+            who = g.get_channel(i) if m[1] == "#" else g.get_role(i) if m[1] == "@&" else g.get_member(i)
+            return m[0] if who is None else ("#" if m[1] == "#" else "@") + getattr(who, "display_name", who.name)
+        return lambda v: hush(MENTION.sub(name, str(v)))
+
+    def describe(self, g, a, safe=None):
+        """Строка для окна «Подтверди». safe — чем обработать каждое чужое слово (ник, причину, название); обычно — hush: погасить
+        разметку. Новое чужое значение сюда — только через s()."""
+        s = safe = safe or self.hush(g)
         t = a["type"]
+
+        def words(text):  # письмо в несколько строк — цитатой: строки на месте, но за строки самой карточки не сойдут
+            rows = str(text or "").strip().split("\n")
+            return f"«{s(rows[0])}»" if len(rows) < 2 else "\n> " + "\n> ".join(map(s, rows))
         tr = self.bot.get_cog("Treasury")
         if t in TREASURY_ACTS and tr:
             return tr.describe(g, {**a, "_members": self.find_members(g, a)}, self.one(g, a), safe)
@@ -2082,7 +2109,7 @@ class Assistant(commands.Cog):
             what = s(label(car) if car else f"{a.get('model') or ''} {a.get('plate') or ''}".strip() or "?")
             tail = {"car_give": f" → {who or 'в общий гараж'}", "car_add": f" · у кого: {who or 'общая'}",
                     "car_remove": f" · {s(a.get('reason') or 'без причины')}"}.get(t) or (
-                f" → {'в ремонт' if a.get('status') == 'repair' else 'в строю'}" + (f" · ремонт {s(a['cost'])}, расходом из казны" if a.get("cost") else ""))
+                f" → {'в ремонт' if a.get('status') == 'repair' else 'в строю'}" + self.repair(g, a, s))
             return f"{LABEL[t]}: {what}{tail}"
         if t == "say":
             ids, where = self.say_channel(g, a.get("_author") or g.me, a)
@@ -2097,7 +2124,7 @@ class Assistant(commands.Cog):
             lim = self.bot.num(g, "warn_limit")
             change = f" · выговоров {n} → {n + 1} из {lim}" + (" ⚠️ лимит" if n + 1 >= lim else "") if n is not None else ""
             return (f"{LABEL[t]} {who} · {s(a.get('reason', ''))}{change}"
-                    + (f" + штраф {s(a['fine'])}" if a.get("fine") and not is_zero(a["fine"]) else ""))
+                    + (f" + штраф {self.sum_of(a['fine'], s)}" if a.get("fine") and not is_zero(a["fine"]) else ""))
         if t == "unwarn" and ms:
             return f"{LABEL[t]} {who} · активных выговоров {a.get('_warns', self.active_warns(g, ms[0]))} → 0"
         if t == "rank":
@@ -2109,7 +2136,13 @@ class Assistant(commands.Cog):
             from core import people
             return f"{LABEL[t]}: {people.criteria(people.filters(a))}"
         if t == "bot_request":
-            return f"{LABEL[t]}: {s(' '.join(str(a.get('text') or '').split())[:300])} (код напишет Claude, в бот — после твоего «Принять»)"
+            return (f"{LABEL[t]}: {s(clip(' '.join(str(a.get('text') or '').split()), 1500))} (код напишет Claude, в бот — после твоего «Принять»)"
+                    " · ⚠️ текст сразу увидят все: он публикуется на GitHub")
+        if t == "accept" and ms and (apps := self.bot.get_cog("Applications")):
+            app, nick, static = apps.to_accept(g, ms[0], a.get("nick"), a.get("static"))
+            nick, why = apps.new_nick(g, nick or (app and app["nick"]), static or (app and app["static_id"]), ms[0])
+            return (f"{LABEL[t]} {who} · {'заявка №' + str(app['id']) if app else 'заявки нет, приму без неё'} · "
+                    + (f"ник станет: {s(nick)}" if nick else "ник не меняю") + (f" · фамилию семьи в ник не поставлю: {s(why)}" if why else ""))
         if t == "protocol":
             return f"{LABEL[t]}: {'начать — все в войсе услышат, что идёт запись' if a.get('on', True) is not False else 'закончить'}"
         if t == "mentor_assign":
@@ -2154,7 +2187,10 @@ class Assistant(commands.Cog):
                     f"{', прочитаю и голосом' if a.get('voice') else ''}\n> "
                     + "\n> ".join(map(s, clip(text, 1500).split("\n"))))
         if t == "gather":
-            return f"{LABEL[t]}: {s(a.get('what', ''))} · {s(a.get('when', ''))} · {s(a.get('where') or '')}"
+            c = self.bot.ch(g, "gather")
+            return (f"{LABEL[t]}: " + " · ".join(x for x in (s(a.get("what", "")), s(a.get("when", "")), s(a.get("where") or "")) if x)
+                    + (f" · в {c.mention}" if c else " · в этот канал")
+                    + (", прочитаю вслух в войсах, где сидят люди" if self.bot.get_cog("Music") else ""))
         if t == "purge":
             return f"{LABEL[t]}: {a.get('count', 10)} сообщений"
         if t == "post":
@@ -2166,10 +2202,12 @@ class Assistant(commands.Cog):
                 days = max(0, min(3650, int(a.get("days") or 0)))
             except (TypeError, ValueError):
                 days = 0
-            old = bl.on_list(g, m, a.get("static"), a.get("nick")) if bl else None
+            q = (g, m, a.get("static"), a.get("nick"))
+            old, twins = (bl.on_list(*q), bl.twins(*q)) if bl else (None, [])
             return (f"{LABEL[t]}: {who or s(a.get('nick') or a.get('static') or '?')} · {s(a.get('reason', ''))} · "
                     + (f"на {days} дн." if days else "навсегда") + (" + исключить из семьи" if m and self.bot.in_family(m) else "")
-                    + (f" · уже в списке (№{old['id']}): заменю причину и срок" if old else ""))
+                    + (f"\nуже в списке: {bl.about(g, old, s)} — заменю причину и срок" if old else "")
+                    + "".join(f"\n⚠️ такой же Static ID уже в списке: {bl.about(g, x, s)} — это другой человек, его запись не трону" for x in twins[:3]))
         if t == "raid":
             return f"{LABEL[t]}: {'включить' if a.get('on', True) is not False else 'выключить'}"
         if t == "slowmode":
@@ -2186,7 +2224,7 @@ class Assistant(commands.Cog):
             ids = a["_ids"]
             names = ", ".join(s(self.name(g, i)) for i in ids[:40]) + (f" и ещё {len(ids) - 40}" if len(ids) > 40 else "")
             more = f" Напишу первым {MAIL_MAX} из {len(ids)}." if t == "dm" and len(ids) > MAIL_MAX else ""
-            return f"{LABEL[t]} — {s(a['_group'])}, {len(ids)} чел.\n**Кому:** {names[:1400]}.{more}\n«{s(str(a.get('text') or '')[:1500])}»"
+            return f"{LABEL[t]} — {s(a['_group'])}, {len(ids)} чел.\n**Кому:** {names[:1400]}.{more}\n{words(str(a.get('text') or '')[:1500])}"
         if t == "ask_yesno":
             whom = who or s(str(a.get("group") or "").strip() or "?")
             return f"{LABEL[t]}: {whom} — «{s(str(a.get('text') or '')[:1500])}» (ответы и причины «нет» — тебе в ЛС)"
@@ -2194,7 +2232,7 @@ class Assistant(commands.Cog):
             n = len(self.bot.family_members(g)) if a.get("source") == "family" else 0
             whom = who or (f"**ВСЕЙ СЕМЬЕ** ({n} чел.)" if n else "всем, кто в войсах" if a.get("source") == "all"
                            else "?")
-            return f"{LABEL[t]} {whom}: «{s(str(a.get('text') or '')[:1500])}»"
+            return f"{LABEL[t]} {whom}: {words(str(a.get('text') or '')[:1500])}"
         if t == "vacation":
             term = " · ".join(str(x)[:60] for x in (f"{a['days']} дн." if a.get("days") else "", a.get("until")) if x)
             return f"{LABEL[t]}: {who or 'себе'} — {s(term or '7 дн.')} · {s(str(a.get('reason') or 'без причины')[:200])}"
@@ -2202,6 +2240,20 @@ class Assistant(commands.Cog):
             return f"{LABEL[t]} {who} → «{s(str(a.get('nick') or '')[:32] or 'сбросить')}»"
         tail = a.get("text") or a.get("query") or a.get("percent") or a.get("nick") or a.get("reason") or ""
         return f"{LABEL[t]} {who} {s(str(tail)[:200])}".strip()
+
+    @staticmethod
+    def sum_of(v, s=str):
+        """Сумма — числом, как её понял бот: «30.000к» написать легко, а спишется другое."""
+        return fmt_amount(n) if (n := parse_amount(v)) else s(v)
+
+    def repair(self, g, a, s):
+        """« · ремонт N, расходом из казны» и почему расход не запишется, если так."""
+        if not a.get("cost") or is_zero(a["cost"]):
+            return ""
+        tr, n, me = self.bot.get_cog("Treasury"), parse_amount(a["cost"]) or 0, a.get("_author")
+        why = "казна выключена" if not tr or not self.bot.feature(g, "treasury") else "проводит казначей или руководство" if me and not tr.allowed(me) else \
+            "в казне столько нет" if n > tr.balance(g.id) - (a.get("_spent") or 0) else ""
+        return f" · ремонт {self.sum_of(a['cost'], s)}, " + (f"⚠️ расход не запишу: {why}" if why else "расходом из казны")
 
     @staticmethod
     def ids(v):
@@ -2268,7 +2320,7 @@ class Assistant(commands.Cog):
 
         async def one(m):
             e = bot.embed(f"✉️ Сообщение от руководства семьи {bot.family(g)['name']}",
-                          text + f"\n\n— {me.display_name}", config.COLOR, g)
+                          family.keep(bot.db, g.id, text) + f"\n\n— {me.display_name}", config.COLOR, g)
             e.add_field(name="💬 Ответ", value=f"Напиши ответ прямо сюда — передам {me.display_name}.", inline=False)
             sent = await m.send(embed=e)
             if m.id != me.id:
@@ -2284,7 +2336,7 @@ class Assistant(commands.Cog):
 
         async def later():
             said = report(await mail_out(people, one))
-            if not await safe_dm(me, embed=bot.embed("✉️ Рассылка закончена", f"«{text[:200]}»\n\n{said}", config.COLOR, g)):
+            if not await safe_dm(me, embed=bot.embed("✉️ Рассылка закончена", f"«{family.keep(bot.db, g.id, text[:200])}»\n\n{said}", config.COLOR, g)):
                 ch = getattr(message, "channel", None)
                 if ch:
                     await ch.send(f"✉️ {me.display_name}, рассылка закончена. {said}"[:1900],
@@ -2319,7 +2371,7 @@ class Assistant(commands.Cog):
 
     async def ask_voice(self, message, g, target, question, report_to):
         """Фоном: сходить к target в войс, спросить, принести ответ в ЛС report_to."""
-        bot, jarvis = self.bot, self.bot.get_cog("Jarvis")
+        bot, jarvis, keep = self.bot, self.bot.get_cog("Jarvis"), functools.partial(family.keep, self.bot.db, g.id)
         ch = target.voice.channel if target.voice else None
         if jarvis and ch:
             text, why = await jarvis.ask_voice(g, ch, target, question)
@@ -2327,10 +2379,10 @@ class Assistant(commands.Cog):
             text, why = None, "голосовой модуль не загружен или человек ушёл из войса"
         try:
             if text:
-                body = f"**{target.display_name}** ответил: «{text[:1500]}»\n\n-# Спрашивал: «{question[:300]}»"
+                body = f"**{target.display_name}** ответил: «{keep(text[:1500])}»\n\n-# Спрашивал: «{keep(question[:300])}»"
             else:
                 body = (f"**{target.display_name}** не ответил или я не расслышал ({why or 'тишина'}).\n"
-                        f"-# Спрашивал: «{question[:300]}». Музыка, бубнёж и шум мимо распознавания — "
+                        f"-# Спрашивал: «{keep(question[:300])}». Музыка, бубнёж и шум мимо распознавания — "
                         "спроси ещё раз, пусть ответит внятно.")
             sent = await safe_dm(report_to, embed=bot.embed("🎤 Ответ из войса", body, config.COLOR, g))
         except Exception:
@@ -2811,7 +2863,7 @@ class Assistant(commands.Cog):
                         out.append("❌ Чёрный список не загружен.")
                     else:
                         r, notes = await bl.enter(g, me, reason, m, static, nick, max(0, min(3650, int(a.get("days") or 0))))
-                        out.append("\n".join([f"✅ Внёс в ЧС, запись №{r['id']}.", *notes]))
+                        out += notes_apart("\n".join([f"✅ Внёс в ЧС, запись №{r['id']}.", *notes]))
                 elif t == "raid":
                     sec = bot.get_cog("Security")
                     on = a.get("on", True) is not False
@@ -3030,7 +3082,7 @@ class Assistant(commands.Cog):
                         out.append("❌ Не нашёл, кого принять.")
                     else:
                         ok, said = await apps.manual_accept(g, me, m, a.get("nick"), a.get("static"))
-                        out.append(said if ok else told(said))
+                        out += notes_apart(said) if ok else [told(said)]
                 elif t == "promote_newbies":
                     men = bot.get_cog("Mentorship")
                     out.append(await men.promote_newbies(g, me, a.get("only_active") is not False,
@@ -3038,7 +3090,7 @@ class Assistant(commands.Cog):
                                else "❌ Наставничество не загружено.")
                 elif t in ("car_add", "car_give", "car_status", "car_remove"):
                     gar = bot.get_cog("Garage")
-                    out.append(await gar.speech(g, me, a, self.one(g, a)) if gar else "❌ Автопарк не загружен.")
+                    out += notes_apart(await gar.speech(g, me, a, self.one(g, a))) if gar else ["❌ Автопарк не загружен."]
                 elif t == "rank":
                     m, key = next(iter(self.find_members(message.guild, a)), None), a.get("rank")
                     if not m or key not in config.BASE_RANKS:

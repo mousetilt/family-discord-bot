@@ -28,7 +28,7 @@ import urllib.parse
 from aiohttp import web
 
 from core import analyst, boards, chatsearch, config, mcpactions, webapi
-from core.mcpactions import ActPages, Say, place, scrub
+from core.mcpactions import KEY, ActPages, Say, place, scrub
 from core.webform import form as read_form
 
 log = logging.getLogger("family-bot.webmcp")
@@ -42,6 +42,7 @@ BATCHES = ("", "2025-03-26")  # пакет запросов был только 
 META = "io.modelcontextprotocol/"
 ORIGINS = ("https://claude.ai", "https://claude.com")
 BODY_MAX = 2 ** 20
+BODY_SEC = 20         # столько ждём тело запроса: дольше его держат нарочно
 BATCH_MAX = 10
 PER_MIN = 60        # вызовов в минуту
 ROOM = 20_000       # знаков в одном ответе
@@ -428,15 +429,21 @@ class McpPages(ActPages):
         auth, tok = request.headers.get("Authorization", "").split(None, 1), request.headers.get("X-Api-Key", "").strip()
         if len(auth) == 2 and auth[0].lower() == "bearer":
             tok = auth[1].strip()
+        key = self.bot.db.get(HASH)  # до проверки: дальше весь запрос живёт, пока ключ этот же
         uid = await self.key_owner(tok, HASH, USER)
-        if not uid:
+        if not uid or self.bot.db.get(HASH) != key:
             raise Bad(INVALID, "Нужен действующий ключ: сайт бота → «Бот» → «Бот в твоём Claude»", 401,
                       headers={"WWW-Authenticate": 'Bearer realm="shveicar"' + (', error="invalid_token"' if tok else "")})
         self.mcp_rate()
         try:
-            raw = await request.clone(client_max_size=BODY_MAX).read()
+            async with asyncio.timeout(BODY_SEC):
+                raw = await request.clone(client_max_size=BODY_MAX).read()
+        except TimeoutError:
+            raise Bad(INVALID, "Запрос идёт слишком долго", 408) from None
         except web.HTTPRequestEntityTooLarge:
             raise Bad(INVALID, "Запрос больше 1 МБ", 413) from None
+        KEY.set(key)
+        self.mcp_same_key(uid)
         try:
             msg = json.loads(raw.decode("utf-8"))
         except (ValueError, RecursionError):
@@ -465,6 +472,12 @@ class McpPages(ActPages):
                 outs.append(e.body())
         outs = [x for x in outs if x is not None]
         return (200, outs, {}) if outs else (202, None, {})
+
+    def mcp_same_key(self, uid):
+        """Ключ всё ещё тот, с которым запрос пришёл? Его могли сменить, пока тело читали (его можно придержать нарочно) или пока шёл
+        прошлый вызов из пакета. Зовём после чтения тела и перед каждым инструментом."""
+        if (key := KEY.get()) is not None and (self.bot.db.get(HASH) != key or uid not in self.owner_ids()):
+            raise Bad(INVALID, "Ключ сменили или отозвали: нужен действующий", 401, headers={"WWW-Authenticate": 'Bearer realm="shveicar", error="invalid_token"'})
 
     def mcp_rate(self):
         now, q = time.monotonic(), self.mcp_calls
@@ -552,6 +565,7 @@ class McpPages(ActPages):
 
     async def mcp_call(self, uid, name, args):
         """→ (текст, не вышло ли)."""
+        self.mcp_same_key(uid)
         try:
             args = arguments(TOOLS[name], args)
             g, me = self.mcp_family(uid, args.pop("family", None))
