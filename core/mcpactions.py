@@ -27,6 +27,8 @@ from .parse import MSK, parse_when
 
 log = logging.getLogger("family-bot.mcpactions")
 
+READY = False   # карточка пока показывает не всё, что будет сделано: до правок действий нет ни у Claude, ни на сайте
+ACTS = ("actions", "prepare", "action_status")
 ACT = "web:mcp_act"   # «0» — готовить действия нельзя; нет ключа — можно
 TTL = 30 * 60         # столько карточка ждёт кнопку
 WAITING, PER_DAY = 3, 20
@@ -349,7 +351,7 @@ class ActPages:
 
     # ---------- инструменты ----------
     def mcp_acts_on(self):
-        return self.bot.db.get(ACT) != "0"
+        return READY and self.bot.db.get(ACT) != "0"
 
     def mcp_helper(self):
         """Помощник, через которого всё выполняется; выключено — Say."""
@@ -518,6 +520,8 @@ class ActPages:
     def mcp_acts_block(self, sess, csrf):
         from cogs.web import esc, switch
         from core.webmcp import human, when
+        if not READY:
+            return ""
         on = self.mcp_acts_on()
         rows = self.bot.db.all("SELECT * FROM mcp_jobs WHERE user_id=? ORDER BY id DESC LIMIT ?", sess["u"], SHOW)
         body = ""
