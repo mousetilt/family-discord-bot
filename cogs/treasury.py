@@ -222,9 +222,9 @@ class Treasury(commands.Cog):
     def why_not(self, guild, member, act=None, keys=TREASURY):
         """Причина отказа (или None)."""
         if not self.bot.feature(guild, "treasury"):
-            return "💰 Казна у семьи выключена — Глава может включить: `/настройки` → «Казна»."
+            return "❌ Казна у семьи выключена — Глава может включить: `/настройки` → «Казна»."
         if act and not self.bot.feature(guild, f"treasury:{act}"):
-            return "💰 Эта часть казны выключена в `/настройки` → «Казна»."
+            return "❌ Эта часть казны выключена в `/настройки` → «Казна»."
         if not self.allowed(member, keys):
             return "⛔ Казна — не твоя забота: её ведут Глава, заместитель, совет, казначей и старший состав."
         return None
@@ -631,11 +631,12 @@ class Treasury(commands.Cog):
             lines.append(f"Последняя выплата по ставкам: <t:{last}:R>")
         return "\n".join(lines)
 
-    def pay_preview(self, guild, pairs, reason):
+    def pay_preview(self, guild, pairs, reason, safe=str, spent=0):
+        """safe — см. describe; spent — сколько до этой выплаты уйдёт из казны тем же нажатием."""
         total = sum(a for _, a in pairs)
-        bal = self.balance(guild.id)
-        names = ", ".join(f"{m.display_name} ({fmt(a)})" for m, a in pairs[:20]) + ("…" if len(pairs) > 20 else "")
-        text = f"💸 Выплата «{clean(reason, 80)}»: {len(pairs)} чел. на **{fmt(total)}**\n{names}"
+        bal = self.balance(guild.id) - spent
+        names = ", ".join(f"{safe(m.display_name)} ({fmt(a)})" for m, a in pairs[:20]) + ("…" if len(pairs) > 20 else "")
+        text = f"💸 Выплата «{safe(clean(reason, 80))}»: {len(pairs)} чел. на **{fmt(total)}**\n{names}"
         if total > bal:
             text += f"\n⚠️ В казне только {fmt(bal)} — казна уйдёт в минус."
         return text
@@ -976,7 +977,7 @@ class Treasury(commands.Cog):
         only = None if fid is None else {int(x) for x in (fid if isinstance(fid, (list, tuple)) else [fid])}
         rows = [r for r in self.unpaid(guild, member.id) if only is None or r["id"] in only]
         if not rows:
-            return f"У {member.display_name} нет неоплаченных штрафов" + (f" с №{fid}" if isinstance(fid, int) else "") + "."
+            return f"❌ У {member.display_name} нет неоплаченных штрафов" + (f" с №{fid}" if isinstance(fid, int) else "") + "."
         total = sum(int(r["amount"]) for r in rows)
         nums = ", ".join(f"№{r['id']}" for r in rows)
         if not confirmed and member.id == actor.id:  # свой штраф «оплачен» — только чужими руками
@@ -1087,32 +1088,66 @@ class Treasury(commands.Cog):
         await self.bot.wait_until_ready()
 
     # ---------- речь (вызывает assistant.py) ----------
-    def describe(self, guild, a, who=None):
-        """Строка для окна «Подтверди»."""
+    def owed(self, guild, a, who):
+        """Какие штрафы человека закроет fine_paid: закреплённые, названный по номеру или все неоплаченные."""
+        return [r for r in self.unpaid(guild, who.id)
+                if (r["id"] in a["_fines"] if "_fines" in a else not a.get("id") or str(r["id"]) == str(a["id"]))]
+
+    def fix(self, guild, a, who):
+        """Закрепить до «Выполнить» то, что за время ожидания могло бы измениться: какие штрафы оплачены (`_fines`) и сколько взнос."""
+        if a["type"] == "fine_paid" and who:
+            a["_fines"] = [r["id"] for r in self.owed(guild, a, who)]
+        elif a["type"] == "treasury_due" and a.get("amount") in (None, "") and (need := self.dues(guild)[0]):
+            a["amount"] = str(need)
+
+    def pay_pairs(self, guild, a):
+        """Кому и сколько выплатит действие salary_*: [(человек, сумма)]."""
+        t, amount = a.get("type"), parse_amount(a.get("amount"))
+        if t == "salary_ranks":
+            return self.payroll(guild)
+        people = self.role_members(guild, a.get("role")) if t == "salary_role" else a.get("_members") or []
+        return [(m, amount) for m in people] if amount and t in ("salary_role", "salary_pay") else []
+
+    def outflow(self, guild, a):
+        """На сколько действие уменьшит казну (приход — со знаком минус)."""
+        amount = parse_amount(a.get("amount")) or 0
+        sign = {"treasury_out": 1, "treasury_in": -1, "treasury_due": -1}.get(a.get("type"), 0)
+        return sign * amount or sum(x for _, x in self.pay_pairs(guild, a))
+
+    def describe(self, guild, a, who=None, safe=str):
+        """Строка для окна «Подтверди». safe — чем обработать чужие слова (см. Assistant.describe)."""
         t = a.get("type")
-        amount = parse_amount(a.get("amount"))
+        amount, spent, name = parse_amount(a.get("amount")), a.get("_spent") or 0, safe(who.display_name) if who else None
         s = fmt(amount) if amount else "❓сумма"
         if t == "treasury_in":
-            return f"➕ В казну {s}" + (f" от {who.display_name}" if who else "") + f" — {clean(a.get('reason'), 100)}"
+            return f"➕ В казну {s}" + (f" от {name}" if who else "") + f" — {safe(clean(a.get('reason'), 100))}"
         if t == "treasury_out":
-            warn = " ⚠️ больше баланса — казна уйдёт в минус" if amount and amount > self.balance(guild.id) else ""
-            return f"➖ Расход из казны {s} — {clean(a.get('reason'), 100)}{warn}"
+            warn = " ⚠️ больше баланса — казна уйдёт в минус" if amount and amount > self.balance(guild.id) - spent else ""
+            return f"➖ Расход из казны {s} — {safe(clean(a.get('reason'), 100))}{warn}"
         if t == "treasury_due":
             again = " ⚠️ за этот период уже сдано — запишу ещё один" if who and self.due_closed(guild, who.id) else ""
-            return f"✅ Взнос {who.display_name if who else '❓кто'}: {s if amount else 'сумма взноса по умолчанию'}{again}"
+            if a.get("amount") in (None, "") and (need := self.dues(guild)[0]):
+                s = fmt(need)
+            return f"✅ Взнос {name or '❓кто'}: {s}{again}"
         if t == "dues_set":
             if is_zero(a.get("amount")):
                 return "⚙️ Отключить членский взнос"
             return f"⚙️ Взнос {s} в {PERIODS.get(a.get('period'), 'неделю')}"
         if t == "fine_add":
-            return f"🧾 Штраф {who.display_name if who else '❓кому'}: {s} — {clean(a.get('reason'), 100)}"
+            return f"🧾 Штраф {name or '❓кому'}: {s} — {safe(clean(a.get('reason'), 100))}"
         if t == "fine_paid":
-            return f"✅ {who.display_name if who else '❓кто'} оплатил штраф" + (f" №{a['id']}" if a.get("id") else "ы")
+            if not who:
+                return "✅ ❓кто оплатил штраф"
+            rows = self.owed(guild, a, who)
+            if not rows:
+                return f"✅ {name} оплатил штраф: неоплаченных у него нет"
+            nums = ", ".join(f"№{r['id']} — {fmt(r['amount'])}" for r in rows)
+            return f"✅ {name} оплатил {nums}" + (f", всего {fmt(sum(int(r['amount']) for r in rows))}" if len(rows) > 1 else "") + " → в казну"
         if t == "salary_rate_set":
             key = a.get("role")
             return f"💸 Ставка «{config.ROLE_NAMES.get(key, '❓роль')}»: {'убрать' if self.no_rate(a) else s}"
         if t == "salary_ranks":
-            text = self.pay_preview(guild, self.payroll(guild), "по ставкам")
+            text = self.pay_preview(guild, self.payroll(guild), clean(a.get("reason"), 80) or "по ставкам", safe, spent)
             last = self.bot.db.gget(guild, "salary:last")
             if last and int(now().timestamp()) - int(last) < 6 * 86400:
                 text += f" ⚠️ по ставкам уже платили <t:{last}:R> — не задвоить бы"
@@ -1120,14 +1155,14 @@ class Treasury(commands.Cog):
         if t == "salary_role":
             key = a.get("role")
             if key not in RATE_ROLES or not amount:
-                return f"💸 Выплата роли — {config.ROLE_NAMES.get(key, '❓роль')} по {s}"
-            return self.pay_preview(guild, [(m, amount) for m in self.role_members(guild, key)],
-                                    a.get("reason") or config.ROLE_NAMES[key])
+                return f"💸 Выплата роли — {config.ROLE_NAMES.get(key, '❓роль') if key in RATE_ROLES else '❓роль'} по {s}"
+            return (self.pay_preview(guild, self.pay_pairs(guild, a), a.get("reason") or config.ROLE_NAMES[key], safe, spent)
+                    + f"\nКому: все с ролью {config.ROLE_NAMES[key]}")
         if t == "salary_pay":
             people = a.get("_members") or ([who] if who else [])
             if not people or not amount:
-                return f"💸 Выплата {', '.join(m.display_name for m in people) or '❓кому'} по {s}"
-            return self.pay_preview(guild, [(m, amount) for m in people], a.get("reason") or "разовая выплата")
+                return f"💸 Выплата {', '.join(safe(m.display_name) for m in people) or '❓кому'} по {s}"
+            return self.pay_preview(guild, [(m, amount) for m in people], a.get("reason") or "разовая выплата", safe, spent)
         return t
 
     @staticmethod
@@ -1153,9 +1188,9 @@ class Treasury(commands.Cog):
         if t == "fine_paid":
             if not who:
                 return "❌ Не понял, кто оплатил штраф — назови ник точнее."
-            fid = a.get("id")
+            fid = a["_fines"] if "_fines" in a else a.get("id")  # `_fines` — ровно те, что были на карточке
             try:
-                fid = int(fid) if fid else None
+                fid = fid if isinstance(fid, list) else int(fid) if fid else None
             except (TypeError, ValueError):
                 fid = None
             return await self.fine_paid(guild, actor, who, fid)
@@ -1197,6 +1232,8 @@ class Treasury(commands.Cog):
         if t == "treasury_due":
             if not who:
                 return "❌ Не понял, кто сдал взнос — назови ник точнее."
+            if not amount and a.get("amount") not in (None, ""):
+                return f"❌ Не понял сумму взноса «{clean(a.get('amount'), 40)}». Пиши как в игре: 50к, 1.5кк."
             return await self.take_due(guild, actor, who, amount, again=True)  # про «уже сдано» сказали до «Выполнить»
         if t == "dues_set" and is_zero(a.get("amount")):
             return self.set_dues(guild, 0, a.get("period") if a.get("period") in PERIODS else self.dues(guild)[1])

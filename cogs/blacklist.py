@@ -154,6 +154,11 @@ class Blacklist(commands.Cog):
                 return r
         return None
 
+    def on_list(self, guild, member, static, nick):
+        """Какую действующую запись обновит enter() с такими же данными (или None: будет новая)."""
+        was = self.known(guild, member) if member is not None else (None, None)
+        return self.same_person(guild, member, str(static or was[0] or "").strip() or None, " ".join(str(nick or was[1] or "").split())[:40] or None)
+
     def changed(self, guild):
         """Список изменился — обновить панель канала."""
         hub = self.bot.get_cog("Hub")
@@ -192,6 +197,7 @@ class Blacklist(commands.Cog):
         if member is not None and expel and self.bot.in_family(member):
             try:
                 await self.bot.expel(member, by, f"Чёрный список: {reason}")
+                notes.append("Исключён из семьи.")
             except (RoleError, *NET) as e:  # запись уже есть — карточка и журнал всё равно нужны
                 notes.append(f"⚠️ Но из семьи не исключён: {role_why(e)}")
         title = "⛔ Обновлена запись чёрного списка" if old else "⛔ Внесён в чёрный список"

@@ -542,7 +542,7 @@ async def card(cog, job, reply):
     ctx, g = job.ctx, job.ctx.guild
     plan = job.wait  # ровно то, что выбрала модель и о чём ей сказано: никого не добираем
     job.wait, job.asked = [], True
-    lines = [str(cog.describe(g, {**a, "_author": ctx.author})) for a in plan]
+    lines = [str(cog.describe(g, a)) for a in cog.staged(g, plan, ctx.author)]
     view = base.Confirm(cog, ctx.author.id, plan, ctx)
     view.opts = {"bag": job.bag}
 
