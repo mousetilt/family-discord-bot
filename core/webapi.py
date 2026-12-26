@@ -47,6 +47,7 @@ IMAGE_MODES = ("ai", "plain", "url", "file", "none")  # file — своя кар
 PINGS = ("", "news", "here", "everyone")
 RANKS = {"newbie": "Новички", "member": "Члены семьи", "senior": "Старший состав"}  # эти можно и списком: «member,newbie»
 FAIL_PAUSE = 1.5
+BODY_SEC = 60         # столько ждём тело запроса: картинка с медленного интернета успеет, придержанный нарочно — нет
 
 
 def ensure(db):
@@ -392,9 +393,14 @@ class ApiPages:
         what, did = request.match_info.get("what", ""), request.match_info.get("did")
         act = request.match_info.get("act", "")
         try:
-            body = await request.json() if request.method == "POST" and request.can_read_body else {}
+            async with asyncio.timeout(BODY_SEC):
+                body = await request.json() if request.method == "POST" and request.can_read_body else {}
+        except asyncio.TimeoutError:
+            return jerr("Запрос не дослан вовремя", 408)
         except (ValueError, UnicodeDecodeError):
             return jerr("Тело запроса — не JSON")
+        if await self.api_user(request) != uid:  # ключ сменили, пока чужой запрос придерживал конец тела
+            return jerr("Неверный ключ. Создай новый: сайт → «Бот» → «Ключ для Claude».", 401)
         if not isinstance(body, dict):
             return jerr("Тело запроса — объект JSON")
         if what == "me":
