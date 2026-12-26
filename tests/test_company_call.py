@@ -710,6 +710,24 @@ class Buttons(Case):
         self.assertIn("📋 **Контракты разобрали**\n🔵 🎣", self.text())
         self.assertEqual(self.buttons(), [])
 
+    async def test_one_is_taken_others_are_free(self):
+        """Взяли один из четырёх: «разобрали» над списком свободных — неправда. То же, когда его сдали или закрыли."""
+        await self.call()
+        await self.press(BOB, "cmp:take:fish:1", self.card())
+        self.assertIn("📋 **Есть свободные контракты:**\n🔵 🎣", self.text())
+        self.assertIn("Ещё свободны: 🌿", self.text())
+        self.at += 600
+        co.done(self.db, GID, "fish", BOB)
+        await self.tick()
+        self.assertIn("📋 **Есть свободные контракты:**\n✅ 🎣", self.text())
+        co.set_opened(self.db, GID, ["herbs", "city"])
+        await self.tick()
+        self.assertIn("📋 **Есть свободные контракты:**\nЕщё свободны: 🌿", self.text())
+        for key in ("herbs", "city"):
+            co.take(self.db, GID, key, ANN)
+        await self.tick()
+        self.assertIn("📋 **Свободных контрактов сейчас нет**", self.text())
+
 
 class Foreign(Case):
     HOME = ON = False

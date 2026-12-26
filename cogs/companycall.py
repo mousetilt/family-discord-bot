@@ -122,7 +122,8 @@ def call_text(db, gid, card, role, place, at):
     kinds = {kind for kind, _ in rows.values()}
     take = [k for k, (kind, _) in rows.items() if kind in ("soon", "free")] + more
     head = "📋 **Контракты снова можно брать:**" if "free" in kinds else "⏳ **Скоро можно брать:**" if "soon" in kinds else \
-        "⏳ **Перерыв ещё идёт:**" if "rest" in kinds else "📋 **Контракты разобрали**"
+        "⏳ **Перерыв ещё идёт:**" if "rest" in kinds else "📋 **Есть свободные контракты:**" if more else \
+        "📋 **Контракты разобрали**" if rows else "📋 **Свободных контрактов сейчас нет**"
     tail = ["Время примерное: в игре контракт мог открыться раньше — проверьте. Взяли — жмите кнопку"] if "soon" in kinds else \
         ["Взяли — жмите кнопку" + (f", сдали — отметьте в {place.mention}" if place else "")] if take else \
         [f"Сдали — отметьте в {place.mention}"] if place and "work" in kinds else []
