@@ -133,8 +133,11 @@ MIGRATIONS = {
 }
 
 # Альянс убран из бота (2026.11.29) — его таблицы и настройки удаляются из старых баз при старте
-DROPPED_TABLES = ("alliance_families", "alliance_votes", "alliance_ballots", "alliance_bl", "alliance_log")
-DROPPED_SETTINGS = "DELETE FROM settings WHERE key='alliance_charter' OR key LIKE 'hub:%'"
+DROPPED_TABLES = ("alliance_families", "alliance_votes", "alliance_ballots", "alliance_bl", "alliance_log",
+                  # слежка за онлайном и журнал Telegram: стереть разрешил владелец 25.12.2026
+                  "presence_log", "watch_targets", "tg_sessions", "tg_state", "tg_gaps")
+DROPPED_SETTINGS = ("DELETE FROM settings WHERE key='alliance_charter' OR key LIKE 'hub:%' OR key='presence:alive' "
+                    "OR key LIKE 'watch:%'")
 
 # ---- миграция v1 → v2 (всё на guild_id) ----
 # Таблицы, в которые просто добавляется колонка guild_id (первичный ключ не меняется)
@@ -172,7 +175,8 @@ class DB:
                 log.warning("WAL не включился: %s", e)
         self._migrate_legacy(home_gid)
         self.c.executescript(SCHEMA)
-        for t in DROPPED_TABLES:
+        gone = [t for t in DROPPED_TABLES if self._cols(t)]
+        for t in gone:
             self.c.execute(f"DROP TABLE IF EXISTS {t}")
         self.c.execute(DROPPED_SETTINGS)
         for table, cols in MIGRATIONS.items():
@@ -182,6 +186,12 @@ class DB:
                     self.c.execute(f"ALTER TABLE {table} ADD COLUMN {col} {typ}")
         self.c.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         self.c.commit()
+        if gone and path != ":memory:":
+            try:  # стёртое не остаётся ни в свободных страницах файла, ни в журнале рядом с ним
+                self.c.execute("VACUUM")
+                self.c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.Error as e:
+                log.warning("Сжать базу после удаления таблиц не вышло: %s", e)
 
     # ---------- миграции ----------
     def _cols(self, table):

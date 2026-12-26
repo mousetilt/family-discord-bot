@@ -11,6 +11,7 @@ from cogs import control
 from core import company as co
 from core import config, family, health, layout, livepanel, privacy
 from tests import discord_stand
+from tests.test_company import extra
 from tests.discord_stand import CHAT, GID, LOGS, ROLES, Stand, fail, ow
 
 ANN, BOB, LEAD, GUEST, BOARD, BELL = 1, 2, 3, 4, 700, 701  # BOARD — канал компании, BELL — «уведомления»
@@ -65,8 +66,9 @@ class Case(unittest.IsolatedAsyncioTestCase):
         await self.cog.loop.coro(self.cog)
         await self.s.settle()
 
-    def done(self, key="fish", at=None, uid=ANN, **kw):
-        return co.done(self.db, GID, key, uid, now=self.at if at is None else at, **kw)["id"]
+    def done(self, key="fish", at=None, uid=ANN, again=False):
+        at = self.at if at is None else at
+        return extra(self.db, GID, key, uid, at) if again else co.done(self.db, GID, key, uid, now=at)["id"]
 
     def said(self):
         return [b for b, _ in self.s.sent("POST", f"/channels/{CHAT}/messages")]
@@ -293,7 +295,7 @@ class Call(Case):
         self.assertEqual(body["content"], f"<@&{self.role().id}>\n📋 **Контракты снова можно брать:**\n"
                                           f"🎣 Дары реки: сдать 35 кг рыбы, участникам 52 500 ₽\n"
                                           "Ещё свободны: 🌿 Травы и ягоды, 🚕 Городские перевозки, ⛏ Стройка и шахта\n"
-                                          f"Сдали — жмите кнопку в <#{BOARD}>")
+                                          f"Взяли — отметьте в <#{BOARD}>, сдали — нажмите ту же кнопку")
         self.assertEqual(body["allowed_mentions"], {"parse": [], "roles": [self.role().id]})
         self.assertFalse(body.get("flags"))
         await self.tick(T + 9 * H)
@@ -397,6 +399,31 @@ class Call(Case):
         text = self.said()[-1]["content"]
         self.assertIn("🌿 Травы и ягоды: сдать", text)
         self.assertIn("Ещё свободны: 🎣 Дары реки", text)
+
+    async def test_taken_is_not_free(self):
+        """Взятое в работу в «Ещё свободны» не пишем, и звать на него уже не надо."""
+        self.done("herbs", T + H)
+        await self.rest()
+        co.take(self.db, GID, "city", BOB, now=T + 60)
+        await self.tick(T + 8 * H)
+        self.assertIn("Ещё свободны: ⛏ Стройка и шахта\n", self.said()[0]["content"])
+        num = co.take(self.db, GID, "herbs", BOB, now=T + 9 * H)["id"]  # освободился — и взяли раньше, чем бот позвал
+        await self.tick(T + 9 * H + 10)
+        self.assertEqual(len(self.said()), 1)
+        co.untake(self.db, GID, "herbs", num, BOB, now=T + 9 * H + 60)  # по ошибке — тогда зовём
+        await self.tick(T + 9 * H + 70)
+        self.assertIn("Травы и ягоды: сдать", self.said()[1]["content"])
+
+    async def test_taken_and_sold_waits_for_the_new_rest(self):
+        await self.rest()
+        co.take(self.db, GID, "fish", BOB, now=T + 8 * H)
+        await self.tick(T + 8 * H + 5)
+        self.done(at=T + 10 * H)
+        await self.tick(T + 10 * H)
+        await self.tick(T + 18 * H - 1)
+        self.assertEqual(self.said(), [])
+        await self.tick(T + 18 * H)
+        self.assertEqual(len(self.said()), 1)
 
     async def test_second_mark_cancelled_first_still_rests(self):
         self.done()

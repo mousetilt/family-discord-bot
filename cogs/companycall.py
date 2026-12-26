@@ -61,6 +61,8 @@ def follow(db, gid, at):
                 if num < row["done_id"] or at - ready >= LATE:  # сдачу отменили — или новость устарела
                     db.q("DELETE FROM company_wait WHERE guild_id=? AND contract=?", gid, key)
                     continue
+                if co.work(db, gid, key, at):
+                    continue  # его уже взяли — звать не на что; снимут с работы — позовём
                 due.append((key, num, ready))
             if row is None or (row["done_id"], row["ready"]) != (num, ready):
                 db.q("INSERT OR REPLACE INTO company_wait(guild_id, contract, done_id, ready) VALUES(?,?,?,?)", gid, key, num, ready)
@@ -72,7 +74,7 @@ def call_text(keys, role, place, free=()):
     rows = [f"{c.icon} {c.name}: {c.goal}, участникам {money(co.pay(c.key))} ₽" for c in (co.CONTRACTS[k] for k in keys)]
     return "\n".join([*([role.mention] if role else []), "📋 **Контракты снова можно брать:**", *rows,
                       *([f"Ещё свободны: {', '.join(f'{co.CONTRACTS[k].icon} {co.CONTRACTS[k].name}' for k in free)}"] if free else []),
-                      *([f"Сдали — жмите кнопку в {place.mention}"] if place else [])])
+                      *([f"Взяли — отметьте в {place.mention}, сдали — нажмите ту же кнопку"] if place else [])])
 
 
 class CompanyCall(commands.Cog):
@@ -272,7 +274,7 @@ class CompanyCall(commands.Cog):
             self.solved(guild, "ping")
         order = list(co.CONTRACTS)
         keys = {k for k, *_ in due}
-        free = [k for k in co.opened(db, guild.id) if k not in keys and not co.ready_at(db, guild.id, k, at)]
+        free = [k for k in co.opened(db, guild.id) if k not in keys and not co.ready_at(db, guild.id, k, at) and not co.work(db, guild.id, k, at)]
         text = call_text(sorted(keys, key=order.index), role, self.bot.ch(guild, "company"), free)
         try:
             msg = await chat.send(text, allowed_mentions=discord.AllowedMentions(everyone=False, users=False, roles=[role] if role else False))

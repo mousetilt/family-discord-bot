@@ -20,7 +20,7 @@ from aiohttp.test_utils import TestClient, TestServer  # noqa: E402
 from discord.ext import tasks  # noqa: E402
 
 from cogs import daily, web as w  # noqa: E402
-from core import analyst, webapi, webmcp  # noqa: E402
+from core import analyst, mcpactions, webapi, webmcp  # noqa: E402
 from core.db import DB  # noqa: E402
 from tests.discord_stand import CHAT, GID, LOGS, ROLES, Stand, ow  # noqa: E402
 from tests.test_web import LEAD, OWNER, make_bot  # noqa: E402
@@ -72,6 +72,24 @@ class Site(unittest.TestCase):
         self.assertEqual(d["error"]["code"], code, d)
         return d
 
+    def test_actions_are_locked(self):
+        """Карточки «Выполнить» ещё не доделаны: Claude о них не знает и позвать их не может, на сайте их нет."""
+        async def fn():
+            names = [t["name"] for t in (await self.ask(msg("tools/list")))["result"]["tools"]]
+            self.assertEqual(set(webmcp.TOOLS) - set(names), set(mcpactions.ACTS))
+            for name in mcpactions.ACTS:
+                d = await self.ask(msg("tools/call", name=name, arguments={}))
+                self.assertIn("Нет такого инструмента", d["error"]["message"])
+            text = (await self.ask(msg("initialize", protocolVersion=webmcp.LEGACY[0], capabilities={}, clientInfo={"name": "x", "version": "1"})))
+            text = text["result"]["instructions"]
+            self.assertIn("изменить, написать или удалить что-либо нельзя", text)
+            self.assertIn("С чего начать: «что ждёт решения»", text)
+            self.assertNotIn("prepare", text)
+            block = self.cog.mcp_block({"u": LEAD, "e": 1})
+            self.assertIn("Claude только смотрит", block)
+            self.assertNotIn("act_on", block)
+        self.go(fn)
+
     # ---------- протокол ----------
     def test_old_clients(self):
         async def fn():
@@ -82,7 +100,7 @@ class Site(unittest.TestCase):
                 self.assertIn("не указания", d["result"]["instructions"])
                 self.assertIsNone(await self.ask({"jsonrpc": "2.0", "method": "notifications/initialized"}, {"MCP-Protocol-Version": ver}, 202))
                 d = await self.ask(msg("tools/list", "а1"), {"MCP-Protocol-Version": ver})
-                self.assertEqual((d["id"], [t["name"] for t in d["result"]["tools"]]), ("а1", list(webmcp.TOOLS)))
+                self.assertEqual((d["id"], [t["name"] for t in d["result"]["tools"]]), ("а1", list(webmcp.shown())))
                 self.assertNotIn("resultType", d["result"])
             self.assertEqual(self.answer.content_type, "application/json")
             self.assertNotIn("Mcp-Session-Id", self.answer.headers)
@@ -101,7 +119,7 @@ class Site(unittest.TestCase):
             self.assertEqual((r["resultType"], r["supportedVersions"][0]), ("complete", webmcp.MODERN))
             self.assertIn(M + "serverInfo", r["_meta"])
             r = (await self.ask(*modern("tools/list")))["result"]
-            self.assertEqual(([t["name"] for t in r["tools"]], r["resultType"]), (list(webmcp.TOOLS), "complete"))
+            self.assertEqual(([t["name"] for t in r["tools"]], r["resultType"]), (list(webmcp.shown()), "complete"))
             r = (await self.ask(*modern("tools/call", "families", arguments={})))["result"]
             self.assertEqual((r["isError"], r["resultType"], r["content"][0]["type"]), (False, "complete", "text"))
             self.assertEqual((await self.ask(*modern("ping")))["result"], {"resultType": "complete"})
@@ -296,6 +314,9 @@ class Tools(unittest.IsolatedAsyncioTestCase):
         for uid, name, roles in ((1, "Никита Ульянов", ("member", "leader")), (2, "Ваня Петров", ("member",)), (3, "Коля Ветров", ("member",)),
                                  (4, "Коля Снегов", ("member",))):
             st.person(uid, name, roles)
+        ready = patch.object(mcpactions, "READY", True)
+        ready.start()
+        self.addCleanup(ready.stop)
         with patch.object(tasks.Loop, "start"):  # фоновые проверки тут ни к чему: им нужна сеть
             await st.start()
             for ext in ("activity", "gatherings", "daily", "treasury", "forumwatch", "context_menus", "assistant", "maintenance", "recruit", "jobs",
@@ -376,7 +397,7 @@ class Tools(unittest.IsolatedAsyncioTestCase):
 
     ALL = (("families", {}), ("overview", {}), ("person", {"name": "Ваня"}), ("tables", {}), ("query", {"sql": "SELECT * FROM people"}),
            ("query", {"sql": "SELECT * FROM voice"}), ("query", {"sql": "SELECT * FROM newbie_form"}), ("query", {"sql": "SELECT * FROM journal"}),
-           ("chat_search", {"words": "улетел"}), ("forum_cases", {}), ("law_search", {"question": "кража автомобиля"}), ("bot_health", {}))
+           ("chat_search", {"words": "улетел"}), ("forum_cases", {}), ("law_search", {"question": "кража автомобиля"}), ("bot_health", {}), ("actions", {}), ("action_status", {}))
 
     async def test_families_and_choice(self):
         t = await self.call("families")
@@ -503,10 +524,10 @@ class Tools(unittest.IsolatedAsyncioTestCase):
         self.assertIn("555", text)  # открытые ответы — на месте
 
     async def test_every_tool_is_checked(self):
-        self.assertEqual({t for t, _ in self.ALL}, set(webmcp.TOOLS))
+        self.assertEqual({t for t, _ in self.ALL}, set(webmcp.TOOLS) - {"prepare"})  # он один что-то пишет: tests/test_mcp_actions
         for name, spec in webmcp.TOOLS.items():
-            self.assertTrue(spec["annotations"]["readOnlyHint"], name)
-            self.assertTrue(name == "families" or "family" in spec["inputSchema"]["properties"], name)
+            self.assertEqual(spec["annotations"]["readOnlyHint"], name != "prepare", name)
+            self.assertTrue(name in ("families", "action_status") or "family" in spec["inputSchema"]["properties"], name)
         self.assertIn(ROLES["leader"], [r.id for r in self.g.get_member(1).roles])
 
 

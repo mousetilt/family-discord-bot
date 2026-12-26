@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 """Компания семьи в игре («Россия Онлайн», обновление 25.12.2026): контракты, перерывы, рейтинг. Без Discord и сети.
 
-В официальном API игры компаний нет (проверено 25.12.2026), поэтому счёт ведём сами: сдали контракт — нажали кнопку.
+В официальном API игры компаний нет (проверено 25.12.2026), поэтому счёт ведём сами: взяли контракт — отметили, сдали — отметили.
+Состояния контракта: свободен → в работе (work) → перерыв (ready_at). XP даёт только сдача, и в перерыв второй сдачи не бывает.
 Цифры сняты с экрана игры и продиктованы Главой, правятся здесь. Рейтинг: последнее число, которое назвало руководство
 (company:xp на момент company:xp_ts), плюс 8 за каждый контракт, отмеченный после. Всё по guild_id."""
 import datetime as dt
@@ -11,6 +12,7 @@ from typing import NamedTuple
 
 XP = 8              # рейтинга за один контракт
 REST = 8 * 3600     # перерыв: раньше тот же контракт снова не взять
+WORK = 24 * 3600    # столько в игре даётся на взятый контракт
 REST_MAX = REST     # дальше этого конец перерыва руками не поставить: «в 16:30», сказанное в 18:00, — это не завтра, а ошибка
 EARLIER = 720       # «сдали раньше»: не больше чем на столько минут
 SHARE = 25          # доля компании с награды, %; остальное — участникам по вкладу
@@ -24,7 +26,9 @@ CREATE TABLE IF NOT EXISTS company_done(id INTEGER PRIMARY KEY AUTOINCREMENT, gu
 CREATE INDEX IF NOT EXISTS company_done_i ON company_done(guild_id, contract, ts);
 CREATE TABLE IF NOT EXISTS company_who(done_id INTEGER NOT NULL, guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
     ts INTEGER NOT NULL, PRIMARY KEY(done_id, user_id));
-"""
+CREATE TABLE IF NOT EXISTS company_work(id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, contract TEXT NOT NULL,
+    ts INTEGER NOT NULL, by_id INTEGER, after_id INTEGER NOT NULL);
+"""  # company_work: одна строка на контракт; after_id — последняя сдача на момент взятия, новее неё — взятое уже сдали
 
 
 class Contract(NamedTuple):
@@ -245,11 +249,10 @@ def mates(db, done_id):
     return [r["user_id"] for r in db.all("SELECT user_id FROM company_who WHERE done_id=? ORDER BY ts, rowid", int(done_id))]
 
 
-def done(db, gid, key, uid, again=False, now=None, leave=0):
+def done(db, gid, key, uid, now=None):
     """Человек отметил: контракт сдан. → словарь: what — new (новая сдача, +8) · mate (его уже отметили в этот перерыв, человек
-    добавлен в участники) · same (он уже отмечен); id, ready, xp. Руководство поставило время, а сдачу забыли отметить — первый, кто
-    нажал, её записывает, время остаётся. again — сдали ещё раз, хотя перерыв по нашему счёту не прошёл;
-    leave — прошлая сдача, куда человека только что записали по ошибке: оттуда убираем."""
+    добавлен в участники) · same (он уже отмечен); id, ready, xp. Пока идёт перерыв отмеченной сдачи, второй не бывает: в игре тот же
+    контракт раньше не сдать. Руководство поставило время, а сдачу забыли отметить — первый её записывает, время остаётся."""
     if key not in CONTRACTS:
         raise ValueError(key)
     now = int(now or time.time())
@@ -257,13 +260,11 @@ def done(db, gid, key, uid, again=False, now=None, leave=0):
         r = last(db, gid, key)
         end, did = rest(db, gid, key)
         forgot = end > now and not did
-        if end > now and did and not again:
+        if end > now and did:
             what = "same" if uid in mates(db, did) else "mate"
         else:
             what = "new"
             did = db.q("INSERT INTO company_done(guild_id, contract, ts, by_id) VALUES(?,?,?,?)", int(gid), key, now, int(uid)).lastrowid
-            if leave and r and r["id"] == leave and set(mates(db, leave)) - {uid}:
-                db.q("DELETE FROM company_who WHERE done_id=? AND user_id=?", leave, int(uid))
             if forgot:  # иначе время прошлой сдачи само теряет силу (own_rest), а отменят эту — снова верно
                 db.gset(gid, f"company:rest:{key}", f"{end}:{did}:{did}:{r['id'] if r else 0}")
         if what != "same":
@@ -271,11 +272,42 @@ def done(db, gid, key, uid, again=False, now=None, leave=0):
     return {"what": what, "id": did, "ready": ready_at(db, gid, key, now), "xp": xp(db, gid)}
 
 
-def may_again(db, gid, key, uid, now=None):
-    """Словами сказали «сдали ещё раз»: верим тому, кто сам был в прошлой сдаче, и не сразу после неё. Иначе каждый, кто скажет это
-    об одной и той же сдаче, прибавил бы ещё 8 XP."""
-    r = last(db, gid, key)
-    return bool(r and uid in mates(db, r["id"]) and int(now or time.time()) - r["ts"] >= 600)
+# ---------- в работе ----------
+def work(db, gid, key, now=None):
+    """Контракт взяли и ещё не сдали → строка company_work (ts, by_id) или None. Запись о взятии сама теряет силу, когда после неё
+    появилась сдача или руководство поставило перерыв, а убрали их — снова верна. Не сдали за сутки — контракт свободен, без XP."""
+    r = db.one("SELECT * FROM company_work WHERE guild_id=? AND contract=? ORDER BY id DESC LIMIT 1", int(gid), key)
+    if not r or r["ts"] + WORK <= int(now or time.time()) or rest(db, gid, key)[0] > r["ts"]:
+        return None
+    newer = db.one("SELECT 1 FROM company_done WHERE guild_id=? AND contract=? AND id>?", int(gid), key, r["after_id"])
+    return None if newer else r
+
+
+def take(db, gid, key, uid, now=None):
+    """Человек отметил: контракт взяли. → словарь: what — taken · busy (уже в работе) · rest (перерыв); id, by, till (до какого времени
+    в работе либо когда кончится перерыв)."""
+    if key not in CONTRACTS:
+        raise ValueError(key)
+    now = int(now or time.time())
+    with db.tx():
+        if ready := ready_at(db, gid, key, now):
+            return {"what": "rest", "id": 0, "by": None, "till": ready}
+        if r := work(db, gid, key, now):
+            return {"what": "busy", "id": r["id"], "by": r["by_id"], "till": r["ts"] + WORK}
+        n = db.one("SELECT MAX(id) n FROM company_done WHERE guild_id=? AND contract=?", int(gid), key)["n"] or 0
+        db.q("DELETE FROM company_work WHERE guild_id=? AND contract=?", int(gid), key)
+        num = db.q("INSERT INTO company_work(guild_id, contract, ts, by_id, after_id) VALUES(?,?,?,?,?)", int(gid), key, now, int(uid), n).lastrowid
+    return {"what": "taken", "id": num, "by": int(uid), "till": now + WORK}
+
+
+def untake(db, gid, key, num, uid=None, now=None):
+    """Снять с работы именно это взятие: взявший по ошибке — своё (uid), руководство — любое (uid=None). → вышло ли."""
+    with db.tx():
+        r = work(db, gid, key, now)
+        if not r or r["id"] != int(num) or uid is not None and r["by_id"] != uid:
+            return False
+        db.q("DELETE FROM company_work WHERE id=?", r["id"])
+    return True
 
 
 def undo(db, gid, done_id, uid):
@@ -347,9 +379,10 @@ def state(db, gid, now=None):
     items = []
     for k in opened(db, gid):
         c, r = CONTRACTS[k], last(db, gid, k)
-        best = offers(db, gid, k)[:1]
+        best, w = offers(db, gid, k)[:1], work(db, gid, k, now)
         items.append({"key": k, "icon": c.icon, "name": c.name, "short": c.short, "goal": c.goal, "unit": c.unit, "pay": pay(k),
                       "ready": ready_at(db, gid, k, now), "last": r["ts"] if r else 0, "mates": mates(db, r["id"]) if r else [],
+                      "work": w["ts"] + WORK if w else 0, "work_id": w["id"] if w else 0, "taker": w["by_id"] if w else None,
                       "ceiling": ceiling(k), "offer": best[0] if best else None})
     return {"xp": value, "cls": cls, "next": nxt, "need": need, "left": left(value), "contracts": items,
             "today": count(db, gid, day_start(now)), "week": count(db, gid, now - 7 * 86400), "top": top(db, gid, now - 7 * 86400),
@@ -357,6 +390,11 @@ def state(db, gid, now=None):
 
 
 # ---------- слова ----------
+WRONG = "Перерыв у бота неверный? Его поправят совет и старший состав."
+ONCE = ("В игре один и тот же контракт раньше чем через 8 часов снова не сдать, поэтому вторую сдачу не записываю. Перерыв у бота неверный — "
+        "скажи совету или старшему составу: они правят его кнопкой «⚙️ Поправить».")
+
+
 def clock(ts, now=None):
     """Время по Москве: «01:55», не сегодня — «26.12 в 01:55» (для картинки и голоса; в чате — метка Discord)."""
     d, today = dt.datetime.fromtimestamp(ts, MSK), dt.datetime.fromtimestamp(now or time.time(), MSK).date()
@@ -395,7 +433,18 @@ def done_text(res, key, stamp=True):
     c, need = CONTRACTS[key], rank(res["xp"])[2]
     when = f"в <t:{res['ready']}:t>" if stamp else at_clock(res["ready"])
     if res["what"] == "same":
-        return f"Ты уже отмечен: «{c.name}». Снова можно брать {when}."
+        return f"Ты уже отмечен: «{c.name}». Снова можно брать {when}. {WRONG}"
     if res["what"] == "mate":
-        return f"🤝 «{c.name}» уже отметили, добавил тебя в участники. Снова можно брать {when}."
+        return f"🤝 «{c.name}» уже отметили, добавил тебя в участники. Снова можно брать {when}. {WRONG}"
     return f"✅ «{c.name}» сдан: +{XP} XP, теперь **{res['xp']}**{f' из {need}' if need else ''}. Снова можно брать {when}."
+
+
+def take_text(res, key, stamp=True, who=None):
+    """Что ответить тому, кто взял контракт (res — ответ take). who — кто взял раньше (строка), если уже в работе."""
+    c = CONTRACTS[key]
+    when = f"<t:{res['till']}:t>" if stamp else clock(res["till"], res["till"])
+    if res["what"] == "rest":
+        return f"⏳ «{c.name}» на перерыве, взять можно в {when}. {WRONG}"
+    if res["what"] == "busy":
+        return f"🔵 «{c.name}» уже в работе до {when}{f', взял {who}' if who else ''}. Сдадите — нажмите ту же кнопку или скажите мне."
+    return f"▶️ «{c.name}» в работе до {when}. Сдадите — нажмите ту же кнопку или скажите мне, тогда и будет +{XP} XP."

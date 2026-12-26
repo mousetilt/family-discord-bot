@@ -401,6 +401,74 @@ class Work(Case):
         self.boards(False)
         self.assertLess(len((await self.show())["embed"]), 6000)
 
+    async def test_list_instead_of_picture(self):
+        """«Картинка вместо списка» выключили: на том же сообщении — полный список, прежней картинки нет; включили — вернулась."""
+        self.drawn()
+        with patch("asyncio.sleep", AsyncMock()):
+            await self.cog.post_panels(self.g, False)
+            self.assertIn("file", self.c.sent[0])
+            family.set_action(self.db, GID, "jobs", "board", False)
+            await self.cog.refresh(self.g)
+            kw = self.c.edits[-1]
+            self.assertEqual(kw["attachments"], [])
+            self.assertIsNone(kw["embed"].image.url)
+            text = words(kw)
+            for part in ("Отметились: **2** · ещё нет: **1**", "🚓 МВД (2)", "• <@1> · лейтенант\n• <@3> · 🤝 не из семьи", "Ещё не отметились (1)", "<@2>"):
+                self.assertIn(part, text)
+            self.assertEqual(buttons(kw), buttons(self.c.sent[0]))
+            n = len(self.c.edits)
+            await self.cog.refresh(self.g)
+            self.assertEqual(len(self.c.edits), n)  # ничего не изменилось — сообщение не трогаем
+            family.set_action(self.db, GID, "jobs", "board", True)
+            await self.cog.refresh(self.g)
+        self.assertEqual(len(self.c.edits[-1]["attachments"]), 1)
+        self.assertEqual(len(self.c.sent), 1)
+
+    async def test_big_family_list(self):
+        """Список не упирается в пределы Discord: место — в нескольких полях, самые длинные укорочены, строки и маленькие места целы."""
+        family.set_action(self.db, GID, "jobs", "board", False)
+        for i in range(120):
+            self.cog.set_job(self.g, self.person(f"Человек {i}", "member").id, "🏥 Больница", "врач-хирург")
+        e = (await self.show())["embed"]
+        self.assertEqual(words({"embed": e}).count("· врач"), 120)  # 120 человек в одном месте видны все
+        self.assertIn("\u200b", [f.name for f in e.fields])
+        for i in range(400):
+            self.cog.set_job(self.g, self.person(f"Ещё {i}", "member").id, ["🌾 Фарм", "🏥 Больница", "Старое"][i % 3], "очень длинная должность")
+        for i in range(200):
+            self.person(f"Молчун {i}", "member")
+        e = (await self.show())["embed"]
+        self.assertLessEqual(len(e), 6000)
+        self.assertLessEqual(len(e.fields), 25)
+        self.assertTrue(all(0 < len(f.value) <= 1024 for f in e.fields))
+        text = words({"embed": e})
+        for part in ("• <@1> · лейтенант", "🏥 Больница (253)", "Другие места (133)", "Ещё не отметились (201)"):
+            self.assertIn(part, text)
+        self.assertRegex(text, r"… и ещё \d+ — `/работа кто`")
+        self.assertEqual(text.count("<@"), len(__import__("re").findall(r"<@\d+>", text)))  # ни одно имя не разрезано
+
+    async def test_home_gets_list_once(self):
+        self.assertTrue(family.action_on(self.db, GID, "jobs", "board"))  # остальным семьям ничего не меняем
+        self.assertIsNone(self.db.gget(GID, "jobs:text_init"))
+        with patch.object(type(self.bot), "home_id", GID):
+            self.cog.first_run()
+            self.assertFalse(family.action_on(self.db, GID, "jobs", "board"))
+            family.set_action(self.db, GID, "jobs", "board", True)
+            self.cog.first_run()
+        self.assertTrue(family.action_on(self.db, GID, "jobs", "board"))  # включили сами — больше не выключаем
+
+    async def test_who_command_is_whole(self):
+        """«И ещё N» ведёт в /работа кто: там все, сколько бы сообщений ни вышло."""
+        from cogs.jobs import Jobs
+        for i in range(90):
+            self.cog.set_job(self.g, self.person(f"Человек {i}", "member").id, "🚓 МВД", "очень длинная должность")
+        inter = self.click(self.a)
+        inter.followup.send = AsyncMock()
+        await Jobs.who_cmd.callback(self.cog, inter, "МВД")
+        parts = [c.args[0] for c in (*inter.response.send_message.call_args_list, *inter.followup.send.call_args_list)]
+        self.assertGreater(len(parts), 1)
+        self.assertTrue(all(len(p) <= 2000 for p in parts))
+        self.assertEqual("".join(parts).count("· очень"), 90)
+
     async def test_deleted_panel_comes_back(self):
         with patch("asyncio.sleep", AsyncMock()):
             await self.cog.post_panels(self.g, False)
@@ -750,7 +818,7 @@ class Relations(Case):
         for i in range(200):
             self.db.q("INSERT INTO relations(guild_id, family, status, note) VALUES(?,?,?,?)", GID, f"Очень длинное имя семьи {i}",
                       ("ally", "pact", "war", "tension", "neutral")[i % 5], "подробная заметка " * 5)
-        for i in range(60):
+        for i in range(120):
             self.db.q("INSERT INTO treaties(guild_id, family, title) VALUES(?,?,?)", GID, f"Семья {i}", "Договор о совместной охране " * 2)
         for on in (True, False):
             self.boards(on)

@@ -13,6 +13,7 @@ from PIL import Image
 from cogs import control
 from core import company as co
 from core import config, family, livepanel, panelart, privacy
+from tests.test_company import extra
 from tests.discord_stand import BOT, GID, LOGS, ROLES, Stand, fail
 
 ANN, BOB, LEAD, GUEST, GAME = 1, 2, 3, 4, 700  # GAME — категория «В ИГРЕ»
@@ -74,6 +75,16 @@ class Case(unittest.IsolatedAsyncioTestCase):
         return out
 
 
+    async def sold(self, uid, key="fish"):
+        """Контракт свободен, человек жмёт его кнопку и говорит «Уже сдали»."""
+        await self.press(uid, f"cmp:done:{key}")
+        return await self.press(uid, next(x for x in self.last_buttons() if x.startswith("cmp:past:")))
+
+    def button(self, key="fish"):
+        """Кнопка контракта на панели."""
+        return next(c for r in self.panel()["components"] for c in r["components"] if c["custom_id"].split(":")[2:3] == [key])
+
+
 class Setup(Case):
     async def test_home_gets_everything(self):
         """Главный сервер: модуль включился сам, канал в «В ИГРЕ» видит только семья, рейтинг начат с 48."""
@@ -111,6 +122,7 @@ class Setup(Case):
         shown = dict(self.panel())
         del self.s.messages[mid]
         await self.press(ANN, "cmp:done:fish", message=shown)
+        await self.press(ANN, "cmp:past:fish")
         self.assertNotEqual(int(self.db.gget(GID, "panel:company")), mid)
         self.assertIn("⏳", self.panel()["embeds"][0]["description"])
 
@@ -166,56 +178,148 @@ class Setup(Case):
 
 
 class Press(Case):
-    async def test_one_press(self):
+    async def test_free_asks_first(self):
+        """Свободен: само нажатие ничего не засчитывает — спрашиваем только нажавшего."""
+        self.assertEqual((self.button()["style"], self.button()["label"]), (3, "🎣 Рыба"))
         said = await self.press(ANN, "cmp:done:fish")
-        self.assertIn("«Дары реки» сдан: +8 XP, теперь **56** из 500", said)
-        self.assertTrue(self.s.replies[-1]["flags"] & 64)  # видно только нажавшему
-        self.assertEqual(self.last_buttons(), ["cmp:undo:1", "cmp:early:1"])
-        styles = {c["custom_id"]: c["style"] for c in self.panel()["components"][0]["components"]}
-        self.assertEqual((styles["cmp:done:fish"], styles["cmp:done:herbs"]), (2, 3))  # перерыв — серая, можно брать — зелёная
+        self.assertIn("Что отметить?", said)
+        self.assertTrue(self.s.replies[-1]["flags"] & 64)
+        self.assertEqual(self.last_buttons(), ["cmp:take:fish", "cmp:past:fish"])
+        self.assertEqual((self.n(), self.n("company_work"), co.xp(self.db, GID)), (0, 0, 48))
 
-    async def test_double_press_and_mates(self):
-        shown = self.panel()
-        for uid in (ANN, ANN, BOB):  # нажали почти разом
-            self.s._interaction(uid, 3, {"custom_id": "cmp:done:fish", "component_type": 2}, shown)
+    async def test_take_and_sell(self):
+        await self.press(ANN, "cmp:done:fish")
+        said = await self.press(ANN, "cmp:take:fish")
+        till = co.work(self.db, GID, "fish")["ts"] + co.WORK
+        self.assertIn(f"«Дары реки» в работе до <t:{till}:t>", said)
+        self.assertEqual(self.s.replies[-1]["type"], 7)  # вопрос сменился ответом: старые кнопки не висят
+        self.assertEqual(self.last_buttons(), ["cmp:untake:fish:1"])
+        self.assertEqual((self.n(), co.xp(self.db, GID)), (0, 48))
+        self.assertEqual((self.button()["custom_id"], self.button()["style"], self.button()["label"]), ("cmp:sold:fish:1", 1, "✅ Сдали: Рыба"))
+        self.assertIn(f"🔵 🎣 **Дары реки** — в работе до <t:{till}:t>, взял <@{ANN}>", self.panel()["embeds"][0]["description"])
+        said = await self.press(BOB, "cmp:sold:fish:1")  # сдаёт любой: нажал — сдали
+        self.assertIn("«Дары реки» сдан: +8 XP, теперь **56** из 500", said)
+        self.assertEqual((self.s.replies[-1]["type"], self.last_buttons()), (4, ["cmp:undo:1", "cmp:early:1"]))
+        self.assertEqual((self.button()["custom_id"], self.button()["style"]), ("cmp:done:fish", 2))
+
+    async def test_already_sold(self):
+        self.assertIn("сдан: +8 XP, теперь **56**", await self.sold(ANN))
+        self.assertEqual(self.last_buttons(), ["cmp:undo:1", "cmp:early:1"])
+        self.assertEqual((self.button()["style"], self.button("herbs")["style"]), (2, 3))
+
+    async def test_pressed_at_once(self):
+        """Нажали почти разом: одно взятие, одна сдача, остальные — участники."""
+        await self.press(ANN, "cmp:done:fish")
+        ask = self.s.shown()[0]
+        for uid in (ANN, BOB, ANN):
+            self.s._interaction(uid, 3, {"custom_id": "cmp:take:fish", "component_type": 2}, ask)
+        await self.s.settle()
+        self.assertEqual((self.n("company_work"), co.work(self.db, GID, "fish")["by_id"], self.n()), (1, ANN, 0))
+        self.assertIn(f"уже в работе до <t:{co.work(self.db, GID, 'fish')['ts'] + co.WORK}:t>, взял <@{ANN}>", self.s.said())
+        shown = dict(self.panel())
+        for uid in (ANN, ANN, BOB):
+            self.s._interaction(uid, 3, {"custom_id": "cmp:sold:fish:1", "component_type": 2}, shown)
         await self.s.settle()
         self.assertEqual((self.n(), self.n("company_who"), co.xp(self.db, GID)), (1, 2, 56))
-        said = self.s.said()
-        self.assertIn("Ты уже отмечен", said)
-        self.assertIn("добавил тебя в участники", said)
-        self.assertEqual(self.last_buttons(), ["cmp:undo:1", "cmp:early:1", "cmp:againm:fish:1"])
+        self.assertIn("Ты уже отмечен", self.s.said())
+        self.assertIn("добавил тебя в участники", self.s.said())
 
-    async def test_again(self):
-        """«Сдали ещё раз» — вторая сдача; то же окно нажали снова — третьей нет."""
-        await self.press(ANN, "cmp:done:fish")
-        await self.press(BOB, "cmp:done:fish")
-        shown = next(m for m in self.s.shown() if "cmp:againm:fish:1" in json.dumps(m["components"]))
-        await self.press(BOB, "cmp:againm:fish:1", message=shown)
-        self.assertEqual((self.n(), co.xp(self.db, GID)), (2, 64))
-        self.assertIn("Ты уже отмечен", await self.press(BOB, "cmp:againm:fish:1", message=shown))
-        self.assertEqual(self.n(), 2)
-        # в прошлой сдаче Боба не было: его дописали туда этим же окном — убираем
-        self.assertEqual((co.mates(self.db, 1), co.mates(self.db, 2), dict(co.top(self.db, GID, 0))), ([ANN], [BOB], {ANN: 1, BOB: 1}))
+    async def test_green_button_seen_too_late(self):
+        """Панель ещё зелёная, а контракт уже взяли: сдачей это нажатие не считаем."""
+        shown = dict(self.panel())
+        co.take(self.db, GID, "fish", ANN)
+        self.assertIn(f"взял <@{ANN}>. Уже сдали?", await self.press(BOB, "cmp:done:fish", message=shown))
+        self.assertEqual((self.last_buttons(), self.n()), (["cmp:sold:fish:1"], 0))
+        await self.press(BOB, "cmp:sold:fish:1")
+        self.assertEqual((self.n(), co.xp(self.db, GID)), (1, 56))
 
-    async def test_again_by_the_same_person(self):
-        """Был в прошлой сдаче по-настоящему — остаётся и в ней."""
+    async def test_blue_button_seen_too_late(self):
+        """Взятие сняли, а синяя кнопка ещё висит: спрашиваем заново."""
         await self.press(ANN, "cmp:done:fish")
+        await self.press(ANN, "cmp:take:fish")
+        shown = dict(self.panel())
+        co.untake(self.db, GID, "fish", 1)
+        self.assertIn("Что отметить?", await self.press(BOB, "cmp:sold:fish:1", message=shown))
+        self.assertEqual(self.n(), 0)
+
+    async def test_old_question_does_not_count(self):
+        """Окно «Уже сдали» с прошлого раза нажали после перерыва — переспросим."""
         await self.press(ANN, "cmp:done:fish")
-        await self.press(ANN, "cmp:again:fish:1")
-        self.assertEqual((co.mates(self.db, 1), co.mates(self.db, 2)), ([ANN], [ANN]))
+        ask = self.s.shown()[0]
+        extra(self.db, GID, "fish", ANN, int(time.time()) - co.REST - 60)
+        self.assertIn("Что отметить?", await self.press(ANN, "cmp:past:fish", message=ask))
+        self.assertEqual(self.n(), 1)
+        co.take(self.db, GID, "fish", BOB)  # взяли заново — то старое окно тем более не о нём
+        self.assertIn("Уже сдали?", await self.press(ANN, "cmp:past:fish", message=ask))
+        self.assertEqual(self.n(), 1)
+
+    async def test_mates_in_the_break(self):
+        """Живой случай: участники той же сдачи жмут кнопку весь перерыв — ни одной лишней сдачи и XP."""
+        await self.sold(ANN)
+        for uid, part in ((BOB, "добавил тебя в участники"), (ANN, "Ты уже отмечен"), (BOB, "Ты уже отмечен"), (LEAD, "добавил тебя"),
+                          (ANN, "Ты уже отмечен"), (LEAD, "Его поправят совет и старший состав")):
+            self.assertIn(part, await self.press(uid, "cmp:done:fish"))
+            self.assertEqual(self.last_buttons(), ["cmp:undo:1", "cmp:early:1"])  # «Сдали ещё раз» больше нет
+        self.assertEqual((self.n(), self.n("company_who"), co.xp(self.db, GID)), (1, 3, 56))
+
+    async def test_old_again_buttons(self):
+        """«Сдали ещё раз» в окнах, открытых до обновления: объясняем и ничего не пишем."""
+        await self.sold(ANN)
+        for cid in ("cmp:again:fish:1", "cmp:againm:fish:1"):
+            old = {**self.s.message(self.channel().id, {}), "flags": 64, "components": [{"type": 1, "components": [
+                {"type": 2, "style": 2, "label": "Сдали ещё раз", "custom_id": cid}]}]}
+            said = await self.press(BOB, cid, message=old)
+            self.assertIn("раньше чем через 8 часов", said)
+            self.assertIn("«⚙️ Поправить»", said)
+        self.assertEqual((self.n(), self.n("company_who"), co.xp(self.db, GID)), (1, 1, 56))
+
+    async def test_untake(self):
+        await self.press(ANN, "cmp:done:fish")
+        await self.press(ANN, "cmp:take:fish")
+        mine = self.s.shown()[0]
+        self.assertIn("уже нет", await self.press(BOB, "cmp:untake:fish:1", message=mine))
+        self.assertIn("больше не в работе", await self.press(ANN, "cmp:untake:fish:1", message=mine))
+        self.assertEqual((self.n("company_work"), self.button()["style"], co.xp(self.db, GID)), (0, 3, 48))
+
+    async def test_sold_by_mistake(self):
+        """Нажал синюю вместо отмены: «Ошибся» возвращает «в работе», и там же можно снять взятие."""
+        await self.press(ANN, "cmp:done:fish")
+        await self.press(ANN, "cmp:take:fish")
+        await self.press(ANN, "cmp:sold:fish:1")
+        self.assertIn("Контракт снова в работе. XP: 56 → 48.", await self.press(ANN, "cmp:undo:1"))
+        self.assertEqual((self.last_buttons(), self.button()["custom_id"]), (["cmp:untake:fish:1"], "cmp:sold:fish:1"))
+        await self.press(ANN, "cmp:untake:fish:1")
+        self.assertEqual(self.button()["custom_id"], "cmp:done:fish")
+
+    async def test_a_day_without_a_sale(self):
+        now = int(time.time())
+        co.take(self.db, GID, "fish", ANN, now=now - co.WORK + 60)
+        await self.cog.refresh(self.g)
+        self.assertEqual(self.button()["style"], 1)
+        self.cog.changed(self.g, now)
+        self.cog.seen[GID] = ((now + 61) // 3600, *self.cog.seen[GID][1:])
+        self.assertTrue(self.cog.changed(self.g, now + 61))  # сутки вышли — перерисуем
+        self.db.q("UPDATE company_work SET ts=ts-60")
+        await self.cog.refresh(self.g)
+        self.assertEqual((self.button()["style"], self.n(), co.xp(self.db, GID)), (3, 0, 48))
+
+    async def test_undo_of_an_extra_one(self):
+        await self.sold(ANN)
+        extra(self.db, GID, "fish", ANN, int(time.time()))
+        await self.press(ANN, "cmp:done:fish")
         said = await self.press(ANN, "cmp:undo:2")
         self.assertIn("Прошлая сдача осталась", said)
         self.assertIn("XP: 64 → 56", said)
 
     async def test_undo_after_the_number_from_the_game(self):
-        await self.press(ANN, "cmp:done:fish")
+        await self.sold(ANN)
         co.set_xp(self.db, GID, 200)
         said = await self.press(ANN, "cmp:undo:1")
         self.assertIn("XP не изменился", said)
         self.assertEqual(co.xp(self.db, GID), 200)
 
     async def test_undo(self):
-        await self.press(ANN, "cmp:done:fish")
+        await self.sold(ANN)
         await self.press(BOB, "cmp:done:fish")
         self.assertIn("отметили и другие", await self.press(BOB, "cmp:undo:1"))
         self.assertEqual((self.n(), self.n("company_who")), (1, 1))
@@ -224,7 +328,7 @@ class Press(Case):
         self.assertIn("🟢 🎣", self.panel()["embeds"][0]["description"])
 
     async def test_undo_only_own(self):
-        await self.press(ANN, "cmp:done:fish")
+        await self.sold(ANN)
         shown = next(m for m in self.s.shown() if "cmp:undo:1" in json.dumps(m["components"]))
         self.assertIn("уже нет", await self.press(BOB, "cmp:undo:1", message=shown))
         self.assertEqual(self.n(), 1)
@@ -256,7 +360,7 @@ class Press(Case):
 
     async def test_earlier(self):
         """«Сдали раньше»: своя сдача сдвигается от времени отметки, повтор того же ничего не добавляет."""
-        await self.press(ANN, "cmp:done:fish")
+        await self.sold(ANN)
         ts = co.last(self.db, GID, "fish")["ts"]
         await self.press(ANN, "cmp:early:1")
         self.assertIn("от 1 до 720", await self.s.submit(ANN, "давно"))
@@ -278,7 +382,8 @@ class Press(Case):
         """Время и рейтинг, вписанные руководством, главнее: перерыв не трогаем, о рейтинге говорим."""
         now = int(time.time())
         co.set_rest(self.db, GID, "fish", now + 9000, now)
-        await self.press(ANN, "cmp:done:fish")
+        self.assertEqual(self.n(), 0)
+        await self.sold(ANN)
         self.db.gset(GID, "company:xp_ts", now - 600)
         await self.press(ANN, "cmp:early:1")
         said = await self.s.submit(ANN, "1 час")
@@ -286,14 +391,14 @@ class Press(Case):
             self.assertIn(part, said)
 
     async def test_earlier_only_own_and_last(self):
-        await self.press(ANN, "cmp:done:fish")
+        await self.sold(ANN)
         shown = next(m for m in self.s.shown() if "cmp:early:1" in json.dumps(m["components"]))
         n = len(self.s.windows)
         self.assertIn("уже нет", await self.press(BOB, "cmp:early:1", message=shown))
         self.assertIn("только семья", await self.press(GUEST, "cmp:early:1", message=shown))
         self.assertEqual(len(self.s.windows), n)
         await self.press(ANN, "cmp:early:1", message=shown)
-        co.done(self.db, GID, "fish", BOB, again=True, now=int(time.time()) + 1)  # пока окно было открыто, сдали ещё раз
+        extra(self.db, GID, "fish", BOB, int(time.time()) + 1)  # пока окно было открыто, сдали ещё раз
         self.assertIn("ещё раз", await self.s.submit(ANN, "5"))
         self.assertEqual(co.done(self.db, GID, "fish", BOB)["what"], "same")
 
@@ -359,13 +464,16 @@ class Fix(Case):
         ready = co.ready_at(self.db, GID, "fish")
         self.assertAlmostEqual(ready, now + 12000, delta=3)
         self.assertIn(f"⏳ 🎣 **Дары реки** — снова <t:{ready}:R>", self.panel()["embeds"][0]["description"])
-        self.assertIn(f"перерыв «Дары реки»: можно брать → до {co.clock(ready)} — <@{LEAD}>", self.journal())
-        self.assertIn(f"+8 XP, теперь **56** из 500. Снова можно брать в <t:{ready}:t>", await self.press(ANN, "cmp:done:fish"))
+        self.assertIn(f"перерыв «Дары реки»: можно брать → до {co.clock(ready, ready)} — <@{LEAD}>", self.journal())  # без даты и тогда, когда перерыв кончится за полночь
+        # серая кнопка сама сдачу не создаёт даже здесь: спрашиваем
+        self.assertIn("сдачу никто не отметил. Сдавали вы?", await self.press(ANN, "cmp:done:fish"))
+        self.assertEqual((self.n(), self.last_buttons()), (0, ["cmp:past:fish"]))
+        self.assertIn(f"+8 XP, теперь **56** из 500. Снова можно брать в <t:{ready}:t>", await self.press(ANN, "cmp:past:fish"))
         self.assertIn("добавил тебя", await self.press(BOB, "cmp:done:fish"))
         self.assertIn("можно брать сейчас", await self.rest("сейчас"))
         self.assertRegex(self.about["fish"], r"^осталось 3 ч (?:20|19) мин, до \d\d:\d\d$")
         self.assertIn("🟢 🎣", self.panel()["embeds"][0]["description"])
-        self.assertIn("теперь **64**", await self.press(BOB, "cmp:done:fish"))
+        self.assertIn("теперь **64**", await self.sold(BOB))
 
     async def test_rest_not_understood(self):
         co.done(self.db, GID, "fish", ANN)
@@ -397,12 +505,39 @@ class Fix(Case):
         cog.changed(self.g, now + 600)
         self.assertEqual(cog.seen[GID][1], ())
 
+    async def test_duplicates_are_seen(self):
+        """В списке ошибочных сдач видно время, кто отметил и что она слишком быстро после прошлой."""
+        now = int(time.time())
+        co.done(self.db, GID, "fish", ANN, now=now - 3600)
+        extra(self.db, GID, "fish", BOB, now - 3600 + 17 * 60)
+        co.done(self.db, GID, "fish", ANN, now=now)
+        await self.press(LEAD, "cmp:fix")
+        box = next(c for r in self.s.replies[-1]["components"] for c in r["components"] if c.get("placeholder") == "Убрать ошибочную сдачу")
+        self.assertEqual([o["description"] for o in box["options"]], ["⚠️ через 17 мин после прошлой, отметил Боб, с ним Аня", "отметил Аня"])
+        self.assertIn(co.clock(now - 3600), box["options"][1]["label"])
+        await self.press(LEAD, box["custom_id"], values=["2"])
+        self.assertEqual((self.n(), co.xp(self.db, GID)), (1, 56))
+
+    async def test_take_off_work(self):
+        co.take(self.db, GID, "fish", ANN)
+        await self.press(LEAD, "cmp:fix")
+        box = self.s.replies[-1]["components"][-1]["components"][0]
+        self.assertIn("Снять с работы", box["placeholder"])
+        self.assertRegex(box["options"][0]["description"], r"^взят в .*\d\d:\d\d, отметил Аня")
+        shown = self.s.shown()[0]
+        self.assertIn("снят с работы, снова можно брать", await self.press(LEAD, box["custom_id"], values=["fish:1"], message=shown))
+        self.assertEqual((self.n("company_work"), self.button()["style"], co.xp(self.db, GID)), (0, 3, 48))
+        self.assertIn(f"«Дары реки» снят с работы (взял <@{ANN}>) — <@{LEAD}>", self.journal())
+        self.assertNotIn("Снять с работы", json.dumps(self.s.replies[-1]["components"], ensure_ascii=False))
+        self.s.people[LEAD]["roles"] = [str(ROLES["member"])]
+        self.assertIn("руководство", await self.press(LEAD, box["custom_id"], values=["fish:1"], message=shown))
+
     async def test_open_and_drop(self):
-        await self.press(ANN, "cmp:done:fish")
+        await self.sold(ANN)
         await self.press(LEAD, "cmp:fix")
         selects = [c for r in self.s.replies[-1]["components"] for c in r["components"] if c["type"] == 3]
         self.assertEqual([o["value"] for o in selects[0]["options"] if o.get("default")], list(co.START))
-        self.assertEqual(selects[1]["options"][0]["description"], "Аня")
+        self.assertEqual(selects[1]["options"][0]["description"], "отметил Аня")
         shown = self.s.shown()[0]
         await self.press(LEAD, selects[1]["custom_id"], values=["1"], message=shown)
         self.assertEqual((self.n(), co.xp(self.db, GID)), (0, 48))
@@ -452,7 +587,9 @@ class Data(unittest.TestCase):
                 co.set_xp(db, 1, xp, T - 9 * 86400)
                 co.set_opened(db, 1, list(co.CONTRACTS)[:n])
                 for i in range(9 if xp else 0):
-                    co.done(db, 1, "fish", i, again=True, now=T - i)
+                    extra(db, 1, "fish", i, T - i)
+                for k in list(co.CONTRACTS)[1:n:2]:
+                    co.take(db, 1, k, 1, now=T - 60)
                 offer = lambda d, g, k: [(co.CONTRACTS[k].goods[0], 123_456, -5)] if co.CONTRACTS[k].goods else []  # noqa: E731
                 with patch.object(co, "offers", offer):
                     d = company.picture_data(co.state(db, 1, T), names)

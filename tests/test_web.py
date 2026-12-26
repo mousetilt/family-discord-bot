@@ -214,6 +214,9 @@ class Logic(unittest.TestCase):
         self.assertEqual(len(out), 1, out)
         self.assertFalse(fam.action_on(self.bot.db, 5, "jobs", "guests"))
         jobs.refresh.assert_called_once_with(self.g)
+        data.pop("a:jobs:board")  # «Картинка вместо списка» — так же: сохранили и сразу перерисовали
+        self.assertIn("Картинка вместо списка: выкл", self.cog.save_modules(self.g, {**form_state(self.bot.db), **data})[0][0])
+        self.assertEqual(jobs.refresh.call_count, 2)
         page = self.cog.t_more(self.g, {"k": "s", "u": LEAD, "e": 9e9})
         self.assertIn("tab=modules#mod-jobs", page)  # из «Ещё» — ссылка к переключателю
 

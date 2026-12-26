@@ -49,6 +49,7 @@ from core.websetup import SetupPages
 from core.webpeople import PeoplePages
 from core.webbilling import BillingPages
 from core.webapi import ApiPages, DraftButton
+from core.mcpactions import JobButton
 from core.webmcp import McpPages
 from core.webface import FacePages
 from core import webapi, webmcp
@@ -2778,4 +2779,4 @@ class Web(commands.Cog, PublicPages, VoicePages, FamilyPages, LayoutPages, Setup
 
 async def setup(bot):
     await bot.add_cog(Web(bot))
-    bot.add_dynamic_items(DraftButton)
+    bot.add_dynamic_items(DraftButton, JobButton)
