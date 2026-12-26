@@ -14,7 +14,7 @@ ERASE = {
     "design_req": ("user_id",), "design_msg": ("user_id",), "company_who": ("user_id",), "company_role": ("user_id",), "mcp_jobs": ("user_id",),
 }
 # запись нужна семье (по сданным контрактам считается рейтинг компании) — остаётся без имени
-FORGET = {"company_done": ("by_id",)}
+FORGET = {"company_done": ("by_id",), "company_work": ("by_id",)}
 KEYS = ("alias:{}", "persona:novisit:{}", "persona:catchup:{}")  # личные ключи в настройках серверов
 
 

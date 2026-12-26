@@ -43,7 +43,7 @@ MORE = re.compile(r"\b(?:и|а|потом|затем|после|ещ[её]|за�
 # инструмент → что должно быть включено у семьи
 MODULE = {"data": "assistant:analyst", "brief": "assistant:brief", "insights": "reports:insights", "chat_find": "assistant:history",
           "image": "assistant:image", "image_edit": "assistant:image", "web_search": "auto:search", "missed": "auto:missed",
-          "draft": "auto:drafts", "jobs": "jobs", "company": "company", "contract_done": "company", "company_set": "company", "company_rest": "company", "law": "lawyer", "law_doc": "lawyer", "forum_check": "forum", "case_add": "forum",
+          "draft": "auto:drafts", "jobs": "jobs", "company": "company", "contract_take": "company", "contract_done": "company", "company_set": "company", "company_rest": "company", "law": "lawyer", "law_doc": "lawyer", "forum_check": "forum", "case_add": "forum",
           "game_price": "game:prices", "game_market": "game:prices", "game_rating": "game:rating", "game_orgs": "game:rating",
           "game_zones": "game:zones", "game_changes": "game:zones", "game_wars": "game:zones", "game_arena": "game:arena",
           "treasury_in": "treasury", "treasury_out": "treasury", "treasury_balance": "treasury", "paid_claim": "treasury",
@@ -53,7 +53,7 @@ MODULE = {"data": "assistant:analyst", "brief": "assistant:brief", "insights": "
           **{t: "garage" for t in ("car_list", "car_add", "car_give", "car_status", "car_remove")}}
 DOING = {"dm": "пишу людям", "ask_yesno": "спрашиваю людей", "gather": "готовлю сбор", "announce": "готовлю объявление", "move": "переношу",
          "say": "говорю в войсе", "remind": "ставлю напоминание", "warn": "оформляю выговор", "rank": "меняю ранг", "image": "рисую",
-         "contract_done": "отмечаю контракт", "company_set": "записываю рейтинг компании", "company_rest": "правлю перерыв контракта"}
+         "contract_take": "отмечаю контракт", "contract_done": "отмечаю контракт", "company_set": "записываю рейтинг компании", "company_rest": "правлю перерыв контракта"}
 AGAIN = {"music_skip", "music_volume", "say"}  # повтор по просьбе («пропусти два») — не ошибка
 # справки, за которые уже заплачено ИИ: оборвалось дело — отдаём их человеку, а не считаем заново прежним путём
 COSTLY = {"brief", "data", "insights", "law", "web_search", "chat_find", "missed", "forum_check"}

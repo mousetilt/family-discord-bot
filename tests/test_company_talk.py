@@ -24,8 +24,21 @@ class Phrases(unittest.TestCase):
                         ("сдали рыбу и травы", ["fish", "herbs"]), ("отметь, что сдали рыбу", ["fish"]), ("выполнили городские службы", ["service"]),
                         ("закрыли тихую охоту", ["shroom"])):
             self.assertEqual(ct.intent(t), [{"type": "contract_done", "contract": k} for k in keys], t)
-        self.assertEqual(ct.intent("сдали рыбу ещё раз"), [{"type": "contract_done", "contract": "fish", "again": True}])
+        self.assertEqual(ct.intent("сдали рыбу ещё раз"), [{"type": "contract_done", "contract": "fish"}])
         self.assertEqual(ct.intent("мы сдали контракт"), [{"type": "contract_done"}])
+
+    def test_taken(self):
+        for t, keys in (("взяли рыбу", ["fish"]), ("начали травы", ["herbs"]), ("Мы взяли перевозки в работу!", ["city"]), ("взял контракт на стройку", ["build"]),
+                        ("начали делать дары реки", ["fish"]), ("взяли рыбу и травы", ["fish", "herbs"]), ("отметь, что взяли рыбу", ["fish"]),
+                        ("взяли в работу урожай", ["crop"]), ("взяли контракт такси", ["city"])):
+            self.assertEqual(ct.intent(t), [{"type": "contract_take", "contract": k} for k in keys], t)
+        self.assertEqual(ct.intent("мы взяли контракт"), [{"type": "contract_take"}])
+        for t in ("взяли рыбу?", "рыбу взяли", "кто взял рыбу", "мы не взяли рыбу", "взяли такси", "начал карьеру", "взял рыбу у Пети", "взяли и сдали рыбу",
+                  "почти взяли рыбу", "начали сбор", "взяли взнос", "возьмём рыбу", "начали войну", "взял лес"):
+            self.assertIsNone(ct.intent(t), t)
+        self.assertIsNone(ct.intent("взяли рыбу", voice=True))  # на слух — и вопрос
+        for t in ("мы взяли рыбу", "Взяли рыбу.", "взяли в работу рыбу"):
+            self.assertEqual(ct.intent(t, voice=True), [{"type": "contract_take", "contract": "fish"}], t)
 
     def test_only_clear_words(self):
         """Лишняя отметка портит общий счёт: сомнительное без ИИ не засчитываем."""
@@ -121,6 +134,16 @@ class Talk(unittest.TestCase):
         co.done(self.db, 5, "herbs", 1, now=self.now - 60)
         self.assertIn(": Ваня.", ct.contract(self.db, 5, "herbs", {1: "Ваня"}.get))
 
+    def test_in_work(self):
+        w = co.take(self.db, 5, "fish", 1, now=self.now - 60)
+        out = ct.board(self.db, 5, {1: "Ваня"}.get)
+        self.assertIn(f"🔵 В работе: 🎣 Дары реки — до <t:{w['till']}:t>, взял Ваня.", out)
+        self.assertNotIn("Можно брать: 🎣", out)
+        loud = ct.board(self.db, 5, {}.get, voice=True)
+        self.assertIn(f"В работе: Дары реки — до {co.clock(w['till'], w['till'])}.", loud)
+        self.assertNotRegex(loud, "<t:|None|🔵")
+        self.assertIn("Сейчас в работе до", ct.contract(self.db, 5, "fish", {1: "Ваня"}.get))
+
     def test_refuse(self):
         def why(**a):
             return ct.refuse(self.db, 5, a)
@@ -192,17 +215,57 @@ class Live(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Можно брать", await self.say(HAND, "что по контрактам?", voice=True))
         self.assertIn("перерыв", await self.say(HAND, "когда снова рыба?"))
 
+    async def test_take_then_done(self):
+        await self.say(HAND, "взяли рыбу")
+        self.assertRegex(self.out[0], r"^▶️ «Дары реки» в работе до <t:\d+:t>")
+        self.assertEqual((self.rows(), co.xp(self.db, GID), self.touched), ([], 48, [(GID, "company")]))
+        await self.say(BOSS, "начали рыбу")
+        self.assertIn(f"уже в работе до <t:{co.work(self.db, GID, 'fish')['ts'] + co.WORK}:t>, взял <@{HAND}>", self.out[0])
+        self.assertIn("взял Ваня", await self.say(BOSS, "мы взяли рыбу", voice=True))
+        await self.say(BOSS, "сдали рыбу")
+        self.assertIn("сдан: +8 XP, теперь **56**", self.out[0])
+        await self.say(HAND, "взяли рыбу")
+        self.assertIn("на перерыве", self.out[0])
+        self.assertIn("совет и старший состав", self.out[0])
+        await self.say(HAND, "сдали травы")  # взятие не отмечали — сдача всё равно засчитана
+        self.assertEqual((self.rows(), co.xp(self.db, GID)), ([("fish", BOSS), ("herbs", HAND)], 64))
+        self.asked.assert_not_awaited()
+
+    async def test_take_undo_and_which(self):
+        await self.say(HAND, "мы взяли контракт")
+        self.assertIn("Какой именно контракт взяли", self.out[0])
+        await self.say(HAND, "рыбу")
+        self.assertEqual((self.rows(), co.work(self.db, GID, "fish")["by_id"]), ([], HAND))
+        await self.say(HAND, "отмени")  # рядовой — своё
+        self.assertIn("Отменил", self.out[0])
+        self.assertIsNone(co.work(self.db, GID, "fish"))
+        await self.say(HAND, "взяли рыбу")
+        co.done(self.db, GID, "fish", BOSS)
+        await self.say(HAND, "отмени")
+        self.assertIn("уже не в работе", self.out[0])
+        self.assertEqual(len(self.rows()), 1)
+        self.asked.assert_not_awaited()
+
+    async def test_take_from_ai(self):
+        self.asked.return_value = {"reply": "Готово!", "actions": [{"type": "contract_take", "contract": "рыбка"}]}
+        await self.say(HAND, "мы там за рыбку принялись, пометь")
+        self.assertIn("в работе до", self.out[0])
+        self.assertIn("contract_take", self.asked.await_args.args[0])
+        self.assertNotIn("again:", self.asked.await_args.args[0])
+        self.assertEqual(self.cog.describe(self.s.guild, {"type": "contract_take", "contract": "рыбу"}), "▶️ Контракт в работе: Дары реки")
+
     async def test_same_thing_said_twice(self):
-        """«Сдали ещё раз» об одной и той же сдаче от нескольких людей — не новые 8 XP."""
+        """«Сдали ещё раз» — в перерыв не новые 8 XP, кто бы и когда это ни сказал: объясняем, кто правит перерыв."""
         await self.say(BOSS, "мы сдали рыбу")
         for uid in (HAND, BOSS, HAND):
             await self.say(uid, "мы сдали рыбу ещё раз")
-            self.assertIn("«Сдали ещё раз»", self.out[0])
+            self.assertIn("Его поправят совет и старший состав", self.out[0])
         self.assertEqual((len(self.rows()), co.xp(self.db, GID)), (1, 56))
         self.db.gset(GID, "company:xp_ts", 0)
         self.db.q("UPDATE company_done SET ts=ts-3600")
-        await self.say(HAND, "мы сдали рыбу ещё раз")  # был в прошлой, и прошёл час — верим
-        self.assertEqual((len(self.rows()), co.xp(self.db, GID)), (2, 64))
+        await self.say(HAND, "мы сдали рыбу ещё раз")
+        await self.cog.run(self.ctx, [{"type": "contract_done", "contract": "рыбу", "again": True}])  # старая привычка модели
+        self.assertEqual((len(self.rows()), co.xp(self.db, GID)), (1, 56))
 
     async def test_time_beats_minutes(self):
         self.assertEqual(ct.rest_sec(0, "2 часа"), 7200)  # модель прислала оба поля: верим названному времени
@@ -323,7 +386,7 @@ class Live(unittest.IsolatedAsyncioTestCase):
         with patch.object(ai_mod.AI, "_post", post):
             await self.say(BOSS, "глянь компанию и запиши улов, который мы вчера вечером оформили")
         self.assertEqual(self.rows(), [("fish", BOSS)])
-        self.assertLessEqual({"company", "contract_done", "company_set", "company_rest"}, {t["name"] for t in api[0]["tools"]})
+        self.assertLessEqual({"company", "contract_take", "contract_done", "company_set", "company_rest"}, {t["name"] for t in api[0]["tools"]})
         back = [b["content"] for b in api[2]["messages"][-1]["content"] if b["type"] == "tool_result"]
         self.assertIn("Какой именно", back[0])
         self.assertIn("+8 XP", back[1])
@@ -331,7 +394,8 @@ class Live(unittest.IsolatedAsyncioTestCase):
 
 class Around(unittest.TestCase):
     def test_everything_is_described(self):
-        for t in ("company", "contract_done", "company_set", "company_rest"):
+        self.assertNotIn("again", json.dumps(toolbox.schema(["contract_done", "contract_take"])))
+        for t in ("company", "contract_take", "contract_done", "company_set", "company_rest"):
             self.assertIn(t, toolbox.TOOLS)
             self.assertEqual(steps.MODULE[t], "company")
             self.assertIn(t, A.LABEL)
@@ -359,7 +423,9 @@ class Around(unittest.TestCase):
         co.ensure(db)
         co.done(db, 5, "fish", 7)
         co.done(db, 5, "fish", 8)
-        self.assertEqual(privacy.erase(db, 7), 2)
+        co.take(db, 5, "herbs", 7)
+        self.assertEqual(privacy.erase(db, 7), 3)
+        self.assertIsNone(co.work(db, 5, "herbs")["by_id"])  # контракт семьи остаётся в работе, без имени
         self.assertEqual((co.xp(db, 5), co.top(db, 5, 0)), (8, [(8, 1)]))
         self.assertIsNone(co.last(db, 5, "fish")["by_id"])
         self.assertIn("контракты компании", privacy.PRIVACY)

@@ -331,7 +331,7 @@ class Stand:
 
     def shown(self):
         """Все сообщения с кнопками, новые первыми: и в каналах, и личные ответы."""
-        private = [{**self.message(CHAT, {}), **r} for r in reversed(self.replies) if r.get("components")]
+        private = [{**self.message(CHAT, {}), "flags": 64, **r} for r in reversed(self.replies) if r.get("components")]
         return private + [m for _, m in sorted(self.messages.items(), reverse=True) if m["components"]]
 
     async def submit(self, uid, text):

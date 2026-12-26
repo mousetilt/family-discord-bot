@@ -7,6 +7,7 @@ from core import company as co, gameapi
 from core.parse import parse_left, parse_span
 
 WHICH = "Какой именно контракт сдали"  # по этим словам узнаём свой вопрос: ответ «рыбу» — это отметка
+WHICH_TAKE = "Какой именно контракт взяли"
 OFF = "Учёт контрактов компании у семьи выключен (сайт → «Модули» → «Компания»)."
 _WORD = re.compile(r"[a-zа-я0-9]+")
 # Без ИИ засчитываем только ясное «мы сдали рыбу»: лишняя отметка портит общий счёт семьи, поэтому слова — точными формами
@@ -25,16 +26,19 @@ _DID = re.compile(r"(?:сдал|закрыл|выполнил|добил)[аи]?
 # эти слова — отметка, только если назван сам контракт: «закончил таксовать» и «стройка закрыта» — не о сдаче
 _DID_CONTRACT = re.compile(r"(?:завершил|закончил|сделал)[аи]?|сдан[аоы]?|закрыт[аоы]?|выполнен[аоы]?|готов[аоы]?")
 _TELL = re.compile(r"^(?:отметь|запиши|засчитай|запомни)(?:те)? что ")
-_AGAIN = re.compile(r"\bеще раз\b|\bповторно\b|\bзаново\b|\bвторой раз\b")
+_TOOK = re.compile(r"(?:взял|начал)[аи]?")
+# «взяли такси», «начал карьеру» — чаще не о контракте: без слова «контракт» решает ИИ
+_NOT_TAKEN = {"такси", "автобус", "мусоровоз", "карьер", "карьере", "лес", "леса"}
 # во фразе об отметке, кроме глагола и контракта, может быть только это: «сдал рыбу Пете», «почти сдали», «ну что, сдали» — не наше
 _FILL = set("мы я уже контракт контракты контракта контракту всей семьей наконец все вместе и сегодня сейчас еще раз повторно заново второй "
             "компании для пожалуйста ура".split())
+_FILL_TAKE = _FILL - {"наконец", "ура"} | {"в", "работу", "делать", "выполнять"}
 _ASK = set("что как чо че там у нас по с со нам нашей наш наши наша компании компания компанией когда снова опять можно брать взять берем "
            "возьмем сейчас сегодня скоро сколько осталось до следующего класса класс классу рейтинг рейтинга хр xp опыта опыт буквы c с b в б плюс "
            "минус нужно надо еще почем цене цена цены цену какой какая какие каких какую покупать купить закупать закупаться брали для "
            "выгодно выгоднее дешевле кто сдавал сдавали сдал сдали сдает сдала закрыл закрыли неделю неделе за эту этой на больше всех топ "
            "покажи скажи расскажи подскажи дела обстоят статус и а ну же ли есть все раз последний открыт открыты открыто доступны доступен "
-           "свободны свободен готов готовы перерыв перерыва перерыве кд кулдаун откат участникам делать пойти пойдем чем где из то".split())
+           "свободны свободен работе готов готовы перерыв перерыва перерыве кд кулдаун откат участникам делать пойти пойдем чем где из то".split())
 _XP = re.compile(r"(?:(?:запиши|поставь|отметь|обнови)\w*\s+)?(?:(?:у|в|для)\s+)?(?:(?:рейтинг|опыт)\s+)?(?:нашей\s+)?компани[ияюе]\s+(?:(?:сейчас|уже|теперь|стало|рейтинг|опыт)\s+)*"
                  r"(\d[\d ]{0,8}?)\s*(xp|хр|икспи|экспы|опыта|рейтинга|очков)?")
 # перерыв поправляет руководство: приказ («поставь КД на рыбу 3 часа», «сними КД с трав») или ясное утверждение («у трав КД ещё 40 минут»)
@@ -81,10 +85,27 @@ def _marked(line, spoken):
     return keys
 
 
+def _taken(line, spoken):
+    """Фраза целиком о том, что контракт взяли в работу → [ключи] ([] — не назван), иначе None. Правила — как у _marked."""
+    told = bool(_TELL.match(line))
+    words = _TELL.sub("", line).split()
+    named = any(w.startswith("контракт") for w in words)
+    verb = [i for i, w in enumerate(words) if _TOOK.fullmatch(w)]
+    keys, fill = _keys(words), _FILL_TAKE | ({"на", "по", "про"} if named else set())
+    if not verb or not (keys or named) or any(w not in fill and w not in _FAST and i not in verb for i, w in enumerate(words)):
+        return None
+    if not named and _NOT_TAKEN & set(words):
+        return None
+    first = next((i for i, w in enumerate(words) if w in _FAST), len(words))
+    if not (told or named or "мы" in words or "я" in words or "работу" in words) and (spoken or first < verb[0]):
+        return None
+    return keys
+
+
 def answer(text):
     """Ответ на наш вопрос «какой именно контракт?» → ключи. Не чистый ответ («рыбу не сдавали», «почём рыба?») — [] (решит ИИ)."""
     words = _line(text).split()
-    clean = all(w in _FAST or w in ("это", "контракт", "на", "по", "и", "мы", "сдали", "закрыли", "сдал", "сдала") for w in words)
+    clean = all(w in _FAST or w in ("это", "контракт", "на", "по", "и", "мы", "сдали", "закрыли", "сдал", "сдала", "взяли", "взял", "взяла") for w in words)
     return _keys(words) if clean and "?" not in str(text or "") and len(words) <= 8 else []
 
 
@@ -132,9 +153,11 @@ def intent(text, voice=False):
         return [{"type": "company_set", "xp": int(m[1].replace(" ", ""))}]
     if "?" not in said and (rest := _rest(said, voice)):
         return [rest]
-    if "?" not in said and (did := _marked(line, voice and not re.search(r"[.,!]", said))) is not None:
-        again = {"again": True} if _AGAIN.search(line) else {}
-        return [{"type": "contract_done", "contract": k, **again} for k in did] or [{"type": "contract_done", **again}]
+    if "?" not in said:
+        spoken = voice and not re.search(r"[.,!]", said)
+        for kind, understand in (("contract_done", _marked), ("contract_take", _taken)):
+            if (told := understand(line, spoken)) is not None:
+                return [{"type": kind, "contract": k} for k in told] or [{"type": kind}]
     keys = _keys(words)
     rest = [w for w in words if w not in _FAST]
     about_contract = any(w.startswith("контракт") for w in words)
@@ -154,13 +177,13 @@ def intent(text, voice=False):
 
 # ---------- почему отметить нельзя ----------
 def refuse(db, gid, a):
-    """Почему действие не выполнить (contract_done · company_set · company_rest) или None."""
+    """Почему действие не выполнить (contract_take · contract_done · company_set · company_rest) или None."""
     if a["type"] == "company_set":
         return None if number(a.get("xp")) is not None else "Не понял рейтинг. Скажи числом, как в игре: «у компании 120 XP»."
     key = key_of(a.get("contract"))
     if key is None:
         names = [co.CONTRACTS[k].short.lower() for k in co.opened(db, gid)]
-        which = WHICH if a["type"] == "contract_done" else "У какого контракта поправить перерыв"
+        which = {"contract_done": WHICH, "contract_take": WHICH_TAKE}.get(a["type"], "У какого контракта поправить перерыв")
         return f"{which}: {', '.join(names[:-1])}{' или ' if len(names) > 1 else ''}{names[-1]}?"
     if key not in co.opened(db, gid):
         c = co.CONTRACTS[key]
@@ -204,6 +227,19 @@ class Back:
     async def __call__(self):
         if co.undo(self.db, self.gid, self.did, self.uid) is None:
             raise Gone("этой отметки уже нет")
+        self.after()
+
+
+class BackTake(Back):
+    """Откат взятия: снимаем с работы, если его с тех пор не сдали и не сняли."""
+
+    def __init__(self, db, gid, key, num, uid, after):
+        super().__init__(db, gid, num, uid, after)
+        self.key = key
+
+    async def __call__(self):
+        if not co.untake(self.db, self.gid, self.key, self.did, self.uid):
+            raise Gone("контракт уже не в работе")
         self.after()
 
 
@@ -261,6 +297,12 @@ def _when(ts, voice, now=None):
     return co.at_clock(ts, now) if voice else f"в <t:{ts}:t>"
 
 
+def _working(w, who, voice):
+    """«до 17:47, взял Ваня» — о контракте в работе."""
+    till, name = w["ts"] + co.WORK, who(w["by_id"]) if w["by_id"] else None
+    return f"до {co.clock(till, till) if voice else f'<t:{till}:t>'}" + (f", взял {name}" if name else "")
+
+
 def rating(db, gid):
     v = co.xp(db, gid)
     cls, nxt, need = co.rank(v)
@@ -291,10 +333,14 @@ def board(db, gid, who, voice=False, about=None, now=None):
         return "🏢 " + head
     if about == "top":
         return "🏢 " + top(db, gid, who, now)
-    items = [(co.CONTRACTS[k], co.ready_at(db, gid, k, now)) for k in co.opened(db, gid)]
+    works = {k: w for k in co.opened(db, gid) if (w := co.work(db, gid, k, now))}
+    items = [(co.CONTRACTS[k], co.ready_at(db, gid, k, now)) for k in co.opened(db, gid) if k not in works]
     free = [c.name if voice else f"{c.icon} {c.name}" for c, at in items if not at]
     busy = [f"{'' if voice else c.icon + ' '}{c.name} — {_when(at, voice, now)}" for c, at in sorted(items, key=lambda x: x[1]) if at]
-    out = [("Можно брать: " if voice else "✅ Можно брать: ") + ", ".join(free) + "." if free else "Сейчас все контракты на перерыве."]
+    out = [("Можно брать: " if voice else "✅ Можно брать: ") + ", ".join(free) + "." if free else "Свободных контрактов сейчас нет." if works else "Сейчас все контракты на перерыве."]
+    if works:
+        out.append(("В работе: " if voice else "🔵 В работе: ") + ", ".join(
+            f"{'' if voice else co.CONTRACTS[k].icon + ' '}{co.CONTRACTS[k].name} — {_working(w, who, voice)}" for k, w in works.items()) + ".")
     if busy:
         out.append(("Перерыв закончится: " if voice else "⏳ Перерыв закончится: ") + ", ".join(busy) + ".")
     if voice:
@@ -313,7 +359,9 @@ def contract(db, gid, key, who, voice=False, now=None):
     if not is_open:
         out.append(f"У компании ещё не открыт: нужен класс {c.cls}" + (f", лицензия стоит {money(c.licence)}." if c.licence else "."))
     else:
-        out.append(f"Сейчас перерыв, снова можно брать {_when(at, voice, now)}." if at else "Можно брать прямо сейчас.")
+        w = co.work(db, gid, key, now)
+        out.append(f"Сейчас перерыв, снова можно брать {_when(at, voice, now)}." if at else
+                   f"Сейчас в работе {_working(w, who, voice)}." if w else "Можно брать прямо сейчас.")
     if not voice:
         out.append(f"Участникам на всех — {money(co.pay(key))}: компания забирает {co.SHARE}% награды.")
     limit, offers = co.ceiling(key), co.offers(db, gid, key)
