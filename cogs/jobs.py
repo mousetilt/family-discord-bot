@@ -6,7 +6,8 @@
 руководство), по умолчанию — государственные структуры. Руководство может отметить человека само
 (`/работа отметить`). Отметиться может любой на сервере; показывать ли в таблице людей не из семьи — `jobs:guests`
 (`/работа показывать`, `/настройки`, сайт → «Модули»): скрытые отметки не удаляются.
-Таблица — картинка (core/panelart.jobs), под ней только имена, на которые можно нажать; картинки выключены — всё текстом.
+Вид — `jobs:board`: картинка (core/panelart.jobs), под ней только имена, на которые можно нажать, или простой список текстом (он же —
+когда картинки выключены совсем). У главного сервера список включился сам один раз (`jobs:text_init`) — так попросил владелец.
 Речью: «Швейцар, кто у нас в МВД?» — справка `jobs`. Всё по guild_id."""
 import asyncio
 import functools
@@ -19,6 +20,7 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from core import config, livepanel, panelart
+from core.anything import chunks
 from core.botcore import staff_only
 from core.family import set_action
 from core.names import short_names
@@ -34,6 +36,7 @@ DEFAULT_JOBS = ["🌾 Фарм", "🏥 Больница", "🚓 МВД", "🚔 �
                 "⚖️ Следственный комитет", "📰 Вести", "🪖 Армия"]
 MAX_JOBS = 20  # кнопок на сообщение — 25, оставляем место под служебные
 PANEL_VERSION = 1
+ROOM, FIELD = 5900, 1024  # пределы Discord: 6000 знаков на сообщение (с запасом) и 1024 на одно поле
 
 
 def parse_jobs(text):
@@ -135,6 +138,18 @@ def contacts(jobs, by, other, room=3700):
         n -= 1
 
 
+def place_fields(name, lines, n):
+    """Место работы — поля эмбеда: первые n человек, строки целиком. Не влезли в одно поле — продолжение в следующем, без заголовка."""
+    rows = [line[:FIELD] for line in lines[:n]] + ([f"… и ещё {len(lines) - n} — `/работа кто`"] if len(lines) > n else [])
+    parts = [rows[0]]
+    for r in rows[1:]:
+        if len(parts[-1]) + 1 + len(r) <= FIELD:
+            parts[-1] += "\n" + r
+        else:
+            parts.append(r)
+    return [(name if i == 0 else "\u200b", p) for i, p in enumerate(parts)]
+
+
 def board_embed(bot, guild, pic=False, table=None):
     """pic — над текстом стоит картинка: цифр, пустых мест и «не отметились» в тексте уже не надо."""
     jobs, by, missing, other = table or roster(bot, guild)
@@ -151,28 +166,22 @@ def board_embed(bot, guild, pic=False, table=None):
                   f"Отметились: **{total}** · ещё нет: **{len(missing)}**\n"
                   "Нужна помощь от МВД, больницы, правительства? Смотри, кто там работает, и пиши ему — нажми на имя.\n"
                   f"{how} Сменил работу — нажми другую.", config.GOLD, guild)
-    budget = 5200  # у embed общий потолок 6000 знаков
-    for j in jobs:
-        rows = by[j]
-        if not rows:
-            continue
-        val = "\n".join(f"• {line}" for _, line in rows)
-        if len(val) > 1024:
-            val = val[:990].rsplit("\n", 1)[0] + "\n… и ещё"
-        if budget - len(val) < 0 or len(e.fields) >= 23:
-            break
-        budget -= len(val)
-        e.add_field(name=f"{j} ({len(rows)})", value=val, inline=False)
-    if other and budget > 100:
-        val = "\n".join(f"• {line}" for _, line in other)[:min(1024, budget)]
-        e.add_field(name=f"📌 Другие места ({len(other)})", value=val, inline=False)
-        budget -= len(val)
-    if missing and budget > 60:
-        val = ", ".join(m.mention for m in missing)
-        if len(val) > min(1024, budget):
-            val = val[:min(1000, budget - 20)].rsplit(",", 1)[0] + "…"
-        e.add_field(name=f"❔ Ещё не отметились ({len(missing)})", value=val, inline=False)
     e.set_footer(text="Обновляется сразу · нажми на имя — откроется профиль")
+    if missing:
+        left = livepanel.clip([m.mention for m in missing], FIELD, ", ")
+    groups = [(f"{j} ({len(by[j])})", [f"• {line}" for _, line in by[j]]) for j in jobs if by[j]]
+    if other:
+        groups.append((f"📌 Другие места ({len(other)})", [f"• {line}" for _, line in other]))
+    n = max((len(lines) for _, lines in groups), default=0)
+    while True:  # не помещаемся в сообщение — укорачиваем самые длинные места, маленькие остаются целиком
+        fields = [f for name, lines in groups for f in place_fields(name, lines, n)]
+        if missing:
+            fields.append((f"❔ Ещё не отметились ({len(missing)})", left))
+        if n < 2 or (len(fields) <= 25 and len(e) + sum(len(a) + len(b) for a, b in fields) <= ROOM):
+            break
+        n -= 1
+    for name, value in fields:
+        e.add_field(name=name, value=value, inline=False)
     return e
 
 
@@ -261,11 +270,19 @@ class Jobs(commands.Cog):
         bot.db.c.executescript(SCHEMA)
         self.locks = {}
         self.dirty = set()
+        self.first_run()
         livepanel.register("jobs", self.refresh)
         self.loop.start()
 
     def cog_unload(self):
         self.loop.cancel()
+
+    def first_run(self):
+        """Просьба владельца: у главного сервера — списком, как раньше. Один раз: включат картинку сами — не спорим."""
+        gid, db = self.bot.home_id, self.bot.db
+        if gid and not db.gget(gid, "jobs:text_init"):
+            db.gset(gid, "jobs:text_init", 1)
+            set_action(db, gid, "jobs", "board", False)
 
     def on(self, guild):
         return guild is not None and self.bot.is_family(guild) and self.bot.feature(guild, "jobs")
@@ -285,7 +302,8 @@ class Jobs(commands.Cog):
         if other:
             places.append(("Другие места", [names[m.id] for m, _ in other]))
         data = {"places": places, "left": [names[m.id] for m in missing], "total": sum(len(p) for _, p in places)}
-        return await livepanel.build(self.bot, guild, "jobs", "jobs", panelart.jobs, data,
+        draw = panelart.jobs if self.bot.feature(guild, "jobs:board") else None  # выбрали список — картинки нет, старая с сообщения уйдёт
+        return await livepanel.build(self.bot, guild, "jobs", "jobs", draw, data,
                                      lambda pic: board_embed(self.bot, guild, pic, table), board_view(jobs), edit)
 
     async def refresh(self, guild):
@@ -310,6 +328,7 @@ class Jobs(commands.Cog):
     @tasks.loop(hours=1)
     async def loop(self):
         """Состав меняется (приняли, уволили) — раз в час таблица догоняет; первая итерация ставит панель."""
+        self.first_run()  # главный сервер мог стать известен уже после запуска
         for g in list(self.bot.home_guilds):
             try:
                 if self.on(g) and self.bot.ch(g, "jobs"):
@@ -439,8 +458,10 @@ class Jobs(commands.Cog):
     @app_commands.rename(place="место")
     @app_commands.autocomplete(place=job_auto)
     async def who_cmd(self, inter: discord.Interaction, place: str | None = None):
-        await inter.response.send_message(self.speech(inter.guild, place)[:1900], ephemeral=True,
-                                          allowed_mentions=discord.AllowedMentions.none())
+        first, *rest = chunks(self.speech(inter.guild, place), most=10)  # сюда ведёт «и ещё N» из таблицы — отвечаем целиком
+        await inter.response.send_message(first, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+        for part in rest:
+            await inter.followup.send(part, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
     @group.command(name="места", description="Список мест работы (кнопки в таблице) — руководство")
     @staff_only(config.LEAD)

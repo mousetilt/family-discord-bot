@@ -359,7 +359,7 @@ class Fix(Case):
         ready = co.ready_at(self.db, GID, "fish")
         self.assertAlmostEqual(ready, now + 12000, delta=3)
         self.assertIn(f"⏳ 🎣 **Дары реки** — снова <t:{ready}:R>", self.panel()["embeds"][0]["description"])
-        self.assertIn(f"перерыв «Дары реки»: можно брать → до {co.clock(ready)} — <@{LEAD}>", self.journal())
+        self.assertIn(f"перерыв «Дары реки»: можно брать → до {co.clock(ready, ready)} — <@{LEAD}>", self.journal())  # без даты и тогда, когда перерыв кончится за полночь
         self.assertIn(f"+8 XP, теперь **56** из 500. Снова можно брать в <t:{ready}:t>", await self.press(ANN, "cmp:done:fish"))
         self.assertIn("добавил тебя", await self.press(BOB, "cmp:done:fish"))
         self.assertIn("можно брать сейчас", await self.rest("сейчас"))

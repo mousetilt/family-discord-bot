@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """Компания словами: фразы без ИИ, права, закрытый и непонятный контракт, откат, голос, по шагам, аналитик, стирание."""
+import datetime as dt
 import json
 import time
 import types
@@ -10,6 +11,7 @@ from cogs import assistant as A
 from core import ai as ai_mod, analyst, company as co, companytalk as ct, config, livepanel, privacy, secret, steps, toolbox
 from core.db import DB
 from core.forum import forum_intent
+from core.parse import parse_left
 from tests import test_analyst
 from tests.discord_stand import BOSS, CHAT, GID, Stand
 from tests.test_jarvis_steps import said, text, use
@@ -59,13 +61,27 @@ class Phrases(unittest.TestCase):
         self.assertIsNone(ct.intent("у компании 120 XP?"))
         self.assertIsNone(ct.intent("у компании 120 машин"))
 
+    def at(self, hour, minute=0):
+        """Время на часах («до 21:30») фразы считают от настоящего «сейчас» — в тесте оно своё, иначе итог зависит от часа прогона."""
+        base = dt.datetime(2026, 12, 25, hour, minute, tzinfo=co.MSK)
+        return patch.object(ct, "parse_left", lambda s: parse_left(s, base))
+
+    def test_rest_until_clock(self):
+        """«До 21:30» — перерыв не длиннее 8 часов: ночью и утром та же фраза перерывом не считается, её разберёт ИИ."""
+        for h, m, ok in ((19, 0, True), (13, 30, True), (13, 29, False), (3, 24, False), (23, 50, False)):
+            with self.at(h, m):
+                self.assertEqual(bool(ct.intent("поставь на рыбу кд до 21:30")), ok, (h, m))
+        with self.at(23, 50):
+            self.assertEqual(ct.intent("поставь на рыбу кд до 02:15"), [{"type": "company_rest", "contract": "fish", "at": "до 02:15"}])
+
     def test_rest(self):
         for t, key, want in (("поставь КД на рыбу 3 часа", "fish", {"minutes": 180}), ("Поставь кд на рыбу на 3 часа, пожалуйста", "fish", {"minutes": 180}),
                              ("поставь перерыв на травы и ягоды 3:20", "herbs", {"minutes": 200}), ("поставь на рыбу кд до 21:30", "fish", {"at": "до 21:30"}),
                              ("выставь КД у стройки 1.5 часа", "build", {"minutes": 90}), ("сними КД с рыбы", "fish", {"minutes": 0}),
                              ("отметь, что рыбу можно брать", "fish", {"minutes": 0})):
             for voice in (False, True):
-                self.assertEqual(ct.intent(t, voice=voice), [{"type": "company_rest", "contract": key, **want}], t)
+                with self.at(19):
+                    self.assertEqual(ct.intent(t, voice=voice), [{"type": "company_rest", "contract": key, **want}], t)
         for t, key, n in (("у трав КД ещё 40 минут", "herbs", 40), ("Рыбу можно брать сейчас.", "fish", 0)):
             self.assertEqual(ct.intent(t), [{"type": "company_rest", "contract": key, "minutes": n}], t)
             self.assertIsNone(ct.intent(t, voice=True), t)  # на слух это и вопрос

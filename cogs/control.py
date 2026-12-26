@@ -108,7 +108,7 @@ def render(bot, guild, mod=None):
 
 def module_changed(bot, guild, mod):
     """Переключили действия модуля (здесь или на сайте) — сразу перерисовать то, что от них зависит."""
-    if mod == "jobs":  # таблица «кто где работает»: показывать ли людей не из семьи
+    if mod == "jobs":  # таблица «кто где работает»: картинка или список, показывать ли людей не из семьи
         jb = bot.get_cog("Jobs")
         if jb and jb.on(guild):
             bot.spawn(jb.refresh(guild), name="jobs-refresh")
