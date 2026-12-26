@@ -950,7 +950,7 @@ def _pairs(b, x0, x1, y, step, rows):
 
 
 def company(look, d):
-    """Контракты компании. d: cls, xp, need, next, left, today, week, share, contracts [(название, короткое, перерыв до «01:55» или None, в работе до или None)], top [(имя, число)],
+    """Контракты компании. d: cls, xp, need, next, left, today, week, share, contracts [(название, короткое, откроется примерно в «01:55» или None, в работе до или None)], top [(имя, число)],
     prices [(название, короткое, потолок, товар сейчас, цена сейчас, выгодно)], updated. До пяти контрактов — цены внизу во всю ширину;
     больше — справа под людьми: выше 760 точек Discord картинку уменьшает."""
     deals, costs, top = list(d["contracts"]), list(d.get("prices") or []), list(d.get("top") or [])[:5]
@@ -982,7 +982,7 @@ def company(look, d):
     y += tiles + gap
     mid = PAD + (W - 2 * PAD - gap) // 2
     b.box(PAD, y, mid, y + first, "Контракты")
-    _pairs(b, PAD, mid, y + head, step, [([name, small], [f"перерыв до {till}" if till else f"в работе до {busy}" if busy else "можно брать"],
+    _pairs(b, PAD, mid, y + head, step, [([name, small], [f"откроется ≈ {till}" if till else f"в работе до {busy}" if busy else "можно брать"],
                                           t.muted if till else BLUE if busy else GREEN) for name, small, till, busy in deals])
     x, title, none = mid + gap, "Кто сдаёт, за неделю", "Пока никто, будь первым"
     if wide:

@@ -3,16 +3,20 @@
 
 Роль — подписка без прав (ключ `n_contracts`, кнопка в канале «🎭・уведомления»). Бот создаёт её один раз и выдаёт всей семье:
 тем, кто в ней сейчас, и каждому новому. Кто снял роль сам, второй раз её не получит (company_role), ушёл из семьи — роль снимаем.
-Перерыв у контракта кончился — одно сообщение в общий чат. Чего ждём, лежит в базе (company_wait): перезапуск ничего не теряет и
-не повторяет. Когда контракт свободен, решает только core/company.ready_at. Ночью зовём так же, как днём (решение владельца: есть ночники).
+До конца перерыва 10 минут — одно сообщение в общий чат с кнопками «Взяли»: точного времени в игре не видно, а люди жмут не сразу. Дальше
+то же сообщение молча правим: уже можно, взяли, сдали. Чего ждём и о чём сказали, лежит в базе (company_wait, company_said, company:call_card):
+перезапуск ничего не теряет и не повторяет. Что с контрактом, решает только core/company. Ночью зовём так же, как днём (решение владельца: есть ночники).
 Действие `company:call`."""
 import asyncio
+import hashlib
+import json
 import logging
 import time
 
 import discord
 from discord.ext import commands, tasks
 
+from cogs.company import CompanyButton
 from core import company as co
 from core import config, layout, livepanel
 from core.botcore import RoleError, guarded, role_why
@@ -22,7 +26,9 @@ log = logging.getLogger("family-bot.companycall")
 
 KEY, FEATURE = "n_contracts", "company:call"
 NAME = config.ROLE_NAMES[KEY]
-TOGETHER = 600     # ещё один контракт освободится в ближайшие 10 минут — скажем о них вместе
+AHEAD = 600        # зовём за 10 минут до конца перерыва
+NEAR = 1200        # и сразу говорим о тех, кому осталось не больше 20
+SAME = 600         # конец сдвинулся не больше чем на 10 минут — это всё ещё он, второй раз не зовём
 GAP = 300          # не чаще одного сообщения в 5 минут
 LATE = 3 * 3600    # кончилось раньше (бот лежал) — уже не новость
 PAUSE = 1.0        # между людьми, когда раздаём роль
@@ -31,9 +37,11 @@ RETRY = 1800       # Discord отказал — пробуем снова чер
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS company_wait(guild_id INTEGER NOT NULL, contract TEXT NOT NULL, done_id INTEGER NOT NULL,
     ready INTEGER NOT NULL, PRIMARY KEY(guild_id, contract));
+CREATE TABLE IF NOT EXISTS company_said(guild_id INTEGER NOT NULL, contract TEXT NOT NULL, ready INTEGER NOT NULL,
+    PRIMARY KEY(guild_id, contract));
 CREATE TABLE IF NOT EXISTS company_role(guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL, role_id INTEGER NOT NULL,
     PRIMARY KEY(guild_id, user_id));
-"""  # company_role.role_id — какую роль человек носил, когда мы смотрели в последний раз; 0 — снял сам
+"""  # company_said — о каком конце перерыва уже позвали; company_role.role_id — какую роль человек носил, когда мы смотрели в последний раз; 0 — снял сам
 
 
 def now():
@@ -42,15 +50,18 @@ def now():
 
 # ---------- чего ждём ----------
 def follow(db, gid, at):
-    """Сверить ожидания со счётом компании → [(контракт, номер сдачи, когда освободился)], о которых пора сказать."""
-    due, have = [], co.opened(db, gid)
+    """Сверить ожидания со счётом компании → {контракт: (номер сдачи, конец перерыва)}, о которых пора позвать: до конца не больше
+    AHEAD — или он уже наступил. Об одном конце зовём один раз (company_said); руководство сдвинуло его больше чем на SAME — это новый."""
+    due, have = {}, co.opened(db, gid)
     with db.tx():
-        rows = {r["contract"]: r for r in db.all("SELECT * FROM company_wait WHERE guild_id=?", gid)}
-        for key in set(rows) - set(have):
+        rows, said = ({r["contract"]: r for r in db.all(f"SELECT * FROM {t} WHERE guild_id=?", gid)} for t in ("company_wait", "company_said"))  # noqa: S608
+        for key in {*rows, *said} - set(have):
             db.q("DELETE FROM company_wait WHERE guild_id=? AND contract=?", gid, key)
+            db.q("DELETE FROM company_said WHERE guild_id=? AND contract=?", gid, key)
         for key in have:
             row, r = rows.get(key), co.last(db, gid, key)
             num, ready = r["id"] if r else 0, co.ready_at(db, gid, key, at)
+            told = said.get(key)
             if not ready:
                 if row is None:
                     continue  # перерыва не было или о нём уже сказали
@@ -58,23 +69,79 @@ def follow(db, gid, at):
                     ready = min(at, row["ready"])  # кончился — или руководство выставило «можно брать сейчас»
                 elif num > row["done_id"]:
                     ready = min(at, r["ts"] + co.REST)  # сдали ещё раз, и тот перерыв тоже прошёл
-                if num < row["done_id"] or at - ready >= LATE:  # сдачу отменили — или новость устарела
+                gone = num < row["done_id"] or at - ready >= LATE  # сдачу отменили — или новость устарела
+                if not gone and co.work(db, gid, key, at):
+                    continue  # его уже взяли — звать не на что; снимут с работы — позовём
+                if gone or same(told, ready):
                     db.q("DELETE FROM company_wait WHERE guild_id=? AND contract=?", gid, key)
                     continue
-                if co.work(db, gid, key, at):
-                    continue  # его уже взяли — звать не на что; снимут с работы — позовём
-                due.append((key, num, ready))
+            if ready - at <= AHEAD and not same(told, ready):
+                due[key] = (num, ready)
             if row is None or (row["done_id"], row["ready"]) != (num, ready):
                 db.q("INSERT OR REPLACE INTO company_wait(guild_id, contract, done_id, ready) VALUES(?,?,?,?)", gid, key, num, ready)
     return due
 
 
-def call_text(keys, role, place, free=()):
-    """Само сообщение. place — канал компании (None — его нет), free — что свободно ещё (прошлое сообщение мы удаляем)."""
-    rows = [f"{c.icon} {c.name}: {c.goal}, участникам {money(co.pay(c.key))} ₽" for c in (co.CONTRACTS[k] for k in keys)]
-    return "\n".join([*([role.mention] if role else []), "📋 **Контракты снова можно брать:**", *rows,
-                      *([f"Ещё свободны: {', '.join(f'{co.CONTRACTS[k].icon} {co.CONTRACTS[k].name}' for k in free)}"] if free else []),
-                      *([f"Взяли — отметьте в {place.mention}, сдали — нажмите ту же кнопку"] if place else [])])
+def same(told, ready):
+    """Об этом конце перерыва уже говорили."""
+    return told is not None and abs(told["ready"] - ready) <= SAME
+
+
+def near(db, gid, at):
+    """Кому до конца перерыва осталось не больше NEAR: о них говорим сразу, вместе с тем, кому пора."""
+    out = {}
+    for key in co.opened(db, gid):
+        ready, r = co.ready_at(db, gid, key, at), co.last(db, gid, key)
+        if ready and ready - at <= NEAR:
+            out[key] = (r["id"] if r else 0, ready)
+    return out
+
+
+# ---------- само сообщение ----------
+def stage(db, gid, key, num, told, at):
+    """Что сейчас с контрактом, о котором позвали (num и told — сдача и конец перерыва на тот момент) → (состояние, строка):
+    soon — скоро · free — можно брать · rest — перерыв продлили · work — взяли · sold — сдали."""
+    c = co.CONTRACTS[key]
+    goal = f"{c.icon} {c.name}: {c.goal}, участникам {money(co.pay(key))} ₽"
+    if w := co.work(db, gid, key, at):
+        return "work", f"🔵 {c.icon} {c.name} — в работе" + (f", взял <@{w['by_id']}>" if w["by_id"] else "")
+    end, r = co.rest(db, gid, key)[0], co.last(db, gid, key)
+    if abs(end - told) > SAME and r and r["id"] > num:  # тот же конец — это отметили прошлую, забытую сдачу
+        return "sold", f"✅ {c.icon} {c.name} — сдали"
+    if end > at:
+        return ("soon" if end - at <= NEAR else "rest"), f"{goal} — примерно <t:{end}:R>"
+    return "free", f"{goal} — уже можно"
+
+
+def call_text(db, gid, card, role, place, at):
+    """Сообщение, каким оно должно быть сейчас → (текст, [(контракт, номер последней сдачи)] для кнопок «Взяли»). card: rows —
+    {контракт: [номер сдачи, конец перерыва]}, more — остальные контракты: свободные назовём (прошлое сообщение мы удаляем). place — канал компании."""
+    have = co.opened(db, gid)
+    rows = {k: stage(db, gid, k, *card["rows"][k], at) for k in co.CONTRACTS if k in card["rows"] and k in have}
+    more = [k for k in co.CONTRACTS if k in card["more"] and k in have and not co.ready_at(db, gid, k, at) and not co.work(db, gid, k, at)]
+    kinds = {kind for kind, _ in rows.values()}
+    take = [k for k, (kind, _) in rows.items() if kind in ("soon", "free")] + more
+    head = "📋 **Контракты снова можно брать:**" if "free" in kinds else "⏳ **Скоро можно брать:**" if "soon" in kinds else \
+        "⏳ **Перерыв ещё идёт:**" if "rest" in kinds else "📋 **Контракты разобрали**"
+    tail = ["Время примерное: в игре контракт мог открыться раньше — проверьте. Взяли — жмите кнопку"] if "soon" in kinds else \
+        ["Взяли — жмите кнопку" + (f", сдали — отметьте в {place.mention}" if place else "")] if take else \
+        [f"Сдали — отметьте в {place.mention}"] if place and "work" in kinds else []
+    text = "\n".join([*([role.mention] if role else []), head, *(line for _, line in rows.values()),
+                      *([f"Ещё свободны: {', '.join(f'{co.CONTRACTS[k].icon} {co.CONTRACTS[k].name}' for k in more)}"] if more else []), *tail])
+    return text, [(k, r["id"] if (r := co.last(db, gid, k)) else 0) for k in take]
+
+
+def call_view(buttons):
+    """«Взяли: Рыба» у каждого свободного контракта; номер — последняя сдача: сдадут ещё раз — старая кнопка раньше срока не сработает."""
+    v = discord.ui.View(timeout=None)
+    for key, num in buttons:
+        v.add_item(CompanyButton("take", key, num, label=f"Взяли: {co.CONTRACTS[key].short}", emoji="▶️", style=discord.ButtonStyle.success))
+    return v
+
+
+def mark_of(text, buttons):
+    """Отпечаток показанного: не изменился — сообщение не правим."""
+    return hashlib.sha256(repr((text, buttons)).encode()).hexdigest()[:16]
 
 
 class CompanyCall(commands.Cog):
@@ -82,7 +149,6 @@ class CompanyCall(commands.Cog):
         self.bot = bot
         bot.db.c.executescript(SCHEMA)
         self.locks = {}    # сервер → замок: один проход за раз
-        self.since = {}    # сервер → когда заметили первый освободившийся контракт (отсюда ждём остальные)
         self.later = {}    # (сервер, что) → когда пробовать снова (time.monotonic)
         self.giving = set()  # где как раз раздаём роль
         self.closed = False
@@ -119,11 +185,11 @@ class CompanyCall(commands.Cog):
             return
         async with self.locks.setdefault(guild.id, asyncio.Lock()):
             if not self.on(guild):  # включат снова — о старом не напоминаем
-                self.since.pop(guild.id, None)
                 self.bot.db.q("DELETE FROM company_wait WHERE guild_id=?", guild.id)
                 return
             role = await self.ensure_role(guild)
             await self.announce(guild, role)
+            await self.refresh(guild, role)
         if role and guild.id not in self.giving and self.may(guild, "give") and any(self.plan(guild, role)):
             self.giving.add(guild.id)
             self.bot.spawn(self.hand_out(guild, role), name="contracts-role")
@@ -254,13 +320,7 @@ class CompanyCall(commands.Cog):
     async def announce(self, guild, role):
         db, at = self.bot.db, now()
         due = follow(db, guild.id, at)
-        if not due:
-            self.since.pop(guild.id, None)
-            return
-        first = self.since.setdefault(guild.id, at)
-        if db.one("SELECT 1 FROM company_wait WHERE guild_id=? AND ready>? AND ready<=?", guild.id, at, first + TOGETHER):
-            return  # вот-вот освободится ещё один — скажем вместе
-        if 0 <= at - int(db.gget(guild, "company:call_ts") or 0) < GAP or not self.may(guild, "send"):
+        if not due or 0 <= at - int(db.gget(guild, "company:call_ts") or 0) < GAP or not self.may(guild, "send"):
             return
         chat = self.bot.ch(guild, "chat")
         if chat is None:
@@ -272,12 +332,11 @@ class CompanyCall(commands.Cog):
             await self.problem(guild, "ping", f"не могу позвать {role.mention}: разрешите упоминать её всем в настройках роли. Пишу без звонка.")
         elif role:
             self.solved(guild, "ping")
-        order = list(co.CONTRACTS)
-        keys = {k for k, *_ in due}
-        free = [k for k in co.opened(db, guild.id) if k not in keys and not co.ready_at(db, guild.id, k, at) and not co.work(db, guild.id, k, at)]
-        text = call_text(sorted(keys, key=order.index), role, self.bot.ch(guild, "company"), free)
+        rows = {**near(db, guild.id, at), **due}
+        card = {"rows": {k: list(v) for k, v in rows.items()}, "more": [k for k in co.opened(db, guild.id) if k not in rows]}
+        text, buttons = call_text(db, guild.id, card, role, self.bot.ch(guild, "company"), at)
         try:
-            msg = await chat.send(text, allowed_mentions=discord.AllowedMentions(everyone=False, users=False, roles=[role] if role else False))
+            msg = await chat.send(text, view=call_view(buttons), allowed_mentions=discord.AllowedMentions(everyone=False, users=False, roles=[role] if role else False))
         except livepanel.NET as e:
             self.rest(guild, "send", GAP)
             if isinstance(e, discord.Forbidden):
@@ -285,16 +344,49 @@ class CompanyCall(commands.Cog):
             else:
                 log.warning("Оповещение о контрактах «%s» не ушло: %s", guild.name, str(e)[:150])
             return
-        self.since.pop(guild.id, None)
         old = str(db.gget(guild, "company:call_msg") or "").split(",")
         with db.tx():
-            for key, num, ready in due:
-                db.q("DELETE FROM company_wait WHERE guild_id=? AND contract=? AND done_id=? AND ready=?", guild.id, key, num, ready)
+            for key, (_, ready) in rows.items():
+                db.q("INSERT OR REPLACE INTO company_said(guild_id, contract, ready) VALUES(?,?,?)", guild.id, key, ready)
+            db.gset(guild, "company:call_card", json.dumps({**card, "at": f"{chat.id}:{msg.id}", "shown": mark_of(text, buttons)}))
             db.gset(guild, "company:call_ts", at)
             db.gset(guild, "company:call_msg", ",".join([f"{chat.id}:{msg.id}", *filter(None, old)]))
         self.solved(guild, "chat")
         left = [x for x in old if x and not await self.erase(guild, x)]
         db.gset(guild, "company:call_msg", ",".join([f"{chat.id}:{msg.id}", *left[:5]]))
+
+    async def redraw(self, guild):
+        """Контракт взяли, сдали или поправили перерыв — оповещение догоняет сразу, не через минуту."""
+        if guild.unavailable or not self.on(guild):
+            return
+        async with self.locks.setdefault(guild.id, asyncio.Lock()):
+            await self.refresh(guild, self.bot.role(guild, KEY))
+
+    async def refresh(self, guild, role):
+        """Поправить последнее оповещение, если на нём уже не то, что есть. Правка никого не зовёт."""
+        db = self.bot.db
+        try:
+            card = json.loads(db.gget(guild, "company:call_card") or "")
+        except ValueError:
+            return
+        text, buttons = call_text(db, guild.id, card, role, self.bot.ch(guild, "company"), now())
+        mark = mark_of(text, buttons)
+        if mark == card["shown"] or not self.may(guild, "edit"):
+            return
+        cid, _, mid = card["at"].partition(":")
+        c = guild.get_channel(int(cid))
+        try:
+            if c is None:
+                raise ValueError("канала уже нет")
+            await c.get_partial_message(int(mid)).edit(content=text, view=call_view(buttons), allowed_mentions=discord.AllowedMentions.none())
+        except livepanel.NET as e:
+            if c is None or isinstance(e, (discord.NotFound, discord.Forbidden)):  # удалили руками — править больше нечего
+                db.gdel(guild, "company:call_card")
+            else:
+                self.rest(guild, "edit", 60)
+                log.info("Оповещение «%s» не поправлено: %s", guild.name, str(e)[:120])
+            return
+        db.gset(guild, "company:call_card", json.dumps({**card, "shown": mark}))
 
     async def erase(self, guild, where):
         """Убрать прошлое сообщение: в чате висит только последнее. → False — не вышло из-за сбоя, уберём в следующий раз."""
