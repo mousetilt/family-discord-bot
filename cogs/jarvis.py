@@ -1813,6 +1813,8 @@ class Jarvis(commands.Cog):
             self.late_said[guild.id] = time.monotonic()
             await self.say(guild, self.REC_AGAIN)
 
+    NO_MINUTES = "Протокол сейчас не ведётся."
+
     async def minutes_stop(self, guild, by):
         li = self.listeners.get(guild.id)
         name = getattr(by, "display_name", str(by))
@@ -1822,7 +1824,7 @@ class Jarvis(commands.Cog):
             if starting:
                 await self.stop(guild, "выключил " + name, by_hand=True)
             if not task:
-                return "📝 Хорошо, запись не включаю." if starting else "Протокол сейчас не ведётся."
+                return "📝 Хорошо, запись не включаю." if starting else self.NO_MINUTES
             return await self.report_soon(task, li)
         self.meet_pause(guild, li.channel_id)  # выключили руками — сам заново не включаю, пока собрание не разойдётся
         auto = li.auto_meeting

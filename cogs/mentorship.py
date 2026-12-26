@@ -313,6 +313,11 @@ class Mentorship(commands.Cog):
         low = min(load.values())
         return random.choice([m for m in cands if load[m.id] == low])
 
+    def mentor_of(self, guild, newbie):
+        """id нынешнего наставника или None."""
+        r = self.bot.db.one("SELECT mentor_id FROM mentorships WHERE guild_id=? AND newbie_id=? AND status='active'", guild.id, newbie.id)
+        return r["mentor_id"] or None if r else None
+
     def why_not(self, guild, newbie):
         why = getattr(self, "last_why", {}).get((guild.id, newbie.id))
         if (guild.id, newbie.id) in getattr(self, "_assigning", set()):
@@ -1153,7 +1158,7 @@ class Mentorship(commands.Cog):
             except (RoleError, *livepanel.NET) as e:
                 failed.append(m.display_name)
                 cause = role_why(e)
-        lines = [f"🎓 Переведены в Члены семьи ({len(done)}): " + (", ".join(done) or "никого")]
+        lines = [f"{'🎓' if done else '❌'} Переведены в Члены семьи ({len(done)}): " + (", ".join(done) or "никого")]
         if len(ready) > BULK_MAX:
             lines.append(f"🔁 Ещё {len(ready) - BULK_MAX} — повтори команду.")
         if fresh:

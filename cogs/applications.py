@@ -1421,8 +1421,8 @@ class Applications(commands.Cog):
         self.to_archive(inter.guild, app_id)
         return True
 
-    async def accept(self, g, by, a, member):
-        """Роль новичка, ник, поздравления. → None или почему не принят (тогда ничего не сделано)."""
+    async def accept(self, g, by, a, member, trace=None):
+        """Роль новичка, ник, поздравления. → None или почему не принят (тогда ничего не сделано). trace["nick"] — ник не встал, почему."""
         bot = self.bot
         # у семьи нет ранга «Новичок» (сайт → «Роли»: не нужен) — принимаем сразу в члены семьи
         rank = "member" if layout.role_off(bot.db, g, "newbie") else "newbie"
@@ -1431,7 +1431,7 @@ class Applications(commands.Cog):
         except (RoleError, discord.HTTPException) as e:
             log.warning("Заявка №%s: роль «%s» не выдана — %s", a["id"], rank, e)
             return f"❌ {member.display_name} не принят — роль {'члена семьи' if rank == 'member' else 'новичка'} не выдалась: {role_why(e)}. Исправь и прими ещё раз."
-        nick = await self.put_nick(g, a, member)
+        nick = await self.put_nick(g, a, member, trace)
         await safe_dm(member, (bot.db.gget(g, "rt:accept") or "").strip() or ACCEPT_DM)
         manual = " **вручную, минуя экзамен**" if a["manual"] else ""
         await bot.log(g, f"✅ {member.mention} принят в семью{manual} (заявка №{a['id']}) — {by.mention}", "hrlog",
@@ -1441,18 +1441,13 @@ class Applications(commands.Cog):
         # поздравление в чате — последним и отдельно: не вышло нарисовать или написать — человек всё равно принят
         bot.spawn(self.welcome(g, by, member, card_name(bot.family(g), a["nick"] or nick, None, member.display_name)), name="app-welcome")
 
-    async def put_nick(self, g, a, member):
+    async def put_nick(self, g, a, member, trace=None):
         """Ник принятого: имя и Static из заявки, фамилия семьи (hr:surname), вид — по шаблону. → новый ник или None.
         Не вышло — приём идёт дальше, а в кадровом журнале строка, что поменять вручную. Ник в самой заявке не меняем."""
-        from cogs.nickcheck import family_nick
-        try:
-            nick, why = family_nick(self.bot, g, a["nick"], a["static_id"], member.display_name)
-        except Exception:  # noqa: BLE001 — в анкете и нике может быть что угодно, а роль уже выдана
-            log.exception("Заявка №%s: ник не собрался", a["id"])
-            nick, why = None, "ник не собрался, ошибка уже у разработчика"
+        nick, why = self.new_nick(g, a["nick"], a["static_id"], member)
         if why:
             why = f"✏️ {member.mention}: фамилию семьи в ник не поставил — {why}. Поменяйте вручную."
-        if nick and nick != member.display_name:
+        if nick:
             try:
                 await member.edit(nick=nick)
             except discord.HTTPException as e:
@@ -1460,6 +1455,8 @@ class Applications(commands.Cog):
                 why = (f"✏️ {member.mention}: ник поставить не смог — роль бота ниже или нет права «Управлять никами». "
                        f"Поменяйте вручную на `{nick}`.")
                 nick = None
+                if trace is not None:
+                    trace["nick"] = why.removeprefix("✏️ ")
         if why:
             await self.bot.log(g, why, "hrlog", 0xFB8C00)
         return nick
@@ -1544,6 +1541,25 @@ class Applications(commands.Cog):
             self.bot.spawn(hub.refresh_channel(g, "review"))
 
     # ---------- ручной приём (минуя экзамен) ----------
+    def to_accept(self, g, member, nick=None, static=None):
+        """Чем закончится ручной приём с такими данными: (незакрытая заявка или None, ник, static) — названные, а нет их — из заявки."""
+        static = "".join(ch for ch in str(static or "") if ch.isdigit())[:10] or None
+        nick = str(nick or "").strip()[:32] or None
+        # незакрытую заявку (в т.ч. «тест не сдан») закрываем приёмом, иначе заводим новую запись
+        a = self.bot.db.one("SELECT * FROM applications WHERE guild_id=? AND user_id=? AND status IN "
+                            "('exam','exam_failed','verify','new','taken','interview') ORDER BY id DESC LIMIT 1", g.id, member.id)
+        return a, nick, static
+
+    def new_nick(self, g, nick, static, member):
+        """(ник, который встанет при приёме, или None — останется как есть; что не вышло словами или "")."""
+        from cogs.nickcheck import family_nick
+        try:
+            nick, why = family_nick(self.bot, g, nick, static, member.display_name)
+        except Exception:  # noqa: BLE001 — в анкете и нике может быть что угодно
+            log.exception("Приём: ник не собрался")
+            return None, "ник не собрался, ошибка уже у разработчика"
+        return nick if nick and nick != member.display_name else None, why
+
     async def manual_accept(self, g, by, member, nick=None, static=None):
         """Принять в семью по решению руководства: без экзамена и собеседования. Возвращает (ok, текст)."""
         bot, db = self.bot, self.bot.db
@@ -1554,11 +1570,7 @@ class Applications(commands.Cog):
         just = (now() - dt.timedelta(minutes=2)).isoformat()
         if db.one("SELECT 1 FROM applications WHERE guild_id=? AND user_id=? AND status='accepted' AND decided_at>?", g.id, member.id, just):
             return False, f"{member.display_name}: его уже принимают прямо сейчас."  # два нажатия — одна заявка и одна оплата
-        static = "".join(ch for ch in str(static or "") if ch.isdigit())[:10] or None
-        nick = str(nick or "").strip()[:32] or None
-        # незакрытую заявку (в т.ч. «тест не сдан») закрываем приёмом, иначе заводим новую запись
-        a = db.one("SELECT * FROM applications WHERE guild_id=? AND user_id=? AND status IN "
-                   "('exam','exam_failed','verify','new','taken','interview') ORDER BY id DESC LIMIT 1", g.id, member.id)
+        a, nick, static = self.to_accept(g, member, nick, static)
         bl = bot.blacklist_find(g, discord_id=member.id, static=static, nick=nick) or \
             (a and bot.blacklist_find(g, static=a["static_id"], nick=a["nick"]))  # Static и ник могли назвать только в заявке
         if bl:
@@ -1578,7 +1590,8 @@ class Applications(commands.Cog):
                           "created_at,decided_at) VALUES(?,?,?,?,'accepted',1,?,?,?)", g.id, member.id, nick, static,
                           by.id, now_iso(), now_iso()).lastrowid
         old, a = a, db.one("SELECT * FROM applications WHERE id=?", app_id)
-        if why := await self.accept(g, by, a, member):
+        trace: dict = {}
+        if why := await self.accept(g, by, a, member, trace):
             if old:  # вернуть заявку, какой была
                 db.q("UPDATE applications SET status=?, manual=?, reviewer_id=?, decided_at=?, nick=?, static_id=? WHERE id=?",
                      old["status"], old["manual"], old["reviewer_id"], old["decided_at"], old["nick"], old["static_id"], app_id)
@@ -1596,7 +1609,7 @@ class Applications(commands.Cog):
             self.to_archive(g, app_id)
         note = "" if self.exam_passed(g, member.id) or not bot.feature(g, "hr:exam") else \
             " Экзамен не сдавал — пусть досдаст за испытательный срок: `/экзамен сдать`."
-        return True, f"✅ {member.display_name} принят в семью вручную (заявка №{app_id}).{note}"
+        return True, f"✅ {member.display_name} принят в семью вручную (заявка №{app_id}).{note}" + (f"\n⚠️ {trace['nick']}" if trace.get("nick") else "")
 
     def exam_passed(self, g, user_id):
         return bool(self.bot.db.one("SELECT 1 FROM exam_attempts WHERE guild_id=? AND user_id=? AND passed=1 AND "

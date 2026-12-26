@@ -22,6 +22,7 @@ from discord.ext import commands, tasks
 
 from core import config, livepanel
 from core.botcore import ONLY_USERS, guarded, mail_out, now, now_iso, safe_dm, staff_only
+from core.family import keep
 from core.parse import parse_when as _parse_when
 
 log = logging.getLogger("family-bot.gather")
@@ -60,8 +61,9 @@ def event_embed(bot, d, guild):
     off = d.get("checked") == "cancelled"
     ts = d.get("ts") or d.get("was")
     exact = f" — <t:{ts}:F> (<t:{ts}:R>)" if ts else ""
-    e = bot.embed(f"❌ СБОР ОТМЕНЁН: {d['what']}" if off else f"📣 СБОР: {d['what']}",
-                  f"🕐 **Когда:** {d['when']}{exact}" + (f" · было <t:{d['moved']}:f>" if d.get("moved") and not off else "") + f"\n📍 **Где:** {d.get('where') or 'уточнится'}\n"
+    what, when, where = (keep(bot.db, guild.id, d.get(k)) for k in ("what", "when", "where"))  # «против Ульяновых» у другой семьи — как написано
+    e = bot.embed(f"❌ СБОР ОТМЕНЁН: {what}" if off else f"📣 СБОР: {what}",
+                  f"🕐 **Когда:** {when}{exact}" + (f" · было <t:{d['moved']}:f>" if d.get("moved") and not off else "") + f"\n📍 **Где:** {where or 'уточнится'}\n"
                   f"👤 **Организатор:** <@{d['author']}>", config.COLOR, guild)
     lim = d.get("limit") or 0
     for k, (label, emoji, _) in RSVP.items():
@@ -337,8 +339,8 @@ class Gatherings(commands.Cog):
             return False
         ts = d.get("ts")
         # времени нет: «сейчас» — это ближайшие 2 часа; непонятое время — пишем, только если отменили кнопкой, а не чистят канал
-        keep = NOW_TELL if "сейчас" in str(d.get("when")).lower() else 0 if deleted else CANCEL_TELL
-        fresh = ts + CHECK_AFTER > t if ts else row["created_at"] > (now() - dt.timedelta(seconds=keep)).isoformat()
+        wait = NOW_TELL if "сейчас" in str(d.get("when")).lower() else 0 if deleted else CANCEL_TELL
+        fresh = ts + CHECK_AFTER > t if ts else row["created_at"] > (now() - dt.timedelta(seconds=wait)).isoformat()
         d["checked"], d["was"], d["ts"] = "cancelled", ts, None
         db.q("UPDATE events SET data=? WHERE message_id=?", json.dumps(d), mid)  # до первого await — второй раз не отменят
         livepanel.touch(self.bot, g, "hub_member", "hub_lead")
@@ -361,7 +363,7 @@ class Gatherings(commands.Cog):
             people = [m for u in dict.fromkeys((d.get("yes") or []) + (d.get("maybe") or []))
                       if u != skip and (m := g.get_member(u)) and not m.bot]
             when = f"<t:{ts}:f>" if ts else str(d.get("when") or "")
-            text = self.bot.brand(g, f"🗑 Сбор семьи {config.FAMILY} **{d['what']}** ({when}) отменён.")
+            text = self.bot.brand(g, f"🗑 Сбор семьи {config.FAMILY} **{keep(db, g.id, d['what'])}** ({keep(db, g.id, when)}) отменён.")
             if people:
                 self.bot.spawn(mail_out(people, lambda m: m.send(text)), name="gather-cancel")
         await self.bot.log(g, f"🗑 Сбор «{d['what']}» отменён ({by.mention if by else 'карточка удалена'})")
@@ -388,7 +390,7 @@ class Gatherings(commands.Cog):
         bad = await self.show_time(g, mid, d, start)
         people = [m for u in dict.fromkeys((d.get("yes") or []) + (d.get("maybe") or [])) if u != by.id and (m := g.get_member(u)) and not m.bot]
         if people:
-            text = self.bot.brand(g, f"🕒 Сбор семьи {config.FAMILY} **{d['what']}** перенесли"
+            text = self.bot.brand(g, f"🕒 Сбор семьи {config.FAMILY} **{keep(db, g.id, d['what'])}** перенесли"
                                      + (f" с <t:{was}:f>" if was else "") + f" на <t:{ts}:f>. Будешь?")
 
             def ask(m):
@@ -570,8 +572,9 @@ class Gatherings(commands.Cog):
             cur = self.data(mid)
             if cur.get("ts") != d["ts"] or cur.get("checked"):
                 return  # перенесли или отменили, пока писали: об этом людям придёт отдельно
-            await safe_dm(m, f"⏰ Через час сбор семьи {config.FAMILY}: **{d['what']}** — <t:{d['ts']}:t>"
-                             f"{(', ' + d['where']) if d.get('where') else ''}. Будешь?{link}", view=v)
+            what, where = (keep(self.bot.db, g.id, d.get(k)) for k in ("what", "where"))
+            await safe_dm(m, f"⏰ Через час сбор семьи {config.FAMILY}: **{what}** — <t:{d['ts']}:t>"
+                             f"{(', ' + where) if where else ''}. Будешь?{link}", view=v)
             await asyncio.sleep(0.5)
 
     def upcoming(self, guild, days=7):

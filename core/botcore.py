@@ -15,7 +15,7 @@ from . import config
 from .ai import AI, KEYED
 from .db import DB, gid_of as guild_id_of
 from . import family as family_mod
-from .family import brand as family_brand, feature as family_feature, profile as family_profile
+from .family import brand as family_brand, feature as family_feature, keep, profile as family_profile
 from .kb import KnowledgeBase
 from . import billing, layout, livepanel, secret
 
@@ -879,7 +879,7 @@ class FamilyBot(commands.Bot):
                 note = f"\n⚠️ Роль «{guest.name}» выдать не вышло: {role_why(e)}"
         await self.log(g, f"🚪 {member.mention} исключён из семьи ({by.mention if by else 'бот'}): {reason}{note}",
                        "hrlog", config.RED)
-        await safe_dm(member, f"🚪 Ты исключён из семьи {config.FAMILY}. Причина: {reason}")
+        await safe_dm(member, f"🚪 Ты исключён из семьи {config.FAMILY}. Причина: {keep(self.db, g.id, reason)}")
         self.emit(g, "expelled", member=member, by=by, reason=reason)
 
     async def give_warn(self, guild, member, moderator, reason, trace=None):
@@ -892,7 +892,7 @@ class FamilyBot(commands.Bot):
         n = self.db.one("SELECT COUNT(*) n FROM warns WHERE guild_id=? AND user_id=? AND active=1", guild.id, member.id)["n"]
         lim = self.num(guild, "warn_limit")
         e = self.embed(f"⚖️ Выговор ({n}/{lim})",
-                       f"**Кому:** {member.mention}\n**Выдал:** {moderator.mention}\n**Причина:** {reason}",
+                       f"**Кому:** {member.mention}\n**Выдал:** {moderator.mention}\n**Причина:** {keep(self.db, guild.id, reason)}",
                        config.RED, guild)
         c, failed = self.ch(guild, "warns"), []
         if c:
@@ -901,7 +901,7 @@ class FamilyBot(commands.Bot):
             except livepanel.NET as ex:
                 log.warning("Выговор записан, но канал его не увидел: %s", ex)
                 failed.append(c.mention)
-        await safe_dm(member, f"⚖️ Ты получил выговор в семье {config.FAMILY} ({n}/{lim}).\nПричина: {reason}")
+        await safe_dm(member, f"⚖️ Ты получил выговор в семье {config.FAMILY} ({n}/{lim}).\nПричина: {keep(self.db, guild.id, reason)}")
         if n >= lim:
             council = self.ch(guild, "council_chat")
             if council:
@@ -926,11 +926,11 @@ class FamilyBot(commands.Bot):
         rows = self.db.all("SELECT * FROM blacklist WHERE guild_id=? AND active=1", guild_id_of(guild))
         n = norm_nick(nick) if nick else None
         t = now()
+        rows = [r for r in rows if not (r["until"] and parse_dt(r["until"]) < t)]
+        # своя запись — раньше чужой с таким же Static ID или ником
+        if own := next((r for r in rows if discord_id and r["discord_id"] and int(r["discord_id"]) == int(discord_id)), None):
+            return own
         for r in rows:
-            if r["until"] and parse_dt(r["until"]) < t:
-                continue
-            if discord_id and r["discord_id"] and int(r["discord_id"]) == int(discord_id):
-                return r
             if static and r["static_id"] and str(r["static_id"]).strip() == str(static).strip():
                 return r
             if n and r["nick"] and norm_nick(r["nick"]) == n:

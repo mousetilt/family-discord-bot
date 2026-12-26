@@ -21,7 +21,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from core import aicost, config, minutes, stats, voicelog
+from core import aicost, config, mcpactions, minutes, stats, voicelog
 from core.botcore import guarded, now, staff_only
 from core.privacy import FLAG_DAYS
 
@@ -219,7 +219,7 @@ class Journal(commands.Cog):
         db.q("DELETE FROM flags WHERE created_at<?", (now() - timedelta(days=FLAG_DAYS)).isoformat())  # и споры, и нарушения
         jarvis = self.bot.get_cog("Jarvis")
         live = set(getattr(jarvis, "closing", ())) | {li.meeting_id for li in getattr(jarvis, "listeners", {}).values()}
-        for what in (stats.prune, voicelog.prune, aicost.prune, lambda d: minutes.cleanup(d, live)):
+        for what in (stats.prune, voicelog.prune, aicost.prune, mcpactions.prune, lambda d: minutes.cleanup(d, live)):
             try:
                 what(db)
             except sqlite3.OperationalError as e:  # модуль ещё не создал свою таблицу

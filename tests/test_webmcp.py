@@ -73,7 +73,7 @@ class Site(unittest.TestCase):
         return d
 
     def test_actions_are_locked(self):
-        """Карточки «Выполнить» ещё не доделаны: Claude о них не знает и позвать их не может, на сайте их нет."""
+        """Замок mcpactions.READY=False: о действиях Claude не знает и позвать их не может, на сайте их нет."""
         async def fn():
             names = [t["name"] for t in (await self.ask(msg("tools/list")))["result"]["tools"]]
             self.assertEqual(set(webmcp.TOOLS) - set(names), set(mcpactions.ACTS))
@@ -88,7 +88,15 @@ class Site(unittest.TestCase):
             block = self.cog.mcp_block({"u": LEAD, "e": 1})
             self.assertIn("Claude только смотрит", block)
             self.assertNotIn("act_on", block)
-        self.go(fn)
+            self.assertFalse(self.cog.mcp_acts_on())  # и уже присланную карточку не выполнить
+
+        async def opened():
+            names = [t["name"] for t in (await self.ask(msg("tools/list")))["result"]["tools"]]
+            self.assertEqual(names, list(webmcp.TOOLS))
+            self.assertIn("act_off", self.cog.mcp_block({"u": LEAD, "e": 1}))
+        with patch.object(mcpactions, "READY", False):
+            self.go(fn)
+        self.go(opened)
 
     # ---------- протокол ----------
     def test_old_clients(self):

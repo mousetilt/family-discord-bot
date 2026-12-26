@@ -284,7 +284,8 @@ class BlackList(Base):
         w = self.w
         w.add("applications", user_id=self.petya.id, nick="Petya_Ivanov", static_id="137700", created_at=iso(9))
         r, notes = await self.enter("  слил \n состав " + "!" * 900, member=self.petya, days=7)
-        self.assertEqual((r["discord_id"], r["static_id"], r["nick"], len(r["reason"]), notes), (self.petya.id, "137700", "Petya_Ivanov", 400, []))
+        self.assertEqual((r["discord_id"], r["static_id"], r["nick"], len(r["reason"]), notes), (self.petya.id, "137700", "Petya_Ivanov", 400,
+                                                                                                         ["Исключён из семьи."]))
         self.assertTrue(r["reason"].startswith("слил состав"))
         self.assertGreater(r["until"], iso(-24 * 6))
         self.bot.expel.assert_awaited_once()

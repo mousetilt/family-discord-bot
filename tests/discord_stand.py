@@ -228,6 +228,9 @@ class Stand:
             if self.voice.get(uid) is None:
                 raise fail(400, 40032, "Target user is not connected to voice.")
             self.sit(uid, body["channel_id"] and int(body["channel_id"]))
+        if "nick" in body:
+            self.people[uid]["nick"] = body["nick"]
+            self.event("guild_member_update", {**self.people[uid], "guild_id": str(GID)})
         return self.people[uid]
 
     def r_fetch_member(self, _gid, uid, _):
@@ -369,6 +372,8 @@ ROUTES = [("GET", C, Stand.r_get), ("PATCH", C, Stand.r_edit), ("DELETE", C, Sta
           ("POST", r"/guilds/(\d+)/roles", lambda s, g, body: s.r_role(g, None, body)),
           ("PATCH", r"/guilds/(\d+)/roles", lambda s, g, _: s.roles), ("PATCH", r"/guilds/(\d+)/roles/(\d+)", Stand.r_role),
           ("DELETE", r"/guilds/(\d+)/roles/(\d+)", lambda s, g, r, _: s.r_role(g, r, None)),
+          ("DELETE", r"/guilds/(\d+)/members/(\d+)", lambda s, g, u, _: s.leave_server(u)),
+          ("PUT", r"/guilds/(\d+)/bans/(\d+)", lambda s, g, u, _: s.leave_server(u)),
           ("PUT", r"/guilds/(\d+)/members/(\d+)/roles/(\d+)", Stand.r_give_role),
           ("DELETE", r"/guilds/(\d+)/members/(\d+)/roles/(\d+)", Stand.r_take_role),
           ("POST", C + "/typing", lambda s, c, _: None),
