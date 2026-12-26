@@ -439,6 +439,39 @@ class Helper(unittest.TestCase):
         self.assertIn("Не понял, кого", self.do({"type": "disconnect"})[0])
         self.assertEqual([m.id for m in self.all if m.move_to.await_count], [2])
 
+    def test_left_while_others_were_moved(self):
+        """25.12.2026: «собрание закончено, перенеси всех в общий сбор» — кто-то вышел, пока бот переносил остальных, и он бросил дело
+        на полпути. Теперь вышедших пропускаем, остальных переносим, отмена возвращает перенесённых."""
+        room, hall = self.room(*self.all[1:6]), self.room()
+        hall.id, hall.name, hall.mention = 60, "Общий сбор", "<#60>"
+        two, three, four, five, six = self.all[1:6]
+
+        async def first(to, reason=None):
+            two.voice, three.voice, four.voice.channel = MagicMock(channel=to), None, hall  # один вышел, другой перешёл сам
+        two.move_to.side_effect = first
+        out = self.do({"type": "move", "source": "all", "to": 60})
+        self.assertIn("Перенёс 3 чел.", out[0])
+        self.assertEqual([m.id for m in self.all if m.move_to.await_count], [2, 5, 6])
+        for m in (five, six):
+            m.voice = None
+        self.assertIn("некого", self.do({"type": "move", "users": [5, 6], "to": 60})[0])
+        four.voice.channel = room
+
+        async def gone(to, reason=None):
+            four.voice = None
+            raise discord.HTTPException(MagicMock(status=400, reason="x"), "Target user is not connected to voice")
+        four.move_to.side_effect = gone
+        self.assertIn("вышли сами", self.do({"type": "move", "users": [4], "to": 60})[0])
+
+    def test_left_while_mics_were_switched(self):
+        self.room(*self.all[1:5])
+
+        async def first(**kw):
+            self.all[2].voice = None
+        self.all[1].edit.side_effect = first
+        self.assertIn("3 чел", self.do({"type": "voice_mute", "source": "all"})[0])
+        self.assertEqual([m.id for m in self.all if m.edit.await_count], [2, 4, 5])
+
     def ask(self, data, request="просьба", ai=None):
         ai = ai or MagicMock(on=True, is_claude=False, vision=False, tight=False)
         ai.ask_json = data if callable(data) else AsyncMock(return_value=data)
@@ -495,7 +528,7 @@ class Helper(unittest.TestCase):
         self.assertIn("1440 мин (дольше суток", d)
         self.cogs["Garage"] = MagicMock()
         self.cogs["Garage"].find.return_value = {"id": 3, "model": "Elegy", "plate": "А001АА"}
-        self.assertIn("№3 Elegy [А001АА]", self.go({"type": "car_remove", "model": "elegy"})["embed"].description)
+        self.assertIn("№3 Elegy \\[А001АА\\]", self.go({"type": "car_remove", "model": "elegy"})["embed"].description)  # скобки погашены, на экране — «[»
         self.cogs["Garage"].find.return_value = None
         for a in ({"type": "car_remove", "model": "elegy"}, {"type": "dm", "names": ["Аристарх"], "text": "привет"},
                   {"type": "announce", "text": "x", "at": "когда-нибудь"}, {"type": "kick", "names": ["Аристарх"]}):
@@ -537,7 +570,7 @@ class Helper(unittest.TestCase):
 
     def test_everyone_named(self):
         """С-113: «в ЧС обоих» — действие на каждого; кого не нашли, назван."""
-        bl = self.cogs["Blacklist"] = MagicMock(enter=AsyncMock(return_value=({"id": 1}, [])))
+        bl = self.cogs["Blacklist"] = MagicMock(enter=AsyncMock(return_value=({"id": 1}, [])), entry=lambda *a: (None, None, None, set()))
         plan = self.go({"type": "bl_add", "users": [6, 7], "reason": "крысы"})["view"].plan
         asyncio.run(self.cog.run(self.ctx, plan))
         self.assertEqual([c.args[3].id for c in bl.enter.await_args_list], [6, 7])

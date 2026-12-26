@@ -2,7 +2,7 @@
 """Компания семьи: канал «🏢・компания» с живой панелью контрактов.
 
 Три состояния: свободен (зелёная кнопка: спросим, взяли или уже сдали) → в работе (синяя: нажал — сдали, +8) → перерыв (серая: «я тоже
-участвовал», новой сдачи не бывает). Рейтинг, перерыв и «кто сдаёт» бот считает сам (core/company). Панель — картинка (core/panelart.company), под ней
+участвовал», новой сдачи не бывает; в игре уже открылся — «взяли» принимаем и раньше срока). Рейтинг, перерыв и «кто сдаёт» бот считает сам (core/company). Панель — картинка (core/panelart.company), под ней
 только «можно брать» и «снова через…»; картинки выключены — всё текстом. Модуль `company` по умолчанию выключен, у главного
 сервера включается сам один раз (`company:init`). Кнопки постоянные: `cmp:<действие>[:<контракт>[:<номер>]]`; номер — что человек видел,
 когда нажимал (сдача или взятие): с тех пор всё поменялось — переспросим, а не засчитаем."""
@@ -31,6 +31,8 @@ PANEL_VERSION = 1
 SOON = 2                           # через сколько секунд после нажатия правим панель (нажатия подряд — одна правка)
 RETRY = 1800                       # не вышло поставить канал или панель — следующая попытка через полчаса
 TOGETHER = "Взяли контракт — нажми его кнопку, сдали — нажми ещё раз. Участвовали вместе — после сдачи нажимает каждый."
+EARLIER = "Время примерное: в игре контракт открылся раньше — нажми его кнопку, потом «Взяли»."
+AGO = (10, 30, 60)                 # «сдали раньше» одним нажатием, минут назад
 HOW = "Напиши, например: «3 часа 20 минут», «3:20», «40 минут», «в 21:30» или «сейчас»."
 FAR = "Перерыв длиннее 8 часов не поставить: в игре он не бывает дольше. Уже кончился — напиши «сейчас»."
 OFF = "🏢 Компания сейчас выключена. Включить может руководство: `/настройки` → «Компания»."
@@ -72,17 +74,17 @@ def picture_data(st, names):
 
 def board_embed(bot, guild, st, pic):
     """pic — над текстом картинка: рейтинг, цены и люди уже на ней."""
-    rows = [f"⏳ {c['icon']} **{c['name']}** — снова <t:{c['ready']}:R>" if c["ready"] else
+    rows = [f"⏳ {c['icon']} **{c['name']}** — снова примерно <t:{c['ready']}:R>" if c["ready"] else
             f"🔵 {c['icon']} **{c['name']}** — в работе до <t:{c['work']}:t>" + (f", взял <@{c['taker']}>" if c["taker"] else "") if c["work"] else
             f"🟢 {c['icon']} **{c['name']}** — можно брать" for c in st["contracts"]]
     source = "\n" + gameapi.source(bot.db, guild.id) if any(c["offer"] and c["ceiling"] for c in st["contracts"]) else ""
     if pic:
-        return bot.embed(None, "\n".join(rows) + f"\n\n{TOGETHER}{source}", config.GOLD, guild)
+        return bot.embed(None, "\n".join(rows) + f"\n\n{TOGETHER}\n{EARLIER}{source}", config.GOLD, guild)
     e = bot.embed("🏢 Контракты компании",
                   f"Класс **{st['cls']}**: **{money(st['xp'])}**" + (f" из {money(st['need'])}" if st["need"] else "") + " XP"
                   + (f", до класса {st['next']} — {times(st['left'])}" if st["next"] else "")
                   + f"\nСегодня сдали: **{st['today']}**. Участникам достаётся {100 - co.SHARE} % награды.\n\n" + "\n".join(rows)
-                  + f"\n\n{TOGETHER}{source}", config.GOLD, guild)
+                  + f"\n\n{TOGETHER}\n{EARLIER}{source}", config.GOLD, guild)
     e.add_field(name="Кто сдаёт, за неделю", inline=False,
                 value=livepanel.clip([f"<@{uid}> — {n}" for uid, n in st["top"][:5]]) or "Пока никто, будь первым")
     cost = [f"**{name}** — {top}" + (f", {now}" if now else "") for name, _, top, now, *_ in prices(st["contracts"])]
@@ -134,9 +136,11 @@ def info_embed(bot, guild):
 
 
 class CompanyButton(discord.ui.DynamicItem[discord.ui.Button],
-                    template=r"cmp:(?P<act>done|sold|take|past|untake|againm|again|undo|early|who|info|fix)(?::(?P<key>[a-z]+))?(?::(?P<num>\d+))?"):
+                    template=r"cmp:(?P<act>done|sold|take|swap|mate|past|untake|againm|again|undo|early|ago10|ago30|ago60|who|info|fix)(?::(?P<key>[a-z]+))?(?::(?P<num>\d+))?"):
     """На панели: done — свободен или перерыв, sold — сдали (num — взятие). В ответе нажавшему: take — взяли, past — уже сдали (num —
-    последняя сдача, которую он видел), untake — «не брали» (num — взятие), undo — «ошибся» и early — «сдали раньше» (num — его сдача).
+    последняя сдача, которую он видел), untake — «не брали» (num — взятие), undo — «ошибся», early и ago<минуты> — «сдали раньше» (num — его
+    сдача). take есть и в оповещении (companycall). В перерыв: mate — «участвовал в прошлой сдаче» (num), swap — «в игре уже открылся, взяли»,
+    а из прошлой сдачи (num), куда это же нажатие его записало, убрать.
     again, againm — «Сдали ещё раз» в окнах прежней версии: объясняем, почему так больше нельзя."""
 
     def __init__(self, act, key=None, num=None, label="…", style=discord.ButtonStyle.secondary, emoji=None, row=None):
@@ -370,7 +374,9 @@ class Company(commands.Cog):
                                      lambda pic: board_embed(self.bot, guild, st, pic), board_view(guild, st["contracts"]), edit)
 
     async def refresh(self, guild):
-        """Правим панель по одному разу; нажали, пока правим, — ещё один проход."""
+        """Правим панель по одному разу; нажали, пока правим, — ещё один проход. Оповещение в общем чате — о том же, правим и его."""
+        if call := self.bot.get_cog("CompanyCall"):
+            self.bot.spawn(call.redraw(guild), name="company-call")
         if not self.on(guild):
             return
         self.dirty.add(guild.id)
@@ -439,7 +445,7 @@ class Company(commands.Cog):
         g = inter.guild
         if act in ("again", "againm"):
             await inter.response.send_message("🏢 " + co.ONCE, ephemeral=True)
-        elif act in ("done", "sold", "take", "past"):
+        elif act in ("done", "sold", "take", "swap", "mate", "past"):
             await self.mark(inter, act, key, num)
         elif act == "untake":
             await self.untake(inter, key, num)
@@ -449,6 +455,8 @@ class Company(commands.Cog):
             if why := self.not_early(g, num, inter.user.id):
                 return await inter.response.send_message(why, ephemeral=True)
             await inter.response.send_modal(EarlyModal(self, num))
+        elif act.startswith("ago"):
+            await self.early(inter, num, act[3:])
         elif act == "fix":
             await inter.response.send_message(self.fix_text(g), view=FixView(self, g), ephemeral=True)
         else:
@@ -456,7 +464,7 @@ class Company(commands.Cog):
 
     async def mark(self, inter, act, key, num):
         """Кнопка контракта. Засчитываем сдачу, только когда человек прямо сказал «сдали» и видел то, что есть сейчас; в перерыв он
-        лишь добавляется в участники. Состояние читаем и меняем без await: нажали разом — одно взятие и одна сдача."""
+        лишь добавляется в участники, а в последний час перерыва спрашиваем: мог открыться и следующий контракт. Состояние читаем и меняем без await: нажали разом — одно взятие и одна сдача."""
         g, db, uid, now = inter.guild, self.bot.db, inter.user.id, int(time.time())
         if key not in co.opened(db, g.id):
             livepanel.touch(self.bot, g, "company", delay=SOON)
@@ -465,31 +473,52 @@ class Company(commands.Cog):
         w, last = co.work(db, g.id, key, now), co.last(db, g.id, key)
         fresh = num == (last["id"] if last else 0)  # окно «Что отметить?» открыли уже после последней сдачи
         if end > now:  # did == 0 — сдачу перед этим перерывом никто не отметил: серая кнопка её не создаёт, спросим
-            sure = bool(did) or act == "sold" or act == "past" and fresh
+            sure = act == "sold" or act == "past" and (fresh or bool(did)) or act == "mate" and fresh and bool(did) \
+                or act == "done" and bool(did) and end - now > co.TRUST
         else:
             sure = bool(w and w["id"] == num) if act == "sold" else act == "past" and fresh
-        if act == "take":
-            res = co.take(db, g.id, key, uid, now)
+        if act in ("take", "swap"):
+            if end > now and not fresh:  # кнопка старая: с тех пор контракт уже сдали, и это уже другой перерыв
+                livepanel.touch(self.bot, g, "company", delay=SOON)
+                return await self.answer(inter, f"Кнопка устарела: «{co.CONTRACTS[key].name}» с тех пор уже сдали. Снова можно брать {co.about(end)}.")
+            res = co.take(db, g.id, key, uid, now, sure=True)
+            if act == "swap" and fresh and len(co.mates(db, num)) > 1:
+                co.undo(db, g.id, num, uid)
             livepanel.touch(self.bot, g, "company", delay=SOON)
             v = discord.ui.View(timeout=None)
-            if res["what"] != "rest" and res["by"] == uid:
+            if res["by"] == uid:
                 v.add_item(CompanyButton("untake", key, res["id"], label="Ошибся, не брали", emoji="↩️"))
             return await self.answer(inter, co.take_text(res, key, who=f"<@{res['by']}>" if res["by"] else None), v)
         if not sure:
-            return await self.ask(inter, key, end if end > now else 0, w, last)
+            return await self.ask(inter, key, end if end > now else 0, did, w, last)
         res = co.done(db, g.id, key, uid, now)
         livepanel.touch(self.bot, g, "company", delay=SOON)
         v = discord.ui.View(timeout=None)
+        text = co.done_text(res, key)
+        if res["what"] == "new":
+            text += "\nСдали раньше, чем нажал кнопку? Отметь, когда: от этого зависит перерыв."
+            for ago in AGO:
+                v.add_item(CompanyButton(f"ago{ago}", num=res["id"], label="Час назад" if ago == 60 else f"{ago} мин назад"))
+            v.add_item(CompanyButton("early", num=res["id"], label="Другое…", emoji="⏱️"))
+        else:
+            if res["ready"]:
+                v.add_item(CompanyButton("swap" if res["what"] == "mate" else "take", key, res["id"], label=co.OPENED, emoji="▶️"))
+            if co.owner(db, res["id"]) == uid:
+                v.add_item(CompanyButton("early", num=res["id"], label="Сдали раньше", emoji="⏱️"))
         v.add_item(CompanyButton("undo", num=res["id"], label="Ошибся", emoji="↩️"))
-        v.add_item(CompanyButton("early", num=res["id"], label="Сдали раньше", emoji="⏱️"))
-        await self.answer(inter, co.done_text(res, key), v)
+        await self.answer(inter, text, v)
 
-    async def ask(self, inter, key, ready, w, last):
+    async def ask(self, inter, key, ready, did, w, last):
         """Что с контрактом — спрашиваем только нажавшего. Сам вопрос ничего не меняет."""
         c, saw, v = co.CONTRACTS[key], last["id"] if last else 0, discord.ui.View(timeout=None)
         livepanel.touch(self.bot, inter.guild, "company", delay=SOON)  # спросили из-за устаревшей кнопки — панель догонит
-        if ready:
-            text = f"⏳ «{c.name}» на перерыве до <t:{ready}:t>: его поставило руководство, а сдачу никто не отметил. Сдавали вы?"
+        if ready and did:
+            text = f"⏳ «{c.name}»: по нашему счёту снова можно брать {co.about(ready)}, <t:{ready}:R>. Что отметить?"
+            v.add_item(CompanyButton("take", key, saw, label=co.OPENED, emoji="▶️", style=discord.ButtonStyle.primary))
+            v.add_item(CompanyButton("mate", key, saw, label="Участвовал в прошлой сдаче", emoji="🤝"))
+        elif ready:
+            text = f"⏳ «{c.name}» на перерыве, снова можно брать {co.about(ready)}: время поставило руководство, а сдачу никто не отметил. Сдавали вы?"
+            v.add_item(CompanyButton("take", key, saw, label=co.OPENED, emoji="▶️"))
             v.add_item(CompanyButton("past", key, saw, label=f"Да, сдали, +{co.XP} XP", emoji="✅", style=discord.ButtonStyle.success))
         elif w:
             text = f"🔵 «{c.name}» в работе до <t:{w['ts'] + co.WORK}:t>" + (f", взял <@{w['by_id']}>" if w["by_id"] else "") + ". Уже сдали?"
@@ -514,7 +543,12 @@ class Company(commands.Cog):
         if key not in co.CONTRACTS or not co.untake(self.bot.db, inter.guild.id, key, num, inter.user.id):
             return await self.answer(inter, "Этой отметки уже нет: контракт сдали или сняли с работы.")
         livepanel.touch(self.bot, inter.guild, "company", delay=SOON)
-        await self.answer(inter, f"↩️ «{co.CONTRACTS[key].name}» больше не в работе, снова можно брать. XP не менялся.")
+        await self.answer(inter, f"↩️ «{co.CONTRACTS[key].name}» больше не в работе, {self.again(inter.guild, key)}. XP не менялся.")
+
+    def again(self, g, key):
+        """Что с контрактом после того, как его сняли с работы: взяли раньше срока — вернулся прежний перерыв."""
+        ready = co.ready_at(self.bot.db, g.id, key)
+        return f"вернулся прежний перерыв: снова можно брать {co.about(ready)}" if ready else "снова можно брать"
 
     async def undo(self, inter, num):
         g, db = inter.guild, self.bot.db
@@ -533,7 +567,7 @@ class Company(commands.Cog):
             rest = "Контракт снова в работе." + (f" XP: {money(was)} → {money(xp)}." if xp != was else "")
         else:
             left = "Прошлая сдача осталась" if co.last(db, g.id, key) else "Перерыв поставило руководство"
-            rest = (f"{left}, снова можно брать в <t:{ready}:t>." if ready else "Контракт снова можно брать.") \
+            rest = (f"{left}, снова можно брать {co.about(ready)}." if ready else "Контракт снова можно брать.") \
                 + (f" XP: {money(was)} → {money(xp)}." if xp != was else " XP не изменился: его вписало руководство.")
         await inter.response.edit_message(content=f"↩️ Убрал твою отметку: «{co.CONTRACTS[key].name}». {rest}", view=v)
 
@@ -566,18 +600,20 @@ class Company(commands.Cog):
             return await inter.response.send_message(f"Сдача и так записана в <t:{row['ts']}:t>, это не позже. Ничего не поменял.", ephemeral=True)
         if why := co.shift(db, g.id, num, inter.user.id, move):
             return await inter.response.send_message(
-                "❌ Так рано не выходит: в это время была прошлая сдача этого контракта. Ничего не поменял." if why == "before" else
-                "Сдвинуть эту сдачу уже нельзя.", ephemeral=True)
+                "❌ Так рано не выходит: в это время была прошлая сдача этого контракта. Ничего не поменял, выбери время поменьше." if why == "before" else
+                "Сдвинуть эту сдачу уже нельзя. Перерыв неверный — его поправят совет и старший состав.", ephemeral=True)
         livepanel.touch(self.bot, g, "company", delay=SOON)
         ready, xp = co.ready_at(db, g.id, key, now), co.xp(db, g.id)
         text = f"⏱ «{co.CONTRACTS[key].name}»: записал, что сдали в <t:{row['ts'] - move * 60}:t>. " \
-            + (f"Снова можно брать в <t:{ready}:t>." if ready else "Перерыв уже прошёл, контракт можно брать.")
+            + (f"Снова можно брать {co.about(ready)}." if ready else "Перерыв уже прошёл, контракт можно брать.")
         if co.own_rest(db, g.id, key):
             text += " Конец перерыва ставило руководство, его не трогаю."
         if xp != was:
             text += f" XP: {money(was)} → {money(xp)}: эта сдача уже была в числе, которое руководство вписало из игры."
         log.info("Компания «%s»: сдача %s — на %s мин раньше (%s)", g.name, num, move, inter.user)
-        await inter.response.edit_message(content=text)
+        v = discord.ui.View(timeout=None)  # время выбрано: быстрые кнопки больше не нужны
+        v.add_item(CompanyButton("undo", num=num, label="Ошибся", emoji="↩️"))
+        await inter.response.edit_message(content=text, view=v)
 
     # ---------- поправить ----------
     def fix_text(self, g, note=""):
@@ -645,7 +681,7 @@ class Company(commands.Cog):
         if not row or not co.untake(db, gid, key, num):
             return await self.fixed(inter, "Этот контракт уже не в работе.")
         name = co.CONTRACTS[key].name
-        await self.fixed(inter, f"↩️ «{name}» снят с работы, снова можно брать.",
+        await self.fixed(inter, f"↩️ «{name}» снят с работы, {self.again(inter.guild, key)}.",
                          f"«{name}» снят с работы" + (f" (взял <@{row['by_id']}>)" if row["by_id"] else ""))
 
     async def fix_drop(self, inter, num):

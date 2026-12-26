@@ -242,10 +242,31 @@ class Live(unittest.IsolatedAsyncioTestCase):
         self.assertIn("сдан: +8 XP, теперь **56**", self.out[0])
         await self.say(HAND, "взяли рыбу")
         self.assertIn("на перерыве", self.out[0])
-        self.assertIn("совет и старший состав", self.out[0])
+        self.assertRegex(self.out[0], r"примерно в <t:\d+:t>.*«В игре уже открылся, взяли»")
+        self.assertIsNone(co.work(self.db, GID, "fish"))
         await self.say(HAND, "сдали травы")  # взятие не отмечали — сдача всё равно засчитана
         self.assertEqual((self.rows(), co.xp(self.db, GID)), ([("fish", BOSS), ("herbs", HAND)], 64))
         self.asked.assert_not_awaited()
+
+    async def test_take_a_bit_too_early(self):
+        """До конца перерыва меньше часа — «взяли» принимаем сразу; «отмени» возвращает прежний перерыв."""
+        now = int(time.time())
+        ready = co.done(self.db, GID, "fish", BOSS, now=now - co.REST + 1800)["ready"]
+        self.assertIn("По нашему счёту перерыв шёл бы ещё 30 мин", await self.say(HAND, "мы взяли рыбу", voice=True))
+        self.assertEqual((co.work(self.db, GID, "fish")["by_id"], co.ready_at(self.db, GID, "fish")), (HAND, 0))
+        await self.say(HAND, "отмени")
+        self.assertIn("Отменил", self.out[0])
+        self.assertEqual((co.work(self.db, GID, "fish"), co.ready_at(self.db, GID, "fish")), (None, ready))
+        self.assertIn("примерно", await self.say(HAND, "когда снова рыба?", voice=True))
+
+    async def test_undo_of_the_lead_time_returns_the_early_take(self):
+        now = int(time.time())
+        co.done(self.db, GID, "fish", BOSS, now=now - co.REST + 1800)
+        await self.say(HAND, "взяли рыбу")
+        await self.say(BOSS, "поставь КД на рыбу 40 минут")
+        self.assertIsNone(co.work(self.db, GID, "fish"))
+        await self.say(BOSS, "отмени")
+        self.assertEqual(co.work(self.db, GID, "fish")["by_id"], HAND)
 
     async def test_take_undo_and_which(self):
         await self.say(HAND, "мы взяли контракт")
