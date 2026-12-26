@@ -125,6 +125,12 @@ OPTIONAL_CHANNELS = {"forumwatch": "forum", "quest": "hr:quest", "game": "game",
 
 
 async def ensure_new_channels(bot, guild):
+    """Досоздать каналы, появившиеся после первой сборки. По одному проходу на сервер: два модуля, включённые разом, не сделают канал дважды."""
+    async with bot.__dict__.setdefault("_new_channels", {}).setdefault(guild.id, asyncio.Lock()):
+        return await _new_channels(bot, guild)
+
+
+async def _new_channels(bot, guild):
     db = bot.db
     if not db.gget(guild, "role:leader"):
         return []  # сервер ещё не собирали — всё создаст /настройка
