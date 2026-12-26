@@ -200,6 +200,8 @@ class Photos(commands.Cog):
                               allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False) if ping else NOBODY)
             new.append(m.id)
             self.bot.db.gset(guild, "photo:msg", ",".join(map(str, new + old)))
+            if ping:  # до уборки прежнего списка: сорвётся она — людей второй раз не дёргаем
+                self.bot.db.gset(guild, "photo:last", now())
         self.below[guild.id], self.shown[guild.id] = 0, (lines, state)
         await self.drop(guild, ch, new, old)
 
@@ -226,12 +228,11 @@ class Photos(commands.Cog):
                 if now() - int(db.gget(guild, "photo:last") or 0) < AGAIN:
                     return None
                 await self.post(guild, ch, lines, state, True)
-                db.gset(guild, "photo:last", now())
                 return len(wait)
             old = self.ids(guild)
             if not old or len(lines) > len(old) or self.below.get(guild.id, 0) >= BURIED:
                 await self.post(guild, ch, lines, state, False)
-            elif self.shown.get(guild.id) != (lines, state):
+            elif self.shown.get(guild.id) != (lines, state) or len(old) > len(lines):  # или прежний список не дали убрать
                 try:
                     for i, line in enumerate(lines):
                         await ch.get_partial_message(old[i]).edit(content=line, view=PhotoView(state) if i == 0 else None, allowed_mentions=NOBODY)

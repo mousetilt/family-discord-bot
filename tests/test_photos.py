@@ -236,6 +236,16 @@ class Reminders(Case):
         self.assertFalse(self.db.gget(GID, "photo:done"))
         self.assertEqual(self.lists(), [])
 
+    async def test_failed_cleaning_does_not_call_twice(self):
+        await self.tick()
+        self.s.broken[("DELETE", f"/channels/{ROOM}/messages")] = fail(503)
+        await self.tick(DAY + 4 * H)
+        self.assertEqual(len(self.calls()), 2)
+        self.s.broken.clear()
+        self.cog.later.clear()
+        await self.tick(DAY + 4 * H + 660)
+        self.assertEqual((len(self.calls()), len(self.lists())), (2, 1))  # лишний список убрали, никого не отметив
+
     async def test_discord_refused_and_later_works(self):
         self.s.broken[("POST", f"/channels/{ROOM}/messages")] = fail(403, 50013, "Missing Permissions")
         await self.tick()
